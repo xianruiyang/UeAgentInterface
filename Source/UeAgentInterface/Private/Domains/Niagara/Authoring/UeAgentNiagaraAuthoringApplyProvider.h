@@ -36,6 +36,7 @@ namespace UeAgentNiagaraAuthoring
 		bool bCompile = true;
 		bool bSave = true;
 		bool bCompactValues = false;
+	bool bPreflightOnly = false;
 		bool bForceDelete = false;
 		bool bUseUncheckedDelete = false;
 		TSharedPtr<FJsonObject> UserParameters;

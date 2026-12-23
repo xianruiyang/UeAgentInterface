@@ -30,6 +30,27 @@ Supported common options are `replace_existing`, `import_materials`, `import_tex
 
 ## Public SDK and CLI
 
+`asset.reimport_static_mesh` accepts optional advisory `options.surface_overlap`
+(`exists` or `fragments`) and `options.surface_triangle_budget` (default 250000).
+The Factory provider asks the saved native Interchange FBX pipeline for the
+incoming source LOD0 before calling the reimport manager. SceneAnalysis supplies
+the same region overlap kernel as the world queries. Broad phase uses each
+affected placement's proposed bounds and pairs it only with local neighbors.
+Source positions, topology and section/face identifiers key the shared candidate
+index. The compact preflight report is returned as `surface_overlap` alongside
+the successful business readback. Unsupported predictors and incomplete geometry
+affect this diagnostic only. Import verification and rollback retain their
+native contract.
+
+When UE migrates legacy StaticMesh FBX metadata to Interchange on its first
+reimport, the preflight runs that native conversion on detached metadata under
+a transient, same-named owner. It matches the stored factory node or the sole
+compatible static-mesh factory in the translated graph. No mesh or dependency
+package is created by the preview. An ambiguous factory match is reported as
+undetermined. Every requested preview translates the supplied source separately
+before the normal native import. Matching detached geometry can reuse its BVH.
+The report gives translation, payload, geometry and total preflight times.
+
 `external.fbx.static_mesh.import` imports an FBX into one absent StaticMesh destination, combining source mesh nodes while preserving material slots, source transforms, normals, tangents and scene units. It shares the static-mesh LOD readback with reimport. `import_materials` and `import_textures` are supported; skeletal options including `create_physics_asset` are rejected. Author collision and material assignments through the resulting asset's public workspace. The SDK entry is `client.external.fbx_static_mesh_import(source, destination_ref, options=...)`.
 
 The final manifest projects all create imports into the default `external`

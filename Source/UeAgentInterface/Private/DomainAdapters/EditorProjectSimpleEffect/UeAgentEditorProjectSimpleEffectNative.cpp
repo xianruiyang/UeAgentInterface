@@ -5,6 +5,8 @@
 #include "Core/ExecutionMutation/UeAgentExecutionMutation.h"
 #include "Core/PlanningPreflight/UeAgentPlanningPreflight.h"
 #include "Core/StateSemantic/UeAgentStateSemantic.h"
+#include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
+#include "DomainAdapters/EditorProject/UeAgentSettingsConfig.h"
 #include "HAL/CriticalSection.h"
 #include "Internationalization/StringTable.h"
 #include "Internationalization/StringTableCore.h"
@@ -13,6 +15,8 @@
 #include "Misc/ScopeExit.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
+#include "Utilities/UeAgentPropertyValueCodec.h"
 
 namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 {
@@ -298,7 +302,6 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			FProperty* Property = nullptr;
 			FUeAgentCanonicalValuePtr Value;
 			bool bHasValue = false;
-			FString BeforeText;
 		};
 
 		bool TryReadSettingsChanges(
@@ -403,8 +406,6 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 					Error.ExpectedEvidence = MakeShared<FJsonValueString>(Change.ExpectedRevision);
 					return Fail(OutError, MoveTemp(Error), Change.FieldRef);
 				}
-				const void* Address = Change.Property->ContainerPtrToValuePtr<void>(&SettingsObject);
-				Change.Property->ExportText_Direct(Change.BeforeText, Address, Address, &SettingsObject, PPF_None);
 				OutChanges.Add(MoveTemp(Change));
 			}
 			return !OutChanges.IsEmpty() || Fail(OutError, NativeValueFailure(
@@ -544,6 +545,9 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			FUeAgentEditorProjectSimpleEffectResolvedTarget Target;
 			TArray<FTypedChange> Changes;
 			TArray<FSettingsChange> SettingsChanges;
+			TSharedPtr<const EditorProject::FSettingsConfigBeforeValues> SettingsBefore;
+			FString SettingsCacheKey;
+			TUniquePtr<FConfigFile> SettingsCacheBefore;
 			TUniquePtr<FConfigFile> BeforeConfig;
 			TSet<FString> BeforeLocalizationDirectories;
 			FStringTableSnapshot BeforeStringTable;
@@ -716,7 +720,16 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			if (TSet<FString>* Directories = OutAction.Target.GetLocalizationDirectories())
 				OutAction.BeforeLocalizationDirectories = *Directories;
 			if (UObject* Settings = OutAction.Target.GetSettingsObject())
+			{
 				OutAction.bPackageWasDirty = Settings->GetOutermost()->IsDirty();
+				OutAction.SettingsBefore = EditorProject::FSettingsConfigBeforeValues::Capture(*Settings, OutError);
+				if (!OutAction.SettingsBefore) return false;
+				Resolver.BindSettingsBefore(OutAction.TargetRef, OutAction.SettingsBefore);
+				OutAction.SettingsCacheKey = Settings->GetClass()->GetConfigName();
+				if (GConfig)
+					if (const FConfigFile* Cached = GConfig->FindConfigFile(OutAction.SettingsCacheKey))
+						OutAction.SettingsCacheBefore = MakeUnique<FConfigFile>(*Cached);
+			}
 			if (UStringTable* StringTable = OutAction.Target.GetStringTable())
 			{
 				OutAction.bPackageWasDirty = StringTable->GetOutermost()->IsDirty();
@@ -865,10 +878,21 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			bool bApplied = true;
 			FString ExpectedKind;
 			FString FailureReason;
+			FExecutionMutationError EnumError;
 			TSharedPtr<FJsonValue> Actual = NativeKind(Change.Value.Get());
 			if (Change.Presence != TEXT("set"))
 			{
 				Change.Property->ClearValue(Address);
+			}
+			else if (const UEnum* Enum = UeAgentAuthoringTypeDescriptors::GetPropertyEnum(Change.Property);
+				Enum && !UeAgentAuthoringTypeDescriptors::IsBitmaskProperty(Change.Property))
+			{
+				TSharedPtr<FJsonValue> JsonValue;
+				TSharedPtr<FJsonValue> Normalized;
+				bApplied = Change.Value.IsValid()
+					&& CanonicalJson::TryToAuthoringCodecJson(*Change.Value, JsonValue, EnumError)
+					&& UeAgentPropertyValueCodec::NormalizeEnumAuthoringValue(Enum, JsonValue, Normalized, EnumError)
+					&& UeAgentPropertyValueCodec::Decode(Change.Property, Normalized, Address, &Object, {}, EnumError);
 			}
 			else if (const FBoolProperty* BoolProperty = CastField<FBoolProperty>(Change.Property))
 			{
@@ -916,43 +940,25 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			{
 				bApplied = false;
 				Actual = MakeShared<FJsonValueString>(Change.Property->GetCPPType());
-				ExpectedKind = TEXT("bool, FString, int32 or int64 native property");
+				ExpectedKind = TEXT("bool, FString, int32, int64 or enum native property");
 				FailureReason = TEXT("The settings native property type is not supported for assignment.");
 			}
 			FPropertyChangedEvent ChangedEvent(Change.Property, EPropertyChangeType::ValueSet);
 			Object.PostEditChangeProperty(ChangedEvent);
 			if (bApplied) return true;
+			if (!EnumError.IsEmpty())
+			{
+				EnumError.PropertyPath = Change.Path + TEXT("/value") + EnumError.PropertyPath;
+				EnumError.Source.JsonPath = EnumError.PropertyPath;
+				EnumError.SourceKind = TEXT("command_input");
+				EnumError.CandidateName = Change.FieldRef;
+				EnumError.SubjectId = Object.GetPathName();
+				return Fail(OutError, MoveTemp(EnumError), Change.FieldRef);
+			}
 			auto Error = NativeValueFailure(TEXT("editor_project_settings_property_type_unsupported"),
 				FailureReason, Change.Path + TEXT("/value"), Actual,
 				MakeShared<FJsonValueString>(ExpectedKind));
 			Error.CandidateName = Change.FieldRef;
-			Error.SubjectId = Object.GetPathName();
-			return Fail(OutError, MoveTemp(Error), Change.FieldRef);
-		}
-
-		bool RestorePropertyValue(
-			UObject& Object, const FSettingsChange& Change, FExecutionMutationError& OutError)
-		{
-			if (!Change.Property)
-			{
-				auto Error = NativeCondition(TEXT("editor_project_settings_restore_property_unavailable"),
-					TEXT("The settings rollback has no native property for the captured field."),
-					Change.Path + TEXT("/property_available"));
-				Error.CandidateName = Change.FieldRef;
-				return Fail(OutError, MoveTemp(Error), Change.FieldRef);
-			}
-			void* Address = Change.Property->ContainerPtrToValuePtr<void>(&Object);
-			Object.PreEditChange(Change.Property);
-			const TCHAR* End = Change.Property->ImportText_Direct(
-				*Change.BeforeText, Address, &Object, PPF_None);
-			FPropertyChangedEvent ChangedEvent(Change.Property, EPropertyChangeType::ValueSet);
-			Object.PostEditChangeProperty(ChangedEvent);
-			if (End) return true;
-			auto Error = NativeCondition(TEXT("editor_project_settings_restore_failed"),
-				TEXT("The native property importer rejected the captured settings value during rollback."),
-				Change.Path + TEXT("/restore_succeeded"));
-			Error.CandidateName = Change.FieldRef;
-			Error.ActualEvidence = MakeShared<FJsonValueString>(Change.BeforeText);
 			Error.SubjectId = Object.GetPathName();
 			return Fail(OutError, MoveTemp(Error), Change.FieldRef);
 		}
@@ -1234,6 +1240,26 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			if (!RecoveryError.IsEmpty()) Failure.Diagnostics.Add(MoveTemp(RecoveryError));
 		}
 
+		bool ConfigCacheMatchesBefore(const FConfigFile& Current, const FConfigFile& Before)
+		{
+			if (Current.Dirty != Before.Dirty || Current.NoSave != Before.NoSave) return false;
+			TArray<FString> CurrentSections, BeforeSections;
+			Current.GetKeys(CurrentSections);
+			Before.GetKeys(BeforeSections);
+			if (CurrentSections != BeforeSections) return false;
+			for (const FString& Name : BeforeSections)
+			{
+				const FConfigSection* Left = Current.FindSection(Name);
+				const FConfigSection* Right = Before.FindSection(Name);
+				if (!Left || !Right || Left->Num() != Right->Num()) return false;
+				auto RightIt = Right->CreateConstIterator();
+				for (auto LeftIt = Left->CreateConstIterator(); LeftIt; ++LeftIt, ++RightIt)
+					if (LeftIt.Key() != RightIt.Key()
+						|| LeftIt.Value().GetSavedValue() != RightIt.Value().GetSavedValue()) return false;
+			}
+			return true;
+		}
+
 		bool RollbackAction(FAction& Action, FExecutionMutationError& OutError)
 		{
 			OutError = FExecutionMutationError();
@@ -1256,15 +1282,27 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 				*Directories = Action.BeforeLocalizationDirectories;
 			if (UObject* Settings = Action.Target.GetSettingsObject())
 			{
-				for (int32 Index = Action.SettingsChanges.Num() - 1; Index >= 0; --Index)
+				// Requested fields and their native callbacks may change other config
+				// values. Restore and verify the complete operation-owned native baseline.
+				FExecutionMutationError RestoreError;
+				if (!Action.SettingsBefore)
+					MissingTarget(TEXT("The native pre-apply settings values are unavailable for rollback."), TEXT("settings_before_available"));
+				else if (!Action.SettingsBefore->Restore(*Settings, RestoreError))
 				{
-					FExecutionMutationError RestoreError;
-					if (!RestorePropertyValue(*Settings, Action.SettingsChanges[Index], RestoreError))
+					NativeSupplement(RestoreError, Action.TargetRef);
+					NativeCollectFailure(OutError, MoveTemp(RestoreError));
+					bConfirmed = false;
+				}
+				if (Action.SettingsCacheBefore)
+				{
+					if (GConfig)
 					{
-						NativeSupplement(RestoreError, Action.TargetRef);
-						NativeCollectFailure(OutError, MoveTemp(RestoreError));
-						bConfirmed = false;
+						GConfig->SetFile(Action.SettingsCacheKey, Action.SettingsCacheBefore.Get());
+						const FConfigFile* Restored = GConfig->FindConfigFile(Action.SettingsCacheKey);
+						if (!Restored || !ConfigCacheMatchesBefore(*Restored, *Action.SettingsCacheBefore))
+							MissingTarget(TEXT("The native settings cache differs from its captured pre-apply state."), TEXT("settings_cache_matches_before"));
 					}
+					else MissingTarget(TEXT("The native settings cache is unavailable for rollback."), TEXT("settings_cache_available"));
 				}
 				Settings->GetOutermost()->SetDirtyFlag(Action.bPackageWasDirty);
 			}
@@ -1632,13 +1670,15 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			FString InConfigSection,
 			UObject* InSettingsObject,
 			UStringTable* InStringTable,
-			TSet<FString>* InLocalizationDirectories)
+			TSet<FString>* InLocalizationDirectories,
+			TSharedPtr<const EditorProject::FSettingsConfigBeforeValues> InSettingsBefore)
 		: CanonicalRef(MoveTemp(InCanonicalRef))
 		, ProfileId(MoveTemp(InProfileId))
 		, Revision(MoveTemp(InRevision))
 		, ConfigDocument(InConfigDocument)
 		, ConfigSection(MoveTemp(InConfigSection))
 		, SettingsObject(InSettingsObject)
+		, SettingsBefore(MoveTemp(InSettingsBefore))
 		, StringTable(InStringTable)
 		, LocalizationDirectories(InLocalizationDirectories)
 	{
@@ -1722,6 +1762,12 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 		GetSettingsObject() const
 	{
 		return SettingsObject.Get();
+	}
+
+	const TSharedPtr<const EditorProject::FSettingsConfigBeforeValues>&
+	FUeAgentEditorProjectSimpleEffectResolvedTarget::GetSettingsBefore() const
+	{
+		return SettingsBefore;
 	}
 
 	UStringTable*

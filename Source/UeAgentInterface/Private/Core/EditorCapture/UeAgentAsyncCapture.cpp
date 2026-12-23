@@ -122,12 +122,18 @@ namespace UE::UAI::EditorCapture
 
 	bool FCaptureSurface::Submit(TSharedPtr<FAsyncCaptureFrame, ESPMode::ThreadSafe>& Frame, UE::UAI::Contract::FDiagnostic& Error)
 	{
+	return SubmitTarget(*State->Target.Get(), Frame, Error);
+}
+
+bool FCaptureSurface::SubmitTarget(UTextureRenderTarget2D& Target,
+	TSharedPtr<FAsyncCaptureFrame, ESPMode::ThreadSafe>& Frame, UE::UAI::Contract::FDiagnostic& Error)
+{
 		check(IsInGameThread());
-		auto* Resource = State->Target->GameThread_GetRenderTargetResource();
-		if (!Resource) { Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("capture_render_target_unavailable"), TEXT("The capture render target has no game-thread resource to submit for GPU readback."), TEXT("editor_capture")); Error.SourceKind = TEXT("native_result"); Error.ActualValue = MakeShared<FJsonValueString>(FIntPoint(State->Target->SizeX, State->Target->SizeY).ToString()); return false; }
+		auto* Resource = Target.GameThread_GetRenderTargetResource();
+		if (!Resource) { Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("capture_render_target_unavailable"), TEXT("The capture render target has no game-thread resource to submit for GPU readback."), TEXT("editor_capture")); Error.SourceKind = TEXT("native_result"); Error.ActualValue = MakeShared<FJsonValueString>(FIntPoint(Target.SizeX, Target.SizeY).ToString()); return false; }
 		Frame = MakeShared<FAsyncCaptureFrame, ESPMode::ThreadSafe>();
 		auto Keep = Frame->State;
-		Keep->Size = FIntPoint(State->Target->SizeX, State->Target->SizeY);
+		Keep->Size = FIntPoint(Target.SizeX, Target.SizeY);
 		// The copy is queued immediately after this capture's render commands,
 		// before the surface can be reused for another sample.
 		ENQUEUE_RENDER_COMMAND(UaiSubmitReadback)([Keep, Resource](FRHICommandListImmediate& RHICmdList)

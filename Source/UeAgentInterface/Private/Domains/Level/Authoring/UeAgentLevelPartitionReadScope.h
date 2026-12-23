@@ -14,7 +14,7 @@ namespace UeAgentLevelAuthoring
 
 	struct FLevelPartitionReadScope
 	{
-		explicit FLevelPartitionReadScope(UWorld& World);
+	explicit FLevelPartitionReadScope(UWorld& World, const TArray<FGuid>* SelectedActors = nullptr);
 		FWorldPartitionHelpers::FForEachActorWithLoadingResult LoadedActors;
 	};
 }

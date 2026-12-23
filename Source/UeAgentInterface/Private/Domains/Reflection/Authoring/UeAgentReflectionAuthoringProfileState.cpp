@@ -8,6 +8,7 @@
 #include "Materials/MaterialParameterCollection.h"
 #include "Domains/PCG/Authoring/UeAgentPcgDataAssetAuthoring.h"
 #include "Domains/Deformer/Authoring/UeAgentMlDeformerAuthoring.h"
+#include "Domains/Deformer/Authoring/UeAgentOptimusGraphDocument.h"
 #include "PCGDataAsset.h"
 #include "Domains/Material/Authoring/UeAgentMaterialFunctionInstanceAuthoring.h"
 #include "Materials/MaterialFunctionInstance.h"
@@ -220,6 +221,13 @@ namespace UeAgentReflectionAuthoring::ProfileState
 			const TSharedPtr<FJsonValue>& Patch,
 			UE::UAI::Contract::FDiagnostic& OutError)
 		{
+			if (Profile.TypeId==TEXT("deformer_graph"))
+			{
+				if (Patch && Patch->Type==EJson::Object && Patch->AsObject()->HasTypedField<EJson::Object>(TEXT("nodes"))) return true;
+				OutError=InputFailure(Profile,Patch,TEXT("deformer_graph_invalid"),TEXT("a graph with named nodes"),
+					TEXT("Supply the named nodes of the Optimus update graph."),TEXT("profile_state_preflight"));
+				return false;
+			}
 			if (Profile.TypeId == TEXT("ml_deformer")) {
 				if (Patch && Patch->Type == EJson::Object) return true;
 				OutError = InputFailure(Profile, Patch, TEXT("ml_deformer_settings_object_required"), TEXT("an object"),
@@ -339,6 +347,7 @@ namespace UeAgentReflectionAuthoring::ProfileState
 				|| Profile.TypeId == TEXT("material_parameter_collection")
 				|| Profile.TypeId == TEXT("pcg_data_asset")
 				|| Profile.TypeId == TEXT("ml_deformer")
+			|| Profile.TypeId == TEXT("deformer_graph")
 				|| Profile.TypeId == TEXT("physics_asset")
 				|| Profile.TypeId == TEXT("static_mesh")
 				|| Profile.TypeId == TEXT("paper_sprite")
@@ -415,6 +424,7 @@ namespace UeAgentReflectionAuthoring::ProfileState
 		OutValue.Reset();
 		bOutAuthoringVisible = true;
 		OutError.Reset();
+		if (Profile.TypeId==TEXT("deformer_graph")) return UeAgentDeformerAuthoring::GraphDocument::Read(Asset,OutValue,OutError);
 		if (Profile.TypeId == TEXT("ml_deformer"))
 			return UeAgentMlDeformerAuthoring::Read(Asset, OutValue, OutError);
 		if (IsFunctionInstance(Profile)) {
@@ -518,6 +528,7 @@ namespace UeAgentReflectionAuthoring::ProfileState
 				};
 			}
 		};
+        if (Profile.TypeId==TEXT("deformer_graph")) return UeAgentDeformerAuthoring::GraphDocument::Apply(Asset,Patch,SemanticAssetPath,OutError);
         if (Profile.TypeId == TEXT("ml_deformer"))
             return UeAgentMlDeformerAuthoring::Apply(Asset, Patch, OutError);
         if (IsFunctionInstance(Profile)) {
@@ -620,6 +631,7 @@ namespace UeAgentReflectionAuthoring::ProfileState
 	{
 		OutError.Reset();
 		ON_SCOPE_EXIT { BindTarget(OutError, Asset.GetPathName(), SemanticAssetPath); };
+		if (Profile.TypeId==TEXT("deformer_graph")) return UeAgentDeformerAuthoring::GraphDocument::Compile(Asset,OutError);
 		if (Profile.TypeId == TEXT("skeletal_mesh"))
 		{
 			auto* Mesh = Cast<USkeletalMesh>(&Asset);

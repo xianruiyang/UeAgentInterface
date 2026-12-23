@@ -1,9 +1,12 @@
 # T15 UMG/Widget Domain
 
+Open the Widget Blueprint or its creation candidate using `asset.open`. Edit widgets, bindings and graphs in its draft. Use `asset.find` for additions at the actual widget tree or graph position, then save with `asset.apply`. Native palette prototype and delegate observations use the UMG queries.
+
+## Existing workspace carrier and domain mechanics
+
 To create a generic function graph in an existing asset, edit the always-exported
 `graph_declarations` map with a readable name and `{ graph_kind: "function_graph" }`.
-Import and read the refreshed workspace before querying `client.blueprint.node_candidates(...)`
-for that new graph and adding its returned node name in a second ordinary import.
+After committing the graph declaration, use `asset.find(want="addable", template=True)` at its graph file and add the returned entry to its indicated collection.
 Export again only if the workspace was not refreshed. Graph-body
 name/kind are read-only references; nodes, pins, edges and layout stay in the
 body. Omit a function or macro declaration to remove that graph; leave its old,
@@ -154,10 +157,7 @@ Missing-target inline animation initialization retains its existing syntax; its
 native channel writes use the same prepared scalar owner and its prepared native
 identities are retained for actual application.
 
-To add a node to an existing graph, query `client.blueprint.node_candidates(...)` with the
-Widget Blueprint target and readable graph name. Copy the returned name into
-the new ordinary node entry, for example `SdkPrint: {name: "Print String",
-pos: {x: 512, y: 96}}`. The same Blueprint candidate normalizer and native action
+To add a node to an existing Widget Blueprint graph, call `asset.find(want="addable", template=True)` at the graph file or drag-from pin. Add the returned entry in the indicated collection. The same Blueprint candidate normalizer and native action
 owner resolve it before mutation. Native placement may snap to the graph grid;
 read the refreshed workspace for the settled node interface and editable pin properties.
 The prepared Blueprint mutation retains identities allocated by the native

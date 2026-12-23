@@ -13,6 +13,8 @@ namespace UE::UAI::EditorRuntime
 		~FScopedCPUThrottleExemption();
 		FScopedCPUThrottleExemption(const FScopedCPUThrottleExemption&) = delete;
 		FScopedCPUThrottleExemption& operator=(const FScopedCPUThrottleExemption&) = delete;
+		// Keep only the throttle delegate across consecutive editor turns.
+		static void BridgeTicks(TSharedPtr<FScopedCPUThrottleExemption> Ticks, double GraceSeconds = .4);
 
 	private:
 		struct FImpl;

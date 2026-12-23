@@ -44,6 +44,12 @@ checkpoint 父 handle。SDK 将该运行状态一并托管保存，recover 仍�
 | `operation.reconcile` | 只对账；不得启动、推进或重放 native work |
 | `operation.release` | 释放当前 operation 的 C11 owner 与临时 native resource |
 
+大结果的传输可由 SDK 自动去重。`operation.resume` 和 `operation.release` 接受可选布尔字段
+`omit_terminal_result`，默认 `false`。设为 `true` 时，这两次响应省略终态中的
+`uai.command.result.v1` 副本，保留生命周期、进度、清理状态和诊断。
+`operation.receipt` 仍返回完整结果。公开的 `resume()`、`release()` 保持原返回内容。
+一般任务使用 `finish_result()`，由 SDK 在支持该字段时选择精简的中间响应，并在释放前保存完整回执。
+
 无效或过期的内部上下文必须 fail closed。release 后 reconcile 返回
 `state_unknown` 时，`retry_safe=false`；调用方不能把它解释为可以重放。snapshot 的
 `latest_signal` 是当前 generation 的最新 typed signal，整数 lexeme 不经过 IEEE-754

@@ -1,6 +1,20 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "UeAgentInterfaceModule.h"
+#include "DomainAdapters/AssetSimple/UeAgentReflectionDraftProvider.h"
+#include "DomainAdapters/DataTableCurveTable/UeAgentTableDraft.h"
+#include "DomainAdapters/LocalizationStringTable/UeAgentStringTableDraft.h"
+#include "Domains/PCG/Authoring/UeAgentPcgDraft.h"
+#include "Domains/Audio/Authoring/UeAgentAudioDraft.h"
+#include "Domains/Animation/Authoring/UeAgentAnimationDraft.h"
+#include "Domains/Animation/BoneAuthoring/Definition/UeAgentSkeletonDefinitionDraft.h"
+#include "Domains/Niagara/Authoring/UeAgentNiagaraDraft.h"
+#include "DomainAdapters/TextureGraph/UeAgentTextureGraphDraft.h"
+#include "Domains/Rigging/Authoring/UeAgentRiggingDraft.h"
+#include "Core/AssetPreview/UeAgentPreviewDraft.h"
+#include "UeAgentAssetPreviewDraft.h"
+#include "UeAgentAssetEdit.h"
+#include "DomainAdapters/WorldSpatial/UeAgentLevelDraftProvider.h"
 #include "OperationOwners/LongRunning/UeAgentLongRunningLifecycleOwner.h"
 #include "DomainAdapters/WorldRead/SceneAnalysis/UeAgentSceneAnalysis.h"
 
@@ -198,6 +212,18 @@ FUeAgentInterfaceModule::FUeAgentInterfaceModule()
 
 void FUeAgentInterfaceModule::StartupModule()
 {
+	UE::UAI::DomainAdapters::AssetSimple::RegisterReflectionDraftProviders();
+	UE::UAI::DomainAdapters::DataTableCurveTable::RegisterTableDrafts();
+	UE::UAI::DomainAdapters::LocalizationStringTable::RegisterStringTableDraft();
+	UeAgentPCGAuthoring::RegisterPcgDraft();
+	UeAgentAudioAuthoring::RegisterAudioDrafts();
+	UeAgentAnimationAuthoring::RegisterAnimationDrafts();
+	UE::UAI::BoneAuthoring::RegisterSkeletonDefinitionDraft();
+	UeAgentNiagaraAuthoring::RegisterNiagaraDrafts();
+	UE::UAI::DomainAdapters::TextureGraph::RegisterTextureGraphDraft();
+	UeAgentRiggingAuthoring::RegisterRigDrafts();
+	UE::UAI::AssetPreview::RegisterPreviewDraft();
+	UE::UAI::DomainAdapters::WorldSpatial::RegisterLevelDraftProvider();
 	FUeAgentInterfaceLogger::Log(TEXT("StartupModule begin command_line=%s"), FCommandLine::Get());
 
 	DisablePersistentLayoutsForHeadlessRun();
@@ -245,6 +271,14 @@ void FUeAgentInterfaceModule::StartupModule()
 
 void FUeAgentInterfaceModule::ShutdownModule()
 {
+	UE::UAI::BoneAuthoring::UnregisterSkeletonDefinitionDraft();
+	UE::UAI::DomainAdapters::AssetSimple::UnregisterReflectionDraftProviders();
+	UE::UAI::DomainAdapters::DataTableCurveTable::UnregisterTableDrafts();
+	UE::UAI::AssetEdit::UnregisterProvider(TEXT("string_table"));
+	UE::UAI::AssetEdit::UnregisterProvider(TEXT("pcg_graph"));
+	for (const TCHAR* Type:{TEXT("sound_cue"),TEXT("metasound_source"),TEXT("metasound_patch")}) UE::UAI::AssetEdit::UnregisterProvider(Type);
+	UE::UAI::AssetEdit::SetPreviewDraftProvider(nullptr);
+	UE::UAI::DomainAdapters::WorldSpatial::UnregisterLevelDraftProvider();
 	FUeAgentInterfaceLogger::Log(TEXT("ShutdownModule begin"));
 	UE::UAI::OperationOwners::LongRunning::ShutdownProductionLongRunningLifecycle();
 	UE::UAI::SceneAnalysis::Shutdown();

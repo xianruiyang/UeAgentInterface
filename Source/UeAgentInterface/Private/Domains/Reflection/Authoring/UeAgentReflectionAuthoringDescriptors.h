@@ -48,6 +48,8 @@ struct FProfile {
   TFunction<bool(const FProperty*)> AdditionalPropertyAuthorization;
   bool AuthorizesProperty(const FProperty* Property) const;
   bool bAllowCreate = true;
+  // Use the class constructor selected by the asset creation catalog.
+  bool bUseClassConstructor = false;
   bool bFallbackDomain = false;
 };
 

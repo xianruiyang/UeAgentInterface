@@ -12,6 +12,7 @@ class UObject;
 
 namespace UeAgentRiggingAuthoring
 {
+	TSet<FName> GetDomainOwnedRootProperties(EAssetKind Kind);
 	UEAGENTINTERFACE_API bool BuildAssetSnapshotReadRequests(
 		const FProfile& Profile,
 		UObject* Asset,

@@ -1,4 +1,5 @@
 #include "DomainAdapters/WorldRead/SceneAnalysis/UeAgentSceneGeometry.h"
+#include "DomainAdapters/WorldRead/SceneAnalysis/UeAgentRegionOverlap.h"
 
 #include "Curve/PolygonIntersectionUtils.h"
 #include "Intersection/IntrTriangle3Triangle3.h"
@@ -217,8 +218,11 @@ namespace UE::UAI::SceneAnalysis
         return true;
     }
 
-    bool BuildGeometry(FGeometry& G, const TFunction<bool()>& IsCancelled, FString& OutError)
+    static bool BuildGeometryData(FGeometry& G, const TFunction<bool()>& IsCancelled, FString& OutError, bool bOnlySolid)
     {
+        if (bOnlySolid && G.bSolidPrepared) return true;
+        G.bSolidPrepared = false;
+        G.bNonzeroShells = false;
         G.bPrepared = false;
         G.Winding.Reset();G.Tree.Reset(); G.Surfaces.Reset(); G.Mesh.TriangleIds.Reset();
         G.IslandSamples.Reset(); G.InternalDuplicateTriangles=0; G.InternalIntersectionSegments=0;G.InternalCoplanarRegions=0;
@@ -254,7 +258,7 @@ namespace UE::UAI::SceneAnalysis
         TMap<uint64, int32> EdgeOrientation;
         TSet<FIntVector> TriangleKeys;
         TArray<FSurfaceFrame> Frames;
-        Frames.SetNum(G.Mesh.Triangles.Num());
+        if (!bOnlySolid) Frames.SetNum(G.Mesh.Triangles.Num());
         for (int32 Id = 0; Id < G.Mesh.Triangles.Num(); ++Id)
         {
             if (Cancelled(IsCancelled)) { OutError = TEXT("cancelled"); return false; }
@@ -264,7 +268,8 @@ namespace UE::UAI::SceneAnalysis
             const FVector3d A = G.Mesh.Vertices[T.A], B = G.Mesh.Vertices[T.B], C = G.Mesh.Vertices[T.C];
             if (Cross(B - A, C - A).Size() <= Epsilon * Epsilon)
             { G.Limitations.AddUnique(TEXT("degenerate_triangles")); continue; }
-            G.Mesh.TriangleIds.Add(Id); Frames[Id] = Frame(A, B, C);
+            G.Mesh.TriangleIds.Add(Id);
+            if (!bOnlySolid) Frames[Id] = Frame(A, B, C);
             int32 Sorted[3]={T.A,T.B,T.C}; if(Sorted[0]>Sorted[1])Swap(Sorted[0],Sorted[1]);if(Sorted[1]>Sorted[2])Swap(Sorted[1],Sorted[2]);if(Sorted[0]>Sorted[1])Swap(Sorted[0],Sorted[1]);
             const FIntVector Key(Sorted[0],Sorted[1],Sorted[2]);
             if(TriangleKeys.Contains(Key)){++G.InternalDuplicateTriangles;if(G.InternalWitnesses.Num()<8)G.InternalWitnesses.Add((A+B+C)/3.0);}else TriangleKeys.Add(Key);
@@ -285,6 +290,7 @@ namespace UE::UAI::SceneAnalysis
         G.Tree->Build(G.Mesh.TriangleIds);
         bool SelfLimited=false;
         const auto Self=Intersections(G,FMatrix44d::Identity,G,FMatrix44d::Identity,true,Epsilon,IsCancelled,SelfLimited);
+        if (Cancelled(IsCancelled)) {OutError=TEXT("cancelled");return false;}
         if(SelfLimited)G.Limitations.AddUnique(TEXT("internal_intersection_incomplete"));
         G.InternalIntersectionSegments=Self.Segments.Num();
         G.InternalCoplanarRegions=Self.Polygons.Num();
@@ -299,6 +305,7 @@ namespace UE::UAI::SceneAnalysis
         TSet<int32> IslandVisited;
         for(int32 Seed:G.Mesh.TriangleIds)
         {
+            if (Cancelled(IsCancelled)) {OutError=TEXT("cancelled");return false;}
             if(IslandVisited.Contains(Seed))continue;
             const int32 Island=G.IslandSamples.Num();
             G.IslandSamples.Add(G.Mesh.Vertices[G.Mesh.Triangles[Seed].A]);
@@ -311,6 +318,23 @@ namespace UE::UAI::SceneAnalysis
                     if(!IslandVisited.Contains(N)){IslandVisited.Add(N);Pending.Add(N);}
             }
         }
+        if (G.bClosedOriented)
+        {
+            TArray<double> ShellVolumes;
+            ShellVolumes.Init(0.0,G.IslandSamples.Num());
+            for (int32 Id : G.Mesh.TriangleIds)
+            {
+                FVector3d A,B,C; G.Mesh.GetTriVertices(Id,A,B,C);
+                const int32 Shell=G.TriangleIsland[Id];
+                const FVector3d& Origin=G.IslandSamples[Shell];
+                ShellVolumes[Shell]+=Dot(A-Origin,Cross(B-Origin,C-Origin));
+            }
+            G.bNonzeroShells=!ShellVolumes.ContainsByPredicate([&](double V)
+                {return !FMath::IsFinite(V) || FMath::Abs(V)<=Epsilon*Epsilon*Epsilon;});
+        }
+        if (Cancelled(IsCancelled)) {OutError=TEXT("cancelled");return false;}
+        G.bSolidPrepared = true;
+        if (bOnlySolid) return true;
         for (int32 Seed : G.Mesh.TriangleIds)
         {
             if (G.TriangleSurface[Seed] != INDEX_NONE) continue;
@@ -345,6 +369,157 @@ namespace UE::UAI::SceneAnalysis
         }
         G.bPrepared = true;
         return true;
+    }
+
+    bool BuildGeometry(FGeometry& G, const TFunction<bool()>& IsCancelled, FString& OutError)
+    { return BuildGeometryData(G,IsCancelled,OutError,false); }
+
+    bool BuildVolumeTopology(FGeometry& G, const TFunction<bool()>& IsCancelled, FString& OutError)
+    { return BuildGeometryData(G,IsCancelled,OutError,true); }
+
+    EVolumeMatch ClassifyVolumePoint(const FGeometry& Volume, const FVector3d& LocalPoint)
+    {
+        const double Epsilon = FMath::Max(1.e-8, Volume.Bounds.GetSize().GetMax() * 1.e-10);
+        if (!Volume.Bounds.ExpandBy(Epsilon).IsInsideOrOn(LocalPoint)) return EVolumeMatch::Outside;
+        double DistanceSquared = 0;
+        if (Volume.Tree->FindNearestTriangle(LocalPoint, DistanceSquared) != INDEX_NONE && DistanceSquared <= Epsilon * Epsilon)
+            return EVolumeMatch::PointOnBoundary;
+        return InsideSolid(Volume, LocalPoint) ? EVolumeMatch::PointInside : EVolumeMatch::Outside;
+    }
+
+    EVolumeMatch ClassifyVolumeMesh(const FGeometry& Volume, const FMatrix44d& VolumeToWorld,
+        FGeometry& Candidate, const FMatrix44d& CandidateToWorld, bool bCandidateSurfaceOnly,
+        int64& RemainingTests, const TFunction<bool()>& IsCancelled, FString& Reason)
+    {
+        if (!PrepareRegionIndex(Candidate, IsCancelled, Reason)) return EVolumeMatch::Unresolved;
+        using FTree = TMeshAABBTree3<FTriangleMesh>;
+        const FMatrix44d ToVolume = CandidateToWorld * VolumeToWorld.Inverse();
+        const FMatrix44d ToCandidate = VolumeToWorld * CandidateToWorld.Inverse();
+        const bool bScanCandidate = Candidate.Mesh.TriangleIds.Num() <= Volume.Mesh.TriangleIds.Num();
+        const FGeometry& Scan = bScanCandidate ? Candidate : Volume;
+        const FGeometry& Indexed = bScanCandidate ? Volume : Candidate;
+        const FMatrix44d& Transform = bScanCandidate ? ToVolume : ToCandidate;
+        const double Epsilon = FMath::Max(1.e-8, Indexed.Bounds.GetSize().GetMax() * 1.e-10);
+        auto Spend = [&]()
+        {
+            if (RemainingTests > 0 && !Cancelled(IsCancelled)) { --RemainingTests; return true; }
+            Reason = Cancelled(IsCancelled) ? TEXT("cancelled") : TEXT("geometry_query_budget_exceeded");
+            return false;
+        };
+        bool bHit = false;
+        for (int32 Id : Scan.Mesh.TriangleIds)
+        {
+            if (!Spend()) return EVolumeMatch::Unresolved;
+            FVector3d A, B, C;
+            Scan.Mesh.GetTriVertices(Id, A, B, C);
+            const FTriangle3d Triangle(Point(Transform,A), Point(Transform,B), Point(Transform,C));
+            FBox Search(ForceInit);
+            for (int32 I=0; I<3; ++I) Search += Triangle.V[I];
+            Search = Search.ExpandBy(Epsilon);
+            FTree::FTreeTraversal Traversal;
+            Traversal.NextBoxF = [&](const FAxisAlignedBox3d& Box, int)
+            { return !bHit && Reason.IsEmpty() && Search.Intersect(FBox(Box.Min,Box.Max)); };
+            Traversal.NextTriangleF = [&](int32 Other)
+            {
+                if (bHit || !Reason.IsEmpty() || !Spend()) return;
+                FVector3d X, Y, Z; Indexed.Mesh.GetTriVertices(Other, X, Y, Z);
+                FIntrTriangle3Triangle3d Test(Triangle, FTriangle3d(X,Y,Z));
+                Test.SetReportCoplanarIntersection(true); Test.SetTolerance(Epsilon);
+                bHit = Test.Find() && Test.Quantity > 0;
+            };
+            Indexed.Tree->DoTraversal(Traversal);
+            if (bHit) return EVolumeMatch::SurfaceContact;
+            if (!Reason.IsEmpty()) return EVolumeMatch::Unresolved;
+        }
+
+        // No boundaries crossed. An enclosed candidate island has a vertex inside
+        // the solid. Limit the search to actual triangles near the mask's bounds.
+        const FBox LocalSearch = Volume.Bounds.TransformBy(ToCandidate);
+        FTree::FTreeTraversal Interior;
+        Interior.NextBoxF = [&](const FAxisAlignedBox3d& Box, int)
+        { return !bHit && Reason.IsEmpty() && LocalSearch.Intersect(FBox(Box.Min,Box.Max)); };
+        Interior.NextTriangleF = [&](int32 Id)
+        {
+            if (bHit || !Reason.IsEmpty() || !Spend()) return;
+            const FVector3d Local = Candidate.Mesh.Vertices[Candidate.Mesh.Triangles[Id].A];
+            bHit = ClassifyVolumePoint(Volume, Point(ToVolume,Local)) != EVolumeMatch::Outside;
+        };
+        Candidate.Tree->DoTraversal(Interior);
+        if (bHit) return EVolumeMatch::Inside;
+        if (!Reason.IsEmpty()) return EVolumeMatch::Unresolved;
+        if (bCandidateSurfaceOnly) return EVolumeMatch::Outside;
+        for (const FVector3d& Sample : Volume.IslandSamples)
+        {
+            const FVector3d P = Point(ToCandidate,Sample);
+            if (!Candidate.Bounds.IsInsideOrOn(P)) continue;
+            if (!Spend() || !BuildVolumeTopology(Candidate,IsCancelled,Reason)) return EVolumeMatch::Unresolved;
+            if (!Candidate.bClosedOriented || !Candidate.bNonzeroShells)
+            {
+                Reason = TEXT("candidate_solid_containment_unresolved");
+                return EVolumeMatch::Unresolved;
+            }
+            if (InsideSolid(Candidate,P)) return EVolumeMatch::Encloses;
+        }
+        return EVolumeMatch::Outside;
+    }
+
+    FSurfaceFrame TransformSurfaceFrame(const FSurfaceFrame& Local, const FMatrix44d& Matrix)
+    { return WorldFrame(Local, Matrix); }
+
+    TArray<FGeneralPolygon2d> ProjectSurfaceRegions(const FPlanarSurface& Surface,
+        const FMatrix44d& Matrix, const FSurfaceFrame& Destination)
+    { return ProjectRegions(Surface, Matrix, Destination); }
+
+    ERegionSolidRelation ClassifyRegionAgainstSolid(const FGeneralPolygon2d& Region,
+        const FSurfaceFrame& Surface, double FrontOffsetCm, const FGeometry& Solid,
+        const FMatrix44d& Matrix, const TFunction<bool()>& IsCancelled)
+    {
+        if (!Solid.bClosedOriented || !Solid.Winding || FMath::Abs(Matrix.Determinant()) < UE_DOUBLE_SMALL_NUMBER)
+            return ERegionSolidRelation::BoundaryOrUnknown;
+        FSurfaceFrame F = Surface; F.Origin += F.Normal * FrontOffsetCm;
+        const double Epsilon = FMath::Max(1e-8, FMath::Abs(FrontOffsetCm) * 1e-4);
+        auto Cross2 = [](const FVector2d& A, const FVector2d& B) { return A.X * B.Y - A.Y * B.X; };
+        auto HitsBoundary = [&](const FVector2d& A, const FVector2d& B, const FPolygon2d& Polygon)
+        {
+            const auto& V = Polygon.GetVertices();
+            for (int32 I = 0; I < V.Num(); ++I)
+            {
+                const FVector2d C = V[I], D = V[(I + 1) % V.Num()];
+                const double X = Cross2(B - A, D - C);
+                if (FMath::Abs(X) <= Epsilon)
+                {
+                    if (FMath::Abs(Cross2(C - A, B - A)) <= Epsilon
+                        && FMath::Max(FMath::Min(A.X,B.X),FMath::Min(C.X,D.X)) <= FMath::Min(FMath::Max(A.X,B.X),FMath::Max(C.X,D.X)) + Epsilon
+                        && FMath::Max(FMath::Min(A.Y,B.Y),FMath::Min(C.Y,D.Y)) <= FMath::Min(FMath::Max(A.Y,B.Y),FMath::Max(C.Y,D.Y)) + Epsilon) return true;
+                    continue;
+                }
+                const double T = Cross2(C - A, D - C) / X, U = Cross2(C - A, B - A) / X;
+                if (T >= -Epsilon && T <= 1 + Epsilon && U >= -Epsilon && U <= 1 + Epsilon) return true;
+            }
+            return false;
+        };
+        for (int32 Id : Solid.Mesh.TriangleIds)
+        {
+            if (Cancelled(IsCancelled)) return ERegionSolidRelation::BoundaryOrUnknown;
+            FVector3d V[3]; Solid.Mesh.GetTriVertices(Id,V[0],V[1],V[2]);
+            double D[3]; for (int32 I=0;I<3;++I) { V[I]=Point(Matrix,V[I]);D[I]=Dot(V[I]-F.Origin,F.Normal); }
+            if ((D[0]>Epsilon && D[1]>Epsilon && D[2]>Epsilon) || (D[0]<-Epsilon && D[1]<-Epsilon && D[2]<-Epsilon)) continue;
+            TArray<FVector2d> Points;
+            for (int32 I=0;I<3;++I)
+            {
+                const int32 J=(I+1)%3;
+                if (FMath::Abs(D[I])<=Epsilon) Points.AddUnique(F.Project(V[I]));
+                if (D[I]*D[J]<0) Points.AddUnique(F.Project(V[I]+(V[J]-V[I])*(D[I]/(D[I]-D[J]))));
+            }
+            if (Points.Num()<2) continue;
+            if (Region.Contains((Points[0]+Points[1])*.5) || HitsBoundary(Points[0],Points[1],Region.GetOuter()))
+                return ERegionSolidRelation::BoundaryOrUnknown;
+            for (const auto& Hole:Region.GetHoles()) if (HitsBoundary(Points[0],Points[1],Hole)) return ERegionSolidRelation::BoundaryOrUnknown;
+        }
+        // A point slightly toward the polygon interior avoids a boundary winding sample.
+        const auto& V=Region.GetOuter().GetVertices();
+        if (V.IsEmpty() || Cancelled(IsCancelled)) return ERegionSolidRelation::BoundaryOrUnknown;
+        return InsideSolid(Solid,Point(Matrix.Inverse(),F.Lift(V[0]))) ? ERegionSolidRelation::Inside : ERegionSolidRelation::Outside;
     }
 
     FGeometryPairResult CompareGeometry(const FGeometry& A, const FMatrix44d& TA,

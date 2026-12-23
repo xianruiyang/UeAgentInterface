@@ -18,6 +18,8 @@ namespace UE::UAI::HjsonWorkspace
 	{
 		TSet<FString> UnchangedConnections;
 		bool bHasResolvedIntent = false;
+		// Separate input/output maps preserve each native label within its own direction.
+		bool bDirectionalPinNames = false;
 		bool IsUnchanged(const FString& From, const FString& To) const;
 		void RecordUnchanged(const FString& FromNode, const FString& FromPin,
 			const FString& ToNode, const FString& ToPin);

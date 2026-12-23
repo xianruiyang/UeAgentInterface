@@ -1,6 +1,8 @@
 #include "ServiceComposition/Query/UeAgentQueryCommandIngress.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "UeAgentDraftBindings.h"
+#include "Module/CommandRegistration/AssetEdit/UeAgentAssetEditReceipt.h"
 
 #include "CommandEdge/UeAgentCommandProtocol.h"
 #include "CommandRegistry/UeAgentOperationRecoveryPolicy.h"
@@ -86,6 +88,30 @@ namespace UE::UAI::ServiceComposition::Query
 					auto Result = Dispatch->TrySubmitConcurrent(Request.GetValue(), Caller, MakeShared<FNeverCancelled>());
 					if (!Result.IsSet()) return {};
 					return Reply(Ingress, Result.GetValue());
+				}
+				if (Request->GetCommandId()==TEXT("asset.apply"))
+				{
+					auto Work=MakeShared<AssetEdit::FDeferredDraftApply>();
+					const auto Prepared=[&]
+					{
+						AssetEdit::FDeferredDraftApply::FScope Scope(*Work);
+						return Dispatch->Submit(Request.GetValue(),Caller,MakeShared<FNeverCancelled>());
+					}();
+					if(!Work->ReadyToRun()) return Reply(Ingress,Prepared);
+					TSharedPtr<IUeAgentOperationApplicationPort> Port;
+					TSharedPtr<Composition::LongRunningSession::FUeAgentLongRunningSessionRuntime> Runtime;
+					FDiagnostic Error;
+					if(!OperationOwners::LongRunning::TryGetProductionLongRunningLifecyclePort(Port,Runtime,Error))
+						return Reply(Ingress,FUeAgentCommandResult::Failure(Request.GetValue(),TEXT("{}"),MoveTemp(Error)));
+					return Reply(Ingress,Runtime->AcceptDeferredCommand(Request.GetValue(),Caller,
+						[Work,Request=Request.GetValue()](TFunction<bool()> Cancelled,TFunction<void(FUeAgentCommandResult)> Complete)
+						{
+							AsyncTask(ENamedThreads::GameThread,[Work,Request,Cancelled=MoveTemp(Cancelled),Complete=MoveTemp(Complete)]() mutable
+							{
+								Work->Run(MoveTemp(Cancelled),[Request,Complete=MoveTemp(Complete)](auto Result) mutable
+								{Complete(Module::CommandRegistration::AssetEditCommands::Receipt(Request,MoveTemp(Result)));});
+							});
+						}, [Work](int64& Seen){return Work->ReadProgress(Seen);}));
 				}
 				FString Target;
 				if (SceneAnalysis::IsAnalysisCommand(Request->GetCommandId()))

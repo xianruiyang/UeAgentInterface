@@ -1,5 +1,7 @@
 # T52 PCG command authority
 
+Create a PCG Graph from its folder candidate with `asset.open` and save the draft with `asset.apply`. Converting Level data remains `pcg.data_asset.create_from_level`.
+
 The default public methods are:
 
 ```python
@@ -137,7 +139,7 @@ The result `components` contains native component status plus either:
 
 Generated output can be empty when the graph's Output node has no connection
 even though mesh spawners created geometry. Read generated geometry through
-`content_graph.items(..., fields=["geometry_components"])`; do not equate an
+`content_graph.compound(target, input={"section": "items", "options": {"fields": ["geometry_components"]}})`; do not equate an
 empty output collection with generation failure. Status exposes generating,
 cleaning, generated and output count separately.
 

@@ -10,6 +10,11 @@ namespace UE::UAI::HjsonWorkspace { class FHjsonDocument; }
 
 namespace UE::UAI::DomainAdapters::TextureGraph
 {
+	using FDraftCheck = TFunction<bool(UObject&, Contract::FDiagnostic&)>;
+	bool ApplyDraftComposite(const Composition::GraphCompound::FTextureGraphSemanticCompositeRequest& Request, FDraftCheck VerifyDraft,
+		const AssetDataSimpleEffect::FUeAgentAssetDataSimpleEffectFactoryBinding* Factory,
+		const UeAgentAuthoringOperationApply::FBackendOptions& Options,
+		UeAgentAuthoringOperationApply::FApplyWorkspaceResult& OutResult, Contract::FDiagnostic& Error);
 	UEAGENTINTERFACE_API bool ApplyInitialGraph(
 		const FString& Target, const TSharedRef<FJsonObject>& Graph,
 		const AssetDataSimpleEffect::FUeAgentAssetDataSimpleEffectFactoryBinding& Factory, const FString& AuthorizationId,

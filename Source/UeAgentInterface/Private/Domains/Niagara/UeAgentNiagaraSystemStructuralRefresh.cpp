@@ -15,6 +15,7 @@
 #include "NiagaraComponent.h"
 #include "EdGraphSchema_Niagara.h"
 #include "Editor.h"
+#include "NiagaraEmitter.h"
 #include "NiagaraEmitterHandle.h"
 #include "NiagaraGraph.h"
 #include "NiagaraNode.h"
@@ -24,6 +25,7 @@
 #include "NiagaraScriptSource.h"
 #include "NiagaraSystem.h"
 #include "NiagaraSystemEditorData.h"
+#include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectIterator.h"
 #include "ViewModels/NiagaraSystemViewModel.h"
@@ -418,6 +420,58 @@ namespace UeAgentNiagaraOps
 			NiagaraSystem.MarkPackageDirty();
 		}
 		return true;
+	}
+
+	void RefreshLoadedEmitterInstances(UNiagaraEmitter& SavedEmitter)
+	{
+		TMultiMap<UNiagaraEmitter*, UNiagaraEmitter*> Children;
+		for (TObjectIterator<UNiagaraEmitter> It; It; ++It)
+		{
+			auto* Child = *It;
+			if (Child->HasAnyFlags(RF_ClassDefaultObject | RF_Transient | RF_NewerVersionExists) ||
+				Child->GetOutermost() == GetTransientPackage() || Child->GetOutermost()->HasAnyFlags(RF_Transient)) continue;
+			auto* OwnerSystem = Child->GetTypedOuter<UNiagaraSystem>();
+			const bool IsSystemInstance = OwnerSystem && OwnerSystem->IsAsset() &&
+				OwnerSystem->GetEmitterHandles().ContainsByPredicate([Child](const FNiagaraEmitterHandle& Handle) {return Handle.GetInstance().Emitter == Child;});
+			if (!Child->IsAsset() && !IsSystemInstance) continue;
+			for (const auto& Version : Child->GetAllAvailableVersions())
+			{
+				const auto* Data = Child->GetEmitterData(Version.VersionGuid);
+				if (Data && Data->GetParent().Emitter) Children.AddUnique(Data->GetParent().Emitter, Child);
+			}
+		}
+		TArray<UNiagaraEmitter*> Pending{&SavedEmitter};
+		TSet<UNiagaraEmitter*> Visited;
+		TSet<UNiagaraSystem*> Systems;
+		for (int32 Index = 0; Index < Pending.Num(); ++Index)
+		{
+			auto* Parent = Pending[Index];
+			if (Visited.Contains(Parent)) continue;
+			Visited.Add(Parent);
+			TArray<UNiagaraEmitter*> Direct;
+			Children.MultiFind(Parent, Direct);
+			for (auto* Child : Direct)
+			{
+				if (Child->IsSynchronizedWithParent()) continue;
+				auto* Package = Child->GetOutermost();
+				const bool WasDirty = Package->IsDirty();
+				Child->MergeChangesFromParent();
+				// Match UE's merge-on-load semantics for derived data. Only the explicitly
+				// committed parent package is published by this operation.
+				if (!WasDirty) Package->SetDirtyFlag(false);
+				if (Child->IsSynchronizedWithParent())
+				{
+					Pending.Add(Child);
+					if (auto* Owner = Child->GetTypedOuter<UNiagaraSystem>()) Systems.Add(Owner);
+				}
+			}
+		}
+		for (auto* System : Systems)
+		{
+			System->RequestCompile(false);
+			if (auto* Module = FModuleManager::GetModulePtr<FNiagaraEditorModule>(TEXT("NiagaraEditor")))
+				if (const auto Model = Module->GetExistingViewModelForSystem(System)) Model->RefreshAll();
+		}
 	}
 
 	FNiagaraSystemRefreshResult RefreshNiagaraSystemAfterStructuralEdit(

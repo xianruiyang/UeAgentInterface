@@ -1,0 +1,357 @@
+#include "AssetEditSearch.h"
+#include "Misc/PackageName.h"
+#include "Misc/Paths.h"
+
+namespace UE::UAI::AssetEdit
+{
+namespace
+{
+	using FObject=TSharedPtr<FJsonObject>;
+	using FValue=TSharedPtr<FJsonValue>;
+	using FItems=TArray<FValue>;
+	FString String(const FJsonObject& Object,const TCHAR* Key)
+	{
+		FString Value; Object.TryGetStringField(Key,Value); return Value;
+	}
+	FString KeyText(const FValue& Part)
+	{
+		return Part->Type==EJson::Number ? FString::FromInt(static_cast<int32>(Part->AsNumber())) : Part->AsString();
+	}
+	FString Identity(const FJsonObject& At)
+	{
+		FString Id;
+		auto Append=[&](const FString& Name){Id+=FString::FromInt(Name.Len())+TEXT(":")+Name;};
+		FString Root=SearchRoot(String(At,TEXT("root"))),File=String(At,TEXT("file"));
+	FPaths::NormalizeDirectoryName(Root);
+	FPaths::NormalizeFilename(File);
+	Append(Root); Append(File);
+		const FItems* Path=nullptr;
+		if (At.TryGetArrayField(TEXT("key"),Path))
+			for (const FValue& Part : *Path) Append((Part->Type==EJson::Number ? TEXT("i") : TEXT("s"))+KeyText(Part));
+		return Id;
+	}
+	FString Leaf(const FJsonObject& At)
+	{
+		const FItems* Path=nullptr;
+		return At.TryGetArrayField(TEXT("key"),Path) && !Path->IsEmpty() ? KeyText(Path->Last())
+			: FPackageName::GetShortName(FPackageName::ObjectPathToPackageName(String(At,TEXT("root"))));
+	}
+	TSharedRef<FJsonObject> RejectQuery(const TCHAR* Message)
+	{
+		auto Issue=MakeShared<FJsonObject>(); Issue->SetStringField(TEXT("code"),TEXT("invalid_query")); Issue->SetStringField(TEXT("message"),Message);
+		auto Out=MakeShared<FJsonObject>(); Out->SetStringField(TEXT("status"),TEXT("rejected"));
+		Out->SetArrayField(TEXT("issues"),{MakeShared<FJsonValueObject>(Issue)}); return Out;
+	}
+	struct FSearch
+	{
+		FDirectSearch Direct;
+		FString Source;
+		TMap<FString,FItems> Relations;
+		TMap<FString,FValue> Unknown;
+		TMap<FString,FObject> Ambiguous;
+		TMap<FString,TMap<FString,FObject>> ShortTargets;
+
+	void CollectUnexamined(const FJsonObject& Result,const FObject& Fallback)
+	{
+		const FItems* Missing=nullptr;
+		if (!Result.TryGetArrayField(TEXT("unexamined"),Missing)) return;
+		for (const auto& Value:*Missing)
+		{
+			if (!Value || Value->Type!=EJson::Object) continue;
+			const auto Row=Value->AsObject();
+			const FObject* At=nullptr;
+			const auto& Location=Row->TryGetObjectField(TEXT("at"),At) ? *At : Fallback;
+			Unknown.Add(Identity(*Location)+TEXT("|")+String(*Row,TEXT("reason")),Value);
+		}
+	}
+
+		const FItems& Edges(const FObject& At)
+		{
+			const FString Id=Identity(*At);
+			if (const auto* Cached=Relations.Find(Id)) return *Cached;
+			FJsonObject Input;
+			Input.SetStringField(TEXT("want"),TEXT("relations")); Input.SetObjectField(TEXT("at"),At);
+			Input.SetBoolField(TEXT("_collect"),true);
+			if (!Source.IsEmpty()) Input.SetStringField(TEXT("source"),Source);
+			auto Result=Direct(Input);
+			CollectUnexamined(*Result,At);
+			const FItems* Items=nullptr;
+			if (!Result->TryGetArrayField(TEXT("items"),Items))
+			{
+				auto Missing=MakeShared<FJsonObject>(); Missing->SetObjectField(TEXT("at"),At);
+				const FItems* Issues=nullptr;
+				Missing->SetStringField(TEXT("reason"),Result->TryGetArrayField(TEXT("issues"),Issues) && !Issues->IsEmpty()
+					? String(*(*Issues)[0]->AsObject(),TEXT("code")) : TEXT("relation_source_unavailable"));
+				Unknown.Add(Id,MakeShared<FJsonValueObject>(Missing));
+			}
+			return Relations.Add(Id,Items ? *Items : FItems());
+		}
+		FItems Walk(const FObject& Start,const FJsonObject& Filter)
+		{
+			const FString Via=String(Filter,TEXT("via")),Pin=String(Filter,TEXT("pin"));
+			const bool bReachable=String(Filter,TEXT("reach"))==TEXT("reachable");
+			const auto To=Filter.TryGetField(TEXT("to"));
+			TSet<FString> Seen{Identity(*Start)},Emitted;
+			TArray<FObject> Pending{Start};
+			FItems Found;
+			for (int32 I=0; I<Pending.Num(); ++I)
+			{
+				const FItems Current=Edges(Pending[I]);
+				for (const auto& Entry : Current)
+				{
+					const auto Edge=Entry->AsObject();
+					const FObject* At=nullptr;
+					if (!Edge || !Edge->TryGetObjectField(TEXT("at"),At) || String(*Edge,TEXT("via"))!=Via ||
+						(I==0 && !Pin.IsEmpty() && String(*Edge,TEXT("pin"))!=Pin && String(*Edge,TEXT("_pin_label"))!=Pin)) continue;
+					const FString Id=Identity(**At);
+					const bool bMatch=!To || (To->Type==EJson::Object ? Id==Identity(*To->AsObject())
+						: To->Type==EJson::String && (Leaf(**At)==To->AsString() || String(**At,TEXT("root"))==To->AsString()));
+					if (bMatch && !Emitted.Contains(Id)) {Found.Add(Entry); Emitted.Add(Id);}
+					if (bReachable && !Seen.Contains(Id)) {Pending.Add(*At); Seen.Add(Id);}
+				}
+			}
+			if (To && To->Type==EJson::String)
+			{
+				auto& Matches=ShortTargets.FindOrAdd(Via+TEXT("|")+To->AsString());
+				for (const auto& Item : Found)
+				{
+					const auto At=Item->AsObject()->GetObjectField(TEXT("at"));
+					Matches.Add(Identity(*At),At);
+				}
+				if (Matches.Num()>1) for (const auto& Pair : Matches) Ambiguous.Add(Pair.Key,Pair.Value);
+			}
+			return Found;
+		}
+	};
+}
+void ShortenAddress(const FObject& At)
+{
+	FString Root;
+	if (At && At->TryGetStringField(TEXT("root"),Root)) At->SetStringField(TEXT("root"),SearchRoot(Root));
+}
+void ShortenRow(const FObject& Row)
+{
+	if (!Row) return;
+	for (const auto* Field:{TEXT("at"),TEXT("into")})
+	{
+		const FObject* At=nullptr;
+		if (Row->TryGetObjectField(Field,At)) ShortenAddress(*At);
+	}
+}
+
+TSharedRef<FJsonObject> Search(const FJsonObject& Request,FDirectSearch Direct)
+{
+	const FString Source=String(Request,TEXT("source")),Want=String(Request,TEXT("want"));
+	if (!Want.IsEmpty() && Want!=TEXT("existing") && Want!=TEXT("addable") && Want!=TEXT("rules") && Want!=TEXT("relations"))
+		return RejectQuery(TEXT("Select existing, addable, rules or relations."));
+	if (!Source.IsEmpty() && Source!=TEXT("draft") && Source!=TEXT("ue")) return RejectQuery(TEXT("Choose ue or draft as the observation source."));
+	double Page=1;
+	if (Request.HasField(TEXT("page")) && (!Request.TryGetNumberField(TEXT("page"),Page) || Page<1 || Page>MAX_int32 || FMath::FloorToDouble(Page)!=Page))
+		return RejectQuery(TEXT("Select a positive whole-number page."));
+	const FObject* Where=nullptr;
+	Request.TryGetObjectField(TEXT("where"),Where);
+	const FItems* Links=nullptr;
+	FString Kind,Category,Binding;
+	if (Where)
+	{
+		Kind=String(**Where,TEXT("kind")); Category=String(**Where,TEXT("category"));
+		const bool Motion=Want==TEXT("rules") && Source==TEXT("ue") && String(Request,TEXT("text"))==TEXT("motion_analysis");
+		const bool Response=Want==TEXT("rules") && String(Request,TEXT("text"))==TEXT("physical_response");
+		if (Response && ((*Where)->HasField(TEXT("view")) || (*Where)->HasField(TEXT("range")) || (*Where)->HasField(TEXT("participant"))))
+		{
+			const FString View=String(**Where,TEXT("view"));
+			const FObject* At=nullptr;
+			const FItems* Key=nullptr;
+			if ((View!=TEXT("summary") && View!=TEXT("drive") && View!=TEXT("contacts") && View!=TEXT("timing") && View!=TEXT("motion") && View!=TEXT("assistance")) ||
+				!Request.TryGetObjectField(TEXT("at"),At) || String(**At,TEXT("file"))!=TEXT("animation.hjson") ||
+				!(*At)->TryGetArrayField(TEXT("key"),Key) || Key->Num()<2 || (*Key)[0]->Type!=EJson::String ||
+				(*Key)[0]->AsString()!=TEXT("bone_animation"))
+				return RejectQuery(TEXT("Select a bone_animation binding for physical_response. Choose summary, drive, contacts, timing, motion or assistance."));
+			if ((*Where)->HasField(TEXT("participant")) &&
+				(View!=TEXT("contacts") || String(**Where,TEXT("participant")).TrimStartAndEnd().IsEmpty()))
+				return RejectQuery(TEXT("Use a binding or a full shape name with the contacts view."));
+			if ((*Where)->HasField(TEXT("range")))
+			{
+				const FItems* Span=nullptr;
+				double L=0.,H=0.;
+				if ((*Where)->HasField(TEXT("frame")) || View==TEXT("motion") || View==TEXT("summary") ||
+					!(*Where)->TryGetArrayField(TEXT("range"),Span) || Span->Num()!=2 ||
+					(*Span)[0]->Type!=EJson::Number || (*Span)[1]->Type!=EJson::Number ||
+					!(*Span)[0]->TryGetNumber(L) || !(*Span)[1]->TryGetNumber(H) || !FMath::IsFinite(L) || !FMath::IsFinite(H) || L>H)
+					return RejectQuery(TEXT("Use a display frame or ascending [start,end] with drive, contacts timing or assistance."));
+			}
+		}
+		else if ((*Where)->HasField(TEXT("view")) || (*Where)->HasField(TEXT("range")))
+		{
+			const FObject* At=nullptr;
+			const FItems* Key=nullptr;
+			if (Want!=TEXT("rules") || String(Request,TEXT("text"))!=TEXT("motion_analysis") ||
+				(String(**Where,TEXT("view"))!=TEXT("intent") && String(**Where,TEXT("view"))!=TEXT("reference")) ||
+				!Request.TryGetObjectField(TEXT("at"),At) || String(**At,TEXT("file"))!=TEXT("animation.hjson") ||
+				!(*At)->TryGetArrayField(TEXT("key"),Key) || Key->Num()<2 ||
+				(*Key)[0]->Type!=EJson::String || (*Key)[0]->AsString()!=TEXT("bone_animation") ||
+				(*Where)->HasField(TEXT("motion")) || ((*Where)->HasField(TEXT("range")) && (*Where)->HasField(TEXT("frame"))))
+				return RejectQuery(TEXT("Select motion_analysis on a bone_animation binding. Use view intent or reference and either frame or range, without a motion report."));
+		}
+		for (const auto& Field : (*Where)->Values)
+		{
+			if (Motion && Field.Key==TEXT("motion") && Field.Value->Type==EJson::Object) continue;
+			if (Field.Key==TEXT("view") || Field.Key==TEXT("range")) continue;
+			if (Response && Field.Key==TEXT("participant")) continue;
+			if (Field.Key!=TEXT("kind") && Field.Key!=TEXT("category") && Field.Key!=TEXT("links") && Field.Key!=TEXT("frame") && Field.Key!=TEXT("points") && Field.Key!=TEXT("binding")) return RejectQuery(TEXT("Use kind, category, links, a Sequence bone binding, or a Sequence frame with optional contact points in where."));
+		}
+		if ((*Where)->HasField(TEXT("binding")) && (Kind!=TEXT("bone") || !(*Where)->TryGetStringField(TEXT("binding"),Binding) || Binding.TrimStartAndEnd().IsEmpty()))
+			return RejectQuery(TEXT("A binding filter requires kind bone and a nonempty Sequence binding name."));
+		if ((*Where)->HasField(TEXT("points")))
+		{
+			const FObject* At=nullptr;
+			const FItems* Key=nullptr;
+			if (!(*Where)->HasTypedField<EJson::Object>(TEXT("points")) || !(*Where)->HasField(TEXT("frame")) ||
+				!Request.TryGetObjectField(TEXT("at"),At) || !(*At)->TryGetArrayField(TEXT("key"),Key) ||
+				Key->Num()!=2 || (*Key)[0]->Type!=EJson::String || (*Key)[0]->AsString()!=TEXT("contacts"))
+				return RejectQuery(TEXT("Select a named Sequence contact, a frame and a points object to measure bone locations."));
+		}
+		if ((*Where)->HasField(TEXT("frame")))
+		{
+			const FObject* At=nullptr;
+			if (Want!=TEXT("rules") || !Request.TryGetObjectField(TEXT("at"),At) || String(**At,TEXT("file"))!=TEXT("animation.hjson"))
+				return RejectQuery(TEXT("Select a Sequence animation component, action or contact and request rules to sample a frame."));
+		}
+		if ((*Where)->HasField(TEXT("links")) && !(*Where)->TryGetArrayField(TEXT("links"),Links)) return RejectQuery(TEXT("Supply an array of relation conditions."));
+		if (Links) for (const auto& Link : *Links)
+		{
+			if (Link->Type!=EJson::Object || String(*Link->AsObject(),TEXT("via")).IsEmpty()) return RejectQuery(TEXT("Every relation condition requires a direction in via."));
+			const FString Reach=String(*Link->AsObject(),TEXT("reach"));
+			if (!Reach.IsEmpty() && Reach!=TEXT("direct") && Reach!=TEXT("reachable")) return RejectQuery(TEXT("Choose direct or reachable for relation depth."));
+		}
+	}
+	FJsonObject Input(Request); Input.RemoveField(TEXT("where"));
+	Input.RemoveField(TEXT("_bone_binding"));
+	if (!Binding.IsEmpty()) Input.SetStringField(TEXT("_bone_binding"),Binding);
+	Input.RemoveField(TEXT("_sample_frame"));
+	Input.RemoveField(TEXT("_sample_points"));
+	Input.RemoveField(TEXT("_motion"));
+	Input.RemoveField(TEXT("_intent_view"));
+	Input.RemoveField(TEXT("_reference_view"));
+	Input.RemoveField(TEXT("_intent_range"));
+	Input.RemoveField(TEXT("_response_view"));
+	Input.RemoveField(TEXT("_response_range"));
+	Input.RemoveField(TEXT("_response_participant"));
+	if (Where && String(Request,TEXT("text"))==TEXT("physical_response"))
+	{
+		for (const TCHAR* Name:{TEXT("view"),TEXT("range"),TEXT("participant")})
+			if (const auto V=(*Where)->TryGetField(Name)) Input.SetField(FString(TEXT("_response_"))+Name,V);
+	}
+	else
+	{
+		if (Where && (*Where)->HasField(TEXT("view"))) Input.SetBoolField(
+			String(**Where,TEXT("view"))==TEXT("reference")?TEXT("_reference_view"):TEXT("_intent_view"),true);
+		if (Where && (*Where)->HasField(TEXT("range"))) Input.SetField(TEXT("_intent_range"),(*Where)->TryGetField(TEXT("range")));
+	}
+	if (Where && (*Where)->HasField(TEXT("motion"))) Input.SetField(TEXT("_motion"),(*Where)->TryGetField(TEXT("motion")));
+	if (Where && (*Where)->HasField(TEXT("frame"))) Input.SetField(TEXT("_sample_frame"),(*Where)->TryGetField(TEXT("frame")));
+	if (Where && (*Where)->HasField(TEXT("points"))) Input.SetField(TEXT("_sample_points"),(*Where)->TryGetField(TEXT("points")));
+Input.RemoveField(TEXT("_kind_filter"));
+Input.RemoveField(TEXT("_include_relations"));
+if (!Kind.IsEmpty()) Input.SetStringField(TEXT("_kind_filter"),Kind);
+if (Links && !Links->IsEmpty()) Input.SetBoolField(TEXT("_include_relations"),true);
+	if (Where) {Input.RemoveField(TEXT("page")); Input.SetBoolField(TEXT("_collect"),true);}
+	auto Result=Direct(Input);
+	const FItems* Raw=nullptr;
+	if (!Result->TryGetArrayField(TEXT("items"),Raw)) return Result;
+	FSearch State{Direct,Source};
+	FItems Output;
+	const bool bRelations=Want==TEXT("relations") && Links && !Links->IsEmpty();
+	if (bRelations)
+	{
+		const FObject* At=nullptr;
+		if (!Request.TryGetObjectField(TEXT("at"),At)) return RejectQuery(TEXT("Select the location whose relations you need."));
+		State.Relations.Add(Identity(**At),*Raw);
+		TSet<FString> Seen;
+		for (const auto& Link : *Links)
+			for (const auto& Entry : State.Walk(*At,*Link->AsObject()))
+			{
+				const auto Edge=Entry->AsObject();
+				const FString Id=String(*Edge,TEXT("via"))+TEXT("|")+Identity(*Edge->GetObjectField(TEXT("at")))+TEXT("|")+String(*Edge,TEXT("pin"));
+				if (!Seen.Contains(Id)) {Seen.Add(Id);Output.Add(Entry);}
+			}
+	}
+	else for (const auto& Entry : *Raw)
+	{
+		const auto Row=Entry->AsObject();
+		if (!Row || (!Kind.IsEmpty() && !Kind.Equals(String(*Row,TEXT("_kind")),ESearchCase::IgnoreCase)) ||
+			(!Category.IsEmpty() && !Category.Equals(String(*Row,TEXT("_category")),ESearchCase::IgnoreCase))) continue;
+		const FObject* At=nullptr;
+		bool bMatches=true;
+		const FItems* Known=nullptr;
+		if (Row->TryGetArrayField(TEXT("_relations"),Known) && Row->TryGetObjectField(TEXT("at"),At))
+		{
+			State.Relations.Add(Identity(**At),*Known);
+			State.CollectUnexamined(*Row,*At);
+		}
+		if (Links) for (const auto& Link : *Links)
+			if (!Row->TryGetObjectField(TEXT("at"),At) || State.Walk(*At,*Link->AsObject()).IsEmpty()) {bMatches=false;break;}
+		if (bMatches) Output.Add(Entry);
+	}
+	bool bPaged=false; Result->TryGetBoolField(TEXT("_paged"),bPaged); Result->RemoveField(TEXT("_paged"));
+if (Want==TEXT("relations"))
+{
+	TSet<FString> Emitted;
+	auto Key=[](const FValue& V)
+	{
+		const auto Row=V->AsObject();
+		return String(*Row,TEXT("via"))+TEXT("|")+Identity(*Row->GetObjectField(TEXT("at")))+TEXT("|")+String(*Row,TEXT("pin"));
+	};
+	Output.RemoveAll([&](const FValue& V){const auto Id=Key(V); if (Emitted.Contains(Id)) return true; Emitted.Add(Id); return false;});
+	Output.Sort([&](const FValue& A,const FValue& B){return Key(A)<Key(B);});
+}
+	if (!bPaged || Where)
+	{
+		const int64 First=(static_cast<int64>(Page)-1)*32;
+		const bool bMore=First+32<Output.Num();
+		FItems Visible;
+		for (int64 I=First; I<FMath::Min<int64>(Output.Num(),First+32); ++I) Visible.Add(Output[static_cast<int32>(I)]);
+		Output=MoveTemp(Visible);
+		Result->RemoveField(TEXT("next_page"));
+		if (bMore) Result->SetNumberField(TEXT("next_page"),Page+1);
+	}
+	for (auto& Entry : Output)
+	{
+		Entry->AsObject()->RemoveField(TEXT("_kind"));
+		Entry->AsObject()->RemoveField(TEXT("_category"));
+		Entry->AsObject()->RemoveField(TEXT("_pin_label"));
+	Entry->AsObject()->RemoveField(TEXT("_relations"));
+	Entry->AsObject()->RemoveField(TEXT("unexamined"));
+	}
+	if (!State.Ambiguous.IsEmpty())
+	{
+		auto Out=RejectQuery(TEXT("The relation name matches multiple objects. Choose a complete location."));
+		FItems Choices;
+		for (const auto& Pair : State.Ambiguous) {ShortenAddress(Pair.Value); Choices.Add(MakeShared<FJsonValueObject>(Pair.Value));}
+		Out->SetArrayField(TEXT("choices"),MoveTemp(Choices)); return Out;
+	}
+	if (!State.Unknown.IsEmpty())
+	{
+		FItems Missing; State.Unknown.GenerateValueArray(Missing);
+		const FItems* Original=nullptr;
+		if (Result->TryGetArrayField(TEXT("unexamined"),Original)) Missing.Append(*Original);
+		Result->SetArrayField(TEXT("unexamined"),Missing);
+	}
+	if (Output.IsEmpty() && !Result->HasField(TEXT("scope"))) if (auto At=Request.TryGetField(TEXT("at"))) Result->SetField(TEXT("scope"),At);
+	for (const auto& Row:Output) ShortenRow(Row->AsObject());
+	const FItems* Missing=nullptr;
+	if (Result->TryGetArrayField(TEXT("unexamined"),Missing))
+		for (const auto& Row:*Missing) ShortenRow(Row->AsObject());
+	const FObject* Scope=nullptr;
+	if (Result->TryGetObjectField(TEXT("scope"),Scope))
+	{
+		ShortenAddress(*Scope);
+		const FObject* Entered=nullptr;
+		if (!Output.IsEmpty() && !(*Scope)->HasField(TEXT("profile_id")) && Request.TryGetObjectField(TEXT("at"),Entered) &&
+			String(**Scope,TEXT("folder"))==String(**Entered,TEXT("folder")) && Identity(**Scope)==Identity(**Entered))
+			Result->RemoveField(TEXT("scope"));
+	}
+	Result->SetArrayField(TEXT("items"),Output);
+	return Result;
+}
+}

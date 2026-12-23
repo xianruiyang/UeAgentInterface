@@ -4,6 +4,7 @@
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "DomainAdapters/EditorProject/UeAgentSettingsConfig.h"
 #include "HAL/FileManager.h"
 #include "Internationalization/StringTable.h"
 #include "Internationalization/StringTableCore.h"
@@ -11,6 +12,9 @@
 #include "Misc/Paths.h"
 #include "UObject/UnrealType.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringPropertyValues.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
+#include "Utilities/UeAgentPropertyValueCodec.h"
 
 namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 {
@@ -184,6 +188,11 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 		{
 			const void* Address =
 				Property.ContainerPtrToValuePtr<void>(&Object);
+			if (UeAgentAuthoringTypeDescriptors::GetPropertyEnum(&Property)
+				&& !UeAgentAuthoringTypeDescriptors::IsBitmaskProperty(&Property))
+			{
+				return UeAgentPropertyValueCodec::Encode(&Property, Address, &Object, {});
+			}
 			if (const FBoolProperty* Bool = CastField<FBoolProperty>(&Property))
 			{
 				return MakeShared<FJsonValueBoolean>(
@@ -207,12 +216,20 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 			OutError = StateFailure(TEXT("editor_project_settings_property_type_unsupported"),
 				TEXT("The EditorProject settings reader does not support this property type."), Property.GetName());
 			OutError.ActualValue = MakeShared<FJsonValueString>(Property.GetCPPType());
-			OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("bool, string, int32 or int64"));
+			OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("bool, string, int32, int64 or enum"));
 			return nullptr;
 		}
 
 		TSharedPtr<FJsonValue> DefaultPropertyValue(FProperty& Property)
 		{
+			if (UeAgentAuthoringTypeDescriptors::GetPropertyEnum(&Property)
+				&& !UeAgentAuthoringTypeDescriptors::IsBitmaskProperty(&Property))
+			{
+				FDiagnostic Error;
+				const auto Storage = UeAgentAuthoringPropertyValues::FPropertyValueStorage::CreateInitialized(&Property, Error);
+				return Storage.IsValid()
+					? UeAgentPropertyValueCodec::Encode(&Property, Storage->GetValuePtr(), nullptr, {}) : nullptr;
+			}
 			if (CastField<FBoolProperty>(&Property))
 			{
 				return MakeShared<FJsonValueBoolean>(false);
@@ -373,6 +390,8 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 					MakeShared<FJsonObject>();
 				CurrentRecord->SetStringField(TEXT("type_id"), TypeId);
 				CurrentRecord->SetField(TEXT("value"), Current);
+				if (Observation->Descriptor.IsValid())
+					CurrentRecord->SetObjectField(TEXT("descriptor"), Observation->Descriptor);
 				OutProperties->SetObjectField(FieldRef, CurrentRecord);
 				const TSharedPtr<FJsonObject> DefaultRecord =
 					MakeShared<FJsonObject>();
@@ -384,6 +403,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 					CurrentRevision,
 					TEXT("project_settings_field"),
 					TypeId,
+					Observation->Descriptor,
 				});
 			}
 			return true;
@@ -718,13 +738,33 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 							->AsObject();
 				if (Presence == TEXT("set"))
 				{
-					const TSharedPtr<FJsonValue> NewValue =
+					TSharedPtr<FJsonValue> NewValue =
 						Change->TryGetField(TEXT("value"));
 					if (!NewValue.IsValid())
 					{
 						OutError = JsonFieldFailure(Change, TEXT("value"), TEXT("JSON value"), ItemPath + TEXT("/value"));
 						OutError.TargetPath = FieldRef;
 						return false;
+					}
+					if (ResultRecord->GetStringField(TEXT("type_id")) == TEXT("uai.value.enum.v1"))
+					{
+						const TSharedPtr<FJsonObject>* Descriptor = nullptr;
+						const TSharedPtr<FJsonObject>* Type = nullptr;
+						FString EnumPath;
+						const bool bContext = ResultRecord->TryGetObjectField(TEXT("descriptor"), Descriptor)
+							&& (*Descriptor)->TryGetObjectField(TEXT("type"), Type)
+							&& (*Type)->TryGetStringField(TEXT("enum_path"), EnumPath);
+						const UEnum* Enum = bContext ? FindObject<UEnum>(nullptr, *EnumPath) : nullptr;
+						TSharedPtr<FJsonValue> Normalized;
+						if (!UeAgentPropertyValueCodec::NormalizeEnumAuthoringValue(Enum, NewValue, Normalized, OutError))
+						{
+							OutError.PropertyPath = ItemPath + TEXT("/value") + OutError.PropertyPath;
+							OutError.Source.JsonPath = TEXT("/") + OutError.PropertyPath;
+							OutError.SourceKind = Enum ? TEXT("command_input") : TEXT("native_result");
+							OutError.TargetPath = FieldRef;
+							return false;
+						}
+						NewValue = MoveTemp(Normalized);
 					}
 					ResultRecord->SetField(
 						TEXT("value"),
@@ -1151,6 +1191,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 
 	bool TryWriteEditorProjectStagedConfig(
 		const FUeAgentEditorProjectSimpleEffectResolvedTarget& Target,
+		const FString& FinalPath,
 		const FString& StagedPath,
 		FExecutionMutationError& OutError)
 	{
@@ -1181,35 +1222,26 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 			OutError.ExpectedValue = MakeShared<FJsonValueBoolean>(true);
 			return false;
 		}
-		IFileManager::Get().Delete(*FullPath, false, true);
 		if (FConfigFile* Config = Target.GetConfigDocument())
 		{
-			if (!Config->Write(FullPath))
+			return DomainAdapters::EditorProject::StageConfigSection(
+				*Config, Target.GetConfigSection(), FinalPath, FullPath, OutError);
+		}
+		if (UObject* Settings = Target.GetSettingsObject())
+		{
+			const auto& Before = Target.GetSettingsBefore();
+			if (!Before)
 			{
-				OutError = StateFailure(TEXT("editor_project_config_stage_write_failed"),
-					TEXT("The configuration document writer reported failure for the staged file."), TEXT("staged_file/write_succeeded"));
+				OutError = StateFailure(TEXT("editor_project_config_stage_baseline_missing"),
+					TEXT("The mutation target has no native settings values captured before apply."), TEXT("settings_before"));
 				OutError.TargetPath = Target.GetCanonicalRef();
-				OutError.ActualEvidence = MakeShared<FJsonValueString>(FullPath);
 				OutError.ActualValue = MakeShared<FJsonValueBoolean>(false);
 				OutError.ExpectedValue = MakeShared<FJsonValueBoolean>(true);
 				return false;
 			}
-			return true;
-		}
-		if (UObject* Settings = Target.GetSettingsObject())
-		{
-			Settings->SaveConfig(CPF_Config, *FullPath);
-			if (!IFileManager::Get().FileExists(*FullPath))
-			{
-				OutError = StateFailure(TEXT("editor_project_config_stage_write_failed"),
-					TEXT("The settings save returned without producing the staged configuration file."), TEXT("staged_file"));
-				OutError.TargetPath = Target.GetCanonicalRef();
-				OutError.ActualEvidence = MakeShared<FJsonValueString>(FullPath);
-				OutError.ActualValuePresent = false;
-				OutError.ExpectedValuePresent = true;
-				return false;
-			}
-			return true;
+			return DomainAdapters::EditorProject::StageSettingsConfig(*Settings,
+				[&](const FProperty& Property) { return Before->HasChanged(*Settings, Property); },
+				FinalPath, FullPath, OutError);
 		}
 		OutError = StateFailure(TEXT("editor_project_config_stage_target_invalid"),
 			TEXT("The EditorProject target provides neither a configuration document nor a settings object for staging."), TEXT("target"));

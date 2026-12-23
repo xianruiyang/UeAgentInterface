@@ -280,6 +280,7 @@ struct FOperationReadback {
 };
 
 struct UEAGENTINTERFACE_API FBackendOptions {
+  bool bPreflightOnly = false;
   bool bUseEditorTransaction = true;
   FText TransactionDescription;
   const UeAgentAuthoringSemanticRegistry::FRegistry *SemanticRegistry = nullptr;
@@ -301,6 +302,8 @@ struct UEAGENTINTERFACE_API FBackendOptions {
   // Settle shared native effects after every operation has compiled, before
   // refreshing the durable inventory, verifying or saving the workspace.
   TFunction<bool(FOperationFailure &)> FinalizeNativeUpdate;
+  // A generated multi-asset product is one publication; readback is part of its commit.
+  bool bRequireJointReadback = false;
 };
 
 class UEAGENTINTERFACE_API FOperationTransactionBackend final
@@ -348,6 +351,7 @@ public:
 		virtual bool FinalizeDurableCommit(bool bCommitted, FOperationFailure& OutFailure) override;
   virtual bool RequiresPersistentReadback() const override;
   virtual bool RequiresMemoryCheckpoint() const override;
+  virtual bool CanReloadDiskBeforeImage() const override;
   virtual bool RequiresCheckpointRollback() const override;
   virtual bool HasReleasedNativeState() const override;
   virtual bool FinalizeVerification(FOperationFailure &OutFailure) override;

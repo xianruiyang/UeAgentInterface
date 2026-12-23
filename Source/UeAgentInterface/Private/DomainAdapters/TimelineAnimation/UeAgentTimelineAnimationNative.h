@@ -12,7 +12,7 @@ class ULevelSequence;
 class FJsonObject;
 class UPoseableMeshComponent;
 class USkeletalMeshComponent;
-namespace UE::UAI::Authoring::Timeline { struct FMovieSceneCreationState; }
+namespace UE::UAI::Authoring::Timeline { struct FMovieSceneCreationState; struct FMovieSceneFloatKeyRanges; }
 
 namespace UE::UAI::DomainAdapters::TimelineAnimation
 {
@@ -106,6 +106,9 @@ namespace UE::UAI::DomainAdapters::TimelineAnimation
 		const FString& AuthoredObjectPath,
 		TSharedPtr<FJsonObject>& OutStructure,
 		FUeAgentTimelineAnimationExecutionError& OutError);
+	bool TryReadLevelSequenceStructure(const ULevelSequence& Sequence,const FString& AuthoredObjectPath,
+		TSharedPtr<FJsonObject>& OutStructure,FUeAgentTimelineAnimationExecutionError& OutError,
+		const Authoring::Timeline::FMovieSceneFloatKeyRanges* PrivateKeyRanges);
 	UEAGENTINTERFACE_API bool TryUpdateLevelSequenceValues(
 		ULevelSequence& Sequence,
 		const FTimelineAnimationStructure& Structure,

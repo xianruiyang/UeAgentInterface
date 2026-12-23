@@ -13,10 +13,29 @@ namespace UE::UAI::Contract::Json
 {
 	namespace
 	{
-		bool EncodeJsonString(
+		bool AppendEncodedJsonString(
 			const FString& Value,
 			FString& OutText)
 		{
+			// Printable ASCII with no JSON metacharacters is already one
+			// unescaped run in TJsonWriter. Append it to the shared buffer.
+			bool bPlain = true;
+			for (int32 Index = 0; Index < Value.Len(); ++Index)
+			{
+				const TCHAR C = Value[Index];
+				if (C < 0x20 || C > 0x7e || C == TEXT('"') || C == TEXT('\\'))
+				{
+					bPlain = false;
+					break;
+				}
+			}
+			if (bPlain)
+			{
+				OutText.AppendChar(TEXT('"'));
+				OutText += Value;
+				OutText.AppendChar(TEXT('"'));
+				return true;
+			}
 			TArray<TSharedPtr<FJsonValue>> Wrapper;
 			Wrapper.Add(MakeShared<FJsonValueString>(Value));
 			FString Encoded;
@@ -33,7 +52,7 @@ namespace UE::UAI::Contract::Json
 			{
 				return false;
 			}
-			OutText = Encoded.Mid(1, Encoded.Len() - 2);
+			OutText.AppendChars(*Encoded + 1, Encoded.Len() - 2);
 			return true;
 		}
 
@@ -51,15 +70,28 @@ namespace UE::UAI::Contract::Json
 			return (Path == TEXT("/") ? FString() : Path) + TEXT("/") + Token;
 		}
 
+		// Keep the path as stack links on successful writes. Only an
+		// encoding failure needs escaped JSON pointer text.
+		struct FWritePath
+		{
+			const FWritePath* Parent=nullptr;
+			const FString* Key=nullptr;
+			int32 Index=INDEX_NONE;
+			FString Text() const
+			{
+				return Parent ? ChildPath(Parent->Text(),Key ? *Key : FString::FromInt(Index)) : FString(TEXT("/"));
+			}
+		};
+
 		bool WriteCanonical(
 			const TSharedPtr<FJsonValue>& Value,
 			FString& OutText,
 			UE::UAI::Contract::FDiagnostic& OutError,
-			const FString& Path)
+			const FWritePath& Path)
 		{
 			if (!Value.IsValid())
 			{
-				OutError = EncodingFailure(TEXT("contract_json_value_invalid"), TEXT("The JSON value is missing."), Path);
+				OutError = EncodingFailure(TEXT("contract_json_value_invalid"), TEXT("The JSON value is missing."), Path.Text());
 				OutError.ActualValuePresent = false;
 				return false;
 			}
@@ -73,7 +105,7 @@ namespace UE::UAI::Contract::Json
 				bool Boolean = false;
 				if (!Value->TryGetBool(Boolean))
 				{
-					OutError = EncodingFailure(TEXT("contract_json_boolean_invalid"), TEXT("The JSON boolean could not be read."), Path);
+					OutError = EncodingFailure(TEXT("contract_json_boolean_invalid"), TEXT("The JSON boolean could not be read."), Path.Text());
 					return false;
 				}
 				OutText += Boolean ? TEXT("true") : TEXT("false");
@@ -85,7 +117,7 @@ namespace UE::UAI::Contract::Json
 				if (!Value->TryGetString(Number)
 					|| Number.IsEmpty())
 				{
-					OutError = EncodingFailure(TEXT("contract_json_number_invalid"), TEXT("The JSON number has no serializable numeric representation."), Path);
+					OutError = EncodingFailure(TEXT("contract_json_number_invalid"), TEXT("The JSON number has no serializable numeric representation."), Path.Text());
 					return false;
 				}
 				OutText += Number;
@@ -94,14 +126,12 @@ namespace UE::UAI::Contract::Json
 			case EJson::String:
 			{
 				FString Text;
-				FString Encoded;
 				if (!Value->TryGetString(Text)
-					|| !EncodeJsonString(Text, Encoded))
+					|| !AppendEncodedJsonString(Text, OutText))
 				{
-					OutError = EncodingFailure(TEXT("contract_json_string_invalid"), TEXT("The JSON string could not be read or encoded."), Path);
+					OutError = EncodingFailure(TEXT("contract_json_string_invalid"), TEXT("The JSON string could not be read or encoded."), Path.Text());
 					return false;
 				}
-				OutText += Encoded;
 				return true;
 			}
 			case EJson::Array:
@@ -118,7 +148,7 @@ namespace UE::UAI::Contract::Json
 					if (!WriteCanonical(
 						Values[Index],
 						OutText,
-						OutError, ChildPath(Path, FString::FromInt(Index))))
+						OutError, {&Path,nullptr,Index}))
 					{
 						return false;
 					}
@@ -132,32 +162,33 @@ namespace UE::UAI::Contract::Json
 					Value->AsObject();
 				if (!Object.IsValid())
 				{
-					OutError = EncodingFailure(TEXT("contract_json_object_invalid"), TEXT("The JSON object value has no object storage."), Path);
+					OutError = EncodingFailure(TEXT("contract_json_object_invalid"), TEXT("The JSON object value has no object storage."), Path.Text());
 					return false;
 				}
-				TArray<FString> Keys;
-				Object->Values.GetKeys(Keys);
-				Keys.Sort();
+				using FMember=TPair<FString,TSharedPtr<FJsonValue>>;
+				TArray<const FMember*,TInlineAllocator<16>> Members;
+				Members.Reserve(Object->Values.Num());
+				for (const auto& Entry : Object->Values) Members.Add(&Entry);
+				Members.Sort([](const FMember& A,const FMember& B){return A.Key<B.Key;});
 				OutText += TEXT("{");
-				for (int32 Index = 0; Index < Keys.Num(); ++Index)
+				for (int32 Index = 0; Index < Members.Num(); ++Index)
 				{
 					if (Index > 0)
 					{
 						OutText += TEXT(",");
 					}
-					FString EncodedKey;
-					if (!EncodeJsonString(
-						Keys[Index],
-						EncodedKey))
+					if (!AppendEncodedJsonString(
+						Members[Index]->Key,
+						OutText))
 					{
-						OutError = EncodingFailure(TEXT("contract_json_key_invalid"), TEXT("The JSON object key could not be encoded."), ChildPath(Path, Keys[Index]));
+						OutError = EncodingFailure(TEXT("contract_json_key_invalid"), TEXT("The JSON object key could not be encoded."), ChildPath(Path.Text(), Members[Index]->Key));
 						return false;
 					}
-					OutText += EncodedKey + TEXT(":");
+					OutText.AppendChar(TEXT(':'));
 					if (!WriteCanonical(
-						Object->Values.FindRef(Keys[Index]),
+						Members[Index]->Value,
 						OutText,
-						OutError, ChildPath(Path, Keys[Index])))
+						OutError, {&Path,&Members[Index]->Key}))
 					{
 						return false;
 					}
@@ -166,7 +197,7 @@ namespace UE::UAI::Contract::Json
 				return true;
 			}
 			default:
-				OutError = EncodingFailure(TEXT("contract_json_type_unsupported"), TEXT("The JSON value has an unsupported type tag."), Path);
+				OutError = EncodingFailure(TEXT("contract_json_type_unsupported"), TEXT("The JSON value has an unsupported type tag."), Path.Text());
 				OutError.ActualValue = MakeShared<FJsonValueNumber>(static_cast<int32>(Value->Type));
 				return false;
 			}
@@ -234,7 +265,7 @@ namespace UE::UAI::Contract::Json
 	{
 		OutText.Reset();
 		OutError.Reset();
-		return WriteCanonical(Value, OutText, OutError, TEXT("/"));
+		return WriteCanonical(Value, OutText, OutError, {});
 	}
 
 	bool TryCanonicalize(

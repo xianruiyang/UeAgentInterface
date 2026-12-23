@@ -1,4 +1,5 @@
 #include "Core/ArtifactPublisher/UeAgentFileArtifactPublisher.h"
+#include "Core/ArtifactPublisher/UeAgentArtifactGenerationFiles.h"
 #include "Utilities/UeAgentFileOperationDiagnostic.h"
 
 #include "Dom/JsonObject.h"
@@ -86,6 +87,11 @@ namespace UE::UAI::ArtifactPublisher
 			else OutError.Append(MoveTemp(Error));
 		}
 
+		FString FormatDigest(const uint8 (&Digest)[SHA256_DIGEST_LENGTH])
+		{
+			return TEXT("sha256:") + BytesToHex(Digest, SHA256_DIGEST_LENGTH).ToLower();
+		}
+
 		FString Sha256(const TArray<uint8>& Bytes)
 		{
 			uint8 Digest[SHA256_DIGEST_LENGTH] = {};
@@ -94,13 +100,7 @@ namespace UE::UAI::ArtifactPublisher
 				Bytes.IsEmpty() ? &Empty : Bytes.GetData(),
 				static_cast<size_t>(Bytes.Num()),
 				Digest);
-			FString Hex;
-			Hex.Reserve(SHA256_DIGEST_LENGTH * 2);
-			for (const uint8 Byte : Digest)
-			{
-				Hex += FString::Printf(TEXT("%02x"), Byte);
-			}
-			return TEXT("sha256:") + Hex;
+			return FormatDigest(Digest);
 		}
 
 		FString Sha256Text(const TArray<FString>& Values)
@@ -502,6 +502,52 @@ namespace UE::UAI::ArtifactPublisher
 
 	
 
+	bool TryReadVerifiedFileOwner(const FString& Path, TConstArrayView<uint8> RequiredPrefix,
+		FGenerationFileGuard& File, FGenerationFileGuard& Marker, FVerifiedFileArtifactOwner& Out)
+	{
+		FArtifactPublishError Error;
+		TArray<uint8> Bytes;
+		if (!Marker.GetCurrentReadHandle(GetFileArtifactOwnerMarkerPath(Path)) || !File.GetCurrentReadHandle(Path)
+			|| !Marker.Read(Bytes, Error) || Bytes.IsEmpty()) return false;
+		FString Text;
+		FFileHelper::BufferToString(Text, Bytes.GetData(), Bytes.Num());
+		TSharedPtr<FJsonObject> Record;
+		FString Version, Owner, Id, Locator, Hash;
+		int64 Count = 0;
+		const auto IsPublisherDigest = [](const FString& Value)
+		{
+			if (Value.Len() != 71 || !Value.StartsWith(TEXT("sha256:"), ESearchCase::CaseSensitive)) return false;
+			for (int32 Index = 7; Index < Value.Len(); ++Index)
+			{
+				const TCHAR Ch = Value[Index];
+				if (!(Ch >= '0' && Ch <= '9') && !(Ch >= 'a' && Ch <= 'f')) return false;
+			}
+			return true;
+		};
+		if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Record) || !Record.IsValid()
+			|| !Record->TryGetStringField(TEXT("format"), Version) || Version != FileArtifactFormat
+			|| !Record->TryGetStringField(TEXT("locator"), Locator) || !Locator.Equals(NormalizePath(Locator), ESearchCase::CaseSensitive)
+			|| !FPaths::IsSamePath(Locator, Path) || !Record->TryGetStringField(TEXT("publisher_owner_id"), Owner) || Owner.TrimStartAndEnd().IsEmpty()
+			|| !Record->TryGetStringField(TEXT("artifact_id"), Id) || !IsPublisherDigest(Id)
+			|| !Record->TryGetStringField(TEXT("content_hash"), Hash) || !IsPublisherDigest(Hash)
+			|| !Record->TryGetNumberField(TEXT("byte_count"), Count) || Count < RequiredPrefix.Num()) return false;
+		uint8 Digest[SHA256_DIGEST_LENGTH]{};
+		SHA256_CTX Context;
+		SHA256_Init(&Context);
+		int64 Actual = 0;
+		bool bPrefixMatched = RequiredPrefix.IsEmpty();
+		if (!File.ReadBlocks([&](TConstArrayView<uint8> Block) {
+			if (!Actual && Block.Num() >= RequiredPrefix.Num() && !RequiredPrefix.IsEmpty())
+				bPrefixMatched = FMemory::Memcmp(Block.GetData(), RequiredPrefix.GetData(), RequiredPrefix.Num()) == 0;
+			SHA256_Update(&Context, Block.GetData(), Block.Num());
+			Actual += Block.Num();
+		}) || Actual != Count || !bPrefixMatched) return false;
+		SHA256_Final(Digest, &Context);
+		if (FormatDigest(Digest) != Hash) return false;
+		Out = {MoveTemp(Id), MoveTemp(Owner), Sha256(Bytes)};
+		return true;
+	}
+
 	bool TryPublishFileArtifact(
 		const FFileArtifactPublishRequest& Request,
 		FUeAgentResourceTracker& Resources,
@@ -544,7 +590,7 @@ namespace UE::UAI::ArtifactPublisher
 
 		const FString Final = Request.GetFinalPath();
 		const FString Parent = FPaths::GetPath(Final);
-		const FString Marker = Final + TEXT(".uai-artifact-owner.json");
+		const FString Marker = GetFileArtifactOwnerMarkerPath(Final);
 		if (!IFileManager::Get().MakeDirectory(*Parent, true))
 		{
 			OutError = FileFailure(TEXT("file_artifact_final_parent_create_failed"),

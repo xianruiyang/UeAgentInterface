@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringApplyProvider.h"
+#include "UeAgentDraftBindings.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
@@ -725,7 +726,10 @@ namespace UeAgentBlueprintAuthoring
 					&& Request.Input->ProviderExtension->TryGetStringField(
 						TEXT("parent_class"), ParentClassPath))
 				{
-					ParentClass = UeAgentBlueprintAuthoringOps::ResolveClassByPath(ParentClassPath);
+					FString ResolvedParent;UE::UAI::AssetEdit::FIssue ParentIssue;
+					if (!UE::UAI::AssetEdit::FDraftBindings::Resolve(ParentClassPath,true,true,ResolvedParent,ParentIssue))
+					{SetFailure(OutFailure,FDiagnostic::Failure(ParentIssue.Code,ParentIssue.Message));return false;}
+					ParentClass = UeAgentBlueprintAuthoringOps::ResolveClassByPath(ResolvedParent);
 					if (!ParentClass
 						|| !FKismetEditorUtilities::CanCreateBlueprintOfClass(ParentClass))
 					{
@@ -1051,7 +1055,7 @@ namespace UeAgentBlueprintAuthoring
 			FAssetApplyResult& OutResult,
 			const FString& RequestId, bool bCompactValues = false,
 			TFunction<bool(FOperationFailure&)> FinalReadback = {},
-			const TSharedPtr<IDurablePackageStager>& PackageStager = nullptr)
+			const TSharedPtr<IDurablePackageStager>& PackageStager = nullptr, bool bPreflightOnly = false)
 		{
 			OutResult = FAssetApplyResult();
 			OutResult.Status = TEXT("failed");
@@ -1102,6 +1106,7 @@ namespace UeAgentBlueprintAuthoring
 			}
 			const bool bExisted = LoadBlueprint(Request.AssetPath) != nullptr;
 			FBackendOptions BackendOptions;
+			BackendOptions.bPreflightOnly = bPreflightOnly;
 			BackendOptions.FinalReadback = MoveTemp(FinalReadback);
 			if (PackageStager.IsValid()) BackendOptions.PackageStager = PackageStager;
 			BackendOptions.bUseEditorTransaction = Request.Operation != EOperation::Remove;
@@ -1139,6 +1144,12 @@ namespace UeAgentBlueprintAuthoring
 				return false;
 			}
 
+			if (bPreflightOnly)
+			{
+				OutResult.Status = TEXT("checked");
+				OutResult.Phase = TEXT("preflight");
+				return true;
+			}
 			OutResult.Status = TEXT("applied");
 			OutResult.Phase = TEXT("complete");
 			const EOperation ResolvedOperation = Request.Operation == EOperation::Upsert
@@ -1193,7 +1204,7 @@ namespace UeAgentBlueprintAuthoring
 				MakeApplyDocument(Request), TEXT("inline://blueprint-asset-apply")),
 			Request.AssetPath,
 			OutResult,
-			RequestId, Request.bCompactValues, Request.FinalReadback, Request.PackageStager);
+			RequestId, Request.bCompactValues, Request.FinalReadback, Request.PackageStager, Request.bPreflightOnly);
 	}
 
 	bool ApplyAssetWorkspace(

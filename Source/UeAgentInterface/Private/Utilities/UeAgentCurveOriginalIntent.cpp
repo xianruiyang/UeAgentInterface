@@ -24,24 +24,31 @@ namespace UeAgentCurveJson
 		}
 
 		bool Walk(const TSharedPtr<FJsonValue>& Value, const FString& Path,
-			const TFunction<bool(const TSharedPtr<FJsonObject>&, const FString&)>& Visit)
+			const TFunction<bool(const TSharedPtr<FJsonObject>&, const FString&)>& Visit,
+			const TSet<FString>* DeferredCollections = nullptr)
 		{
-			if (!Value) return true;
+			if (!Value || (DeferredCollections && DeferredCollections->Contains(Path))) return true;
 			if (Value->Type == EJson::Object)
 			{
 				const auto Object = Value->AsObject();
 				if (IsNativeCurve(Object)) return Visit(Object, Path);
-				for (const auto& Field : Object->Values) if (!Walk(Field.Value, Child(Path, Field.Key), Visit)) return false;
+				for (const auto& Field : Object->Values)
+					if (Field.Value && (Field.Value->Type == EJson::Object || Field.Value->Type == EJson::Array)
+						&& !Walk(Field.Value, Child(Path, Field.Key), Visit, DeferredCollections)) return false;
 			}
 			else if (Value->Type == EJson::Array)
 				for (int32 Index = 0; Index < Value->AsArray().Num(); ++Index)
-					if (!Walk(Value->AsArray()[Index], Child(Path, FString::FromInt(Index)), Visit)) return false;
+				{
+					const auto& Item = Value->AsArray()[Index];
+					if (Item && (Item->Type == EJson::Object || Item->Type == EJson::Array)
+						&& !Walk(Item, Child(Path, FString::FromInt(Index)), Visit, DeferredCollections)) return false;
+				}
 			return true;
 		}
 	}
 
 	void CollectNativeCurveComparisonTypes(const TSharedPtr<FJsonValue>& Value,
-		const FString& Path, TMap<FString, FString>& Types)
+	const FString& Path, TMap<FString, FString>& Types, const TSet<FString>* DeferredCollections)
 	{
 		Walk(Value, Path, [&](const auto& Curve, const FString& CurvePath) {
 			const TSharedPtr<FJsonObject>* Channels = nullptr;
@@ -60,7 +67,7 @@ namespace UeAgentCurveJson
 						Types.Add(ChannelPath + TEXT("/keys/") + FString::FromInt(Index) + TEXT("/") + Field, TEXT("float"));
 			}
 			return true;
-		});
+	}, DeferredCollections);
 	}
 
 	bool ProjectOriginalCurveKeyOrder(TSharedPtr<FJsonValue>& Desired,

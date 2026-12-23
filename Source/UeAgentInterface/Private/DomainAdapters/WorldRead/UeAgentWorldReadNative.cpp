@@ -13,6 +13,7 @@
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Engine/LevelStreaming.h"
 #include "Engine/LevelStreamingDynamic.h"
+#include "Engine/LevelStreamingVolume.h"
 #include "Engine/EngineTypes.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/StaticMesh.h"
@@ -2621,8 +2622,22 @@ namespace UE::UAI::DomainAdapters::WorldRead
 				}
 				const TArray<ULevelStreaming*>& StreamingLevels =
 					World->GetStreamingLevels();
+				if (ProviderBinding == TEXT("world.read.streaming_levels")
+					&& Context.GetExecutionContext().GetStatePlane() == UE::UAI::Contract::EUeAgentStatePlane::RuntimeInstance)
+				{
+					const FString& RequestedWorld = Context.GetExecutionContext().GetWorldIdentity();
+					if (!World->IsGameWorld() || (!RequestedWorld.IsEmpty() && RequestedWorld != World->GetPathName()
+						&& RequestedWorld != World->GetOutermost()->GetName()))
+						return Fail(OutError, WorldReadFact(TEXT("streaming_runtime_world_unavailable"),
+							TEXT("Select the actual live game World with context.world_identity to read runtime streaming state."),
+							TEXT("/context/world_identity"), MakeShared<FJsonValueString>(World->GetPathName()),
+							MakeShared<FJsonValueString>(RequestedWorld)));
+				}
 				const TArray<FString> RequestedPackages =
 					ReadStringArray(Input, TEXT("level_packages"));
+				TArray<FVector> VolumePoints;
+				if (Input->HasField(TEXT("volume_points_cm")) && !ReadVectorArray(Input, TEXT("volume_points_cm"), VolumePoints, OutError))
+					return false;
 				int32 MatchingLevelCount = 0;
 				for (const ULevelStreaming* Level : StreamingLevels)
 				{
@@ -2658,6 +2673,36 @@ namespace UE::UAI::DomainAdapters::WorldRead
 						if (const auto* Dynamic = Cast<ULevelStreamingDynamic>(Level))
 							if (!State(TEXT("initially_loaded"), Dynamic->bInitiallyLoaded)
 								|| !State(TEXT("initially_visible"), Dynamic->bInitiallyVisible)) return false;
+					if (ProviderBinding == TEXT("world.read.streaming_levels"))
+					{
+						TArray<TSharedPtr<FJsonValue>> Bindings;
+						for (const ALevelStreamingVolume* Volume : Level->EditorStreamingVolumes)
+						{
+							if (!IsValid(Volume)) continue;
+							auto Binding = MakeShared<FJsonObject>();
+							Binding->SetStringField(TEXT("actor_path"), Volume->GetPathName());
+							Binding->SetBoolField(TEXT("editor_preview_only"), Volume->bEditorPreVisOnly);
+							Binding->SetBoolField(TEXT("disabled"), Volume->bDisabled);
+							Binding->SetStringField(TEXT("usage"), StaticEnum<EStreamingVolumeUsage>()->GetNameStringByValue(Volume->StreamingUsage));
+							if (!VolumePoints.IsEmpty())
+							{
+								TArray<TSharedPtr<FJsonValue>> Inside;
+								for (const FVector& Point : VolumePoints)
+								{
+									float Distance = -1.f;
+									const bool bInside = Volume->EncompassesPoint(Point, 0.f, &Distance);
+									if (Distance >= 0.f) Inside.Add(MakeShared<FJsonValueBoolean>(bInside));
+									else Inside.Add(MakeShared<FJsonValueNull>());
+								}
+								Binding->SetArrayField(TEXT("contains_points"), MoveTemp(Inside));
+							}
+							Bindings.Add(MakeShared<FJsonValueObject>(Binding));
+						}
+						if (!AddString(TEXT("world.topology:streaming_level"), TEXT("streaming_level"),
+								Level->GetPathName(), TEXT("streaming_class"), Level->GetClass()->GetPathName(), Context, Entries, OutError)
+							|| !AddJsonValue(TEXT("world.topology:streaming_level"), TEXT("streaming_level"),
+								Level->GetPathName(), TEXT("streaming_volumes"), MakeShared<FJsonValueArray>(Bindings), Context, Entries, OutError)) return false;
+					}
 					}
 				}
 				if (ProviderBinding

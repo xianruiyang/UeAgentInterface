@@ -1,7 +1,10 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Audio/Authoring/UeAgentAudioAuthoringApplyProvider.h"
+#include "Domains/Audio/Authoring/UeAgentAudioDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeGraphDraftLayout.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
+#include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Dom/JsonObject.h"
@@ -252,6 +255,7 @@ public:
         PropertyIntents(MoveTemp(InPropertyIntents)), bCompleteDocument(bInCompleteDocument),
         ProposedGraphIntent(MoveTemp(InGraphIntent)), ActualGraphIntent(ProposedGraphIntent) {
     if (Document) DocumentSources = UeAgentAuthoringDiagnostics::FScopedSourceLocations::CaptureProjection(*Document);
+    AssetClass = InProposed ? InProposed->GetClass() : InExisting ? InExisting->GetClass() : nullptr;
   }
 
   virtual ~FAssetLifecycleState() override { RetireProposed(); }
@@ -298,7 +302,25 @@ public:
   }
 
   virtual bool SupportsPersistentReadback() const override {
-    return Operation == EOperation::Update;
+    return Operation == EOperation::Update || (IsNew() && bSave);
+  }
+  bool RequiresCheckpointRollback() const override { return IsNew() && bSave; }
+  bool PrepareCheckpointRestore(FOperationFailure& Failure) override {
+    if (!IsNew()) return ReleaseForPersistentReadback(Failure);
+    auto* Published=bPublishedNew ? (Actual ? Actual : LoadAsset(Profile.Kind,PackagePath)) : nullptr;
+    if (!ReleaseForPersistentReadback(Failure)) return false;
+    if (Published && ObjectTools::DeleteObjects({Published},false)!=1) {
+      SetFailure(Failure,FDiagnostic::Failure(TEXT("audio_created_restore_failed"),TEXT("Unreal could not remove the newly published audio asset during rollback.")),PackagePath);
+      return false;
+    }
+    bPublishedNew=false;return true;
+  }
+  bool RebindAfterCheckpointRestore(FOperationFailure& Failure) override {
+    if (!IsNew()) return RebindAfterPersistentReadback(Failure);
+    bool Present=false;
+    if (UE::UAI::HjsonWorkspace::DomainAuthoring::TryInspectObjectTargetPresence(PackagePath,Present) && !Present) return true;
+    SetFailure(Failure,FDiagnostic::Failure(TEXT("audio_absent_restore_unconfirmed"),TEXT("Rollback could not confirm the absence of the newly published audio asset.")),PackagePath);
+    return false;
   }
   virtual bool ReleaseForPersistentReadback(FOperationFailure &OutFailure) override {
     RetireProposed();
@@ -358,6 +380,7 @@ public:
           PackagePath, TEXT("published_asset_available"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)));
       return false;
     }
+    bPublishedNew=true;
     if (Profile.Kind == EAssetKind::MetaSound) {
       UE::UAI::Contract::FDiagnostic Error;
       if (!EnsureMetaSoundAssetIdentity(Actual, PackagePath, Error)) {
@@ -402,10 +425,10 @@ public:
         PackagePath, PackagePath,
         Operation == EOperation::Remove
             ? Existing
-            : (Existing ? Existing : Proposed.Get()),
+            : (IsNew() ? Actual : Existing ? Existing : Proposed.Get()),
         Operation == EOperation::Remove ? EPackageDurableIntent::Delete
                                         : EPackageDurableIntent::Save,
-        OutPlans, OutFailure);
+        OutPlans, OutFailure,true,IsNew() ? EPackageBeforePresence::Absent : EPackageBeforePresence::Present,AssetClass);
   }
 
   virtual bool BuildDomainExpectedReadRequests(
@@ -432,7 +455,7 @@ public:
       FOperationFailure& OutFailure) const override {
     // Checkpoint recovery bypasses ordinary Rollback(), so bDocumentApplied
     // may still be true. Restored state is compared with the captured baseline.
-    UObject* Owner = Actual ? Actual : Existing;
+    UObject* Owner = IsNew() ? nullptr : Actual ? Actual : Existing;
     return BuildReadRequests(Owner, !Owner, OutRequests, OutFailure);
   }
 
@@ -502,6 +525,9 @@ public:
   }
 
 private:
+  bool IsNew() const {return Operation==EOperation::Create || Operation==EOperation::Clone;}
+  UClass* AssetClass=nullptr;
+  bool bPublishedNew=false;
   bool VerifyOriginalIntent(UObject* Root, const FAudioGraphIntent& GraphIntent, FOperationFailure& OutFailure) const {
     UeAgentAuthoringDiagnostics::FScopedSourceLocations Sources(Document.Get(), [this](const FString& Pointer) {
       return UeAgentAuthoringDiagnostics::FScopedSourceLocations::ResolveProjection(DocumentSources, Pointer);
@@ -557,6 +583,7 @@ private:
 
 class FAssetLifecycle final : public IReflectionOperationLifecycle {
 public:
+  TSharedPtr<FJsonObject> FactoryGraph;
   virtual bool
   PrepareLifecycle(const FPrepareRequest &Request,
                    TUniquePtr<IReflectionOperationLifecycleState> &OutState,
@@ -701,6 +728,18 @@ public:
         }
       }
       TStrongObjectPtr<UObject> ProposedGuard(Proposed);
+      if (Operation==EOperation::Create && FactoryGraph) {
+        TSharedPtr<FJsonObject> Capture,Authored=MakeShared<FJsonObject>();
+        FJsonObject::Duplicate(FactoryGraph,Authored);
+        UE::UAI::AssetEdit::FIssue Issue;
+        if (!BuildDocument(Profile->Kind,*Proposed,Capture,Error,PackagePath) ||
+            !UE::UAI::AssetEdit::NativeGraph::Resolve(Capture,Authored.ToSharedRef(),{},Document,Issue)) {
+          RetireTransientAsset(ProposedGuard);
+          if (Error.IsEmpty()) Error=FDiagnostic::Failure(Issue.Code,Issue.Message);
+          SetFailure(OutFailure,MoveTemp(Error),PackagePath);
+          return false;
+        }
+      }
       if (!ApplyDocument(Profile->Kind, *Proposed, Document, Stats, Error,
                          PackagePath, &PropertyIntents,
                          ReadBool(Request.Input->ProviderExtension, TEXT("complete_document"), false), &GraphIntent)) {
@@ -997,7 +1036,7 @@ bool ExecuteWorkspaceSource(
     const FString &ExpectedAssetPath, FAssetApplyResult &OutResult,
     const FString &RequestId,
     TFunction<bool(FOperationFailure &)> FinalReadback = {},
-    bool bCompactValues = false) {
+    bool bCompactValues = false, bool bPreflightOnly = false,const TSharedPtr<FJsonObject>& FactoryGraph = {}) {
   OutResult = FAssetApplyResult();
   OutResult.Status = TEXT("failed");
   UeAgentApplyWorkspaceContract::FContract Contract;
@@ -1026,6 +1065,7 @@ bool ExecuteWorkspaceSource(
   if (OperationInput.ProviderExtension.IsValid())
     OperationInput.ProviderExtension->TryGetBoolField(TEXT("save"), bSave);
   FBackendOptions BackendOptions;
+  BackendOptions.bPreflightOnly=bPreflightOnly;
   BackendOptions.FinalReadback = MoveTemp(FinalReadback);
   BackendOptions.bUseEditorTransaction =
       RequestedOperation != EOperation::Remove;
@@ -1039,7 +1079,10 @@ bool ExecuteWorkspaceSource(
   if (bCompactValues) {
     UeAgentAuthoringOperationApply::ERegistrationResult Registered;
     UE::UAI::Contract::FDiagnostic RegistrationError;
-    if (!LocalProviders.RegisterProvider(MakeApplyProvider(true), Registered, RegistrationError)) {
+    auto Lifecycle=MakeShared<FAssetLifecycle>();Lifecycle->FactoryGraph=FactoryGraph;
+    UeAgentAuthoringObjectApply::FOptions Options;
+    Options.bAllowDomainAuthorizedOwners=true;Options.bCompactValues=true;
+    if (!LocalProviders.RegisterProvider(MakeShared<FReflectionApplyProvider>(ApplyProviderId,Lifecycle,Options), Registered, RegistrationError)) {
       OutResult.Phase = TEXT("preflight");
       OutResult.Diagnostic = RegistrationError;
       return false;
@@ -1169,6 +1212,13 @@ bool ApplyAsset(const FAssetApplyRequest &Request,
       Request.AssetPath, OutResult, RequestId, Request.FinalReadback, Request.bCompactValues);
 }
 
+bool ExecuteAssetDraft(const FAssetApplyRequest& Request,FAssetApplyResult& Out,const TSharedPtr<FJsonObject>& FactoryGraph,bool bCheck) {
+  const FProfile* Profile=FindProfile(Request.Kind);
+  if (!Profile) return false;
+  return ExecuteWorkspaceSource(*Profile,UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
+      MakeApplyDocument(Request),TEXT("inline://audio-draft")),Request.AssetPath,Out,bCheck ? FString() : FGuid::NewGuid().ToString(),
+      Request.FinalReadback,Request.bCompactValues,bCheck,FactoryGraph);
+}
 bool ApplyAssetWorkspace(const FProfile &Profile, const FString &WorkspaceRoot,
                          const FString &ExpectedAssetPath,
                          FAssetApplyResult &OutResult,

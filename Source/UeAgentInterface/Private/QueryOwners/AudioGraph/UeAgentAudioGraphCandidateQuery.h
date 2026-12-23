@@ -4,7 +4,7 @@
 
 #include "CoreMinimal.h"
 
-namespace UE::UAI::ContentDiscovery { class FReadOnlyCandidateBatch; }
+namespace UE::UAI::ContentDiscovery { class FReadOnlyCandidateBatch; struct FNameSelectionEntry; }
 #include "Utilities/AuthoringCore/UeAgentAuthoringIdentity.h"
 
 class UObject;
@@ -56,6 +56,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 	};
 
 	using FAudioGraphCandidateQueryError = UE::UAI::Contract::FDiagnostic;
+	ContentDiscovery::FNameSelectionEntry AudioSelectionEntry(const FAudioGraphCandidate& Candidate);
 
 	UEAGENTINTERFACE_API bool TryQueryAudioGraphCandidates(
 		UObject& Target,

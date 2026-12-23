@@ -1,0 +1,237 @@
+#include "Domains/PCG/Authoring/UeAgentPcgDraft.h"
+#include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
+#include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
+#include "Core/ContentDiscovery/UeAgentDraftCandidateSelector.h"
+#include "Domains/PCG/Authoring/UeAgentPCGAuthoringApplyProvider.h"
+#include "Domains/PCG/Authoring/UeAgentPCGGraphAuthoring.h"
+#include "Domains/PCG/Authoring/UeAgentPCGAuthoringRegistration.h"
+#include "Domains/PCG/UeAgentPCGDomainBackend.h"
+#include "PCGGraph.h"
+#include "PCGNode.h"
+#include "PCGSettings.h"
+#include "QueryOwners/Pcg/UeAgentPcgNodeCandidateQuery.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDocumentDraft.h"
+
+namespace UeAgentPCGAuthoring
+{
+namespace
+{
+using namespace UE::UAI;
+using namespace UE::UAI::AssetEdit;
+using FObject = TSharedPtr<FJsonObject>;
+using FValue = TSharedPtr<FJsonValue>;
+
+bool Failed(const Contract::FDiagnostic& Error, FIssue& Issue)
+{
+	Issue.Code = Error.Code;
+	Issue.Message = Error.PublicMessage;
+	return false;
+}
+bool Invalid(FIssue& Issue, const TCHAR* Message)
+{
+	Issue.Code = TEXT("pcg_draft_invalid");
+	Issue.Message = Message;
+	return false;
+}
+class FPcgWrite final : public IPreparedWrite
+{
+public:
+	FAssetApplyRequest Request;
+	FWriteResult Commit() override
+	{
+		FAssetApplyResult Native;
+		FWriteResult Result;
+		Result.bSaved = ApplyAsset(Request, Native, FGuid::NewGuid().ToString()) && Native.IsApplied();
+		Result.State = Result.bSaved ? TEXT("saved") : Native.bRollbackSucceeded ? TEXT("restored")
+			: Native.Diagnostic.MutationStarted.Get(false) ? TEXT("unknown") : TEXT("not_started");
+		if (!Result.bSaved) { Failed(Native.Diagnostic, Result.Issue); Result.Issue.File = TEXT("graph.hjson"); }
+		return Result;
+	}
+};
+
+void RenameField(FJsonObject& Node, const TCHAR* Before, const TCHAR* After)
+{
+	if (auto Value = Node.TryGetField(Before)) { Node.SetField(After, Value); Node.RemoveField(Before); }
+}
+class FPcgDraft final : public FNativeDocumentDraft
+{
+public:
+	FPcgDraft() : FNativeDocumentDraft(TEXT("pcg_graph"), TEXT("PCG Graph"), TEXT("graph.hjson"), UPCGGraph::StaticClass()) {}
+	bool Read(UObject& Object, const FTarget& Target, FObject& Document, FIssue& Issue) const override
+	{
+		auto& Graph = *CastChecked<UPCGGraph>(&Object);
+		Contract::FDiagnostic Error;
+		if (!RegisterAuthoring(Error)) return Failed(Error, Issue);
+		if (!BuildGraphDocument(Graph, Document, Error, Target.Package)) return Failed(Error, Issue);
+		auto Nodes = Document->GetObjectField(TEXT("nodes"));
+		for (const auto& NativeNode : UeAgentPCG::BuildExportNodeMapById(&Graph))
+		{
+			auto Node = Nodes->GetObjectField(NativeNode.Key);
+			RenameField(*Node, TEXT("input_pins"), TEXT("inputs"));
+			RenameField(*Node, TEXT("output_pins"), TEXT("outputs"));
+			if (!NativeNode.Value->GetSettings()) continue;
+			FObject Fields, Definitions;
+			if (!Composition::HjsonImport::CaptureReflectedObjectRecord(*NativeNode.Value->GetSettings(), {}, Fields, Definitions, Error))
+				return Failed(Error, Issue);
+			Node->SetObjectField(TEXT("properties"), Fields);
+		}
+		for (const auto& Edge : Document->GetObjectField(TEXT("edges"))->Values)
+		{
+			const auto End = Edge.Value->AsObject()->GetObjectField(TEXT("to"));
+			auto Pin = Nodes->GetObjectField(End->GetStringField(TEXT("node")))->GetObjectField(TEXT("inputs"))->GetObjectField(End->GetStringField(TEXT("pin")));
+			const FValue Start = Edge.Value->AsObject()->TryGetField(TEXT("from"));
+			const auto Prior = Pin->TryGetField(TEXT("from"));
+			if (!Prior) Pin->SetField(TEXT("from"), Start);
+			else
+			{
+				TArray<FValue> Sources = Prior->Type == EJson::Array ? Prior->AsArray() : TArray<FValue>{Prior};
+				Sources.Add(Start);
+				Pin->SetArrayField(TEXT("from"), Sources);
+			}
+		}
+		Document->RemoveField(TEXT("edges"));
+		FObject Root, Definitions;
+		if (!Composition::HjsonImport::CaptureReflectedObjectRecord(Graph, {}, Root, Definitions, Error)) return Failed(Error, Issue);
+		Document->SetObjectField(TEXT("properties"), Root);
+		return true;
+	}
+	bool Query(const FTarget& Target, const FJsonObject& Request, const TArray<FString>& Key, const FJsonObject* Draft, FObject& Out, FIssue& Issue) const override
+	{
+		FString Want, Search;
+		Request.TryGetStringField(TEXT("want"), Want);
+		if (Want != TEXT("addable") || Key != TArray<FString>{TEXT("nodes")})
+			return IDocumentProvider::Query(Target, Request, Key, Draft, Out, Issue);
+		Request.TryGetStringField(TEXT("text"), Search);
+		TSharedPtr<IDraftDeclaration> Seed;
+		auto* Graph = Native(Target, Seed, Issue);
+		if (!Graph) return false;
+		QueryOwners::Pcg::FPcgNodeCandidateQueryResult Catalog;
+		Contract::FDiagnostic Error;
+		if (!QueryOwners::Pcg::TryQueryPcgNodeCandidates(*Graph, {}, Catalog, Error)) return Failed(Error, Issue);
+		TArray<ContentDiscovery::FNameSelectionEntry> Choices;
+		for (const auto& Candidate : Catalog.Candidates) Choices.Add({Candidate.Name, Candidate.Id, Candidate.SelectionFields});
+		bool bTemplate = false;
+		Request.TryGetBoolField(TEXT("template"), bTemplate);
+		const FObject* At = nullptr;
+		Request.TryGetObjectField(TEXT("at"), At);
+		TArray<FValue> Items;
+		for (int32 I=0; I<Catalog.Candidates.Num(); ++I)
+		{
+			const auto& Candidate=Catalog.Candidates[I];
+			if (!Candidate.bSupported || (!Candidate.Name.Contains(Search) && !Candidate.Label.Contains(Search) && !Candidate.Category.Contains(Search))) continue;
+			FObject Selector;
+			if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Selector,Error)) return Failed(Error,Issue);
+			auto Item = Selector;
+			if (bTemplate)
+			{
+				FString Alias = Candidate.Name;
+				for (auto& C : Alias) if (!FChar::IsAlnum(C) && C != TEXT('_')) C = TEXT('_');
+				const FObject* Existing = nullptr;
+				const FString Base = Alias;
+				for (int32 Suffix = 2; Draft && Draft->TryGetObjectField(TEXT("nodes"), Existing) && (*Existing)->HasField(Alias); ++Suffix) Alias = Base + FString::FromInt(Suffix);
+				auto Node = MakeShared<FJsonObject>();
+				Node->SetObjectField(TEXT("candidate"), Selector);
+				Node->SetStringField(TEXT("authored_title"), Alias);
+				auto Entry = MakeShared<FJsonObject>();
+				Entry->SetObjectField(Alias, Node);
+				Item = MakeShared<FJsonObject>();
+				if (At) Item->SetObjectField(TEXT("into"), *At);
+				Item->SetObjectField(TEXT("entry"), Entry);
+			}
+			Items.Add(MakeShared<FJsonValueObject>(Item));
+		}
+		Out = MakeShared<FJsonObject>(); Out->SetArrayField(TEXT("items"), Items);
+		return true;
+	}
+	bool Plan(UObject& Object, const FTarget& Target, const TSharedRef<FJsonObject>& Edited, const TArray<FDocumentEdit>& Edits,
+		TUniquePtr<IPreparedWrite>& Out, FIssue& Issue) const override
+	{
+		auto& Graph = *CastChecked<UPCGGraph>(&Object);
+		Contract::FDiagnostic Error;
+		const FObject* Nodes = nullptr;
+		if (!Edited->TryGetObjectField(TEXT("nodes"), Nodes)) return Invalid(Issue, TEXT("The graph requires named nodes."));
+		auto Write = MakeUnique<FPcgWrite>();
+		auto& Request = Write->Request;
+		Request.AssetPath = Target.Package;
+		Request.Operation = Target.Create ? UeAgentApplyInputContract::EOperation::Create : UeAgentApplyInputContract::EOperation::Update;
+		Request.bSave = true;
+		Request.bPreserveExistingNodes = true;
+		Request.Graph = Edited;
+		auto Context = MakeShared<HjsonWorkspace::FGraphAuthoringConnectionContext>();
+		Context->bHasResolvedIntent = true;
+		Context->bDirectionalPinNames = true;
+		FObject Current;
+		if (!BuildGraphDocument(Graph, Current, Error, Target.Package)) return Failed(Error, Issue);
+		const auto OldEdges = Current->GetObjectField(TEXT("edges"));
+		const auto NativeNodes = UeAgentPCG::BuildExportNodeMapById(&Graph);
+		for (const auto& Edit : Edits)
+		{
+			if (Edit.Key[0] != TEXT("properties")) continue;
+			if (Edit.Key.Num() < 4 || Edit.Key[3] != TEXT("value")) return Invalid(Issue, TEXT("Select an editable graph property value."));
+			const TArray<FString> Path{Edit.Key[0], Edit.Key[1], Edit.Key[2], Edit.Key[3]};
+			if (!Composition::HjsonImport::ProjectObjectFieldEdit(Graph, Path[2], Path[1], ReadDraftValue(Edited, Path), {}, Request.Properties, Error))
+				return Failed(Error, Issue);
+		}
+		Edited->RemoveField(TEXT("properties"));
+		auto Edges = MakeShared<FJsonObject>();
+		for (const auto& Named : (*Nodes)->Values)
+		{
+			const FObject* Node = nullptr;
+			if (!Named.Value->TryGetObject(Node)) return Invalid(Issue, TEXT("A PCG node declaration must be an object."));
+			const auto NativeNode = NativeNodes.FindRef(Named.Key);
+			TArray<FValue> Descriptors;
+			TSet<FString> Seen;
+			for (const auto& Edit : Edits)
+			{
+				const auto& Key = Edit.Key;
+				if (Key.Num() < 3 || Key[0] != TEXT("nodes") || Key[1] != Named.Key || Key[2] != TEXT("properties")) continue;
+				if (!NativeNode || !NativeNode->GetSettings() || Key.Num() < 6 || Key[5] != TEXT("value"))
+					return Invalid(Issue, TEXT("Select an editable property on the native PCG node."));
+				if (Seen.Contains(Key[4])) continue;
+				Seen.Add(Key[4]);
+				if (!Composition::HjsonImport::ProjectObjectFieldEdit(*NativeNode->GetSettings(), Key[4], Key[3],
+					ReadDraftValue(Edited, {Key[0], Key[1], Key[2], Key[3], Key[4], Key[5]}), {}, Descriptors, Error)) return Failed(Error, Issue);
+			}
+			if (NativeNode || !(*Node)->HasField(TEXT("properties"))) (*Node)->RemoveField(TEXT("properties"));
+			if (Descriptors.Num()) (*Node)->SetArrayField(TEXT("properties"), Descriptors);
+			const FObject* Inputs = nullptr;
+			if ((*Node)->TryGetObjectField(TEXT("inputs"), Inputs))
+			for (const auto& Pin : (*Inputs)->Values)
+			{
+				const FObject* Data = nullptr;
+				if (!Pin.Value->TryGetObject(Data)) return Invalid(Issue, TEXT("An input requires a pin declaration."));
+				const auto From = (*Data)->TryGetField(TEXT("from"));
+				if (!From) continue;
+				const auto Sources = From->Type == EJson::Array ? From->AsArray() : TArray<FValue>{From};
+				for (const auto& Source : Sources)
+				{
+					const FObject* Endpoint = nullptr;
+					FString StartNode, StartPin;
+					if (!Source->TryGetObject(Endpoint) || !(*Endpoint)->TryGetStringField(TEXT("node"), StartNode) || !(*Endpoint)->TryGetStringField(TEXT("pin"), StartPin))
+						return Invalid(Issue, TEXT("A connection requires a source node and pin."));
+					auto End = MakeShared<FJsonObject>();
+					End->SetStringField(TEXT("node"), Named.Key); End->SetStringField(TEXT("pin"), Pin.Key);
+					auto Edge = MakeShared<FJsonObject>();
+					Edge->SetField(TEXT("from"), Source); Edge->SetObjectField(TEXT("to"), End);
+					const FString Address = MakeEdgeKey(StartNode, StartPin, Named.Key, Pin.Key);
+					if (Edges->HasField(Address)) return Invalid(Issue, TEXT("The same native connection appears twice."));
+					Edges->SetObjectField(Address, Edge);
+					if (OldEdges->HasField(Address)) Context->RecordUnchanged(StartNode, StartPin, Named.Key, Pin.Key);
+				}
+				(*Data)->RemoveField(TEXT("from"));
+			}
+			RenameField(**Node, TEXT("inputs"), TEXT("input_pins"));
+			RenameField(**Node, TEXT("outputs"), TEXT("output_pins"));
+		}
+		Edited->SetObjectField(TEXT("edges"), Edges);
+		Request.Connections = Context;
+		FAssetApplyResult Check;
+		if (!CheckAssetDraft(Request, Check)) return Failed(Check.Diagnostic, Issue);
+		Request.FinalReadback = [](auto&) { return true; };
+		Out = MoveTemp(Write);
+		return true;
+	}
+};
+}
+void RegisterPcgDraft() { UE::UAI::AssetEdit::RegisterProvider(MakeShared<FPcgDraft>()); }
+}

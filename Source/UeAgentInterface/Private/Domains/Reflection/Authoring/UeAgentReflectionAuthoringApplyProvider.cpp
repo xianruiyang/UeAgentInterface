@@ -5,6 +5,7 @@
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringGenerationInput.h"
+#include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
 
 #include <type_traits>
 
@@ -21,6 +22,10 @@
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringAssets.h"
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringDescriptors.h"
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringProfileState.h"
+#include "Domains/Reflection/Authoring/UeAgentReflectionDraftApply.h"
+#include "Domains/Reflection/Authoring/UeAgentConfiguredPhysicsSeed.h"
+#include "Domains/Deformer/Authoring/UeAgentOptimusGraphDocument.h"
+#include "Domains/StateTree/Authoring/UeAgentStateTreeFactorySeed.h"
 #include "Utilities/AuthoringCore/UeAgentNativeNormalizationIntent.h"
 #include "Utilities/AuthoringCore/UeAgentMovieSceneAuthoring.h"
 #include "Domains/Material/Authoring/UeAgentMaterialFunctionInstanceAuthoring.h"
@@ -235,12 +240,14 @@ public:
                        TUniquePtr<UeAgentAuthoringAssetRelations::FPlan> InAssetRelations,
                        TUniquePtr<FEqPresetRuntimeState> InEqRuntime,
                        TUniquePtr<PaperSpriteState::FAtlasState> InAtlasState,
-                       TSharedPtr<GenerationInput::FPreparedInput> InGenerationInput)
+                       TSharedPtr<GenerationInput::FPreparedInput> InGenerationInput, bool bOnlyDomainEdits)
       : Profile(InProfile), PackagePath(MoveTemp(InPackagePath)),
         Operation(InOperation), Existing(InExisting), Proposed(InProposed),
         ProfileStatePatch(InProfileStatePatch.IsValid() ? UeAgentAuthoringState::CloneCanonicalValue(InProfileStatePatch) : nullptr),
         bHasProfileStatePatch(bInHasProfileStatePatch), bSave(bInSave),
         AssetRelationPlan(MoveTemp(InAssetRelations)), EqRuntime(MoveTemp(InEqRuntime)), AtlasState(MoveTemp(InAtlasState)), GenerationPlan(MoveTemp(InGenerationInput)) {
+    MovieSceneCreation.bSequenceMotionFollows=GeneratesAfterMovieScene();
+    MovieSceneCreation.bCheckTranslationEdit=MovieSceneCreation.bSequenceMotionFollows && bOnlyDomainEdits && Operation==EOperation::Update;
     ProfileStateSourceRoot = MakeShared<FJsonObject>();
     if (InProfileStatePatch.IsValid()) {
       // Capture original value identities before rebinding the immutable prepared copy.
@@ -571,7 +578,7 @@ public:
       FPropertyChangedEvent Event(nullptr, EPropertyChangeType::ValueSet);
       AtlasState->NotifyPreview(*Proposed.Get(), Event);
     }
-    if (GenerationPlan.IsValid()) {
+    if (GenerationPlan.IsValid() && !GeneratesAfterMovieScene()) {
       UE::UAI::Contract::FDiagnostic Error;
       if (!Proposed.IsValid()) {
         SetFailure(OutFailure, LifecycleFailure(TEXT("generation_preview_missing"),
@@ -635,7 +642,7 @@ public:
       SetFailure(OutFailure, Error);
       return false;
     }
-    return true;
+    return !GeneratesAfterMovieScene() || ApplySequenceGeneration(*Proposed.Get(), Existing, OutFailure);
   }
 
   virtual bool ApplyLifecycle(FOperationFailure &OutFailure) override {
@@ -651,7 +658,7 @@ public:
     }
     if (Operation == EOperation::Update) {
       Actual = Existing;
-      if (GenerationPlan.IsValid()) {
+      if (GenerationPlan.IsValid() && !GeneratesAfterMovieScene()) {
         UE::UAI::Contract::FDiagnostic Error;
         if (!GenerationInput::Apply(*Actual, GenerationPlan, Error)) { SetFailure(OutFailure, Error); return false; }
       }
@@ -674,7 +681,7 @@ public:
           return false;
         }
       }
-      return true;
+      return !GeneratesAfterMovieScene() || ApplySequenceGeneration(*Actual, nullptr, OutFailure);
     }
     UE::UAI::Contract::FDiagnostic Error;
     Actual = PublishAsset(Proposed.Get(), PackagePath, Error);
@@ -683,6 +690,13 @@ public:
       return false;
     }
     ActualAsset.Reset(Actual);
+    // StateTree PostDuplicate regenerates state IDs. This is the first publication of
+    // the prepared tree, so preserve the IDs already selected by its bindings and links.
+    if (Operation == EOperation::Create && Profile.TypeId == TEXT("state_tree") &&
+        !ProfileState::InitializeUpdatePreview(*Proposed.Get(), *Actual, PackagePath, Error)) {
+      SetFailure(OutFailure, Error);
+      return false;
+    }
     if (AtlasState) {
       AtlasState->BindActual(*Actual);
       FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get()
@@ -984,6 +998,18 @@ public:
   }
 
 private:
+  bool GeneratesAfterMovieScene() const {
+    return GenerationPlan.IsValid() && bHasProfileStatePatch && Profile.TypeId == TEXT("sequence");
+  }
+  bool ApplySequenceGeneration(UObject& Sequence, UObject* BeforeMovieSceneEdit, FOperationFailure& OutFailure) {
+    UE::UAI::Contract::FDiagnostic Error;
+    const auto& Current=MovieSceneCreation.TranslationEdit;
+    if (BeforeMovieSceneEdit) ProposedTranslation=Current;
+    const auto* Translation=Current.IsSet() && ProposedTranslation.IsSet() && *Current==*ProposedTranslation ? &Current.GetValue() : nullptr;
+    if (GenerationInput::Apply(Sequence, GenerationPlan, Error, BeforeMovieSceneEdit,Translation)) return true;
+    SetFailure(OutFailure, Error);
+    return false;
+  }
   void RefreshAssetRelations() const {
     if (Profile.TypeId != TEXT("sound_class") && Profile.TypeId != TEXT("sound_submix")) return;
     TArray<UObject*> Objects;
@@ -1004,6 +1030,15 @@ private:
                                         bExpectedAbsent, OutRequests, Error)) {
       SetFailure(OutFailure, Error);
       return false;
+    }
+    if (Profile.TypeId == TEXT("sequence") && GenerationPlan) {
+      // Object motion also writes the sequence's transform channels when no
+      // movie-scene draft was edited. Verify those keys with the same private
+      // snapshot as the joint movie-scene + motion path.
+      const bool bAnimationOnly = !bHasProfileStatePatch && !GenerationInput::IncludesObjectTracks(GenerationPlan);
+      for (auto& Read : OutRequests)
+        if (Read.SemanticId == Profile.ProfileStateSemanticId)
+          Read.Context.Add(bAnimationOnly ? TEXT("sequence_animation_only") : TEXT("sequence_generated_key_snapshot"), TEXT("true"));
     }
     if (AtlasState && !bExpectedAbsent) {
       for (auto& Request : OutRequests) {
@@ -1073,11 +1108,13 @@ private:
   TUniquePtr<FRvtComponentReloadScope> RvtReloadScope;
   bool bRefreshSpriteSourceBasis = false;
   TSharedPtr<GenerationInput::FPreparedInput> GenerationPlan;
+  TOptional<UE::UAI::Authoring::Timeline::FBoundedTranslationEdit> ProposedTranslation;
 };
 
 class FAssetLifecycle final : public IReflectionOperationLifecycle {
 public:
-  explicit FAssetLifecycle(TOptional<bool> InSaveOverride = {}) : SaveOverride(InSaveOverride) {}
+  explicit FAssetLifecycle(TOptional<bool> InSaveOverride, bool bInCheckGraph)
+      : SaveOverride(InSaveOverride), bCheckGraph(bInCheckGraph) {}
   virtual bool
   PrepareLifecycle(const FPrepareRequest &Request,
                    TUniquePtr<IReflectionOperationLifecycleState> &OutState,
@@ -1322,7 +1359,14 @@ public:
         SetFailure(OutFailure, MoveTemp(Error));
         return false;
       }
-      Proposed =
+      const TSharedPtr<FJsonObject>* FactoryInputs=nullptr;
+      if (Operation==EOperation::Create && (Profile->TypeId==TEXT("physics_asset") || Profile->TypeId==TEXT("state_tree") || Profile->TypeId==TEXT("deformer_graph")) && Request.Input->ProviderExtension &&
+          Request.Input->ProviderExtension->TryGetObjectField(TEXT("factory_inputs"),FactoryInputs))
+        Proposed=Profile->TypeId==TEXT("state_tree")
+            ? UeAgentStateTreeAuthoring::CreateConfiguredSeed(*Scratch,**FactoryInputs,NAME_None,RF_Public|RF_Standalone|RF_Transactional,Error)
+            : Profile->TypeId==TEXT("deformer_graph") ? UeAgentDeformerAuthoring::GraphDocument::CreateSeed(*Scratch,**FactoryInputs,NAME_None,RF_Public|RF_Standalone|RF_Transactional,Error)
+            : CreatePhysicsSeed(*Scratch,**FactoryInputs,NAME_None,RF_Public|RF_Standalone|RF_Transactional,Error);
+      else Proposed =
           Operation == EOperation::Update && Profile->TypeId == TEXT("sound_submix")
               ? SoundSubmixRelations::CreatePreview(*CastChecked<USoundSubmixBase>(Existing), *Scratch, Error)
               : Operation == EOperation::Create
@@ -1346,6 +1390,17 @@ public:
       }
     }
 
+    if (bCheckGraph && bHasProfileStatePatch && Proposed && Profile->TypeId == TEXT("deformer_graph")) {
+      UE::UAI::Contract::FDiagnostic Error;
+      // Validate reconstructed pins and links against the real Optimus schema
+      // on the prepared workspace copy. The selected package stays untouched.
+      if (!UeAgentDeformerAuthoring::GraphDocument::Apply(*Proposed, ProfileStatePatch, PackagePath, Error)) {
+        SetFailure(OutFailure, MoveTemp(Error));
+        TStrongObjectPtr<UObject> RejectedPreview(Proposed);
+        RetireTransientAsset(RejectedPreview, Existing);
+        return false;
+      }
+    }
     TUniquePtr<UeAgentAuthoringAssetRelations::FPlan> AssetRelationPlan;
     if ((Profile->TypeId == TEXT("sound_class") || Profile->TypeId == TEXT("sound_submix")) && bHasProfileStatePatch) {
       UE::UAI::Contract::FDiagnostic Error;
@@ -1406,15 +1461,21 @@ public:
         return false;
       }
     }
+    const bool bCaptureBoundary=GenerationInput::NeedsBoundary(GenerationPlan);
     OutState = MakeUnique<FAssetLifecycleState>(
         *Profile, PackagePath, Operation, Existing, Proposed,
         MoveTemp(ProfileStatePatch), bHasProfileStatePatch,
         SaveOverride.IsSet() ? SaveOverride.GetValue()
-            : ReadBool(Request.Input->ProviderExtension, TEXT("save"), false), MoveTemp(AssetRelationPlan), MoveTemp(EqRuntime), MoveTemp(AtlasState), MoveTemp(GenerationPlan));
+            : ReadBool(Request.Input->ProviderExtension, TEXT("save"), false), MoveTemp(AssetRelationPlan), MoveTemp(EqRuntime), MoveTemp(AtlasState), MoveTemp(GenerationPlan),
+        Request.Input->Properties.IsEmpty());
+    // Structural preflight normally stops before ApplyProposed. A mixed
+    // Sequence needs its proposed native boundary for the deferred solve.
+    if (bCheckGraph && bHasProfileStatePatch && bCaptureBoundary) return OutState->ApplyProposed(OutFailure);
     return true;
   }
 private:
   TOptional<bool> SaveOverride;
+  bool bCheckGraph;
 };
 
 FInputFieldDescriptor Field(const TCHAR *Name, const TCHAR *Role,
@@ -1507,6 +1568,8 @@ FContract MakeInputContract(const FProfile &Profile) {
             TEXT("property_descriptor_list")),
       Field(TEXT("save"), TEXT("provider_extension"), TEXT("bool")),
   };
+  if (Profile.TypeId == TEXT("sequence"))
+    Result.InputFields.Add(Field(UE::UAI::DomainAdapters::Sequence::Animation::Field, TEXT("provider_extension"), TEXT("object")));
   if (!Profile.ProfileStateField.IsEmpty()) {
     Result.InputFields.Add(Field(*Profile.ProfileStateField,
                                  TEXT("provider_extension"),
@@ -1514,6 +1577,8 @@ FContract MakeInputContract(const FProfile &Profile) {
   }
   if (!Profile.GenerationInputField.IsEmpty())
     Result.InputFields.Add(Field(*Profile.GenerationInputField, TEXT("provider_extension"), TEXT("json_object")));
+  if (Profile.TypeId==TEXT("physics_asset") || Profile.TypeId==TEXT("state_tree") || Profile.TypeId==TEXT("deformer_graph"))
+    Result.InputFields.Add(Field(TEXT("factory_inputs"),TEXT("provider_extension"),TEXT("json_object"),{EOperation::Create}));
   for (const EOperation Item : Operations)
     Result.Operations.Add(OperationDescriptor(Item));
   Result.ProviderId = ApplyProviderId;
@@ -1669,15 +1734,19 @@ bool RegisterApplyContracts(UE::UAI::Contract::FDiagnostic& OutError) {
   return true;
 }
 
-TSharedRef<IApplyProvider> MakeApplyProvider(bool bCompactValues, bool bEmitEditorNotifications, TOptional<bool> SaveOverride) {
+static TSharedRef<IApplyProvider> BuildApplyProvider(bool bCompactValues, bool bEmitEditorNotifications, TOptional<bool> SaveOverride, bool bCheckGraph) {
   const TSharedRef<IReflectionOperationLifecycle> Lifecycle =
-      MakeShared<FAssetLifecycle>(SaveOverride);
+      MakeShared<FAssetLifecycle>(SaveOverride, bCheckGraph);
   UeAgentAuthoringObjectApply::FOptions Options;
   Options.bAllowDomainAuthorizedOwners = true;
   Options.bEmitEditorNotifications = bEmitEditorNotifications;
   Options.bCompactValues = bCompactValues;
   return MakeShared<FReflectionApplyProvider>(ApplyProviderId, Lifecycle,
                                               Options);
+}
+
+TSharedRef<IApplyProvider> MakeApplyProvider(bool bCompactValues, bool bEmitEditorNotifications, TOptional<bool> SaveOverride) {
+  return BuildApplyProvider(bCompactValues,bEmitEditorNotifications,SaveOverride,false);
 }
 
 bool InspectAssetSource(
@@ -1732,7 +1801,7 @@ bool InspectAssetSource(
   return true;
 }
 
-bool ApplyAssetSource(
+static bool ExecuteAssetSource(
     const FProfile &Profile,
     const UeAgentAuthoringWorkspaceLoader::FSourceRequest &Source,
     const FString &ExpectedAssetPath, FAssetApplyResult &OutResult,
@@ -1740,7 +1809,8 @@ bool ApplyAssetSource(
     const bool bCompactValues,
     TFunction<bool(FOperationFailure &)> FinalReadback,
     const TSharedPtr<IDurablePackageStager> &PackageStager,
-    bool bEmitEditorNotifications) {
+    bool bEmitEditorNotifications, bool bPreflightOnly,
+    UeAgentAuthoringAssetWorkspaceApply::FGroup* Group = nullptr) {
   OutResult = FAssetApplyResult();
   OutResult.Status = TEXT("failed");
   OutResult.ProfileId = Profile.TypeId;
@@ -1776,6 +1846,7 @@ bool ApplyAssetSource(
   if (SaveOverride.IsSet())
     bSave = SaveOverride.GetValue();
   FBackendOptions BackendOptions;
+  BackendOptions.bPreflightOnly = bPreflightOnly;
   BackendOptions.FinalReadback = MoveTemp(FinalReadback);
   if (PackageStager.IsValid())
     BackendOptions.PackageStager = PackageStager;
@@ -1788,10 +1859,10 @@ bool ApplyAssetSource(
   UeAgentAuthoringAssetWorkspaceApply::FFailure ApplyFailure;
   FProviderRegistry LocalProviders;
   const FProviderRegistry *Providers = &FProviderRegistry::Get();
-  if (bCompactValues || bEmitEditorNotifications || SaveOverride.IsSet()) {
+  if (bCompactValues || bEmitEditorNotifications || SaveOverride.IsSet() || bPreflightOnly) {
     UeAgentAuthoringOperationApply::ERegistrationResult Registered;
     UE::UAI::Contract::FDiagnostic RegistrationError;
-    if (!LocalProviders.RegisterProvider(MakeApplyProvider(bCompactValues, bEmitEditorNotifications, SaveOverride), Registered, RegistrationError)) {
+    if (!LocalProviders.RegisterProvider(BuildApplyProvider(bCompactValues, bEmitEditorNotifications, SaveOverride, bPreflightOnly), Registered, RegistrationError)) {
       OutResult.Phase = TEXT("preflight");
       OutResult.Diagnostic = RegistrationError; if (OutResult.Diagnostic.Stage.IsEmpty()) OutResult.Diagnostic.Stage = OutResult.Phase;
       if (OutResult.Diagnostic.TargetPath.IsEmpty()) OutResult.Diagnostic.TargetPath = OutResult.AssetPath;
@@ -1799,6 +1870,9 @@ bool ApplyAssetSource(
     }
     Providers = &LocalProviders;
   }
+  if (Group)
+    return Group->Append(OutResult.AssetPath, Contract, Load.Workspace, *Providers,
+                         BackendOptions, OutResult.Diagnostic);
   const bool bApplied = [&]() {
     // Atlas regeneration can offer optional repacking while native package reload
     // runs. Keep its existing layout in this synchronous automation scope, including
@@ -1826,7 +1900,7 @@ bool ApplyAssetSource(
       RequestedOperation == EOperation::Upsert
           ? (bExisted ? EOperation::Update : EOperation::Create)
           : RequestedOperation;
-  OutResult.Status = TEXT("applied");
+  OutResult.Status = bPreflightOnly ? TEXT("checked") : TEXT("applied");
   OutResult.Phase = TEXT("complete");
   OutResult.ResolvedOperation = OperationToString(Resolved);
   OutResult.bCreated =
@@ -1836,8 +1910,16 @@ bool ApplyAssetSource(
   return true;
 }
 
-bool ApplyAsset(const FAssetApplyRequest &Request, FAssetApplyResult &OutResult,
-                const FString &RequestId) {
+bool ApplyAssetSource(const FProfile& Profile, const UeAgentAuthoringWorkspaceLoader::FSourceRequest& Source,
+    const FString& ExpectedAssetPath, FAssetApplyResult& OutResult, TOptional<bool> SaveOverride,
+    const FString& RequestId, bool bCompactValues, TFunction<bool(FOperationFailure&)> FinalReadback,
+    const TSharedPtr<IDurablePackageStager>& PackageStager, bool bEmitEditorNotifications) {
+  return ExecuteAssetSource(Profile,Source,ExpectedAssetPath,OutResult,SaveOverride,RequestId,bCompactValues,
+      MoveTemp(FinalReadback),PackageStager,bEmitEditorNotifications,false);
+}
+
+static bool ExecuteAssetRequest(const FAssetApplyRequest &Request, FAssetApplyResult &OutResult,
+                const FString &RequestId, bool bPreflightOnly) {
   const FProfile *Profile = FindProfileByTypeId(Request.TypeId);
   if (!Profile) {
     OutResult = FAssetApplyResult();
@@ -1874,12 +1956,20 @@ bool ApplyAsset(const FAssetApplyRequest &Request, FAssetApplyResult &OutResult,
   Document->SetObjectField(TEXT("provider_extension"), Extension);
   if (!Request.Properties.IsEmpty())
     Document->SetArrayField(TEXT("properties"), Request.Properties);
-  return ApplyAssetSource(
+  return ExecuteAssetSource(
       *Profile,
       UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
           Document, TEXT("inline://reflection-asset-apply")),
       Request.AssetPath, OutResult, TOptional<bool>(), RequestId,
       Request.bCompactValues, Request.FinalReadback, Request.PackageStager,
-      Request.bEmitEditorNotifications);
+      Request.bEmitEditorNotifications,bPreflightOnly,Request.Group);
+}
+
+bool ApplyAsset(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult, const FString& RequestId) {
+  return ExecuteAssetRequest(Request,OutResult,RequestId,false);
+}
+
+bool CheckAssetDraft(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult) {
+  return ExecuteAssetRequest(Request,OutResult,FGuid::NewGuid().ToString(),true);
 }
 } // namespace UeAgentReflectionAuthoring

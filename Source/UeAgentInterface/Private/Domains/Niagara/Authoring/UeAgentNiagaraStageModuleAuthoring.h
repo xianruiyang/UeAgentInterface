@@ -26,6 +26,9 @@ struct FVersionedNiagaraEmitterData;
 
 namespace UeAgentNiagaraStageModuleAuthoring
 {
+	/** Possible attribute accesses reachable from the selected native script output. */
+	void CollectScriptAttributeUses(const UNiagaraNodeFunctionCall& Module, TSet<FString>& Reads,
+		TSet<FString>& Writes, TSet<FString>& Unexamined);
 	struct FStageTarget
 	{
 		FString AssetPath;
@@ -178,6 +181,7 @@ namespace UeAgentNiagaraStageModuleAuthoring
 		UE::UAI::Contract::FDiagnostic& OutError);
 
 	UEAGENTINTERFACE_API FString GetModuleScriptPath(const UNiagaraNodeFunctionCall& ModuleNode);
+	TSharedRef<FJsonObject> GetDynamicInputDefaults(UNiagaraScript& Script);
 	UEAGENTINTERFACE_API bool ResolveNiagaraTypeDefinition(
 		const FString& TypeText,
 		FNiagaraTypeDefinition& OutTypeDefinition,

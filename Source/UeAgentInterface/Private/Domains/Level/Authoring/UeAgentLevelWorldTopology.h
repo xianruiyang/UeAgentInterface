@@ -23,6 +23,7 @@ public:
   bool Apply(UWorld& World, UE::UAI::Contract::FDiagnostic& Error);
   bool Restore(UWorld& World, UE::UAI::Contract::FDiagnostic& Error);
   bool IsPresent() const { return Desired.IsValid(); }
+  bool OnlyChangesStreamingMembership() const { return bMembershipOnly; }
   const TSharedPtr<FJsonObject>& GetDesired() const { return Desired; }
   void Release();
 
@@ -30,6 +31,7 @@ private:
   bool ApplyState(UWorld& World, const TSharedPtr<FJsonObject>& State,
       UE::UAI::Contract::FDiagnostic& Error);
   TSharedPtr<FJsonObject> Before, Desired;
+  bool bMembershipOnly = false;
   TMap<FString, TWeakObjectPtr<ULevelStreaming>> Removed;
   TArray<TWeakObjectPtr<UDataLayerInstance>> CreatedDataLayers;
 };

@@ -41,6 +41,8 @@ namespace UE::UAI::HjsonWorkspace
 		FAuthoringModelPtr PublishedRows;
 		int64 SourceThroughSequence = 0;
 		TSharedPtr<const FCommittedWorkspaceDelta> ActualChanges;
+		// Complete native observation proved against this accepted generation; never a committed mutation.
+		TSharedPtr<const FCommittedWorkspaceDelta> ObservedPropertyChanges;
 		// Newer author input is distinct from actual UE/publication state.
 		// Only these K public value patches survive the committed writeback.
 		TMap<FString, FSemanticUnit> PendingAuthorUnits;
@@ -63,7 +65,7 @@ namespace UE::UAI::HjsonWorkspace
 		const FString& WorkspaceRoot, const FString& Target, const FString& ProfileId,
 		ContextResource::FUeAgentResourceTracker& Resources, TArray<FString>& OutManagedPaths,
 		FHjsonOperationCheckpoint& OutSourceCheckpoint, FWorkspaceError& OutError, bool bAllowProfileChange = false,
-		bool bAllowAppliedCommittedInput = false);
+	bool bAllowAppliedCommittedInput = false, TOptional<bool>* OutHasUnappliedEdits = nullptr);
 	/** Shared update/publish owner for explicit incremental export and import refresh. */
 	UEAGENTINTERFACE_API bool TryRefreshWorkspace(
 		const FString& WorkspaceRoot, const TArray<FString>& ManagedSourcePaths,

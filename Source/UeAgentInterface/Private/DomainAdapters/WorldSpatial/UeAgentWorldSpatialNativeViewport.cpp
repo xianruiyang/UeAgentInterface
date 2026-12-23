@@ -1027,6 +1027,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 			Out.Interaction.bPivot = Binding.Client->EngineShowFlags.Pivot != 0;
 			Out.Interaction.bEditorPrimitives = Binding.Client->EngineShowFlags.Editor != 0;
 			Out.Interaction.bGamePrimitives = Binding.Client->EngineShowFlags.Game != 0;
+			Out.Interaction.bShowWidget = Binding.Client->GetShowWidget();
+			Out.Interaction.bSelectionOutline = Binding.Client->EngineShowFlags.SelectionOutline != 0;
 			Out.Interaction.WidgetMode = WidgetModeToId(
 				Binding.Client->GetWidgetMode());
 			if (!Out.Interaction.TryValidate(OutError))
@@ -1073,6 +1075,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 			FUeAgentCanonicalValuePtr EditorPrimitives;
 			FUeAgentCanonicalValuePtr GamePrimitives;
 			FUeAgentCanonicalValuePtr WidgetMode;
+			FUeAgentCanonicalValuePtr ShowWidget;
+			FUeAgentCanonicalValuePtr SelectionOutline;
 			FUeAgentCanonicalValuePtr RevisionSourceValue;
 			FUeAgentCanonicalValuePtr RevisionGenerationValue;
 			FUeAgentCanonicalValuePtr RevisionSequenceValue;
@@ -1091,6 +1095,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 				|| !TryMakeBooleanValue(State.Interaction.bEditorPrimitives, Context, EditorPrimitives, OutError)
 				|| !TryMakeBooleanValue(State.Interaction.bGamePrimitives, Context, GamePrimitives, OutError)
 				|| !TryMakeStringValue(State.Interaction.WidgetMode, Context, WidgetMode, OutError)
+				|| !TryMakeBooleanValue(State.Interaction.bShowWidget.GetValue(), Context, ShowWidget, OutError)
+				|| !TryMakeBooleanValue(State.Interaction.bSelectionOutline.GetValue(), Context, SelectionOutline, OutError)
 				|| !TryMakeStringValue(
 					State.Revision.SourceId, Context, RevisionSourceValue, OutError)
 				|| !TryMakeStringValue(
@@ -1105,7 +1111,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 				Contract,
 				Phase,
 				FString::Printf(
-					TEXT("%s|%s|%.9g|%d|%d|%s|%d|%s|%d,%d,%d,%d,%d,%s|%s|%s|%lld"),
+					TEXT("%s|%s|%.9g|%d|%d|%s|%d|%s|%d,%d,%d,%d,%d,%s,%d,%d|%s|%s|%lld"),
 					*Owner,
 					*State.CameraTransform.EvidenceId,
 					State.FovDegrees,
@@ -1120,6 +1126,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 					State.Interaction.bEditorPrimitives,
 					State.Interaction.bGamePrimitives,
 					*State.Interaction.WidgetMode,
+					State.Interaction.bShowWidget.GetValue(),
+					State.Interaction.bSelectionOutline.GetValue(),
 					*State.Revision.SourceId,
 					*State.Revision.Generation,
 					State.Revision.Sequence),
@@ -1138,6 +1146,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 					{TEXT("world-spatial:viewport:editor-primitives"), TEXT("viewport"), Owner, Owner, TEXT("viewport_state.interaction.editor_primitives"), TEXT("core.boolean"), EditorPrimitives},
 					{TEXT("world-spatial:viewport:game-primitives"), TEXT("viewport"), Owner, Owner, TEXT("viewport_state.interaction.game_primitives"), TEXT("core.boolean"), GamePrimitives},
 					{TEXT("world-spatial:viewport:widget-mode"), TEXT("viewport"), Owner, Owner, TEXT("viewport_state.interaction.widget_mode"), TEXT("core.string"), WidgetMode},
+					{TEXT("world-spatial:viewport:show-widget"), TEXT("viewport"), Owner, Owner, TEXT("viewport_state.interaction.show_widget"), TEXT("core.boolean"), ShowWidget},
+					{TEXT("world-spatial:viewport:selection-outline"), TEXT("viewport"), Owner, Owner, TEXT("viewport_state.interaction.selection_outline"), TEXT("core.boolean"), SelectionOutline},
 					{TEXT("world-spatial:viewport:revision-source"), TEXT("viewport"), Owner, Owner, TEXT("viewport_state.revision.source_id"), TEXT("core.string"), RevisionSourceValue},
 					{TEXT("world-spatial:viewport:revision-generation"), TEXT("viewport"), Owner, Owner, TEXT("viewport_state.revision.generation"), TEXT("core.string"), RevisionGenerationValue},
 					{TEXT("world-spatial:viewport:revision-sequence"), TEXT("viewport"), Owner, Owner, TEXT("viewport_state.revision.sequence"), TEXT("core.integer"), RevisionSequenceValue},
@@ -1328,6 +1338,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 				Binding.Client->EngineShowFlags.SetSelection(Interaction.bSelection);
 				Binding.Client->EngineShowFlags.SetPivot(Interaction.bPivot);
 				ApplyResolvedWidgetMode(*Binding.Client, WidgetMode);
+				if (Interaction.bShowWidget.IsSet()) Binding.Client->ShowWidget(Interaction.bShowWidget.GetValue());
+				if (Interaction.bSelectionOutline.IsSet()) Binding.Client->EngineShowFlags.SetSelectionOutline(Interaction.bSelectionOutline.GetValue());
 				for (const auto& Flag : InteractionFlags) Binding.Client->EngineShowFlags.SetSingleFlag(Flag.Key, Flag.Value);
 			}
 			Binding.Client->Invalidate();
@@ -3183,6 +3195,15 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 						if (ActualWidgetMode != Wanted.WidgetMode)
 							AddDifference(TEXT("viewport_state.interaction.widget_mode"),
 								MakeShared<FJsonValueString>(Wanted.WidgetMode), MakeShared<FJsonValueString>(ActualWidgetMode));
+						for (const auto& Field : {
+							TPair<const TCHAR*, TOptional<bool>>(TEXT("viewport_state.interaction.show_widget"), Wanted.bShowWidget),
+							TPair<const TCHAR*, TOptional<bool>>(TEXT("viewport_state.interaction.selection_outline"), Wanted.bSelectionOutline)})
+						{
+							if (!Field.Value.IsSet()) continue;
+							if (!TryReadBooleanValue(After, Field.Key, Actual, OutError)) return false;
+							if (Actual != Field.Value.GetValue()) AddDifference(Field.Key,
+								MakeShared<FJsonValueBoolean>(Field.Value.GetValue()), MakeShared<FJsonValueBoolean>(Actual));
+						}
 					}
 				}
 				SetComparisonOutcome(

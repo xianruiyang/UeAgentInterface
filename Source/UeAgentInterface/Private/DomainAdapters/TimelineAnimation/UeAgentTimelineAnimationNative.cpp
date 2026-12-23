@@ -1,10 +1,13 @@
 #include "DomainAdapters/TimelineAnimation/UeAgentTimelineAnimationNative.h"
+#include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/StateSemantic/UeAgentTemporalContract.h"
 #include "Dom/JsonValue.h"
 #include "DomainAdapters/ContentDiscovery/UeAgentEditorContentDiscovery.h"
 #include "Utilities/EditorResources/UeAgentEditorResourcePersistence.h"
+#include "Domains/Animation/Analysis/UeAgentMotionReadback.h"
+#include "Domains/Animation/Authoring/UeAgentAnimationAuthoringDocuments.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringApplyProvider.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringRegistration.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationSequenceStructure.h"
@@ -35,7 +38,10 @@
 #include "Dom/JsonObject.h"
 #include "FileHelpers.h"
 #include "Editor.h"
+#include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
+#include "EntitySystem/MovieSceneSharedPlaybackState.h"
+#include "Evaluation/MovieSceneEvaluationState.h"
 #include "GameFramework/Actor.h"
 #include "HAL/PlatformTime.h"
 #include "LevelSequence.h"
@@ -303,8 +309,20 @@ Spawnable, Scene, SpawnablePropertyPaths(), Policy, Binding.Properties, Options,
 			return true;
 		}
 
+		bool IsWorldRelativeComponent(const ULevelSequence& Sequence, const FGuid& Guid, UObject* Object, UObject* World)
+		{
+			const auto* Possessable = Sequence.GetMovieScene()->FindPossessable(Guid);
+			if (!Object || !Object->IsA<UActorComponent>() || !World || !Possessable || Possessable->GetParent().IsValid()) return false;
+			const auto* Bindings = Sequence.GetBindingReferences();
+			if (!Bindings) return false;
+			const auto References = Bindings->GetReferences(Guid);
+			return References.Num() == 1 && !References[0].CustomBinding &&
+				References[0].Locator == FUniversalObjectLocator(Object, World);
+		}
+
 		bool ResolveLevelSequenceObjectBinding(const FTimelineAnimationBinding& Binding,
-			Authoring::Timeline::FMovieSceneObjectBinding& Out, UE::UAI::Contract::FDiagnostic& Error)
+			Authoring::Timeline::FMovieSceneObjectBinding& Out, UE::UAI::Contract::FDiagnostic& Error,
+			Authoring::Timeline::FMovieSceneCreationState* CreationState = nullptr)
 		{
 			if (Binding.BindingKind != TEXT("possessable"))
 			{ Error = TimelineNativeFact(TEXT("level_sequence_possessable_object_ref_required"), TEXT("Object binding resolution requires a possessable binding."),
@@ -323,14 +341,47 @@ nullptr, Out.Object, Error)) {
 			Out.Context = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
 			if (!Out.Context) { Error = TimelineNativePresence(TEXT("level_sequence_editor_world_unavailable"),
 				TEXT("The editor world needed to install the possessable binding is unavailable."), TEXT("/editor/world"), false, true, Binding.ObjectRef); return false; }
-			Out.Install = [Object = Out.Object, Context = Out.Context](UMovieSceneSequence& Owner, const FGuid& Guid, UE::UAI::Contract::FDiagnostic& InstallError)
+			auto* Component = Cast<UActorComponent>(Out.Object);
+			Out.ParentObject = Component ? Component->GetOwner() : nullptr;
+			Out.Install = [Object = Out.Object, Context = Out.Context, Parent = Out.ParentObject, CreationState](UMovieSceneSequence& Owner, const FGuid& Guid, UE::UAI::Contract::FDiagnostic& InstallError)
 			{
-				Owner.BindPossessableObject(Guid, *Object, Context);
+				UObject* BindingContext = Context;
+				if (Parent && Owner.AreParentContextsSignificant())
+				{
+					UMovieScene* Scene = Owner.GetMovieScene();
+					const FString ParentPath = Parent->GetPathName();
+					FGuid ParentGuid = CreationState ? CreationState->ComponentOwnerIds.FindRef(ParentPath) : FGuid();
+					if (!ParentGuid.IsValid())
+					{
+						// LevelSequence reuses an existing actor binding or installs the owner.
+						ParentGuid = Owner.CreatePossessable(Parent);
+						if (CreationState) CreationState->ComponentOwnerIds.Add(ParentPath, ParentGuid);
+					}
+					else if (!Scene->FindBinding(ParentGuid))
+					{
+						// Replay an implicit owner created during preparation with the same identity.
+						const FString Label = CastChecked<AActor>(Parent)->GetActorLabel();
+						FMovieScenePossessable ParentBinding(Label, Parent->GetClass());
+						ParentBinding.SetGuid(ParentGuid);
+						Scene->AddPossessable(ParentBinding, FMovieSceneBinding(ParentGuid, Label));
+						Owner.BindPossessableObject(ParentGuid, *Parent, Context);
+					}
+					auto* Child = Scene->FindPossessable(Guid);
+					if (!ParentGuid.IsValid() || !Child)
+					{
+						InstallError = TimelineNativePresence(TEXT("level_sequence_component_parent_unresolved"),
+							TEXT("The owning actor could not be bound for this component."), TEXT("/object_ref"), false, true, Object->GetPathName());
+						return false;
+					}
+					Child->SetParent(ParentGuid, Scene);
+					BindingContext = Parent;
+				}
+				Owner.BindPossessableObject(Guid, *Object, BindingContext);
 				// Native binding is void and can silently omit an unsupported locator.
 				// Check the original object before optional explicit binding properties
 				// are applied; those may intentionally replace or clear the locator.
 				TArray<UObject*, TInlineAllocator<1>> Objects;
-				Owner.LocateBoundObjects(Guid, UE::UniversalObjectLocator::FResolveParams(Context), nullptr, Objects);
+				Owner.LocateBoundObjects(Guid, UE::UniversalObjectLocator::FResolveParams(BindingContext), nullptr, Objects);
 				if (Objects.Num() != 1 || Objects[0] != Object)
 				{
 InstallError = TimelineNativeFact(TEXT("level_sequence_binding_object_unresolved"),
@@ -364,7 +415,12 @@ if (Objects[0]) InstallError.ActualValue = MakeShared<FJsonValueString>(Objects[
 						if (auto* Spawnable = Cast<UMovieSceneSpawnableBindingBase>(Reference.CustomBinding))
 						{ Out.Object = Spawnable->GetObjectTemplate(); return Out.Object != nullptr; }
 			}
-			if (Binding.BindingKind != TEXT("spawnable")) return ResolveLevelSequenceObjectBinding(Binding, Out, Error);
+			if (Binding.BindingKind != TEXT("spawnable"))
+			{
+				if (!ResolveLevelSequenceObjectBinding(Binding, Out, Error, CreationState)) return false;
+				Out.bRepairsOriginalObject = ExistingGuid.IsValid() && IsWorldRelativeComponent(Sequence, ExistingGuid, Out.Object, Out.Context);
+				return true;
+			}
 			if (!UeAgentPropertyValueCodec::DecodeObjectReference(
 UeAgentPropertyValueCodec::EncodeReferencePath(Binding.ObjectRef), UObject::StaticClass(), nullptr, Out.Object, Error)) {
 				LocateTimelineInput(Error, Binding.SourceRecord, TEXT("/object_ref"));
@@ -1339,13 +1395,74 @@ if (!Scene) return Fail(OutError, TimelineNativePresence(TEXT("timeline_animatio
 			return nullptr;
 		}
 
+		bool AppendMeshPose(UAnimSequence& Sequence, const FString& MeshPath, const TArray<FString>& BoneRefs,
+			const FFrameRate& Rate, int64 Tick, FString& State, FUeAgentTimelineAnimationExecutionError& OutError)
+		{
+			using namespace UeAgentAnimationAuthoring;
+			if (Sequence.GetPackage()->IsDirty() || !FPackageName::DoesPackageExist(Sequence.GetPackage()->GetName()))
+				return Fail(OutError, TimelineNativePresence(TEXT("timeline_animation_saved_pose_required"),
+					TEXT("Sample a saved AnimSequence with no pending asset changes."), TEXT("/target"), false, true, Sequence.GetPathName()));
+			auto* Mesh = Cast<USkeletalMesh>(LoadAsset(EAssetKind::SkeletalMesh, MeshPath));
+			if (!Mesh || !Mesh->GetSkeleton() || !Sequence.GetSkeleton() ||
+				!Mesh->GetSkeleton()->IsCompatibleForEditor(Sequence.GetSkeleton()) || Mesh->GetRefSkeleton().GetNum() == 0)
+				return Fail(OutError, TimelineNativeFact(TEXT("timeline_animation_pose_mesh_incompatible"),
+					TEXT("Select a SkeletalMesh compatible with the AnimSequence."), TEXT("/skeletal_mesh"),
+					MakeShared<FJsonValueString>(MeshPath), MakeShared<FJsonValueString>(TEXT("compatible SkeletalMesh")), Sequence.GetPathName()));
+
+			TArray<FName> Bones;
+			Bones.Reserve(BoneRefs.Num());
+			for (int32 Index = 0; Index < BoneRefs.Num(); ++Index)
+			{
+				const FName Name(*BoneRefs[Index]);
+				if (Mesh->GetRefSkeleton().FindBoneIndex(Name) == INDEX_NONE ||
+					Mesh->GetSkeleton()->GetReferenceSkeleton().FindBoneIndex(Name) == INDEX_NONE)
+					return Fail(OutError, TimelineNativeFact(TEXT("timeline_animation_bone_unavailable"),
+						TEXT("The requested bone cannot be mapped on the target mesh."), TEXT("/bone_refs/") + FString::FromInt(Index),
+						MakeShared<FJsonValueString>(BoneRefs[Index]), MakeShared<FJsonValueString>(TEXT("bone present on the target mesh and its skeleton")), Mesh->GetPathName()));
+				Bones.Add(Name);
+			}
+			// Preserve the empty selection while still checking the target mesh's evaluation mode.
+			if (Bones.IsEmpty()) Bones.Add(Mesh->GetRefSkeleton().GetBoneName(0));
+			BoneAuthoring::Readback::FReader Reader;
+			Reader.Movie = &Sequence;
+			Reader.BindMesh(*Mesh, Bones);
+			Sequence.WaitOnExistingCompression();
+			// UE 5.6 exposes its current-platform raw fallback check through this public accessor.
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
+			const bool UsesRaw = Sequence.UseRawDataForPoseExtraction(*Reader.MeshBones);
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+			// A null platform selects the running editor platform's derived-data key.
+			if (UsesRaw || !Sequence.HasCompressedDataForPlatform(nullptr) ||
+				(Sequence.IsValidAdditive() && Sequence.RefPoseType != ABPT_RefPose))
+				return Fail(OutError, TimelineNativePresence(TEXT("timeline_animation_compressed_pose_unavailable"),
+					TEXT("Compressed playback must be available for this mesh. Animated additive bases can require raw data in the editor."),
+					TEXT("/skeletal_mesh"), false, true, Sequence.GetPathName()));
+
+			BoneAuthoring::Input::FRational At;
+			const int64 Key = FMath::Clamp<int64>(Tick, 0, Sequence.GetDataModel()->GetNumberOfFrames());
+			if (!BoneAuthoring::Input::FRational{Key, 1}.Scale(Rate.Denominator, Rate.Numerator, At))
+				return Fail(OutError, TimelineNativePresence(TEXT("timeline_animation_native_time_invalid"),
+					TEXT("The sample time cannot be represented on the sequence grid."), TEXT("/time_point"), false, true, Sequence.GetPathName()));
+			State += TEXT("|sample_mode=compressed|skeletal_mesh=") + Mesh->GetPathName() + TEXT("|pose_space=bone_local");
+			for (int32 Index = 0; Index < BoneRefs.Num(); ++Index)
+			{
+				FTransform Bone;
+				if (!Reader.Local(Bones[Index], At, Bone) || Bone.ContainsNaN())
+					return Fail(OutError, TimelineNativePresence(TEXT("timeline_animation_mesh_pose_unavailable"),
+						TEXT("The target mesh did not return a finite local pose for this bone."), TEXT("/bone_refs/") + FString::FromInt(Index),
+						false, true, Mesh->GetPathName()));
+				State += TEXT("|pose=") + BoneRefs[Index] + TEXT(":") + TransformText(Bone);
+			}
+			return true;
+		}
+
 		FString QueryState(UObject* Object,
 			const FUeAgentTimelineAnimationRequest& Request,
 			FUeAgentTimelineAnimationExecutionError& OutError)
 		{
 			FString State = GenericObjectState(Object);
 			const FTimelineAnimationRequestData& Data = Request.GetData();
-			if (const UAnimSequence* Sequence = Cast<UAnimSequence>(Object))
+			if (UAnimSequence* Sequence = Cast<UAnimSequence>(Object))
 			{
 				const IAnimationDataModel* Model = Sequence->GetDataModel();
 				const FFrameRate NativeRate = Model ? Model->GetFrameRate()
@@ -1380,6 +1497,9 @@ if (!Scene) return Fail(OutError, TimelineNativePresence(TEXT("timeline_animatio
 						return Fail(OutError, TimelineNativePresence(TEXT("timeline_animation_pose_time_required"),
 							TEXT("Pose sampling requires a time point."), TEXT("/time_point/present"), false, true, Sequence->GetPathName())), FString();
 					if (!TryPointSeconds(*Data.TimePoint, Seconds, OutError)) return FString();
+					if (Data.SkeletalMesh.IsSet())
+						return AppendMeshPose(*Sequence, *Data.SkeletalMesh, Data.BoneRefs, NativeRate, PointTick, State, OutError)
+							? State : FString();
 					const USkeleton* Skeleton = Sequence->GetSkeleton();
 					for (int32 BoneIndex = 0; BoneIndex < Data.BoneRefs.Num(); ++BoneIndex)
 					{
@@ -1705,9 +1825,18 @@ if (!Scene) return Fail(OutError, TimelineNativePresence(TEXT("timeline_animatio
 		{
 			if (Structure.Folders.IsSet() && !Structure.Folders->IsEmpty())
 				return Fail(OutError, TimelineNativeFact(TEXT("timeline_animation_folders_require_existing_sequence"), TEXT("Initial structure creation cannot apply folders; folder edits require an existing sequence."), TEXT("/folders/count"), MakeShared<FJsonValueNumber>(Structure.Folders->Num()), MakeShared<FJsonValueNumber>(0), Sequence.GetPathName()));
-			for (const auto& Binding : Structure.Bindings)
+			TArray<Authoring::Timeline::FMovieSceneObjectBinding> ResolvedBindings;
+			ResolvedBindings.SetNum(Structure.Bindings.Num());
+			for (int32 Index = 0; Index < Structure.Bindings.Num(); ++Index)
+			{
+				const auto& Binding = Structure.Bindings[Index];
 				if (Binding.Tags.IsSet() && !Binding.Tags.GetValue().IsEmpty())
 					return Authoring::Timeline::Json::ValueFailure(Binding.SourceRecord, TEXT("/tags"), TEXT("timeline_animation_binding_tags_require_existing_binding"), TEXT("no tags while creating the initial binding"), Binding.SourceRecord ? Binding.SourceRecord->TryGetField(TEXT("tags")) : nullptr, OutError);
+				if (Binding.BindingKind != TEXT("possessable"))
+					return Authoring::Timeline::Json::ValueFailure(Binding.SourceRecord, TEXT("/binding_kind"), TEXT("timeline_animation_level_sequence_binding_kind_unsupported"), TEXT("possessable"), MakeShared<FJsonValueString>(Binding.BindingKind), OutError);
+				if (!Binding.ObjectRef.IsEmpty() && !ResolveLevelSequenceObjectBinding(Binding, ResolvedBindings[Index], OutError))
+					return false;
+			}
 			UMovieScene* Scene = Sequence.GetMovieScene();
 			FFrameRate Display, Tick;
 			if (!Scene) return Fail(OutError, TimelineNativePresence(TEXT("timeline_animation_movie_scene_unavailable"), TEXT("The level sequence has no MovieScene."), TEXT("/movie_scene"), false, true, Sequence.GetPathName()));
@@ -1731,6 +1860,7 @@ if (!Scene) return Fail(OutError, TimelineNativePresence(TEXT("timeline_animatio
 				Actual->SetStringField(TEXT("upper_tick"), ::LexToString(Upper));
 				return Fail(OutError, TimelineNativeFact(TEXT("timeline_animation_playback_range_invalid"), TEXT("The playback interval must fit the accepted frame bounds and have upper >= lower."), TEXT("/playback_range"), MakeShared<FJsonValueObject>(Actual), MakeShared<FJsonValueString>(TEXT("lower >= -2147483648; upper <= 2147483647; upper >= lower")), Sequence.GetPathName()));
 			}
+			Sequence.Modify();
 			Scene->Modify();
 			Scene->SetDisplayRate(Display);
 			Scene->SetTickResolutionDirectly(Tick);
@@ -1755,20 +1885,27 @@ if (!Scene) return Fail(OutError, TimelineNativePresence(TEXT("timeline_animatio
 			}
 			for (const FGuid& BindingId : BindingIds)
 			{
+				Sequence.UnbindPossessableObjects(BindingId);
 				Scene->RemovePossessable(BindingId);
 				Scene->RemoveSpawnable(BindingId);
 			}
-			for (const FTimelineAnimationBinding& Binding : Structure.Bindings)
+			TArray<int32> InstallOrder;
+			for (int32 Index = 0; Index < ResolvedBindings.Num(); ++Index) InstallOrder.Add(Index);
+			InstallOrder.StableSort([&](int32 A, int32 B) { return !ResolvedBindings[A].ParentObject && ResolvedBindings[B].ParentObject; });
+			for (const int32 Index : InstallOrder)
 			{
-				if (Binding.BindingKind != TEXT("possessable"))
-				{
-					return Authoring::Timeline::Json::ValueFailure(Binding.SourceRecord, TEXT("/binding_kind"), TEXT("timeline_animation_level_sequence_binding_kind_unsupported"), TEXT("possessable"), MakeShared<FJsonValueString>(Binding.BindingKind), OutError);
-				}
+				const auto& Binding = Structure.Bindings[Index];
+				const auto& Resolved = ResolvedBindings[Index];
 				const FGuid BindingGuid = Scene->AddPossessable(
-					Binding.BindingRef, UObject::StaticClass());
+					Binding.BindingRef, Resolved.Object ? Resolved.Object->GetClass() : UObject::StaticClass());
 				if (!BindingGuid.IsValid())
 				{
 					return Fail(OutError, TimelineNativePresence(TEXT("timeline_animation_level_sequence_binding_create_failed"), TEXT("Unreal did not create a valid possessable binding."), TEXT("/native_binding"), false, true, Binding.BindingRef));
+				}
+				if (Resolved.Install && !Resolved.Install(Sequence, BindingGuid, OutError))
+				{
+					LocateTimelineInput(OutError, Binding.SourceRecord, TEXT("/object_ref"));
+					return false;
 				}
 				for (const FTimelineAnimationTrack& Track : Binding.Tracks)
 				{
@@ -2788,13 +2925,14 @@ Error.Stage = TEXT("verification");
 		FTimelineAnimationStructure Current;
 		if (!TryReadLevelSequenceStructure(Sequence, AuthoredObjectPath, CurrentDocument, OutError)
 			|| !TryParseTimelineAnimationStructure(CurrentDocument, Current, OutError)) return false;
-		return Authoring::Timeline::TryUpdateMovieSceneValues(*Sequence.GetMovieScene(), Current, Structure, OutError,
+		if(!Authoring::Timeline::TryUpdateMovieSceneValues(*Sequence.GetMovieScene(), Current, Structure, OutError,
 			&Sequence, [&Sequence, CreationState](const FTimelineAnimationBinding& Binding, Authoring::Timeline::FMovieSceneObjectBinding& Out, UE::UAI::Contract::FDiagnostic& Error) {
 				return ResolveLevelSequenceAuthoringBinding(Sequence, Binding, Out, Error, CreationState);
 			}, CreationState,
 			[&Sequence](const FTimelineAnimationBinding& Binding, Authoring::Timeline::FMovieSceneBindingEdit& Edit, UE::UAI::Contract::FDiagnostic& Error) {
 				return PrepareLevelSequenceBindingEdit(Sequence, Binding, Edit, Error);
-			});
+			})) return false;
+	return UE::UAI::DomainAdapters::Sequence::Animation::UpdateObstacleTracks(Sequence, Current, Structure, CreationState, OutError);
 	}
 
 	bool TryQueryLevelSequenceTrackCandidates(const FString& Target, const FString& Query,
@@ -2818,19 +2956,50 @@ Error.Stage = TEXT("verification");
 		const FString& AuthoredObjectPath, TSharedPtr<FJsonObject>& OutStructure,
 		FUeAgentTimelineAnimationExecutionError& OutError)
 	{
+		return TryReadLevelSequenceStructure(Sequence,AuthoredObjectPath,OutStructure,OutError,nullptr);
+	}
+	bool TryReadLevelSequenceStructure(const ULevelSequence& Sequence,
+		const FString& AuthoredObjectPath, TSharedPtr<FJsonObject>& OutStructure,
+		FUeAgentTimelineAnimationExecutionError& OutError,const Authoring::Timeline::FMovieSceneFloatKeyRanges* PrivateKeyRanges)
+	{
 		const UMovieScene* Scene = Sequence.GetMovieScene();
 		if (!Scene) return Fail(OutError, TimelineNativePresence(TEXT("timeline_animation_level_sequence_movie_scene_unavailable"), TEXT("The level sequence has no MovieScene to read."), TEXT("/movie_scene"), false, true, Sequence.GetPathName()));
 		FString ObjectPath = AuthoredObjectPath;
 		if (!ObjectPath.Contains(TEXT("."))) ObjectPath += TEXT(".") + FPackageName::GetLongPackageAssetName(ObjectPath);
 		TMap<FGuid, Authoring::Timeline::FMovieSceneBindingIdentity> Identities;
+		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		FMovieSceneEvaluationState Evaluation;
+		TSharedPtr<UE::MovieScene::FSharedPlaybackState> Playback;
 		for (const FMovieSceneBinding& Binding : Scene->GetBindings())
 		{
 			FString ObjectRef;
-			if (UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr)
+			if (World)
 			{
-				TArray<UObject*, TInlineAllocator<1>> Objects;
-				Sequence.LocateBoundObjects(Binding.GetObjectGuid(), UE::UniversalObjectLocator::FResolveParams(World), nullptr, Objects);
-				if (Objects.Num() == 1 && IsValid(Objects[0])) ObjectRef = Objects[0]->GetPathName();
+				UObject* Object = nullptr;
+				const auto* Possessable = Sequence.GetMovieScene()->FindPossessable(Binding.GetObjectGuid());
+				if (Possessable && Possessable->GetParent().IsValid())
+				{
+					if (!Playback)
+					{
+						UE::MovieScene::FSharedPlaybackStateCreateParams Params;
+						Params.PlaybackContext = World;
+						auto& MutableSequence = const_cast<ULevelSequence&>(Sequence);
+						Playback = MakeShared<UE::MovieScene::FSharedPlaybackState>(MutableSequence, Params);
+						Playback->AddCapabilityRaw(&Evaluation);
+						Evaluation.AssignSequence(MovieSceneSequenceID::Root, MutableSequence, Playback.ToSharedRef());
+					}
+					const auto Objects = Evaluation.FindBoundObjects(Binding.GetObjectGuid(), MovieSceneSequenceID::Root, Playback.ToSharedRef());
+					if (Objects.Num() == 1) Object = Objects[0].Get();
+				}
+				else
+				{
+					TArray<UObject*, TInlineAllocator<1>> Objects;
+					Sequence.LocateBoundObjects(Binding.GetObjectGuid(), UE::UniversalObjectLocator::FResolveParams(World), nullptr, Objects);
+					if (Objects.Num() == 1 && IsValid(Objects[0])) Object = Objects[0];
+				}
+				// A legacy component relative to the editor world cannot be resolved from a sequence player actor.
+				// Omit only that unusable locator so the caller can supply the original component to repair it.
+				if (Object && !IsWorldRelativeComponent(Sequence, Binding.GetObjectGuid(), Object, World)) ObjectRef = Object->GetPathName();
 			}
 			Authoring::Timeline::FMovieSceneBindingIdentity Identity{TEXT("possessable"), MoveTemp(ObjectRef)};
 			UE::UAI::Contract::FDiagnostic PropertyError;
@@ -2866,7 +3035,7 @@ Error.Stage = TEXT("verification");
 			}
 			Identities.Add(Binding.GetObjectGuid(), MoveTemp(Identity));
 		}
-		return Authoring::Timeline::TryReadMovieSceneStructure(*Scene, TEXT("level_sequence:") + ObjectPath, Identities, OutStructure, OutError, true);
+		return Authoring::Timeline::TryReadMovieSceneStructure(*Scene, TEXT("level_sequence:") + ObjectPath, Identities, OutStructure, OutError, true,PrivateKeyRanges);
 	}
 
 	TSharedRef<FJsonObject> ReadLevelSequenceBindingResolverSummary(const ULevelSequence& Sequence)

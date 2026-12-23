@@ -1217,6 +1217,22 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 
 	}
 
+	TArray<TPair<FString,FString>> ExpressionCandidates(const UObject& Target)
+	{
+		ContentDiscovery::FReadOnlyCandidateBatch Batch;
+		return *PrepareExpressionClasses(Batch, Target, true);
+	}
+
+	bool BuildDraftMutations(const FString& Target, const TArray<TSharedPtr<FJsonObject>>& Nodes,
+		const TArray<TSharedPtr<FJsonObject>>& Links, const TArray<TSharedPtr<FJsonObject>>& Parameters,
+		Composition::GraphCompound::FTextureGraphSemanticCompositeRequest& Out, Contract::FDiagnostic& Error)
+	{
+		FWorkspaceError Cause;
+		if (TryBuildTypedSemanticTextureGraphComposite(Target, Nodes, Links, Parameters, Out, Cause)) return true;
+		Error = Cause.GetDiagnostic();
+		return false;
+	}
+
 	bool TryBuildSemanticComposite(
 		const FAuthoringModelRef& ResolvedModel,
 		const FUeAgentContentGraphCapture& CurrentCapture,

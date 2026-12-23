@@ -22,6 +22,10 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 
 namespace UE::UAI::DomainAdapters::TextureGraph
 {
+	TArray<TPair<FString,FString>> ExpressionCandidates(const UObject& Target);
+	bool BuildDraftMutations(const FString& Target, const TArray<TSharedPtr<FJsonObject>>& Nodes,
+		const TArray<TSharedPtr<FJsonObject>>& Links, const TArray<TSharedPtr<FJsonObject>>& Parameters,
+		Composition::GraphCompound::FTextureGraphSemanticCompositeRequest& Out, Contract::FDiagnostic& Error);
 	UEAGENTINTERFACE_API bool TryBuildSemanticComposite(
 		const HjsonWorkspace::FAuthoringModelRef& ResolvedModel,
 		const ContentGraphRead::FUeAgentContentGraphCapture& CurrentCapture,

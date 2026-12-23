@@ -19,10 +19,12 @@ backend、不比较 artifact state，也不实现回滚或保存。
 
 ## Journal identity 与 evidence
 
-新 journal 使用 `uai.c8d.asset_durable.journal.v3`。每个 artifact 在变更前记录
+新 journal 使用 `uai.c8d.asset_durable.journal.v4`。每个 artifact 在变更前记录
 `presence/content_hash`；成功 publish 后记录期望持久状态。durable owner 在同一项目实例中
 稳定，fencing token 由 integrity-protected `fence-state.json` 单调分配，不再借用 operation
 session 的易失 owner/fence。
+
+v4 在事务目录内按已验证的最终文件路径存放备份数据、存在标记及待发布文件。项目文件保留项目相对路径；其他卷、网络共享和系统根分别有独立目录。事务追加目标不会改变已有备份的位置。v1 至 v3 的活动 journal 继续按旧命名读取备份及暂存文件。完成 journal 先使用原基础文件名；发生冲突时复用逐字节相同的副本，不同内容优先使用阶段名，同阶段再使用十进制短号。
 
 旧 v1/v2 journal 只在其已保存的 inventory、backup marker/data、owner、fence、plan 和
 integrity 足以形成同等证据时迁移读取。缺失证据不得用当前状态倒推历史预期。corrupt、

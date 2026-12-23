@@ -211,6 +211,21 @@ namespace UE::UAI::OperationOwners::ExternalImport::Factory
 				}
 				Options = OptionsPtr->ToSharedRef();
 			}
+			// Diagnostics do not change the authored import settings or its verification fingerprint.
+			if (Route.Operation==EFactoryExternalImportOperation::Reimport && Route.Kind==EFactoryExternalImportKind::StaticMesh
+				&& (Options->HasField(TEXT("surface_overlap")) || Options->HasField(TEXT("surface_triangle_budget"))))
+			{
+				auto ImportOptions=MakeShared<FJsonObject>();
+				ImportOptions->Values=Options->Values;
+				if (!Options->TryGetStringField(TEXT("surface_overlap"),OutSpec.Options.SurfaceOverlap) || OutSpec.Options.SurfaceOverlap.IsEmpty())
+					OutSpec.Options.SurfaceOverlap=TEXT("invalid");
+				if (Options->HasField(TEXT("surface_triangle_budget"))
+					&& !Options->TryGetNumberField(TEXT("surface_triangle_budget"),OutSpec.Options.SurfaceTriangleBudget))
+					OutSpec.Options.SurfaceTriangleBudget=0;
+				ImportOptions->RemoveField(TEXT("surface_overlap"));
+				ImportOptions->RemoveField(TEXT("surface_triangle_budget"));
+				Options=ImportOptions;
+			}
 			if (!UeAgentAuthoringJsonFields::ValidateDeclaredFields(*Options,
 				{{TEXT("replace_existing"), EJson::Boolean}, {TEXT("import_materials"), EJson::Boolean},
 				 {TEXT("import_textures"), EJson::Boolean}, {TEXT("create_physics_asset"), EJson::Boolean},
@@ -681,6 +696,8 @@ namespace UE::UAI::OperationOwners::ExternalImport::Factory
 					TEXT("terminal_status"),
 					LexToString(Receipt.GetStatus()));
 				Payload->SetObjectField(TEXT("readback"), ReadbackJson(Context->Readback));
+				if (Context->Readback.SurfaceReport)
+					Payload->SetObjectField(TEXT("surface_overlap"),Context->Readback.SurfaceReport);
 				FString CanonicalPayload;
 				UE::UAI::Contract::FDiagnostic JsonError;
 				if (!Json::TryCanonicalize(

@@ -1,17 +1,6 @@
 # T47 Blueprint command authority
 
-T47 owns exactly two current Blueprint-specific non-HJSON commands:
-
-```python
-client.blueprint.asset_create(...)
-client.blueprint.component_events_discover(...)
-```
-
-For unknown command names or parameter shapes, follow [public command discovery](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
-Binding hashes remain SDK-owned. The same commands are available
-through `ueagentinterfacecmd ... exec <command-id>`. The generated SDK forwards one exact
-manifest request and does not compile, save, open editors, inspect components,
-or manipulate graph/viewport state in Python.
+Create a Blueprint with the folder factory, passing its chosen parent class in `create.inputs.parent`. Open the draft at the destination package and commit with `asset.apply`. Query component delegates and binding state with `client.blueprint.component_events_discover(...)`.
 
 `blueprint.component.events.discover` consumes `asset_path`,
 `compile_before_query`, `component_name`, `include_hidden`,

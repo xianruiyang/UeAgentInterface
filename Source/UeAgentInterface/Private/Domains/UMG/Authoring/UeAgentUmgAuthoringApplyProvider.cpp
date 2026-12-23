@@ -682,7 +682,8 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 					UPackage* ScratchPackage = ScratchPackages->Create(TEXT("UMG_Proposed"));
 					if (Operation == EOperation::Create)
 					{
-						ValidationTarget = CreateFactorySeed(
+						const auto Create = ReadBool(Request.Input->ProviderExtension,TEXT("folder_defaults"),false) ? &CreateFolderSeed : &CreateFactorySeed;
+						ValidationTarget = Create(
 							ParentClass, ScratchPackage, NAME_None, RF_Transactional, Error);
 						Proposed = ValidationTarget;
 					}
@@ -824,6 +825,7 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 				Field(TEXT("operation"), TEXT("operation_control"), TEXT("apply_operation"), All),
 				Field(TEXT("properties"), TEXT("intent"), TEXT("property_descriptor_list")),
 				Field(TEXT("parent_class"), TEXT("provider_extension"), TEXT("ue_class_path")),
+				Field(TEXT("folder_defaults"), TEXT("provider_extension"), TEXT("bool"), {EOperation::Create}),
 				Field(TEXT("class_defaults"), TEXT("provider_extension"), TEXT("object")),
 				Field(TEXT("members"), TEXT("provider_extension"), TEXT("object")),
 				Field(TEXT("widget_tree"), TEXT("provider_extension"), TEXT("object")),
@@ -918,7 +920,7 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 			const FString& ExpectedAssetPath,
 			FAssetApplyResult& OutResult,
 			const FString& RequestId,
-			const TFunction<bool(FOperationFailure&)>& FinalReadback = {})
+			const TFunction<bool(FOperationFailure&)>& FinalReadback = {}, bool bPreflightOnly = false)
 		{
 			OutResult = FAssetApplyResult();
 			OutResult.Status = TEXT("failed");
@@ -953,6 +955,7 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 			const bool bExisted = LoadWidgetBlueprint(Request.AssetPath) != nullptr;
 			FBackendOptions BackendOptions;
 			BackendOptions.FinalReadback = FinalReadback;
+			BackendOptions.bPreflightOnly = bPreflightOnly;
 			BackendOptions.bUseEditorTransaction = Request.Operation != EOperation::Remove;
 			BackendOptions.TransactionDescription = NSLOCTEXT(
 				"UeAgentInterface", "UmgAssetWorkspaceApply", "Apply UMG asset workspace");
@@ -1029,7 +1032,7 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 			Request.AssetPath,
 			OutResult,
 			RequestId,
-			Request.FinalReadback);
+			Request.FinalReadback, Request.bPreflightOnly);
 	}
 
 	bool ApplyAssetWorkspace(

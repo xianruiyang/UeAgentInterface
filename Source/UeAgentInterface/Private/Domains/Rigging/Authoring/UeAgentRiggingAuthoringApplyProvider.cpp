@@ -3,6 +3,7 @@
 #include "Domains/Rigging/Authoring/UeAgentRiggingAuthoringApplyProvider.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringOps.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringState.h"
@@ -427,7 +428,22 @@ namespace UeAgentRiggingAuthoring
 
 			virtual bool SupportsPersistentReadback() const override
 			{
-				return Operation == EOperation::Update && (bSave || Profile.Kind == EAssetKind::ControlRig);
+				return (Operation == EOperation::Update && (bSave || Profile.Kind == EAssetKind::ControlRig))
+					|| (bSave && (Operation == EOperation::Create || Operation == EOperation::Clone));
+			}
+			bool PrepareCheckpointRestore(FOperationFailure& OutFailure) override
+			{
+				return ReleaseForPersistentReadback(OutFailure);
+			}
+			bool RebindAfterCheckpointRestore(FOperationFailure& OutFailure) override
+			{
+				if (Operation != EOperation::Create && Operation != EOperation::Clone)
+					return RebindAfterPersistentReadback(OutFailure);
+				bool bPresent = false;
+				if (UE::UAI::HjsonWorkspace::DomainAuthoring::TryInspectObjectTargetPresence(PackagePath, bPresent) && !bPresent) return true;
+				SetFailure(OutFailure, ProviderFailure(TEXT("rigging_absent_restore_unconfirmed"), TEXT("Could not verify the restored absence of the Rigging asset."),
+					PackagePath, TEXT("asset_present"), MakeShared<FJsonValueBoolean>(bPresent), MakeShared<FJsonValueBoolean>(false)));
+				return false;
 			}
 
 			virtual bool RequiresCheckpointRollback() const override
@@ -956,7 +972,7 @@ namespace UeAgentRiggingAuthoring
 			const FProfile& Profile,
 			const UeAgentAuthoringWorkspaceLoader::FSourceRequest& Source,
 			const FString& ExpectedAssetPath,
-			FWorkspaceInspectResult& OutResult)
+			FWorkspaceInspectResult& OutResult, const FProviderRegistry& Providers = FProviderRegistry::Get())
 		{
 			OutResult = FWorkspaceInspectResult();
 			OutResult.Status = TEXT("failed");
@@ -985,7 +1001,7 @@ namespace UeAgentRiggingAuthoring
 			if (!BuildDependencyGraph(Contract, Load.Workspace, Graph,
 				OutResult.Diagnostic)) return false;
 			FWorkspaceOperationPreflightProvider Provider(
-				UeAgentApplyInputContract::FRegistry::Get(), FProviderRegistry::Get());
+				UeAgentApplyInputContract::FRegistry::Get(), Providers);
 			UeAgentAuthoringWorkspaceTransaction::FPreflightResult Preflight;
 			if (!UeAgentAuthoringWorkspaceTransaction::PreflightWorkspace(
 				Contract, Load.Workspace, Graph, Provider, Preflight))
@@ -1012,7 +1028,7 @@ namespace UeAgentRiggingAuthoring
 			FAssetApplyResult& OutResult,
 			const FString& RequestId,
 			TFunction<bool(FOperationFailure&)> FinalReadback = {},
-			TSharedPtr<const FJsonObject> CapturedDocument = nullptr)
+			TSharedPtr<const FJsonObject> CapturedDocument = nullptr, bool bCompactValues = false)
 		{
 			OutResult = FAssetApplyResult();
 			OutResult.Status = TEXT("failed");
@@ -1052,11 +1068,11 @@ namespace UeAgentRiggingAuthoring
 			UeAgentAuthoringAssetWorkspaceApply::FFailure ApplyFailure;
 			FProviderRegistry LocalProviders;
 			const FProviderRegistry* Providers = &FProviderRegistry::Get();
-			if (CapturedDocument)
+			if (CapturedDocument || bCompactValues)
 			{
 				UeAgentAuthoringOperationApply::ERegistrationResult Registered;
 				UE::UAI::Contract::FDiagnostic RegistrationError;
-				if (!LocalProviders.RegisterProvider(MakeApplyProvider(CapturedDocument), Registered, RegistrationError))
+				if (!LocalProviders.RegisterProvider(MakeApplyProvider(CapturedDocument, bCompactValues), Registered, RegistrationError))
 				{ OutResult.Phase = TEXT("preflight"); OutResult.Diagnostic = RegistrationError; if (OutResult.Diagnostic.Stage.IsEmpty()) OutResult.Diagnostic.Stage = OutResult.Phase; return false; }
 				Providers = &LocalProviders;
 			}
@@ -1100,11 +1116,12 @@ namespace UeAgentRiggingAuthoring
 		return true;
 	}
 
-	TSharedRef<IApplyProvider> MakeApplyProvider(TSharedPtr<const FJsonObject> CapturedDocument)
+	TSharedRef<IApplyProvider> MakeApplyProvider(TSharedPtr<const FJsonObject> CapturedDocument, bool bCompactValues)
 	{
 		const TSharedRef<IReflectionOperationLifecycle> Lifecycle = MakeShared<FAssetLifecycle>(MoveTemp(CapturedDocument));
 		UeAgentAuthoringObjectApply::FOptions Options;
 		Options.bAllowDomainAuthorizedOwners = true;
+		Options.bCompactValues = bCompactValues;
 		return MakeShared<FReflectionApplyProvider>(ApplyProviderId, Lifecycle, Options);
 	}
 
@@ -1126,7 +1143,18 @@ namespace UeAgentRiggingAuthoring
 			Request.AssetPath,
 			OutResult,
 			RequestId,
-			Request.FinalReadback, Request.CapturedDocument);
+			Request.FinalReadback, Request.CapturedDocument, Request.bCompactValues);
+	}
+
+	bool InspectAssetDraft(const FAssetApplyRequest& Request, FWorkspaceInspectResult& OutResult)
+	{
+		const FProfile* Profile = FindProfile(Request.Kind);
+		FProviderRegistry Providers;
+		UeAgentAuthoringOperationApply::ERegistrationResult Registered;
+		if (!Profile || !Providers.RegisterProvider(MakeApplyProvider(Request.CapturedDocument, Request.bCompactValues),
+			Registered, OutResult.Diagnostic)) return false;
+		return InspectWorkspaceSource(*Profile, UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
+			MakeApplyDocument(Request), TEXT("inline://rig-draft")), Request.AssetPath, OutResult, Providers);
 	}
 
 	bool ApplyAssetWorkspace(

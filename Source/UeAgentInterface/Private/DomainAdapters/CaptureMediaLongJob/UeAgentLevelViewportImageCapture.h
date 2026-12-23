@@ -5,7 +5,7 @@
 
 namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 {
-	/** One image; only a cold viewport needs preparation across real engine frames. */
+	/** One image, with optional operation-local sampling across real engine frames. */
 	class FLevelViewportImageCapture final : public IViewportFrameCapture
 	{
 	public:

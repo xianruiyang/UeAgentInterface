@@ -216,6 +216,9 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			Discovery::EUeAgentStatePlane::AuthoringMemory;
 		AssetDurable::EAtomicityMode AtomicityMode =
 			AssetDurable::EAtomicityMode::CompensatedSaga;
+		// Transactional families keep rollback ownership through independent C9.
+		// Other families retain their existing observation-only verification contract.
+		bool bRollbackOnVerificationFailure = false;
 		TOptional<Projection::FUeAgentProjectionRequest> Projection;
 		TSharedPtr<
 			IUeAgentSimpleAuthoringTargetResolver,

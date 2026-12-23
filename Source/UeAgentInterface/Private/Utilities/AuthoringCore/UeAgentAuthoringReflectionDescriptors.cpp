@@ -411,7 +411,8 @@ namespace UeAgentAuthoringReflection
 	}
 
 	static bool BuildImpl(const FProperty* Property, UObject* Owner, const void* ValuePtr, FDescriptor& OutDescriptor, FDiagnostic& OutError,
-		bool bShowDefaultsOnly, bool bUseInstanceEditability, const UStruct* Scope, bool bPresentation, bool bShareDeclaration = false)
+		bool bShowDefaultsOnly, bool bUseInstanceEditability, const UStruct* Scope, bool bPresentation,
+		bool bShareDeclaration = false, bool bProvenStaticCodecSupport = false)
 	{
 		OutDescriptor = FDescriptor();
 		if (!Property)
@@ -547,7 +548,8 @@ namespace UeAgentAuthoringReflection
 		OutDescriptor.bEditableByProperty = IsEditableProperty(Property, Owner, &PropertyReason, bShowDefaultsOnly, bUseInstanceEditability, Scope)
 			|| IsExistingInlineObjectProperty(Property, ValuePtr, Owner);
 		FDiagnostic CodecReason;
-		OutDescriptor.bCodecSupported = UeAgentPropertyValueCodec::IsAuthoringSupported(Property, ValuePtr, CodecReason);
+		OutDescriptor.bCodecSupported = bProvenStaticCodecSupport
+			|| UeAgentPropertyValueCodec::IsAuthoringSupported(Property, ValuePtr, CodecReason);
 		OutDescriptor.bEditable = OutDescriptor.bEditableByProperty && OutDescriptor.bCodecSupported;
 		if (!OutDescriptor.bEditable)
 		{
@@ -568,8 +570,9 @@ namespace UeAgentAuthoringReflection
 		return BuildImpl(Property, Owner, ValuePtr, OutDescriptor, OutError, bShowDefaultsOnly, bUseInstanceEditability, Scope, false);
 	}
 	bool BuildAuthoringSharedDeclaration(const FProperty* Property, UObject* Owner, const void* ValuePtr, FDescriptor& OutDescriptor, FDiagnostic& OutError,
-		bool bShowDefaultsOnly, bool bUseInstanceEditability, const UStruct* Scope)
+		bool bShowDefaultsOnly, bool bUseInstanceEditability, const UStruct* Scope, bool bProvenStaticCodecSupport)
 	{
-		return BuildImpl(Property, Owner, ValuePtr, OutDescriptor, OutError, bShowDefaultsOnly, bUseInstanceEditability, Scope, false, true);
+		return BuildImpl(Property, Owner, ValuePtr, OutDescriptor, OutError, bShowDefaultsOnly, bUseInstanceEditability, Scope, false, true,
+			bProvenStaticCodecSupport);
 	}
 }

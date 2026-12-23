@@ -1,12 +1,12 @@
 # T42 Physics/deformer operation authority
 
+Create Mesh Deformer Collection from its folder factory and Optimus Deformer with `create.inputs.skeletal_mesh`. Open the creation draft and commit with `asset.apply`. Simulation, training input checks and evaluation retain their native operations.
+
 Physics/deformer commands retain their query or operation owners. Only active
 commands are projected as named SDK methods. Use command search and usage to
 obtain the current arguments; examples of current named methods are:
 
 ```python
-client.animation.deformer_graph_asset_create(...)
-client.animation.mesh_deformer_collection_asset_create(...)
 client.deformer.evaluation_sample(...)
 client.deformer.geometry_sample(...)
 client.deformer.training_inputs_validate(...)

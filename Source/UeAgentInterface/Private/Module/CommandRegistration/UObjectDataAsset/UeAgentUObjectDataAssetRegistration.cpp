@@ -104,8 +104,8 @@ namespace UE::UAI::Module::CommandRegistration::UObjectDataAsset
 						TEXT("Defaults to committed: publish accumulated successful HJSON commits and their observed effects. Incremental synchronizes all current UE changes; full rebuilds. Empty workspaces initialize fully. Unsupported default consumers retain incremental with an explicit receipt reason; explicit committed diagnoses them."),
 						TEXT("{\"enum\":[\"committed\",\"incremental\",\"full\"],\"default\":\"committed\"}")),
 					Field(TEXT("workspace_format"), TEXT("string"), false,
-						TEXT("v2, v3 or v4. Omitted publishes v4 with direct publication identity. v2/v3 retain the legacy whole-model fingerprint. The existing publisher migrates the same workspace atomically; old writers must not continue a v4 store."),
-						TEXT("{\"enum\":[\"v2\",\"v3\",\"v4\"]}")),
+						TEXT("v2, v3, v4, v5 or v6. A new workspace defaults to v6 with shared inventory paths and lossless Level property keys. Existing v4/v5/v6 stores keep their format. v2/v3 retain their legacy fingerprint and default upgrade to v4. Use an empty destination to switch the v5 or v6 encoding."),
+						TEXT("{\"enum\":[\"v2\",\"v3\",\"v4\",\"v5\",\"v6\"]}")),
 					Field(TEXT("source"), TEXT("object"), false,
 						TEXT("Optional complete external-input intent to prepare a workspace without importing. Source integrity remains server-owned."),
 						HjsonWorkspace::GetContentGraphImportSourceSchemaJson()),
@@ -138,8 +138,10 @@ namespace UE::UAI::Module::CommandRegistration::UObjectDataAsset
 						TEXT("Actual published mode: incremental or full.")),
 					Field(TEXT("export_reason"), TEXT("string"), false,
 						TEXT("Why a requested incremental export initialized a full baseline.")),
+					Field(TEXT("has_unapplied_edits"), TEXT("boolean"), false,
+						TEXT("For a published committed export, whether its verified workspace source still contains unapplied author edits. Omitted if unknown.")),
 					Field(TEXT("workspace_format"), TEXT("string"), false,
-						TEXT("Actual semantic workspace format: v2, v3 or v4.")),
+						TEXT("Actual semantic workspace format: v2, v3, v4, v5 or v6.")),
 				};
 			}
 			else if (Route.Kind == EUeAgentUObjectDataAssetRouteKind::Query)
@@ -637,7 +639,7 @@ namespace UE::UAI::Module::CommandRegistration::UObjectDataAsset
 				if (!Json::TryParseObject(Request.CanonicalParamsJson, Params, OutError)) return false;
 				FString Mode(TEXT("committed")), Root, Target, Profile(TEXT("llm_authoring")), RequestedFormat;
 				if (Params->HasField(TEXT("workspace_format")) && !Params->TryGetStringField(TEXT("workspace_format"), RequestedFormat)) {
-					OutError = Contract::FDiagnostic::Failure(TEXT("workspace_format_invalid"), TEXT("workspace_format must be v2, v3 or v4."), TEXT("input_decode"));
+					OutError = Contract::FDiagnostic::Failure(TEXT("workspace_format_invalid"), TEXT("workspace_format must be v2, v3, v4, v5 or v6."), TEXT("input_decode"));
 					return false;
 				}
 				if ((Params->HasField(TEXT("export_mode")) && !Params->TryGetStringField(TEXT("export_mode"), Mode))
@@ -668,6 +670,7 @@ namespace UE::UAI::Module::CommandRegistration::UObjectDataAsset
 				double FullObservationSeconds = 0, FullSourceSeconds = 0, FullDomainSeconds = 0;
 				FString ExportReason;
 				int32 ConsumedCommitCount = 0;
+			TOptional<bool> HasUnappliedEdits;
 				TSharedPtr<const HjsonWorkspace::FCommittedExportFence> CaptureFence;
 				if ((Mode == TEXT("full") || bInitialize)
 					&& !HjsonWorkspace::TryCaptureCommittedExportFence(CaptureFence, FormatError)) {
@@ -724,7 +727,7 @@ namespace UE::UAI::Module::CommandRegistration::UObjectDataAsset
 					HjsonWorkspace::FHjsonOperationCheckpoint SourceCheckpoint;
 					TArray<FString> ManagedPaths;
 					if (!HjsonWorkspace::TryPrepareIncrementalWorkspaceExport(Root, Target, Profile,
-						Resources, ManagedPaths, SourceCheckpoint, Error, false, Mode == TEXT("committed"))) {
+						Resources, ManagedPaths, SourceCheckpoint, Error, false, Mode == TEXT("committed"), &HasUnappliedEdits)) {
 						OutError = Error.GetDiagnostic(); return false;
 					}
 					HjsonWorkspace::FCommittedExportSelection Selection;
@@ -775,6 +778,10 @@ namespace UE::UAI::Module::CommandRegistration::UObjectDataAsset
 					const bool bNoPendingCommits = bSelectedCommitted && Selection.AppliedRecords == 0
 						&& !Selection.ActualChanges
 						&& !Selection.ConsumerStateUpgradeDocuments.IsSet()
+						&& Selection.SourcePublication.bSharedInventoryPaths == Publication.bSharedInventoryPaths
+						&& Selection.SourcePublication.PropertyWorldPath == Publication.PropertyWorldPath
+						&& Selection.SourcePublication.MachineRecordVersion == Publication.MachineRecordVersion
+						&& Selection.SourcePublication.bSharedExampleBodies == Publication.bSharedExampleBodies
 						&& Selection.SourcePublication.bDirectDataflow == Publication.bDirectDataflow
 						&& Selection.SourcePublication.bGenerationPublication == Publication.bGenerationPublication;
 					const bool bRefreshed = bNoPendingCommits
@@ -814,7 +821,9 @@ namespace UE::UAI::Module::CommandRegistration::UObjectDataAsset
 				if (!Json::TryParseObject(OutResponse.PayloadJson, Payload, OutError)) return false;
 				Payload->SetStringField(TEXT("export_mode"), ActualMode);
 				if (ActualMode == TEXT("committed")) Payload->SetNumberField(TEXT("consumed_commit_count"), ConsumedCommitCount);
-				Payload->SetStringField(TEXT("workspace_format"), Publication.bDirectDataflow ? TEXT("v4") : Publication.bGenerationPublication ? TEXT("v3") : TEXT("v2"));
+				if (ActualMode == TEXT("committed") && HasUnappliedEdits.IsSet())
+					Payload->SetBoolField(TEXT("has_unapplied_edits"), HasUnappliedEdits.GetValue());
+				Payload->SetStringField(TEXT("workspace_format"), HjsonWorkspace::GetWorkspaceFormatName(Publication));
 				if (!ExportReason.IsEmpty()) Payload->SetStringField(TEXT("export_reason"), ExportReason);
 				if (Mode != TEXT("full") && bInitialize)
 					Payload->SetStringField(TEXT("export_reason"), TEXT("baseline_initialized"));

@@ -4723,6 +4723,8 @@ public:
     if (UNiagaraSystem *System = Cast<UNiagaraSystem>(Actual)) {
       RepairInvalidEmitterVersions(*System);
     }
+    if (Operation == EOperation::Update)
+      if (auto* Emitter = Cast<UNiagaraEmitter>(Actual)) Emitter->PostEditChange();
     Actual->MarkPackageDirty();
     Actual->GetOutermost()->MarkPackageDirty();
     return true;
@@ -5613,7 +5615,7 @@ bool ExecuteAssetWorkspaceSource(
     FAssetApplyResult &OutResult, const FString &RequestId,
     TFunction<bool(FOperationFailure&)> FinalReadback = {},
     const TSharedPtr<IDurablePackageStager> &PackageStager = nullptr,
-    const bool bCompactValues = false) {
+    const bool bCompactValues = false, const bool bPreflightOnly = false) {
   OutResult = FAssetApplyResult();
   OutResult.Status = TEXT("failed");
   UeAgentAuthoringAssetWorkspaceInput::FRequest ResolveRequest;
@@ -5681,6 +5683,7 @@ bool ExecuteAssetWorkspaceSource(
   if (OperationInput.ProviderExtension.IsValid())
     OperationInput.ProviderExtension->TryGetBoolField(TEXT("save"), bSave);
   FBackendOptions BackendOptions;
+  BackendOptions.bPreflightOnly = bPreflightOnly;
   BackendOptions.FinalReadback = MoveTemp(FinalReadback);
   if (PackageStager.IsValid())
     BackendOptions.PackageStager = PackageStager;
@@ -5724,6 +5727,10 @@ bool ExecuteAssetWorkspaceSource(
     return false;
   }
 
+  if (bPreflightOnly) {
+    OutResult.Status = TEXT("checked");
+    return true;
+  }
   const EOperation ResolvedOperation =
       RequestedOperation == EOperation::Upsert
           ? (bExistedBeforeApply ? EOperation::Update : EOperation::Create)
@@ -5928,7 +5935,7 @@ bool ApplyAsset(const FAssetApplyRequest &Request, FAssetApplyResult &OutResult,
       UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
           MakeApplyDocument(Request), TEXT("inline://niagara-asset-apply")),
       Request.AssetKind, Request.AssetPath, OutResult, RequestId,
-      Request.FinalReadback, Request.PackageStager, Request.bCompactValues);
+      Request.FinalReadback, Request.PackageStager, Request.bCompactValues, Request.bPreflightOnly);
 }
 
 bool ApplyAssetWorkspace(const FString &WorkspaceRoot,

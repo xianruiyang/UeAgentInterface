@@ -63,7 +63,14 @@ the host lifetime lock. Contention, missing or over-budget wire state, unsupport
 handlers and large control requests retain the ordinary GameThread path.
 Current wire storage is bounded to 1 MiB per operation and 8 MiB total; no history
 is retained. Resume, cancellation, takeover, release and native work stay on the
-GameThread. This does not change Editor background throttling or command APIs.
+GameThread. Transport does not change editor performance preferences or command APIs.
+
+After an asset edit handler returns from dispatch, the editor keeps a scoped
+CPU throttle exemption for 125 ms, expiring at the next ticker check. This
+keeps successive draft queries and readbacks responsive in a minimized editor.
+The first call after an idle period still waits for an editor tick. The
+exemption retains neither the workspace nor the response and does not change
+queue order or run additional handlers per dispatch.
 
 An exchange owns its reply until delivery or disconnection. A disconnected
 request still waiting for execution is removed immediately, releasing both its

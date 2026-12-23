@@ -1,12 +1,24 @@
 # T11 Blueprint node candidate authority
 
-`blueprint.node.candidates` is the sole public candidate query for the current
+Use the Blueprint draft's graph file or an existing drag-from pin as the query location. A selected native action provides an entry and the collection to receive it.
+
+```python
+position = {"root": draft, "file": graph_file, "key": ["nodes"]}
+menu = client.asset.find(at=position, want="addable", text="If Then Else", template=True)
+menu.raise_for_error()
+row = next(item for item in menu.payload["items"] if "entry" in item)
+```
+
+Merge `row["entry"]` into the collection at `row["into"]`, then call `client.asset.apply([draft])`. For a drag-from menu extend the key to `["nodes", node, "outputs", pin]` or its input counterpart. The returned template preserves that context. Query the graph again after committing a newly declared graph.
+
+## Earlier workspace format and native selection details
+
+The original workspace carrier and query response described below are available to explicit compatibility callers. Current draft positions and templates are shown above.
+
+`blueprint.node.candidates` is the explicit compatibility query for the current
 Blueprint node creation surface. It resolves one existing Blueprint and one
 exact graph/pin context against Unreal's native Blueprint Action Menu source.
-The public call is `client.blueprint.node_candidates(...)`. Use
-`client.query.command_search(...)` for discovery and
-`client.query.command_usage(...)` for the minimal Python form; generated SDK/formal schema is
-only for an exceptional schema or failure question.
+The compatibility call is `client.execute("blueprint.node.candidates", params)`. Inspect the exact compatibility contract with the installed CLI `describe` command.
 
 Results contain names plus one query `scope`; pin-context queries also return one
 `candidate_context` object using the same node/pin aliases accepted by HJSON:
@@ -48,7 +60,7 @@ mapping names. For example, an `Input Key` ambiguity can offer `input_key: "W"`.
 Copy the returned choice; a search for `W` does not bind the subsequent creation.
 Enhanced Input asset nodes retain the existing `asset_override` binding mechanism.
 The same native input-binding capture is used for actual-node observation:
-`content_graph.items` exposes an `input_binding` object containing these
+The `items` section of `content_graph.compound` exposes an `input_binding` object containing these
 semantic fields even when the native property is not editable. This is query
 metadata, separate from the writable workspace node spec and from Enhanced Input's
 existing asset-path `input_action` field; it does not add a second creation path.
@@ -65,9 +77,9 @@ the name `On Component Hit`; ambiguity offers `select.component_name`, for
 example `OrbCollision`. Component names remain searchable. Read back `component_name` and delegate identity
 after creation to verify the selected binding.
 
-Resolve the graph context before querying nodes. Call
-`content_graph.structure` for the Blueprint, select the intended graph in
-`payload.entries` by `graph_kind` (for example `event_graph`), then pass its `name` to
+Resolve the graph context before querying nodes. Read the `structure` section of
+`content_graph.compound` for the Blueprint, select the intended graph in
+`payload.sections.structure` by `graph_kind` (for example `event_graph`), then pass its `name` to
 `blueprint.node.candidates.graph_name`. Do not cache or reconstruct a graph GUID.
 Named graph containers preserve the authored name used by HJSON; node occurrence
 aliases must not be applied to graph names. This is shared by Actor, Widget and

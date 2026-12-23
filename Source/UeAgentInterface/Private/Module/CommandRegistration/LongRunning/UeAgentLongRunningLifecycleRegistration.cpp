@@ -92,6 +92,11 @@ namespace UE::UAI::Module::CommandRegistration::LongRunning
 					TEXT("reason"), TEXT("string"), true,
 					TEXT("Non-empty cancellation reason recorded before the safe stop boundary.")));
 			}
+			if (Route.CommandId == TEXT("operation.resume") || Route.CommandId == TEXT("operation.release"))
+			{
+				Result.InputFields.Add(Field(TEXT("omit_terminal_result"), TEXT("boolean"), false,
+					TEXT("SDK waits can collect a terminal command result once via operation.receipt. Keep status and diagnostics.")));
+			}
 
 			if (Route.CommandId == TEXT("operation.discover"))
 			{

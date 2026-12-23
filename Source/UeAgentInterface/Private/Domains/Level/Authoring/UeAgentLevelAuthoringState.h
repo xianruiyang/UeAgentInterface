@@ -148,7 +148,7 @@ namespace UeAgentLevelAuthoring
 	bool BuildActorExportScopedReadRequests(AActor& Actor,
 		TArray<UeAgentAuthoringState::FReadRequest>& OutRequests,
 		UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing,
-		bool bIncludeState, bool bIncludeProperties);
+		bool bIncludeState, bool bIncludeProperties, const TSet<FString>* PropertyNames = nullptr);
 	bool BuildComponentExportReadRequests(UActorComponent& Component,
 		TArray<UeAgentAuthoringState::FReadRequestBinding>& OutRequests,
 		UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing = false,
@@ -156,7 +156,7 @@ namespace UeAgentLevelAuthoring
 	bool BuildComponentExportReadRequests(UActorComponent& Component,
 		TArray<UeAgentAuthoringState::FReadRequest>& OutRequests,
 		UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing,
-		bool bIncludeProperties);
+		bool bIncludeProperties, const TSet<FString>* PropertyNames = nullptr);
 
 	UEAGENTINTERFACE_API bool BuildComponentExportReadRequests(
 		UActorComponent& Component,

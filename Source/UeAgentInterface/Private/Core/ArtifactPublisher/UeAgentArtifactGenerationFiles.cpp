@@ -46,13 +46,11 @@ namespace UE::UAI::ArtifactPublisher
                 if (Handles.Contains(Path) || Handles.Num() >= 16384 || PathCharacters + Path.Len() > 4 * 1024 * 1024) return;
                 Handles.Add(Path, Handle); PathCharacters += Path.Len();
             }
-            void ReleaseTree(const FString& Path) {
+            void ReleaseEmptyDirectory(const FString& Path) {
                 FString Normalized = FPaths::ConvertRelativePathToFull(Path); FPaths::NormalizeDirectoryName(Normalized);
-                for (auto It = Handles.CreateIterator(); It; ++It) {
-                    if (It.Key() == Normalized || It.Key().StartsWith(Normalized + TEXT("/"), ESearchCase::IgnoreCase)) {
-                        PathCharacters -= It.Key().Len(); It.RemoveCurrent();
-                    }
-                }
+                // RemoveTree visits actual children first. A retained child
+                // denies rename/delete, so it cannot disappear from that walk.
+                if (Handles.Remove(Normalized)) PathCharacters -= Normalized.Len();
             }
         };
         thread_local FDirectoryCapabilities* DirectoryCapabilities = nullptr;
@@ -283,6 +281,24 @@ namespace UE::UAI::ArtifactPublisher
         return false;
 #endif
     }
+    bool FGenerationFileGuard::ReadBlocks(TFunctionRef<void(TConstArrayView<uint8>)> Consume) const
+    {
+#if PLATFORM_WINDOWS
+        LARGE_INTEGER Zero{};
+        if (!GetCurrentReadHandle(CurrentPath) || !SetFilePointerEx(Handle, Zero, nullptr, FILE_BEGIN)) return false;
+        TArray<uint8> Buffer;
+        Buffer.SetNumUninitialized(128 * 1024);
+        for (;;)
+        {
+            DWORD Count = 0;
+            if (!ReadFile(Handle, Buffer.GetData(), Buffer.Num(), &Count, nullptr)) return false;
+            if (Count == 0) return true;
+            Consume(MakeArrayView(Buffer.GetData(), static_cast<int32>(Count)));
+        }
+#else
+        return false;
+#endif
+    }
     FGenerationPublishLock::FGenerationPublishLock() : Handle(nullptr) {}
     bool FGenerationFileGuard::Remove(FArtifactPublishError& Error)
     {
@@ -399,7 +415,8 @@ namespace UE::UAI::ArtifactPublisher
         }
         return true;
     }
-    bool RemoveGenerationPrivateDirectory(const FString& Path, FArtifactPublishError& Error)
+    bool RemoveGenerationPrivateDirectory(const FString& Path, FArtifactPublishError& Error,
+        const TFunction<FGenerationFileGuard*(const FString&)>& FindMovedFile)
     {
         if (!IFileManager::Get().DirectoryExists(*Path)) return true;
         TArray<TUniquePtr<FGenerationFileGuard>> Parents;
@@ -412,6 +429,12 @@ namespace UE::UAI::ArtifactPublisher
             for (const FString& Child : Children) {
                 if (Child == TEXT(".") || Child == TEXT("..")) continue;
                 const FString ChildPath = Directory / Child;
+                if (FGenerationFileGuard* Moved = FindMovedFile ? FindMovedFile(ChildPath) : nullptr) {
+                    // The commit verified this destination after renaming this
+                    // exact open file. Recovery without live guards opens it anew.
+                    if (!Moved->Remove(Error)) return false;
+                    continue;
+                }
                 if (IFileManager::Get().DirectoryExists(*ChildPath)) {
                     if (!RemoveTree(ChildPath)) return false;
                 } else {
@@ -424,7 +447,7 @@ namespace UE::UAI::ArtifactPublisher
             // The read capabilities deliberately deny directory deletion. Only
             // release this now-empty private subtree, then acquire DELETE on the
             // exact directory object through its still-guarded parent.
-            if (DirectoryCapabilities) DirectoryCapabilities->ReleaseTree(Directory);
+            if (DirectoryCapabilities) DirectoryCapabilities->ReleaseEmptyDirectory(Directory);
 #endif
             return DirectoryGuard.Open(Directory, true, true, Error) && DirectoryGuard.Remove(Error);
         };

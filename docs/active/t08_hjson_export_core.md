@@ -153,7 +153,10 @@ baseline and is not silently consumed as generated output.
 
 ## Read-only authoring guides
 
-Follow the current `examples/index.hjson` and per-file guide. Shared type recipes
+Use the editable source key in `examples/index.hjson` to locate its guide. New v6
+directories use /6.1: the index names the edit target and several sources can
+share one read-only guide body with the same `at` pointers. Earlier /6 and older
+directories retain their per-file guide layout when refreshed. Shared type recipes
 use their generated content identity, so a different encounter order does not
 renumber an unchanged recipe and rewrite unrelated guides. These paths are
 reading aids, not business identities or import defaults. Refresh replaces old

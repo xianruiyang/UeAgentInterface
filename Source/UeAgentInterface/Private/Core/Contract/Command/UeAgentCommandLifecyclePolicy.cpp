@@ -32,50 +32,55 @@ namespace UE::UAI::CommandLifecycle
 		{
 			TArray<FCommandLifecyclePolicy> Result = {
 			{
+				TEXT("content_graph.export_workspace"), EUeAgentCommandAvailability::Dormant,
+				{TEXT("asset.find"), TEXT("asset.open")},
+				TEXT("Open asset authoring drafts with asset.open. This explicit workspace route remains available for existing workspaces, project settings and external inputs."),
+			},
+			{
+				TEXT("content_graph.import_workspace"), EUeAgentCommandAvailability::Dormant,
+				{TEXT("asset.apply")},
+				TEXT("Commit asset authoring drafts with asset.apply. This explicit workspace route remains available for existing workspaces, project settings and external inputs."),
+			},
+			{
 				TEXT("world.actor.create"),
 				EUeAgentCommandAvailability::Dormant,
-				{TEXT("world.actor.candidates"),
-				 TEXT("content_graph.import_workspace")},
+				{TEXT("asset.find"), TEXT("asset.open"), TEXT("asset.apply")},
 				TEXT("Persisted Actor creation belongs to Level Actor HJSON after native candidate discovery."),
 			},
 			{
 				TEXT("world.actors"),
 				EUeAgentCommandAvailability::Dormant,
-				{TEXT("content_graph.structure"),
-				 TEXT("content_graph.items")},
+				{TEXT("asset.find"), TEXT("content_graph.compound")},
 				TEXT("Persisted World Actor discovery belongs to World HJSON."),
 			},
 			{
 				TEXT("world.actor_components"),
 				EUeAgentCommandAvailability::Dormant,
-				{TEXT("content_graph.items")},
+				{TEXT("asset.find"), TEXT("content_graph.compound")},
 				TEXT("Persisted Actor component structure belongs to World HJSON."),
 			},
 			{
 				TEXT("world.content"),
 				EUeAgentCommandAvailability::Dormant,
-				{TEXT("query.content.search"),
-				 TEXT("content_graph.structure"),
-				 TEXT("content_graph.items")},
+				{TEXT("query.content.search"), TEXT("asset.find"), TEXT("content_graph.compound")},
 				TEXT("World Actor and Component discovery belongs to content search and persisted World HJSON."),
 			},
 			{
 				TEXT("world.property"),
 				EUeAgentCommandAvailability::Dormant,
-				{TEXT("content_graph.properties")},
+				{TEXT("asset.find"), TEXT("content_graph.compound")},
 				TEXT("Registered persisted Actor and Component properties belong to World HJSON."),
 			},
 			{
 				TEXT("world.object_transform.read"),
 				EUeAgentCommandAvailability::Dormant,
-				{TEXT("content_graph.structure"),
-				 TEXT("content_graph.items")},
+				{TEXT("asset.find"), TEXT("content_graph.compound")},
 				TEXT("Persisted Actor and Component transform readback belongs to World HJSON."),
 			},
 			{
 				TEXT("world.object_transform.update"),
 				EUeAgentCommandAvailability::Dormant,
-				{TEXT("content_graph.import_workspace")},
+				{TEXT("asset.open"), TEXT("asset.apply")},
 				TEXT("Persisted Actor and Component transform mutation belongs to World HJSON."),
 			},
 			{
@@ -102,12 +107,43 @@ namespace UE::UAI::CommandLifecycle
 				Result,
 				{
 					TEXT("animation.anim_blueprint.asset.create"),
+					TEXT("ai.behavior_tree.asset.create"),
+					TEXT("ai.blackboard.asset.create"),
+					TEXT("ai.eqs.asset.create"),
+					TEXT("ai.smart_object_definition.asset.create"),
+					TEXT("ai.state_tree.asset.create"),
+					TEXT("animation.blend_space.asset.create"),
+					TEXT("animation.deformer_graph.asset.create"),
+					TEXT("animation.ik_rig.asset.create"),
+					TEXT("animation.ik_retargeter.asset.create"),
+					TEXT("animation.mesh_deformer_collection.asset.create"),
+					TEXT("audio_media.asset.create"),
+					TEXT("blueprint.asset.create"),
+					TEXT("material_instance.asset.create"),
+					TEXT("pcg.graph.asset.create"),
+					TEXT("timeline.sequence.create"),
+					TEXT("umg.asset.create"),
 				},
 				{
-					TEXT("content_graph.export_workspace"),
-					TEXT("content_graph.import_workspace"),
+					TEXT("asset.find"), TEXT("asset.open"), TEXT("asset.apply"),
 				},
-				TEXT("Animation Blueprint creation and desired state belong to the common HJSON authoring surface."));
+				TEXT("Find the folder factory, open its native defaults as a draft and commit with asset.apply. Configure required factory inputs and optional initial content in that flow."));
+
+			AppendDormantPolicies(Result,
+				{ TEXT("blueprint.component.candidates"), TEXT("blueprint.node.candidates") },
+				{ TEXT("asset.find") },
+				TEXT("Query addable at the component parent, graph or drag-from pin. The draft provider queries the same native candidate menu and supplies its authoring location."));
+
+			AppendDormantPolicies(Result,
+				{ TEXT("niagara.emitter.asset.create"), TEXT("niagara.system.asset.create") },
+				{ TEXT("niagara.asset.duplicate"), TEXT("asset.open"), TEXT("asset.apply") },
+				TEXT("Use niagara.asset.duplicate to duplicate and settle an existing template. Use the folder factory and asset draft to create from native defaults."));
+
+			AppendDormantPolicies(Result,
+				{ TEXT("content_graph.items"), TEXT("content_graph.properties"), TEXT("content_graph.relations"),
+				  TEXT("content_graph.structure"), TEXT("content_graph.summary") },
+				{ TEXT("asset.find"), TEXT("content_graph.compound") },
+				TEXT("Use asset.find for editable draft locations. For a scoped native observation use content_graph.compound with section and its typed options."));
 
 			AppendDormantPolicies(
 				Result,
@@ -148,8 +184,7 @@ namespace UE::UAI::CommandLifecycle
 					TEXT("pcg.graph_instance.apply"),
 				},
 				{
-					TEXT("content_graph.export_workspace"),
-					TEXT("content_graph.import_workspace"),
+					TEXT("asset.find"), TEXT("asset.open"), TEXT("asset.apply"),
 				},
 				TEXT("Persistent asset desired state belongs to the common HJSON authoring surface."));
 
@@ -179,8 +214,7 @@ namespace UE::UAI::CommandLifecycle
 					TEXT("timeline.sequence.structure.replace"),
 				},
 				{
-					TEXT("content_graph.export_workspace"),
-					TEXT("content_graph.import_workspace"),
+					TEXT("asset.find"), TEXT("asset.open"), TEXT("asset.apply"),
 				},
 				TEXT("Persistent domain structure and properties belong to the common HJSON authoring surface."));
 
@@ -196,13 +230,9 @@ namespace UE::UAI::CommandLifecycle
 					TEXT("timeline.widget_animation.read"),
 				},
 				{
-					TEXT("content_graph.export_workspace"),
-					TEXT("content_graph.summary"),
-					TEXT("content_graph.structure"),
-					TEXT("content_graph.items"),
-					TEXT("content_graph.properties"),
+					TEXT("asset.find"), TEXT("asset.open"), TEXT("content_graph.compound"),
 				},
-				TEXT("Persistent asset readback belongs to HJSON export and the common ContentGraph query family."));
+				TEXT("Read editable asset content from its draft, or select native observations with content_graph.compound."));
 
 			AppendDormantPolicies(
 				Result,
@@ -229,8 +259,7 @@ namespace UE::UAI::CommandLifecycle
 					TEXT("world.world_partition_streaming.update"),
 				},
 				{
-					TEXT("content_graph.export_workspace"),
-					TEXT("content_graph.import_workspace"),
+					TEXT("asset.find"), TEXT("asset.open"), TEXT("asset.apply"),
 				},
 				TEXT("Persistent asset, graph, and World desired state belongs to the common HJSON authoring surface."));
 

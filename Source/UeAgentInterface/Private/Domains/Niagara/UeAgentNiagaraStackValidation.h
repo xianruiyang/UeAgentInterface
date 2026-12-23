@@ -7,6 +7,9 @@
 #include "CoreMinimal.h"
 
 class UObject;
+class UNiagaraNodeFunctionCall;
+class UNiagaraScript;
+class UNiagaraSystem;
 
 namespace UeAgentNiagaraStackValidation
 {
@@ -43,4 +46,12 @@ namespace UeAgentNiagaraStackValidation
 	};
 
 	UEAGENTINTERFACE_API FResult InspectAsset(UObject* Asset, bool bIncludeIssues = false);
+	struct FInputChoices
+	{
+		TArray<FString> Parameters;
+		TArray<UNiagaraScript*> DynamicInputs;
+	};
+	void CollectInheritedInputs(UNiagaraSystem& System, TMap<UNiagaraNodeFunctionCall*, TSet<FString>>& Out);
+	bool InspectInputSource(UNiagaraNodeFunctionCall& Module, const FString& Name, bool bReset,
+		bool& bInheritedModule, bool& bDiffersFromBase, bool& bHasLocalOverride, FInputChoices* Choices = nullptr);
 }

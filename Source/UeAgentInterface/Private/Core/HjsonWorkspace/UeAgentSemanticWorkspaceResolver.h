@@ -9,6 +9,7 @@ namespace UE::UAI::HjsonWorkspace
 	struct FSemanticWorkspaceReadState;
 	struct FDefinitionProjectionHints;
 	struct FWorkspacePublication;
+	enum class EMachineBucketOrganization : uint8;
 	struct FCommittedWorkspaceDelta;
 	class FWorkspaceFileProof;
 	class FSemanticProjectionBindings;
@@ -100,7 +101,7 @@ namespace UE::UAI::HjsonWorkspace
 		virtual bool Visit(TFunctionRef<bool(const FAcceptedWorkspaceInventoryRow&)> Visitor) const = 0;
 		/** Physical organization from the actual accepted rows/publication, not
 		 * from survival of a formatter class or its optional layout memo. */
-		virtual TOptional<bool> GetScopedMachineBuckets() const { return {}; }
+		virtual TOptional<EMachineBucketOrganization> GetMachineBucketOrganization() const { return {}; }
 		virtual void VisitDocuments(TFunctionRef<void(const FString&)> Visitor) const
 		{
 			TSet<FString> Seen;
@@ -183,7 +184,7 @@ namespace UE::UAI::HjsonWorkspace
 	/** Same-publication metadata, produced before sealing and transferred only
 	 * at publication success. Neither owner retains a Model or native values. */
 	bool PrepareCompleteWorkspacePublicationDirectory(const FString& WorkspaceRoot, const FAuthoringModel& Model,
-		const FWorkspaceLayoutPlan& Layout, bool bScopedBuckets, FWorkspaceError& Error);
+		const FWorkspaceLayoutPlan& Layout, EMachineBucketOrganization BucketOrganization, FWorkspaceError& Error);
 	bool PrepareChangedWorkspacePublicationDirectory(const FString& WorkspaceRoot,
 		const FCommittedWorkspaceDelta& Changes, const FWorkspaceLayoutPlan* Layout, FWorkspaceError& Error,
 		const TSet<FString>& PlacementOnlyRows = {});
@@ -221,6 +222,11 @@ namespace UE::UAI::HjsonWorkspace
 	/** Actual raw bytes under the accepted source's current data lease. The publisher
 	 * must retain its logical-path/bytes checkpoints before staging and commit. */
 	bool HasAcceptedSemanticSourceByteObservation(const FString& WorkspaceRoot, const FString& RelativePath, const FString& ByteHash);
+/** Return only the actual byte digest under a still-current file lease, including
+ * final writes outside this request's semantic inputs. The caller owns the
+ * guarded ordinary handle and performs its usual ownership and source checks. */
+bool TryGetObservedWorkspaceFileBytes(const FString& WorkspaceRoot, const FString& AbsolutePath,
+	void* CurrentFile, FString& OutHash, TSharedPtr<const FWorkspaceFileProof>& OutProof);
 	/** Raw-byte representation of the same accepted/current observation. Never
 	 * substitute the canonical text hash when retaining a differently encoded file. */
 	bool TryReadAcceptedSemanticSourceByteHash(const FString& WorkspaceRoot, const FString& RelativePath,
@@ -316,6 +322,8 @@ namespace UE::UAI::HjsonWorkspace
 		bool ValidateRemaining(const TArray<FString>& ObservedPaths, const FWorkspaceReadPathScope* PathScope,
 			FWorkspaceError& Error) const;
 		bool ValidateAll(FWorkspaceError& Error) const;
+		/** Drop read-cache leases, retaining every accepted hash and write observation. */
+		int32 ReleaseOptionalReadLeases() const;
 		bool TryUpdateRetainedFileHashes(TMap<FString, FString>& Retained, FWorkspaceError& Error) const;
 		/** Add an actual on-demand reader to this same synchronous checkpoint. */
 		bool TryIncludeObservedInput(const FString& Path, const FString& TextHash, FWorkspaceError& Error,
@@ -380,6 +388,9 @@ namespace UE::UAI::HjsonWorkspace
 	 * The checkpoint retains hashes, not parser/model ownership. */
 	UEAGENTINTERFACE_API bool TryMakeSemanticWorkspaceSourceCheckpoint(
 		const FString& WorkspaceRoot, FHjsonOperationCheckpoint& OutCheckpoint, FWorkspaceError& OutError);
+	/** Publisher pressure handoff. Required inputs still use the same actual-byte
+	 * checkpoint; this scope stops filling its optional read-lease cache. */
+	UEAGENTINTERFACE_API int32 ReleaseOptionalSemanticSourceReadLeasesForPublication(const FString& WorkspaceRoot);
 	/** Release the current thread's pure-data reuse generation at module shutdown. */
 	UEAGENTINTERFACE_API void ResetSemanticWorkspaceReuse();
 

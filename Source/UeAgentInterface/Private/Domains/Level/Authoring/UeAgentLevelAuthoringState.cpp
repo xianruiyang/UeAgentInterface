@@ -2,10 +2,14 @@
 
 #include "Domains/Level/Authoring/UeAgentLevelAuthoringState.h"
 
+#include "Utilities/AuthoringCore/UeAgentPropertyIdentityBinding.h"
+#include <type_traits>
+
 #include "Components/ActorComponent.h"
 #include "Components/LightComponentBase.h"
 #include "Components/LocalLightComponent.h"
 #include "Components/SceneComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Domains/Level/Authoring/UeAgentLevelAuthoringAuthorability.h"
@@ -17,12 +21,14 @@
 #include "Engine/Engine.h"
 #include "Engine/Level.h"
 #include "Engine/PostProcessVolume.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/WorldSettings.h"
 #include "PCGComponent.h"
 #include "Serialization/JsonSerializer.h"
+#include "StaticMeshCompiler.h"
 #include "UObject/NoExportTypes.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
@@ -40,7 +46,7 @@ struct FLevelSemanticFacts {
   FString SemanticId;
   UeAgentAuthoringIdentity::FCanonicalIdentity Identity;
   TMap<FString, FString> Context;
-  FString ClassPath, Level, Label, Folder, Parent, Socket;
+  FString ClassPath, Level, Label, Folder, Parent, ParentGuid, Socket;
   TArray<FString> Tags;
   FTransform Transform = FTransform::Identity;
   bool bScene = false;
@@ -73,7 +79,7 @@ uint64 SemanticFactsSize(const FLevelSemanticFacts& Facts) {
       + Facts.Identity.KeyPattern.GetAllocatedSize() + Facts.Identity.CanonicalKey.GetAllocatedSize()
       + Facts.Identity.Selectors.GetAllocatedSize() + Facts.Context.GetAllocatedSize()
       + Facts.ClassPath.GetAllocatedSize() + Facts.Level.GetAllocatedSize() + Facts.Label.GetAllocatedSize()
-      + Facts.Folder.GetAllocatedSize() + Facts.Parent.GetAllocatedSize() + Facts.Socket.GetAllocatedSize()
+      + Facts.Folder.GetAllocatedSize() + Facts.Parent.GetAllocatedSize() + Facts.ParentGuid.GetAllocatedSize() + Facts.Socket.GetAllocatedSize()
       + Facts.Tags.GetAllocatedSize();
   for (const auto& Pair : Facts.Identity.Selectors) Size += Pair.Key.GetAllocatedSize() + Pair.Value.GetAllocatedSize();
   for (const auto& Pair : Facts.Context) Size += Pair.Key.GetAllocatedSize() + Pair.Value.GetAllocatedSize();
@@ -157,7 +163,7 @@ bool SameSemanticFacts(const FLevelSemanticFacts& A, const FLevelSemanticFacts& 
       && SameText(X.KeyPattern, Y.KeyPattern) && SameText(X.CanonicalKey, Y.CanonicalKey)
       && SameTextMap(X.Selectors, Y.Selectors) && SameTextMap(A.Context, B.Context)
       && SameText(A.ClassPath, B.ClassPath) && SameText(A.Level, B.Level) && SameText(A.Label, B.Label) && SameText(A.Folder, B.Folder)
-      && SameText(A.Parent, B.Parent) && SameText(A.Socket, B.Socket) && SameTags(A.Tags, B.Tags) && A.bScene == B.bScene
+      && SameText(A.Parent, B.Parent) && SameText(A.ParentGuid, B.ParentGuid) && SameText(A.Socket, B.Socket) && SameTags(A.Tags, B.Tags) && A.bScene == B.bScene
       && A.bOmitLabel == B.bOmitLabel && A.bOmitTranslation == B.bOmitTranslation
       && A.bOmitRotation == B.bOmitRotation && A.bOmitScale == B.bOmitScale
       && ExactVector(A.Transform.GetTranslation(), B.Transform.GetTranslation())
@@ -187,7 +193,8 @@ TSharedRef<FJsonObject> BuildSemanticFactsValue(const FLevelSemanticFacts& Facts
     }
     if (bActor || Facts.bScene) {
       const auto Attachment = MakeShared<FJsonObject>();
-      Attachment->SetStringField(bActor ? TEXT("parent_managed_id") : TEXT("parent_component"), Facts.Parent);
+      if (!Facts.ParentGuid.IsEmpty()) Attachment->SetStringField(TEXT("parent_actor_guid"), Facts.ParentGuid);
+      else Attachment->SetStringField(bActor ? TEXT("parent_managed_id") : TEXT("parent_component"), Facts.Parent);
       Attachment->SetStringField(TEXT("socket_name"), Facts.Socket);
       if (!bActor) Attachment->SetObjectField(TEXT("transform"), BuildTransformState(Facts.Transform, ETransformFrame::ComponentParentRelative));
       Result->SetObjectField(TEXT("attachment"), Attachment);
@@ -291,13 +298,15 @@ bool AppendEditableProperties(
     const TSet<FString>* PropertyNames = nullptr) {
   UeAgentAuthoringState::FEditablePropertyReadOptions Options;
   Options.SemanticId = SemanticId;
-  const auto IdentityScope = MakeShared<FJsonObject>();
-  IdentityScope->SetStringField(TEXT("model"), ModelId);
-  IdentityScope->SetStringField(TEXT("target_kind"), TargetKind);
-  const auto SelectorScope = MakeShared<FJsonObject>();
-  for (const auto& Selector : BaseSelectors) SelectorScope->SetStringField(Selector.Key, Selector.Value);
-  IdentityScope->SetObjectField(TEXT("selectors"), SelectorScope);
-  Options.RequestIdentityScope = UeAgentAuthoringState::MakeStableCanonicalValueKey(MakeShared<FJsonValueObject>(IdentityScope));
+  if constexpr (std::is_same_v<TRequest, UeAgentAuthoringState::FReadRequestBinding>) {
+    const auto IdentityScope = MakeShared<FJsonObject>();
+    IdentityScope->SetStringField(TEXT("model"), ModelId);
+    IdentityScope->SetStringField(TEXT("target_kind"), TargetKind);
+    const auto SelectorScope = MakeShared<FJsonObject>();
+    for (const auto& Selector : BaseSelectors) SelectorScope->SetStringField(Selector.Key, Selector.Value);
+    IdentityScope->SetObjectField(TEXT("selectors"), SelectorScope);
+    Options.RequestIdentityScope = UeAgentAuthoringState::MakeStableCanonicalValueKey(MakeShared<FJsonValueObject>(IdentityScope));
+  }
   Options.ExcludedProperties = Excluded;
   Options.IncludeProperty = [bSceneEditing, PropertyNames, bComponent = TargetKind == TEXT("level_component_property")](const FProperty* Property, const void* Value, const UObject* Owner) {
     if (PropertyNames && !PropertyNames->Contains(Property->GetName())) return false;
@@ -309,16 +318,16 @@ bool AppendEditableProperties(
     // Owned components already have their own state and properties in the hierarchy.
     return !Component || Component->GetOwner() != Actor;
   };
-  Options.BuildSnapshotIdentity =
-      [ModelId, TargetKind,
-       BaseSelectors](const FString &PropertyPath,
-                      UeAgentAuthoringIdentity::FCanonicalIdentity &OutIdentity,
-                      UE::UAI::Contract::FDiagnostic& IdentityError) {
-        TMap<FString, FString> Selectors = BaseSelectors;
-        Selectors.Add(TEXT("property_path"), PropertyPath);
-        return BuildIdentity(ModelId, TargetKind, Selectors, OutIdentity,
-                             IdentityError);
-      };
+  // Selection and consumption are synchronous. Only the identity returned by
+  // the registry owns the selectors; the producer borrows its constant inputs.
+  TArray<TPair<FStringView, FStringView>, TInlineAllocator<8>> Selectors;
+  for (const auto& Selector : BaseSelectors) Selectors.Emplace(FStringView(Selector.Key), FStringView(Selector.Value));
+  if (!BaseSelectors.Contains(TEXT("property_path"))) Selectors.Emplace(FStringView(TEXT("property_path")), FStringView());
+  UeAgentAuthoringIdentity::FPropertyIdentityBinding PropertyIdentity(ModelId, TargetKind, Selectors);
+  Options.BuildSnapshotIdentity = [&](const FString& PropertyPath,
+      UeAgentAuthoringIdentity::FCanonicalIdentity& OutIdentity, UE::UAI::Contract::FDiagnostic& IdentityError) {
+    return PropertyIdentity.Build(PropertyPath, OutIdentity, IdentityError);
+  };
   return UeAgentAuthoringState::AppendEditableObjectPropertyReadRequests(
       Object, Options, OutRequests, OutError);
 }
@@ -390,6 +399,8 @@ FLevelSemanticFacts ReadActorFacts(const AActor& Actor, const TMap<FString, FStr
   Result.Parent = bAttachmentOverride
           ? Context->FindRef(TEXT("actor_parent_managed_id_override"))
           : (Parent ? GetManagedActorId(*Parent) : FString());
+  if (bAttachmentOverride) Result.ParentGuid = Context->FindRef(TEXT("actor_parent_guid_override"));
+  else if (Parent && Result.Parent.IsEmpty()) Result.ParentGuid = Parent->GetActorGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
   Result.Socket = bAttachmentOverride
           ? Context->FindRef(TEXT("actor_socket_name_override"))
           : (Actor.GetAttachParentSocketName().IsNone()
@@ -1293,7 +1304,8 @@ template <typename TRequest>
 static bool BuildActorExportReadRequestsImpl(
     AActor &Actor, TArray<TRequest> &OutRequests,
     UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing,
-    bool bIncludeState = true, bool bIncludeProperties = true) {
+    bool bIncludeState = true, bool bIncludeProperties = true,
+    const TSet<FString>* PropertyNames = nullptr) {
   OutRequests.Reset();
   UeAgentAuthoringIdentity::FCanonicalIdentity Identity;
   const TMap<FString, FString> Selectors = ActorSelectors(Actor);
@@ -1309,7 +1321,7 @@ static bool BuildActorExportReadRequestsImpl(
       &Actor, ActorPropertySemanticId, ActorPropertyIdentityModelId,
       TEXT("level_actor_property"), Selectors,
       {TEXT("ActorGuid"), TEXT("RootComponent"), TEXT("Tags")}, OutRequests,
-      OutError, bSceneEditing);
+      OutError, bSceneEditing, PropertyNames);
 }
 
 bool BuildActorExportReadRequests(AActor& Actor, TArray<UeAgentAuthoringState::FReadRequest>& OutRequests,
@@ -1325,8 +1337,9 @@ bool BuildActorExportScopedReadRequests(AActor& Actor, TArray<UeAgentAuthoringSt
   return BuildActorExportReadRequestsImpl(Actor, OutRequests, OutError, bSceneEditing, bIncludeState, bIncludeProperties);
 }
 bool BuildActorExportScopedReadRequests(AActor& Actor, TArray<UeAgentAuthoringState::FReadRequest>& OutRequests,
-    UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing, bool bIncludeState, bool bIncludeProperties) {
-  return BuildActorExportReadRequestsImpl(Actor, OutRequests, OutError, bSceneEditing, bIncludeState, bIncludeProperties);
+    UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing, bool bIncludeState, bool bIncludeProperties,
+    const TSet<FString>* PropertyNames) {
+  return BuildActorExportReadRequestsImpl(Actor, OutRequests, OutError, bSceneEditing, bIncludeState, bIncludeProperties, PropertyNames);
 }
 
 TSet<FName> ComponentStructuralProperties(const UActorComponent& Component) {
@@ -1343,8 +1356,19 @@ template <typename TRequest>
 static bool BuildComponentExportReadRequestsImpl(
     UActorComponent &Component,
     TArray<TRequest> &OutRequests,
-    UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing, bool bIncludeProperties = true) {
+    UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing, bool bIncludeProperties = true,
+    const TSet<FString>* PropertyNames = nullptr) {
   OutRequests.Reset();
+  // OnRegister defers the default collision profile to PostStaticMeshCompilation.
+  // Resolve that dependency only when this read includes the reflected body.
+  if (bIncludeProperties && !bSceneEditing && (!PropertyNames || PropertyNames->Contains(TEXT("BodyInstance")))) {
+    auto* MeshComponent = Cast<UStaticMeshComponent>(&Component);
+    if (MeshComponent && MeshComponent->bUseDefaultCollision && MeshComponent->IsRegistered()) {
+      if (UStaticMesh* Mesh = MeshComponent->GetStaticMesh(); Mesh && Mesh->IsCompiling()) {
+        FStaticMeshCompilingManager::Get().FinishCompilation({Mesh});
+      }
+    }
+  }
   UeAgentAuthoringIdentity::FCanonicalIdentity Identity;
   const TMap<FString, FString> Selectors = ComponentSelectors(Component);
   if (!BuildIdentity(ComponentIdentityModelId, TEXT("level_component"),
@@ -1358,7 +1382,7 @@ static bool BuildComponentExportReadRequestsImpl(
   return !bIncludeProperties || AppendEditableProperties(
       &Component, ComponentPropertySemanticId, ComponentPropertyIdentityModelId,
       TEXT("level_component_property"), Selectors, ComponentStructuralProperties(Component),
-      OutRequests, OutError, bSceneEditing);
+      OutRequests, OutError, bSceneEditing, PropertyNames);
 }
 
 bool BuildComponentExportReadRequests(UActorComponent& Component, TArray<UeAgentAuthoringState::FReadRequest>& OutRequests,
@@ -1366,8 +1390,9 @@ bool BuildComponentExportReadRequests(UActorComponent& Component, TArray<UeAgent
   return BuildComponentExportReadRequestsImpl(Component, OutRequests, OutError, bSceneEditing);
 }
 bool BuildComponentExportReadRequests(UActorComponent& Component, TArray<UeAgentAuthoringState::FReadRequest>& OutRequests,
-    UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing, bool bIncludeProperties) {
-  return BuildComponentExportReadRequestsImpl(Component, OutRequests, OutError, bSceneEditing, bIncludeProperties);
+    UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing, bool bIncludeProperties,
+    const TSet<FString>* PropertyNames) {
+  return BuildComponentExportReadRequestsImpl(Component, OutRequests, OutError, bSceneEditing, bIncludeProperties, PropertyNames);
 }
 bool BuildComponentExportReadRequests(UActorComponent& Component, TArray<UeAgentAuthoringState::FReadRequestBinding>& OutRequests,
     UE::UAI::Contract::FDiagnostic& OutError, bool bSceneEditing, bool bIncludeProperties) {

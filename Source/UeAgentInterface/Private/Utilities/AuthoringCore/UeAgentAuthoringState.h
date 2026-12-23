@@ -83,6 +83,13 @@ namespace UeAgentAuthoringState
 		const UStruct* SelectedRootClass = nullptr;
 		const FString& GetSemanticId() const { return SemanticId; }
 		const FString& GetPropertyPath() const { return PropertyPath; }
+	private:
+		friend struct FSelectedPropertyCodecSupport;
+		struct FStaticCodecProof {
+			const FProperty* Property = nullptr;
+			uint64 Scope = 0;
+		};
+		FStaticCodecProof StaticCodecProof;
 	};
 
 	struct UEAGENTINTERFACE_API FEditablePropertyReadOptions

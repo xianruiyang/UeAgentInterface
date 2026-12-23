@@ -79,6 +79,9 @@ namespace UE::UAI::CommandHandlers::LongRunning
 				Policy.InvalidResultCode = TEXT("long_running_lifecycle_result_invalid");
 				Policy.InvalidPayloadCode = TEXT("long_running_lifecycle_payload_invalid");
 				Policy.BoundaryFailureKind = EApplicationFailureKind::None;
+				// The owner already sealed the receipt. The public codec still
+				// decodes and checks the payload object before emitting it.
+				Policy.bValidateObjectPayload = Route.CommandId != TEXT("operation.receipt");
 				return ProjectOperationResult(Request, Route.DescriptorIdentity, Result, Policy);
 			}
 

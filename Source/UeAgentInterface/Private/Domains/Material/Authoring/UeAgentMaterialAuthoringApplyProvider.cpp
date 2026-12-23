@@ -72,10 +72,10 @@ namespace UeAgentMaterialAuthoring
 			const FString PackagePath =
 				UeAgentAuthoringAssetIdentity::NormalizePackagePath(InPath);
 			if (PackagePath.IsEmpty()) return nullptr;
-			UObject* Object = StaticLoadObject(
-				UObject::StaticClass(),
-				nullptr,
-				*UeAgentAuthoringAssetIdentity::ToObjectPath(PackagePath));
+			const FString Path=UeAgentAuthoringAssetIdentity::ToObjectPath(PackagePath);
+			UObject* Object=FindObject<UObject>(nullptr,*Path);
+			if (!Object && FPackageName::DoesPackageExist(PackagePath))
+				Object=LoadObject<UObject>(nullptr,*Path);
 			return GetAssetKind(Object).IsEmpty() ? nullptr : Object;
 		}
 
@@ -518,7 +518,10 @@ namespace UeAgentMaterialAuthoring
 				return true;
 			}
 
-			virtual bool RequiresCheckpointRollback() const override { return AssetKind == TEXT("material_instance") || (Graph.IsValid() && Graph->PreservesExisting()); }
+			virtual bool RequiresCheckpointRollback() const override
+			{
+				return Operation==EOperation::Update && (AssetKind==TEXT("material_instance") || (Graph && Graph->PreservesExisting()));
+			}
 			virtual bool SupportsPersistentReadback() const override { return Operation == EOperation::Update; }
 			virtual bool ReleaseForPersistentReadback(FOperationFailure& OutFailure) override
 			{
@@ -811,7 +814,13 @@ namespace UeAgentMaterialAuthoring
 						MakeShared<FJsonValueString>(TEXT("material, material_function, material_instance")), Request.Input->Target.Get()));
 					return false;
 				}
-				if (AssetKind == TEXT("material_instance") && Operation != EOperation::Update)
+				FString CreationKind,CreationParent;
+				if (Request.Input->ProviderExtension)
+				{
+					Request.Input->ProviderExtension->TryGetStringField(TEXT("creation_kind"),CreationKind);
+					Request.Input->ProviderExtension->TryGetStringField(TEXT("creation_parent"),CreationParent);
+				}
+				if (AssetKind == TEXT("material_instance") && Operation != EOperation::Update && !(Operation==EOperation::Create && !CreationParent.IsEmpty()))
 				{
 					SetFailure(OutFailure, AssetFailure(TEXT("material_instance_authoring_update_required"),
 						TEXT("Material instance authoring supports only updating an existing instance."), TEXT("operation"),
@@ -824,19 +833,6 @@ namespace UeAgentMaterialAuthoring
 				UE::UAI::Contract::FDiagnostic Error;
 				TArray<FInstanceParameterEdit> InstanceEdits;
 				const TArray<TSharedPtr<FJsonValue>>* Parameters = nullptr;
-				if (Request.Input->ProviderExtension.IsValid() && Request.Input->ProviderExtension->TryGetArrayField(TEXT("instance_parameters"), Parameters))
-				{
-					auto* Instance = Cast<UMaterialInstanceConstant>(Existing);
-					if (!Instance || !Parameters) {
-						SetFailure(OutFailure, AssetFailure(TEXT("material_instance_parameters_invalid"),
-							!Instance ? TEXT("instance_parameters requires an existing MaterialInstanceConstant target.") : TEXT("instance_parameters requires an array."),
-							TEXT("instance_parameters"), MakeShared<FJsonValueString>(AssetKind),
-							MakeShared<FJsonValueString>(!Instance ? TEXT("MaterialInstanceConstant") : TEXT("array")), Request.Input->ProviderExtension.Get()));
-						return false;
-					}
-					if (!PrepareInstanceParameters(*Instance, *Parameters, InstanceEdits, Error))
-					{ SetFailure(OutFailure, Error); return false; }
-				}
 				if (!ParseFunctionSettings(Request.Input->ProviderExtension, FunctionSettings, Error))
 				{
 					SetFailure(OutFailure, Error);
@@ -861,7 +857,7 @@ namespace UeAgentMaterialAuthoring
 					if (Operation == EOperation::Create)
 					{
 						Proposed = CreateFactorySeed(
-							AssetKind, ScratchPackage, NAME_None, RF_Transactional, Error);
+							AssetKind, ScratchPackage, NAME_None, RF_Transactional, Error,CreationKind,CreationParent);
 					}
 					else if (Operation == EOperation::Clone)
 					{
@@ -886,6 +882,19 @@ namespace UeAgentMaterialAuthoring
 					}
 				}
 
+				if (Request.Input->ProviderExtension.IsValid() && Request.Input->ProviderExtension->TryGetArrayField(TEXT("instance_parameters"), Parameters))
+				{
+					auto* Instance = Cast<UMaterialInstanceConstant>(Proposed);
+					if (!Instance || !Parameters) {
+						SetFailure(OutFailure, AssetFailure(TEXT("material_instance_parameters_invalid"),
+							TEXT("instance_parameters requires a MaterialInstanceConstant and a parameter array."),
+							TEXT("instance_parameters"), MakeShared<FJsonValueString>(AssetKind),
+							MakeShared<FJsonValueString>(TEXT("MaterialInstanceConstant")), Request.Input->ProviderExtension.Get()));
+						return false;
+					}
+					if (!PrepareInstanceParameters(*Instance, *Parameters, InstanceEdits, Error))
+					{ SetFailure(OutFailure, Error); return false; }
+				}
 				TUniquePtr<FPreparedGraph> Graph;
 				const TSharedPtr<FJsonObject>* GraphDocument = nullptr;
 				if (Request.Input->ProviderExtension.IsValid()
@@ -905,7 +914,7 @@ namespace UeAgentMaterialAuthoring
 					{
 						ValidationSeed.Reset(Context.Policy == EGraphApplyPolicy::PreserveExisting
 							? StaticDuplicateObject(Existing, ScratchPackage, NAME_None, RF_Transactional)
-							: CreateFactorySeed(AssetKind, ScratchPackage, NAME_None, RF_Transactional, Error));
+							: CreateFactorySeed(AssetKind, ScratchPackage, NAME_None, RF_Transactional, Error,CreationKind,CreationParent));
 						ValidationOwner = ValidationSeed.Get();
 					}
 					Graph = MakeUnique<FPreparedGraph>();
@@ -1031,6 +1040,8 @@ namespace UeAgentMaterialAuthoring
 				Field(TEXT("operation"), TEXT("operation_control"), TEXT("apply_operation"), All),
 				Field(TEXT("properties"), TEXT("intent"), TEXT("property_descriptor_list")),
 				Field(TEXT("graph"), TEXT("provider_extension"), TEXT("material_graph")),
+				Field(TEXT("creation_kind"),TEXT("provider_extension"),TEXT("string")),
+				Field(TEXT("creation_parent"),TEXT("provider_extension"),TEXT("string")),
 				Field(TEXT("function_settings"), TEXT("provider_extension"), TEXT("object")),
 				Field(TEXT("instance_parameters"), TEXT("provider_extension"), TEXT("array")),
 				Field(TEXT("instance_layers"), TEXT("provider_extension"), TEXT("object")),
@@ -1103,6 +1114,8 @@ namespace UeAgentMaterialAuthoring
 			if (!Request.AssetKind.IsEmpty()) Target->SetStringField(TEXT("asset_kind"), Request.AssetKind);
 			if (!Request.SourceAssetPath.IsEmpty()) Target->SetStringField(TEXT("source_asset_path"), Request.SourceAssetPath);
 			TSharedRef<FJsonObject> Extension = MakeShared<FJsonObject>();
+			if (!Request.CreationKind.IsEmpty()) Extension->SetStringField(TEXT("creation_kind"),Request.CreationKind);
+			if (!Request.CreationParent.IsEmpty()) Extension->SetStringField(TEXT("creation_parent"),Request.CreationParent);
 			Extension->SetBoolField(TEXT("compile"), Request.bCompile);
 			Extension->SetBoolField(TEXT("save"), Request.bSave);
 			if (Request.Graph.IsValid()) Extension->SetObjectField(TEXT("graph"), Request.Graph);
@@ -1139,7 +1152,8 @@ namespace UeAgentMaterialAuthoring
 			const FString& RequestId,
 			TFunction<bool(FOperationFailure&)> FinalReadback = {},
 			const FGraphApplyContext& Context = {},
-			const TSharedPtr<IDurablePackageStager>& PackageStager = nullptr)
+			const TSharedPtr<IDurablePackageStager>& PackageStager = nullptr,
+			bool bPreflightOnly = false)
 		{
 			OutResult = FAssetApplyResult();
 			OutResult.Status = TEXT("failed");
@@ -1214,6 +1228,7 @@ namespace UeAgentMaterialAuthoring
 			}
 			const bool bExisted = LoadAsset(Request.AssetPath) != nullptr;
 			FBackendOptions BackendOptions;
+			BackendOptions.bPreflightOnly=bPreflightOnly;
 			BackendOptions.FinalReadback = MoveTemp(FinalReadback);
 			if (PackageStager.IsValid()) BackendOptions.PackageStager = PackageStager;
 			BackendOptions.bUseEditorTransaction = Request.Operation != EOperation::Remove;
@@ -1259,6 +1274,7 @@ namespace UeAgentMaterialAuthoring
 				return false;
 			}
 
+			if (bPreflightOnly) {OutResult.Status=TEXT("checked"); OutResult.Phase=TEXT("preflight"); return true;}
 			OutResult.Status = TEXT("applied");
 			OutResult.Phase = TEXT("complete");
 			const EOperation ResolvedOperation = Request.Operation == EOperation::Upsert
@@ -1311,7 +1327,7 @@ namespace UeAgentMaterialAuthoring
 			Request.AssetKind,
 			Request.AssetPath,
 			OutResult,
-			RequestId, Request.FinalReadback, Request.GraphContext, Request.PackageStager);
+			RequestId, Request.FinalReadback, Request.GraphContext, Request.PackageStager,Request.bPreflightOnly);
 	}
 
 	bool ApplyAssetWorkspace(

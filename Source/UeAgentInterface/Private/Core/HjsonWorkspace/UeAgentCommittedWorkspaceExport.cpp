@@ -29,6 +29,16 @@ namespace
     constexpr const TCHAR* DirectConsumerStateSchema = TEXT("uai.hjson.committed_export/2");
     using namespace UeAgentAuthoringWorkspaceTransaction;
 
+    // Preserve the original first match and FString key semantics. Both merge
+    // paths traverse the source rows in their original order.
+    static auto IndexCommittedRows(const StateSemantic::FUeAgentCanonicalValue& Object)
+    {
+        TMap<FString, const StateSemantic::FUeAgentCanonicalValueRef*> ByName;
+        ByName.Reserve(Object.GetObjectItems().Num());
+        for (const auto& Item : Object.GetObjectItems()) ByName.FindOrAdd(Item.Key, &Item.Value);
+        return ByName;
+    }
+
     struct FAcceptedFact {
         TOptional<FSemanticUnit> Desired, Actual;
         TSharedPtr<FJsonValue> PublishedBefore;
@@ -529,16 +539,6 @@ bool TryFindAppliedCommittedSource(const FString& Root, const FResolvedSemanticW
         TEXT("SourceLoader successful source handoff"));
 }
 
-bool TryPrepareCommittedAuthoringWriteback(const FString& Root, const FResolvedSemanticWorkspaceRef& Source, FWorkspaceError& Error)
-{
-    auto Remaining = Source;
-    auto Resources = MakeSemanticWorkspaceResourceTracker();
-    // Current writer preserves unconsumed typed author fields separately from
-    // actual UE output. An exact whole-input fingerprint is no longer its
-    // eligibility proof. Old records lacking that separation remain explicit.
-    return TryResolveUnconsumedAuthoring(Root, Source, Resources, Remaining, Error);
-}
-
 bool TryResolveUnconsumedAuthoring(const FString& Root, const FResolvedSemanticWorkspaceRef& Source,
     FUeAgentResourceTracker& Resources, FResolvedSemanticWorkspaceRef& Out, FWorkspaceError& Error,
     TMap<FString, FSemanticUnit>* OutAcceptedDesired)
@@ -649,9 +649,9 @@ bool TryResolveUnconsumedAuthoring(const FString& Root, const FResolvedSemanticW
             if (!Desired || !TryDecodeCommittedWorkspaceUnit(**Desired, Resources, Unit, Error) || !Unit.IsSet()) return false;
             const TArray<TSharedPtr<FJsonValue>>* Keyed = nullptr;
             TSet<FString> KeyedRoots;
-            if (Item->TryGetArrayField(TEXT("keyed_operation_roots"), Keyed)) for (const auto& Root : *Keyed) {
+            if (Item->TryGetArrayField(TEXT("keyed_operation_roots"), Keyed)) for (const auto& KeyedRoot : *Keyed) {
                 FString Name;
-                if (!Root || !Root->TryGetString(Name)) return Fail(Error, TEXT("workspace_committed_record_invalid"), TEXT("An accepted keyed root is invalid."));
+                if (!KeyedRoot || !KeyedRoot->TryGetString(Name)) return Fail(Error, TEXT("workspace_committed_record_invalid"), TEXT("An accepted keyed root is invalid."));
                 KeyedRoots.Add(MoveTemp(Name));
             }
             FAcceptedFact Incoming; Incoming.Desired = MoveTemp(Unit); Incoming.KeyedRoots = MoveTemp(KeyedRoots);
@@ -694,19 +694,20 @@ bool TryResolveUnconsumedAuthoring(const FString& Root, const FResolvedSemanticW
                 if (!StateSemantic::TryCompareValues(*Accepted, *Current, TEXT("/"), Resources, Compared, Failure)) { Error.SetFailure(MoveTemp(Failure)); return false; }
                 if (Compared.IsEquivalent()) Values.Add(Field.Key, Field.Value);
             }
-            for (const auto& Root : Fact.KeyedRoots) {
-                const auto* BeforeRows = Fact.Desired->FindValue(Root);
-                const auto* Rows = Values.Find(Root);
+            for (const auto& KeyedRoot : Fact.KeyedRoots) {
+                const auto* BeforeRows = Fact.Desired->FindValue(KeyedRoot);
+                const auto* Rows = Values.Find(KeyedRoot);
                 if (!BeforeRows || !Rows || (*BeforeRows)->GetKind() != StateSemantic::EUeAgentValueKind::Object
                     || (*Rows)->GetKind() != StateSemantic::EUeAgentValueKind::Object)
                     return Pending(TEXT("workspace_committed_author_structure_conflict"), TEXT("The newer keyed author collection has a different declared shape; both inputs remain available."));
                 TArray<TPair<FString, StateSemantic::FUeAgentCanonicalValueRef>> PendingRows;
+                const auto AcceptedRows = IndexCommittedRows(**BeforeRows);
                 for (const auto& Row : (*Rows)->GetObjectItems()) {
-                    const auto* Accepted = (*BeforeRows)->GetObjectItems().FindByPredicate([&](const auto& Item) { return Item.Key == Row.Key; });
+                    const auto* Accepted = AcceptedRows.FindRef(Row.Key);
                     if (!Accepted) { PendingRows.Add(Row); continue; }
                     StateSemantic::FUeAgentSemanticComparison Compared;
                     StateSemantic::FUeAgentStateSemanticError Failure;
-                    if (!StateSemantic::TryCompareValues(Accepted->Value, Row.Value, TEXT("/"), Resources, Compared, Failure)) { Error.SetFailure(MoveTemp(Failure)); return false; }
+                    if (!StateSemantic::TryCompareValues(*Accepted, Row.Value, TEXT("/"), Resources, Compared, Failure)) { Error.SetFailure(MoveTemp(Failure)); return false; }
                     if (!Compared.IsEquivalent()) return Pending(TEXT("workspace_committed_author_structure_conflict"),
                         TEXT("A newer author edit changes the same accepted keyed operation. Its actual identity must be reconciled; the prior operation was not replayed."));
                 }
@@ -714,7 +715,7 @@ bool TryResolveUnconsumedAuthoring(const FString& Root, const FResolvedSemanticW
                 StateSemantic::FUeAgentCanonicalValuePtr Selected;
                 StateSemantic::FUeAgentStateSemanticError Failure;
                 if (!StateSemantic::FUeAgentCanonicalValue::TryObject(MoveTemp(PendingRows), Resources, Selected, Failure)) { Error.SetFailure(MoveTemp(Failure)); return false; }
-                Values.Add(Root, Selected.ToSharedRef());
+                Values.Add(KeyedRoot, Selected.ToSharedRef());
             }
             if (!bPendingRows) Remaining.Remove(Pair.Key);
             else Replacements.Add(Pair.Key, Authored->WithValues(MoveTemp(Values)));
@@ -837,7 +838,7 @@ bool TrySelectCommittedWorkspaceExport(const FString& Root, const FString& Targe
         if (!CheckStateField(TEXT("publication_generation"), Fingerprint, Out.SourcePublication.Generation)) return false;
     } else if (!CheckStateField(TEXT("model_fingerprint"), Fingerprint, PublishedSemanticFingerprint)) return false;
     TSet<FString> PublishedPendingDocuments;
-    if (!Out.SourcePublication.ScopedMachineBuckets.IsSet() || !Out.SourcePublication.ExpandedAuthorDocuments.IsSet()
+    if (!Out.SourcePublication.BucketOrganization.IsSet() || !Out.SourcePublication.ExpandedAuthorDocuments.IsSet()
         || !Out.SourcePublication.PublishedUnitCount.IsSet())
         return FailWorkspaceDataflowHandoff(Error, TEXT("committed.destination_selection"),
             TEXT("machine_bucket_organization / published_unit_count / expanded_author_documents"), Root,
@@ -1042,20 +1043,21 @@ void FCommittedWorkspaceTransaction::Initialize(const FString& TargetKind, const
                 auto Values = Desired->GetValues();
                 const auto* EffectiveUnit = AcceptedSource->GetModel()->FindUnit(Id);
                 TArray<TSharedPtr<FJsonValue>> Names;
-                for (const auto& Root : *Roots) {
+                for (const auto& KeyedRoot : *Roots) {
                     FKeyedItemProjectionContract Contract;
-                    if (!TryGetKeyedItemProjectionContract(Root, Contract) || !Contract.bEmitOperationRecords) continue;
-                    Names.Add(MakeShared<FJsonValueString>(Root));
-                    const auto* RawRows = Values.Find(Root);
-                    const auto* Selected = EffectiveUnit ? EffectiveUnit->FindValue(Root) : nullptr;
+                    if (!TryGetKeyedItemProjectionContract(KeyedRoot, Contract) || !Contract.bEmitOperationRecords) continue;
+                    Names.Add(MakeShared<FJsonValueString>(KeyedRoot));
+                    const auto* RawRows = Values.Find(KeyedRoot);
+                    const auto* Selected = EffectiveUnit ? EffectiveUnit->FindValue(KeyedRoot) : nullptr;
                     if (!RawRows || !Selected || (*RawRows)->GetKind() != StateSemantic::EUeAgentValueKind::Object || (*Selected)->GetKind() != StateSemantic::EUeAgentValueKind::Object) continue;
                     TArray<TPair<FString, StateSemantic::FUeAgentCanonicalValueRef>> Rows;
+                    const auto SelectedKeys = IndexCommittedRows(**Selected);
                     for (const auto& Row : (*RawRows)->GetObjectItems())
-                        if ((*Selected)->GetObjectItems().ContainsByPredicate([&](const auto& Key) { return Key.Key == Row.Key; })) Rows.Add(Row);
+                        if (SelectedKeys.Contains(Row.Key)) Rows.Add(Row);
                     StateSemantic::FUeAgentCanonicalValuePtr SelectedRows;
                     StateSemantic::FUeAgentStateSemanticError Failure;
                     if (!StateSemantic::FUeAgentCanonicalValue::TryObject(MoveTemp(Rows), Resources, SelectedRows, Failure)) { PreparationError.SetFailure(MoveTemp(Failure)); return; }
-                    Values.Add(Root, SelectedRows.ToSharedRef());
+                    Values.Add(KeyedRoot, SelectedRows.ToSharedRef());
                 }
                 if (!Names.IsEmpty()) {
                     Item->SetArrayField(TEXT("keyed_operation_roots"), MoveTemp(Names));
@@ -1127,7 +1129,7 @@ void FCommittedWorkspaceTransaction::Initialize(const FString& TargetKind, const
                         const auto* Roots = AcceptedSource->GetResolvedKeyedOperationRoots().Find(Id);
                         if (!Roots || Roots->IsEmpty()) continue;
                         auto Values = Actual->GetValues();
-                        for (const auto& Root : *Roots) Values.Remove(Root);
+                        for (const auto& KeyedRoot : *Roots) Values.Remove(KeyedRoot);
                         KeyedMetadata = KeyedAcceptedUnit(*Actual, MoveTemp(Values));
                         Actual = &KeyedMetadata.GetValue();
                     }

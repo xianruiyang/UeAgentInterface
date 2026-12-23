@@ -1,4 +1,5 @@
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingGeometryMechanicsBoundary.h"
+#include "DomainAdapters/ModelingGeometry/UeAgentModelingSolid.h"
 
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingVoxelGrid.h"
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingMechanics.h"
@@ -40,7 +41,8 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry
 			TEXT("mesh.attribute.normals.recompute"), TEXT("mesh.attribute.uv.auto"),
 			TEXT("mesh.attribute.uv.project"), TEXT("mesh.collision.convex.generate"),
 			TEXT("mesh.collision.simple.generate"), TEXT("mesh.primitive.box.create"),
-			TEXT("mesh.primitive.cylinder.create"), TEXT("mesh.primitive.plane.create"),
+			TEXT("mesh.primitive.cylinder.create"), TEXT("mesh.primitive.hemisphere.create"),
+			TEXT("mesh.primitive.plane.create"),
 			TEXT("mesh.primitive.ramp.create"), TEXT("mesh.primitive.ramp_corner.create"),
 			TEXT("mesh.primitive.sphere.create"), TEXT("mesh.primitive.stairs.create"),
 			TEXT("mesh.topology.boolean"), TEXT("mesh.topology.edges.bevel"),
@@ -73,9 +75,9 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry
 			TEXT("accept_tool"), TEXT("cancel_tool"),
 			TEXT("set_actor_selection"),
 			TEXT("set_selection_mode"), TEXT("clear_mesh_selection"),
-			TEXT("select_via_screen"), TEXT("save_mesh_asset"),
+			TEXT("select_via_screen"), TEXT("save_mesh_asset"), TEXT("create_static_mesh_asset"),
 		};
-		return Actions.Contains(Action);
+	return Actions.Contains(Action) || Solid::IsAction(Action);
 	}
 
 	TSharedRef<const IUeAgentModelingSessionNativeMechanicsPort>

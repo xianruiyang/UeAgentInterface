@@ -1039,7 +1039,9 @@ namespace UE::UAI::BindingGateway::Operation
 				if (FailureStage != TEXT("execution"))
 				{
 					OutError.VerificationStatus = LexToString(Outcome.GetStatus());
-					OutError.EffectOutcome = LexToString(Outcome.GetEffectOutcome());
+					// A verifier may already have recovered the failed observation.
+					// Preserve that final effect instead of replacing it with its pre-rollback view.
+					if (OutError.EffectOutcome.IsEmpty()) OutError.EffectOutcome = LexToString(Outcome.GetEffectOutcome());
 					FUeAgentCanonicalValuePtr VerificationView;
 					FVerificationError ViewError;
 					TSharedPtr<FJsonValue> VerificationJson;

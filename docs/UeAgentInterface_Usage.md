@@ -90,14 +90,16 @@ query/export -> choose one command -> execute -> settle/save -> independent read
 
 ## HJSON authoring
 
-复杂资产优先使用服务端结构化 HJSON export/apply/readback：
+资产使用 CLI 和 SDK 共用的三条合同。
 
-1. 先导出目标、直接引用和必要 owner context。
-2. 通过 profile、字段投影、引用和文件拆分控制 token。
-3. 类属性、对象/节点属性、图结构和关系使用统一对象/属性/关系模型。
-4. `update` 保留省略字段；`replace` 只使用服务端合同声明的原生默认值。
-5. 写入前携带导出 revision；写入后由 C++ owner 负责 Planning、执行、保存与独立读回。
-6. Python 不解析、合并或重建 HJSON 业务语义。
+1. 已知 UE 资产可直接 `asset.open(at=...)`。需要定位已有对象、真实关系、填写规则或原生候选时用 `asset.find`，返回的位置可以直接复用。
+2. 新建时在目标目录查询 `want="addable"`，将候选的 `create` 及必需输入交给 `asset.open`。此时只生成草稿。
+3. 编辑返回的绝对 `draft` 目录中的业务文件，调用 `asset.apply(drafts=[draft])` 保存。检查用 `mode="check"`，预览配置可单独选 `scope="preview"`。
+4. C++ 领域负责原生构造、通知、保存和读回。冲突或失败按结果中的位置和实际包状态继续。机器基线由服务端维护。
+
+蓝图节点和组件的新增候选从图、引脚或 SCS 父组件上的 `asset.find` 取得。复制既有 Niagara 模板并完成编译使用 `niagara.asset.duplicate`。查询独立的原生图结构、属性存在状态或引脚接口使用 `content_graph.compound` 的 `section/options`，返回按节分组的条目。字段选择、状态层与求值边界见 [ContentGraph 查询合同](active/t06_non_hjson_query_migration.md)。
+
+已有旧格式目录、项目设置和显式外部文件输入继续使用各自的 workspace handle，其布局和恢复规则见下列分册。
 
 完整规则见 `HjsonAuthoring_Guide.md`、`hjson-authoring/` 分册，以及
 `active/t07_hjson_model.md` 至 `active/t10_operation_lifecycle_core.md` 和

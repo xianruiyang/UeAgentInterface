@@ -10,6 +10,9 @@
 #include "MovieSceneSequence.h"
 #include "MovieSceneCommonHelpers.h"
 #include "Tracks/MovieSceneColorTrack.h"
+#include "Tracks/MovieSceneCameraCutTrack.h"
+#include "Tracks/MovieScene3DTransformTrack.h"
+#include "Sections/MovieSceneCameraCutSection.h"
 #include "Tracks/MovieSceneStringTrack.h"
 #include "Animation/MovieScene2DTransformTrack.h"
 #include "Animation/MovieSceneMarginTrack.h"
@@ -32,10 +35,19 @@
 #include "UObject/UObjectGlobals.h"
 #include "MovieSceneNameableTrack.h"
 #include "Misc/ScopeExit.h"
+#include "Misc/Base64.h"
+#include "Serialization/MemoryWriter.h"
 
 namespace UE::UAI::Authoring::Timeline
 {
 	using Json::Fail;
+static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
+{
+	TArray<UMovieSceneTrack*> Result;
+	for (auto* Track : Scene.GetTracks()) Result.Add(Track);
+	if (auto* Track=Scene.GetCameraCutTrack()) Result.AddUnique(Track);
+	return Result;
+}
 	namespace ScalarChannel
 	{
 		bool HasRequiredSectionContext(const UMovieSceneTrack& Track)
@@ -319,6 +331,12 @@ namespace UE::UAI::Authoring::Timeline
 			TStrongObjectPtr<UClass> Class;
 		};
 
+		bool IsComponentTransformContext(const UObject* Object, const FString& Path)
+		{
+			return (Path.IsEmpty() || Path == TEXT("Transform")) && Object &&
+				MovieSceneHelpers::SceneComponentFromRuntimeObject(const_cast<UObject*>(Object)) != nullptr;
+		}
+
 		bool CollectTrackClasses(const UMovieScene& Scene, const FProperty* Property,
 			TArray<FTrackClassCandidate>& Result, UE::UAI::Contract::FDiagnostic& OutError)
 		{
@@ -394,7 +412,7 @@ namespace UE::UAI::Authoring::Timeline
 			// These values have native structural owners in this adapter.
 			Policy.ExcludedProperties = {TEXT("DisplayName"), TEXT("SectionRange"), TEXT("TransformMask"), TEXT("SectionToKey"),
 				TEXT("PropertyName"), TEXT("PropertyPath"), TEXT("PropertyClass"), TEXT("bClassProperty"),
-				TEXT("Enum"), TEXT("NumChannelsUsed"), TEXT("ChannelsUsed")};
+				TEXT("Enum"), TEXT("NumChannelsUsed"), TEXT("ChannelsUsed"), TEXT("CameraBindingID")};
 			Policy.IncludeProperty = [](const FProperty* Property, const void*, const UObject*) {
 				const auto* Struct = CastField<FStructProperty>(Property);
 				return !Struct || !Struct->Struct->IsChildOf(FMovieSceneChannel::StaticStruct());
@@ -703,7 +721,7 @@ namespace UE::UAI::Authoring::Timeline
 					for (const auto& Id : BindingIds) if (!Folder->GetChildObjectBindings().Contains(Id)) Folder->AddChildObjectBinding(Id);
 					TArray<UMovieSceneTrack*> Tracks;
 					for (const auto& Ref : Row.RootTracks)
-						for (auto* Track : Scene.GetTracks()) if (Ref.Key == TEXT("root_track:") + Track->GetName()) Tracks.Add(Track);
+					for (auto* Track : RootTracksWithCamera(Scene)) if (Ref.Key == TEXT("root_track:") + Track->GetName()) Tracks.Add(Track);
 					const auto OldTracks = Folder->GetChildTracks();
 					for (auto* Track : OldTracks) if (!Tracks.Contains(Track)) Folder->RemoveChildTrack(Track);
 					for (auto* Track : Tracks) if (!Folder->GetChildTracks().Contains(Track)) Folder->AddChildTrack(Track);
@@ -943,7 +961,8 @@ namespace UE::UAI::Authoring::Timeline
 	{
 		const FProperty* Property = PropertyObject && !PropertyPath.IsEmpty()
 			? FTrackInstancePropertyBindings::FindProperty(PropertyObject, PropertyPath) : nullptr;
-		if (!PropertyPath.IsEmpty() && !Property) {
+		const bool bVirtualTransform = !Property && !PropertyPath.IsEmpty() && IsComponentTransformContext(PropertyObject, PropertyPath);
+		if (!PropertyPath.IsEmpty() && !Property && !bVirtualTransform) {
 			OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("timeline_track_property_unresolved"), !PropertyObject ? TEXT("Property track discovery requires a property owner object.") : TEXT("The requested property path does not resolve on the track owner."), TEXT("authoring"));
 			OutError.SourceKind = TEXT("native_result");
 			OutError.PropertyPath = PropertyPath;
@@ -956,7 +975,8 @@ namespace UE::UAI::Authoring::Timeline
 		TArray<FTrackClassCandidate> Candidates;
 		if (!CollectTrackClasses(Scene, Property, Candidates, OutError)) return false;
 		for (const auto& Candidate : Candidates)
-			if (Query.IsEmpty() || Candidate.Selection.Name.Contains(Query) || Candidate.Class->GetName().Contains(Query))
+			if ((!bVirtualTransform || Candidate.Class->IsChildOf(UMovieScene3DTransformTrack::StaticClass())) &&
+				(Query.IsEmpty() || Candidate.Selection.Name.Contains(Query) || Candidate.Class->GetName().Contains(Query.Replace(TEXT(" "),TEXT("")))))
 				Entries.Add(Candidate.Selection);
 		Entries.StableSort([](const auto& A, const auto& B) { return A.Name < B.Name; });
 		return ContentDiscovery::TryBuildCandidateNamesOnlyPayload(Entries, ContentDiscovery::ENameComparison::CaseSensitive, OutPayload, OutError);
@@ -1044,6 +1064,9 @@ namespace UE::UAI::Authoring::Timeline
 			const FTimelineAnimationSection* Desired;
 		};
 		TArray<FSectionChange> SectionAdditions, SectionUpdates;
+		TMap<const FTimelineAnimationSection*,FString> ChangedCameras;
+		TMap<FString,FGuid> CameraBindingIds;
+		bool bCameraTrackAdded=false;
 		TArray<TPair<UMovieSceneTrack*, UMovieSceneSection*>> SectionRemovals;
 		struct FTrackRemoval { UMovieSceneTrack* Track; const FTimelineAnimationTrack* Before; };
 		TArray<FTrackRemoval> TrackRemovals;
@@ -1051,6 +1074,7 @@ namespace UE::UAI::Authoring::Timeline
 		TMap<FGuid, const FTimelineAnimationBinding*> RemovedBindingSources;
 		struct FBindingAddition { const FTimelineAnimationBinding* Desired; FMovieSceneObjectBinding Binding; };
 		TArray<FBindingAddition> BindingAdditions;
+		TArray<TPair<FGuid, FMovieSceneObjectBinding>> BindingRepairs;
 		TArray<TPair<UMovieSceneNameableTrack*, FString>> TrackRenames;
 		struct FTrackAddition { UClass* Class; FGuid Binding; const FTimelineAnimationTrack* Desired; FProperty* Property; };
 		TArray<FTrackAddition> TrackAdditions;
@@ -1146,16 +1170,25 @@ namespace UE::UAI::Authoring::Timeline
 				{
 					FProperty* Property = BoundObject && !AfterTrack.PropertyPath.IsEmpty()
 						? FTrackInstancePropertyBindings::FindProperty(BoundObject, AfterTrack.PropertyPath) : nullptr;
-					if (!AfterTrack.PropertyPath.IsEmpty() && Binding.IsValid() && ResolveBinding && !Property)
+					const bool bComponentTransform = !Property && IsComponentTransformContext(BoundObject, AfterTrack.PropertyPath);
+					if (!AfterTrack.PropertyPath.IsEmpty() && Binding.IsValid() && ResolveBinding && !Property && !bComponentTransform)
 					return RejectStructure(TEXT("The bound object has no property matching the requested property track."), TEXT("/property_path"), TEXT("a property of the bound object"), MakeShared<FJsonValueString>(AfterTrack.PropertyPath));
 					UClass* Class = AfterTrack.SourceRecord ? ResolveTrackClass(MovieScene, *AfterTrack.SourceRecord, PropertyError, Property) : nullptr;
 					if (!Class) {
 						if (!PropertyError.IsEmpty()) return false;
 						return RejectStructure(TEXT("The new track has no source record from which to resolve its class."), TEXT("/name"), TEXT("track creation record"));
 					}
+					if (Class->IsChildOf(UMovieSceneCameraCutTrack::StaticClass()))
+					{
+						if (!OwnerSequence || Binding.IsValid() || MovieScene.GetCameraCutTrack() || bCameraTrackAdded)
+							return RejectStructure(TEXT("Camera Cuts uses the sequence's single root camera track."),TEXT("/name"),TEXT("an available root camera track"));
+						bCameraTrackAdded=true;
+					}
 					if (!Class->IsChildOf(UMovieSceneNameableTrack::StaticClass()) && !AfterTrack.DisplayName.IsEmpty())
 					return RejectStructure(TEXT("This native track class does not support changing its display name."), TEXT("/display_name"), TEXT("unchanged display name"), MakeShared<FJsonValueString>(AfterTrack.DisplayName));
-					if (Class->IsChildOf(UMovieScenePropertyTrack::StaticClass()) && Binding.IsValid() && ResolveBinding && !Property)
+					const bool bNativeTransform = bComponentTransform && Class->IsChildOf(UMovieScene3DTransformTrack::StaticClass());
+					if (Binding.IsValid() && ResolveBinding && !Property && !bNativeTransform &&
+						(Class->IsChildOf(UMovieScenePropertyTrack::StaticClass()) || !AfterTrack.PropertyPath.IsEmpty()))
 					return RejectStructure(TEXT("The bound object has no property matching the requested property track."), TEXT("/property_path"), TEXT("a property of the bound object"), MakeShared<FJsonValueString>(AfterTrack.PropertyPath));
 					// Native defaults are exported after creation for subsequent section authoring.
 					if (!AfterTrack.Sections.IsEmpty()) return RejectStructure(TEXT("Create and export the new track before authoring its native sections."), TEXT("/sections"), TEXT("empty sections for initial track creation"), MakeShared<FJsonValueNumber>(AfterTrack.Sections.Num()));
@@ -1210,6 +1243,24 @@ namespace UE::UAI::Authoring::Timeline
 					TRange<FFrameNumber> DesiredRange;
 					if (!ParseRange(AfterSection.Range, DesiredRange)) return Json::PrefixChildFailure(AfterSection.SourceRecord, TEXT("/range"), PropertyError);
 					const int32* ExistingIndex = SectionsByRef.Find(AfterSection.SectionRef);
+					if (const auto Camera=AfterSection.SourceRecord ? AfterSection.SourceRecord->TryGetField(TEXT("camera")) : nullptr)
+					{
+						if (!NativeTrack->IsA<UMovieSceneCameraCutTrack>())
+							return RejectStructure(TEXT("Only a Camera Cut section accepts a camera binding."),TEXT("/camera"),TEXT("Camera Cut section"));
+						const auto Before=ExistingIndex ? BeforeTrack.Sections[*ExistingIndex].SourceRecord : nullptr;
+						const auto Prior=Before ? Before->TryGetField(TEXT("camera")) : nullptr;
+						if (!Prior || !FJsonValue::CompareEqual(*Camera,*Prior))
+						{
+							FString Key;
+							if (Camera->Type!=EJson::Null && !Camera->TryGetString(Key) && !HjsonWorkspace::TryGetNewKeyedItemReference(*Camera,Key))
+								return RejectStructure(TEXT("Choose a local sequence camera binding."),TEXT("/camera"),TEXT("a sequence binding"));
+							if (!Key.IsEmpty() && !Structure.Bindings.ContainsByPredicate([&](const auto& Row){ return Row.BindingRef==Key; }))
+								return RejectStructure(TEXT("The camera binding is unavailable in this sequence."),TEXT("/camera"),TEXT("a retained local binding"));
+							FGuid ExistingGuid;
+							if (FGuid::ParseExact(Key,EGuidFormats::Digits,ExistingGuid)) CameraBindingIds.Add(Key,ExistingGuid);
+							ChangedCameras.Add(&AfterSection,Key);
+						}
+					}
 					if (!ExistingIndex)
 					{
 						TStrongObjectPtr<UMovieSceneTrack> DefaultTrack(ScalarChannel::MakeSectionTemplateTrack(*NativeTrack));
@@ -1234,7 +1285,7 @@ namespace UE::UAI::Authoring::Timeline
 					if (BeforeSection.SourceRef != AfterSection.SourceRef) return RejectReference(TEXT("An existing section cannot change its external source reference."), TEXT("/source_ref"), AfterSection.SourceRef);
 					if (!ValidateNativeChannels(*NativeSection, AfterSection.NativeChannels)
 						|| !PrepareProperties(*NativeSection, AfterSection.Properties)) return false;
-					if (!SameRange(BeforeSection.Range, AfterSection.Range))
+					if (!SameRange(BeforeSection.Range, AfterSection.Range) || ChangedCameras.Contains(&AfterSection))
 						SectionUpdates.Add({NativeTrack, NativeSection, DesiredRange, {}, nullptr, &AfterSection});
 					if (!PrepareChannels(*NativeSection, BeforeSection.Channels, AfterSection.Channels, KeyEdits)) return false;
 				}
@@ -1248,7 +1299,7 @@ namespace UE::UAI::Authoring::Timeline
 			return true;
 		};
 		UMovieScene* Scene = (&MovieScene);
-		if (!PrepareTracks(Current.RootTracks, Structure.RootTracks, Scene->GetTracks(), FGuid(), nullptr)) return Unsupported();
+		if (!PrepareTracks(Current.RootTracks, Structure.RootTracks, RootTracksWithCamera(*Scene), FGuid(), nullptr)) return Unsupported();
 		FailureSource.Reset(); FailureContext.Reset();
 		TMap<FString, const FTimelineAnimationBinding*> BindingsByRef;
 		for (const auto& Before : Current.Bindings)
@@ -1301,13 +1352,21 @@ namespace UE::UAI::Authoring::Timeline
 			FMovieSceneObjectBinding BoundObject;
 			const bool bNewTrack = After.Tracks.ContainsByPredicate([&](const auto& Track) {
 				return !Before.Tracks.ContainsByPredicate([&](const auto& Prior) { return Prior.TrackRef == Track.TrackRef; }); });
-			if (bNewTrack && ResolveBinding && !ResolveBinding(Before, BoundObject, PropertyError)) {
+			const bool bMissingObject = Before.ObjectRef.IsEmpty() && !After.ObjectRef.IsEmpty();
+			if ((bNewTrack || bMissingObject) && ResolveBinding && !ResolveBinding(bMissingObject ? After : Before, BoundObject, PropertyError)) {
 				if (PropertyError.IsEmpty()) RejectStructure(TEXT("The binding resolver could not resolve the existing binding and returned no diagnostic."), TEXT("/object_ref"), TEXT("resolved existing binding"));
 				return Unsupported();
 			}
 			if (!NativeBinding) { RejectReference(TEXT("The captured native binding no longer exists."), TEXT("/binding_ref"), After.BindingRef); return Unsupported(); }
 			if (Before.BindingKind != After.BindingKind) { RejectStructure(TEXT("An existing binding cannot change its kind."), TEXT("/binding_kind"), Before.BindingKind, MakeShared<FJsonValueString>(After.BindingKind)); return Unsupported(); }
-			if (Before.ObjectRef != After.ObjectRef) { RejectReference(TEXT("An existing binding cannot change its bound object reference."), TEXT("/object_ref"), After.ObjectRef); PropertyError.ExpectedEvidence = MakeShared<FJsonValueString>(Before.ObjectRef); return Unsupported(); }
+			if (Before.ObjectRef != After.ObjectRef) {
+				if (!bMissingObject || !BoundObject.bRepairsOriginalObject || !BoundObject.Install) {
+					RejectReference(TEXT("An existing binding cannot change its bound object reference."), TEXT("/object_ref"), After.ObjectRef);
+					PropertyError.ExpectedEvidence = MakeShared<FJsonValueString>(Before.ObjectRef);
+					return Unsupported();
+				}
+				BindingRepairs.Emplace(BindingGuid, BoundObject);
+			}
 			if (!PrepareTracks(Before.Tracks, After.Tracks, NativeBinding->GetTracks(), BindingGuid, BoundObject.Object)) return Unsupported();
 			if (After.Tags.IsSet())
 			{
@@ -1389,6 +1448,7 @@ namespace UE::UAI::Authoring::Timeline
 				if (Prepared.Desired->SourceRecord) UeAgentAuthoringDiagnostics::LocateAuthoringSource(PropertyError, *Prepared.Desired->SourceRecord);
 				return Fail(OutError, PropertyError);
 			}
+		BindingAdditions.StableSort([](const auto& A, const auto& B) { return !A.Binding.ParentObject && B.Binding.ParentObject; });
 		for (const auto& Addition : BindingAdditions)
 		{
 			Scene->Modify();
@@ -1409,6 +1469,7 @@ namespace UE::UAI::Authoring::Timeline
 				Scene->AddPossessable(Possessable, FMovieSceneBinding(Guid, Name));
 			}
 			else Guid = Scene->AddPossessable(Name, BoundClass);
+			CameraBindingIds.Add(Name,Guid);
 			if (!Guid.IsValid()) return NativeFailure(TEXT("timeline_binding_create_failed"), TEXT("The movie scene did not return a valid identity for the new binding."),
 				Addition.Desired->SourceRecord, TEXT("binding_ref"), BoundClass->GetName(), Addition.Desired->BindingRef);
 			if (Addition.Binding.Install)
@@ -1440,10 +1501,18 @@ namespace UE::UAI::Authoring::Timeline
 				for (const FString& Tag : Addition.Desired->Tags.GetValue())
 					Scene->TagBinding(FName(*Tag), UE::MovieScene::FFixedObjectBindingID(Guid, MovieSceneSequenceID::Root));
 		}
+		for (const auto& Repair : BindingRepairs)
+		{
+			OwnerSequence->Modify();
+			Scene->Modify();
+			OwnerSequence->UnbindPossessableObjects(Repair.Key);
+			if (!Repair.Value.Install(*OwnerSequence, Repair.Key, PropertyError)) return Fail(OutError, PropertyError);
+		}
 		for (const auto& Addition : TrackAdditions)
 		{
-			auto* Track = Addition.Binding.IsValid()
-				? Scene->AddTrack(Addition.Class, Addition.Binding) : Scene->AddTrack(Addition.Class);
+			auto* Track = Addition.Class->IsChildOf(UMovieSceneCameraCutTrack::StaticClass())
+				? Scene->AddCameraCutTrack(Addition.Class)
+				: Addition.Binding.IsValid() ? Scene->AddTrack(Addition.Class, Addition.Binding) : Scene->AddTrack(Addition.Class);
 			const auto& Desired = *Addition.Desired;
 			if (!Track) return NativeFailure(TEXT("timeline_track_create_failed"), TEXT("The movie scene could not create a track of the selected class."),
 				Desired.SourceRecord, TEXT("name"), Addition.Class->GetName(), Desired.TrackRef);
@@ -1473,8 +1542,21 @@ namespace UE::UAI::Authoring::Timeline
 			}
 		}
 		if (!KeyEdits.Apply(&PropertyError)) return Fail(OutError, PropertyError);
+		auto ApplyCamera=[&](UMovieSceneSection* Section,const FTimelineAnimationSection* Desired)
+		{
+			const FString* Name=ChangedCameras.Find(Desired);
+			if (!Name) return true;
+			auto* Cut=Cast<UMovieSceneCameraCutSection>(Section);
+			const FGuid Guid=CameraBindingIds.FindRef(*Name);
+			if (!Cut || (!Name->IsEmpty() && !MovieScene.FindBinding(Guid)))
+				return NativeFailure(TEXT("camera_binding_unavailable"),TEXT("The requested local camera binding is unavailable."),Desired->SourceRecord,TEXT("camera"),TEXT("Camera Cut"),Desired->SectionRef);
+			Cut->Modify();
+			Cut->SetCameraBindingID(Guid.IsValid() ? FMovieSceneObjectBindingID(UE::MovieScene::FRelativeObjectBindingID(Guid)) : FMovieSceneObjectBindingID());
+			return true;
+		};
 		for (const auto& Update : SectionUpdates)
 		{
+			if (!ApplyCamera(Update.Section,Update.Desired)) return false;
 			if (!TrySetMovieSceneSectionRange(*Update.Section, Update.Range, PropertyError)) {
 				if (Update.Desired->SourceRecord) UeAgentAuthoringDiagnostics::LocateAuthoringSource(PropertyError, *Update.Desired->SourceRecord, TEXT("range"));
 				return Fail(OutError, PropertyError);
@@ -1502,6 +1584,7 @@ namespace UE::UAI::Authoring::Timeline
 			}
 			if (!TrySetMovieSceneSectionRange(*Section, Addition.Range, PropertyError))
 				return Fail(OutError, PropertyError);
+			if (!ApplyCamera(Section,Addition.Desired)) return false;
 			Addition.Track->AddSection(*Section);
 			ScalarChannel::FChannelEdits NewKeys;
 			if (!PrepareChannels(*Section, {}, Addition.Channels, NewKeys)) return Fail(OutError, PropertyError);
@@ -1514,7 +1597,8 @@ namespace UE::UAI::Authoring::Timeline
 			TArray<UMovieSceneFolder*> Folders;
 			GetMovieSceneFoldersRecursive(Scene->GetRootFolders(), Folders);
 			for (auto* Folder : Folders) if (Folder->GetChildTracks().Contains(Track)) Folder->RemoveChildTrack(Track);
-			if (!Track || !Scene->RemoveTrack(*Track))
+			if (Track && Track==Scene->GetCameraCutTrack()) Scene->RemoveCameraCutTrack();
+			else if (!Track || !Scene->RemoveTrack(*Track))
 				return NativeFailure(TEXT("timeline_animation_level_sequence_track_remove_failed"), !Track ? TEXT("The native track to remove no longer exists.") : TEXT("The movie scene rejected removal of the track."),
 					Removal.Before->SourceRecord, TEXT("track_ref"), Removal.Before->DisplayName, Removal.Before->TrackRef);
 		}
@@ -1579,18 +1663,43 @@ namespace UE::UAI::Authoring::Timeline
 					Track->RemoveSectionAt(Index);
 				}
 		};
-		for (auto* Track : Scene->GetTracks()) RemoveEmptySections(Track);
+		for (auto* Track : RootTracksWithCamera(*Scene)) RemoveEmptySections(Track);
 		for (const auto& Binding : Scene->GetBindings())
 			for (auto* Track : Binding.GetTracks()) RemoveEmptySections(Track);
 		OutError = {};
 		return true;
 	}
 
+	// Preserve native value, time, tangents, weights and modes in the private
+	// verification image. Never encode struct padding or round a double to float.
+	template<class KeyType>
+	static void EncodeNumericKey(FArchive& Writer,FFrameNumber Time,const KeyType& Key)
+	{
+		Writer << Time.Value;
+		auto Number=[&](auto Value) { if (Value==0) Value=0; Writer << Value; };
+		Number(Key.Value); Number(Key.Tangent.ArriveTangent); Number(Key.Tangent.LeaveTangent);
+		Number(Key.Tangent.ArriveTangentWeight); Number(Key.Tangent.LeaveTangentWeight);
+		uint8 Interp=Key.InterpMode.GetValue(),Tangent=Key.TangentMode.GetValue(),Weight=Key.Tangent.TangentWeightMode.GetValue();
+		Writer << Interp << Tangent << Weight;
+	}
 	bool TryReadMovieSceneStructure(const UMovieScene& MovieScene, const FString& ClockId,
 		const TMap<FGuid, FMovieSceneBindingIdentity>& Identities, TSharedPtr<FJsonObject>& OutStructure,
-		FUeAgentTimelineAnimationExecutionError& OutError, bool bIncludeSequenceCollections)
+		FUeAgentTimelineAnimationExecutionError& OutError,bool bIncludeSequenceCollections)
+	{
+		return TryReadMovieSceneStructure(MovieScene,ClockId,Identities,OutStructure,OutError,bIncludeSequenceCollections,nullptr);
+	}
+	bool TryReadMovieSceneStructure(const UMovieScene& MovieScene, const FString& ClockId,
+		const TMap<FGuid, FMovieSceneBindingIdentity>& Identities, TSharedPtr<FJsonObject>& OutStructure,
+		FUeAgentTimelineAnimationExecutionError& OutError, bool bIncludeSequenceCollections,const FMovieSceneFloatKeyRanges* PrivateKeyRanges)
 	{
 		OutStructure.Reset(); OutError = {};
+		const double CaptureStart=FPlatformTime::Seconds();
+		int64 GeneratedKeyCount=0,GeneratedPageCount=0;
+		ON_SCOPE_EXIT
+		{
+			if (PrivateKeyRanges) UE_LOG(LogTemp,Display,TEXT("UAI Sequence private key capture keys=%lld pages=%lld seconds=%.6f"),
+				GeneratedKeyCount,GeneratedPageCount,FPlatformTime::Seconds()-CaptureStart);
+		};
 		const UMovieScene* Scene = &MovieScene;
 		const FFrameRate TickResolution = Scene->GetTickResolution();
 		auto Rate = [](const FFrameRate& Value)
@@ -1660,11 +1769,27 @@ namespace UE::UAI::Authoring::Timeline
 				const auto DefaultKey = ScalarChannel::CaptureKeyDefault(Channel, &NativeSection);
 				DefaultKey->SetObjectField(TEXT("time"), Point(0));
 				Record->SetObjectField(TEXT("default_key"), DefaultKey);
-				if (const auto Definition = ScalarChannel::CaptureValueDefinition(Channel, &NativeSection)) Record->SetObjectField(TEXT("key_value_definition"), Definition);
+				const auto KeyValueDefinition = ScalarChannel::CaptureValueDefinition(Channel, &NativeSection);
+				Record->SetObjectField(TEXT("key_value_definition"), KeyValueDefinition);
 				ScalarChannel::CaptureProperties(NativeValue(), nullptr, &PropertiesDefinition);
 				if (PropertiesDefinition) Record->SetObjectField(TEXT("key_properties_definition"), PropertiesDefinition);
 				TArray<TSharedPtr<FJsonValue>> Keys;
 				const auto Times = Channel.GetData().GetTimes(); const auto Values = Channel.GetData().GetValues();
+				Keys.Reserve(Times.Num());
+				const TArray<TRange<FFrameNumber>>* Ranges=nullptr;
+				if constexpr (std::is_same_v<NativeChannel,FMovieSceneFloatChannel>)
+					if (PrivateKeyRanges) Ranges=PrivateKeyRanges->Channels.Find(&Channel);
+				TSharedPtr<FJsonObject> Pages;
+				TArray<uint8> Packed;
+				int32 PageFirst=0;
+				const auto Flush=[&]()
+				{
+					if (Packed.IsEmpty()) return;
+					if (!Pages) Pages=MakeShared<FJsonObject>();
+					Pages->SetStringField(FString::FromInt(PageFirst),FBase64::Encode(Packed));
+					++GeneratedPageCount;
+					Packed.Reset();
+				};
 				for (int32 Index = 0; Index < Times.Num(); ++Index)
 				{
 					if (!ScalarChannel::TValueAccess<NativeValue>::IsValid(Values[Index])) {
@@ -1677,15 +1802,37 @@ namespace UE::UAI::Authoring::Timeline
 							OutError.ActualValue = MakeShared<FJsonValueString>(ScalarChannel::Lexeme(Values[Index].Value));
 						OutError.SourceKind = TEXT("native_result"); return false;
 					}
+					if constexpr (std::is_same_v<NativeChannel,FMovieSceneFloatChannel> || std::is_same_v<NativeChannel,FMovieSceneDoubleChannel>)
+					{
+						// Ranges identify Control Rig curves. A physical transform can
+						// replace ranges on any double channel, including old keys.
+						if ((std::is_same_v<NativeChannel,FMovieSceneDoubleChannel> && PrivateKeyRanges) ||
+							(Ranges && Ranges->ContainsByPredicate([&](const auto& Range){return Range.Contains(Times[Index]);})))
+						{
+							if (Packed.IsEmpty()) PageFirst=Index;
+							FMemoryWriter Writer(Packed,false,true);
+							EncodeNumericKey(Writer,Times[Index],Values[Index]);
+							++GeneratedKeyCount;
+							// Preserve original array indexes for ordinary keys and their source locations.
+							static const auto PackedSlot=MakeShared<FJsonValueNull>();
+							Keys.Add(PackedSlot);
+							if (Index-PageFirst==63) Flush();
+							continue;
+						}
+					}
+					Flush();
 					const auto Key = MakeShared<FJsonObject>();
 					Key->SetStringField(TEXT("key_ref"), Ref + TEXT(":key:") + FString::FromInt(Index));
 					Key->SetObjectField(TEXT("time"), Point(Times[Index].Value));
 					Key->SetStringField(TEXT("value_type"), ScalarChannel::ValueType(Channel, &NativeSection));
-					Key->SetField(ScalarChannel::ValueField<NativeChannel>(), ScalarChannel::CaptureValue(Channel, Values[Index]));
+					Key->SetField(ScalarChannel::ValueField<NativeChannel>(), ScalarChannel::CaptureValue(Channel, Values[Index], KeyValueDefinition));
 					if (const auto Properties = ScalarChannel::CaptureProperties(Values[Index], nullptr)) Key->SetField(TEXT("properties"), Properties);
 					Keys.Add(MakeShared<FJsonValueObject>(Key));
 				}
-				Record->SetArrayField(TEXT("keys"), Keys); Channels.Add(MakeShared<FJsonValueObject>(Record));
+				Flush();
+				if (Pages) Record->SetObjectField(std::is_same_v<NativeChannel,FMovieSceneDoubleChannel> ?
+					TEXT("private_double_key_pages") : TEXT("generated_float_key_pages"),Pages);
+				Record->SetArrayField(TEXT("keys"), MoveTemp(Keys)); Channels.Add(MakeShared<FJsonValueObject>(Record));
 				return true;
 			}, &NativeContext, &OutError);
 		};
@@ -1736,6 +1883,14 @@ namespace UE::UAI::Authoring::Timeline
 					return Fail(OutError, PropertyError);
 				Section->SetStringField(TEXT("section_ref"), SectionRef);
 				Section->SetStringField(TEXT("section_kind"), Kind);
+				if (auto* Cut=Cast<UMovieSceneCameraCutSection>(NativeSection))
+				{
+					const auto& Binding=Cut->GetCameraBindingID();
+					if (!Binding.IsValid()) Section->SetField(TEXT("camera"),MakeShared<FJsonValueNull>());
+					else if (FMovieSceneObjectBindingID(UE::MovieScene::FRelativeObjectBindingID(Binding.GetGuid()))==Binding)
+						Section->SetStringField(TEXT("camera"),Binding.GetGuid().ToString(EGuidFormats::Digits));
+					else Section->SetStringField(TEXT("camera_scope"),TEXT("external_sequence"));
+				}
 				Section->SetObjectField(TEXT("range"), Range(NativeSection->GetRange()));
 				TArray<TSharedPtr<FJsonValue>> Channels, NativeContext;
 				if (!CaptureChannels(*NativeSection, Channels, NativeContext)) {
@@ -1787,9 +1942,8 @@ namespace UE::UAI::Authoring::Timeline
 		};
 
 		TArray<TSharedPtr<FJsonValue>> RootTracks;
-		for (int32 Index = 0; Index < Scene->GetTracks().Num(); ++Index)
+		for (auto* NativeTrack : RootTracksWithCamera(*Scene))
 		{
-			UMovieSceneTrack* NativeTrack = Scene->GetTracks()[Index];
 			TSharedPtr<FJsonObject> Track;
 			if (!BuildTrack(NativeTrack,
 					TEXT("root_track:") + (NativeTrack ? NativeTrack->GetName() : FString()), Track))
@@ -1885,7 +2039,7 @@ namespace UE::UAI::Authoring::Timeline
 				Item->SetArrayField(TEXT("bindings"), MoveTemp(Members));
 				TArray<TSharedPtr<FJsonValue>> Tracks;
 				for (auto* Track : Folder->GetChildTracks()) {
-					if (!Track || !Scene->GetTracks().Contains(Track))
+					if (!Track || (!Scene->GetTracks().Contains(Track) && Track!=Scene->GetCameraCutTrack()))
 					{
 						auto Diagnostic = FDiagnostic::Failure(TEXT("timeline_animation_folder_track_unsupported"),
 							!Track ? TEXT("The folder contains a null track.")

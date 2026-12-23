@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "UeAgentNiagaraStageModuleAuthoring.h"
+#include "Domains/Niagara/UeAgentNiagaraStackValidation.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
@@ -941,6 +942,48 @@ namespace UeAgentNiagaraStageModuleAuthoring
 				: FPackageName::ObjectPathToPackageName(ActualObjectPath);
 			return !RequestedPackagePath.IsEmpty()
 				&& RequestedPackagePath.Equals(ActualPackagePath, ESearchCase::IgnoreCase);
+		}
+	}
+
+	void CollectScriptAttributeUses(const UNiagaraNodeFunctionCall& Module,TSet<FString>& Reads,
+		TSet<FString>& Writes,TSet<FString>& Unexamined)
+	{
+		TArray<const UNiagaraNodeFunctionCall*> Pending{&Module};
+		TSet<const UNiagaraGraph*> Seen;
+		for (int32 Index=0; Index<Pending.Num(); ++Index)
+		{
+			const auto* Call=Pending[Index];
+			const auto* Graph=Call->GetCalledGraph();
+			if (!Graph || !Call->FunctionScript)
+			{
+				Unexamined.Add(TEXT("external_function_or_data_interface"));
+				continue;
+			}
+			if (Seen.Contains(Graph)) continue;
+			Seen.Add(Graph);
+			TArray<UNiagaraNode*> Nodes;
+			Graph->BuildTraversal(Nodes,Call->FunctionScript->GetUsage(),FGuid(),false);
+			if (Nodes.IsEmpty()) Unexamined.Add(TEXT("script_output_unresolved"));
+			for (auto* Node:Nodes)
+			{
+				if (!Node) continue;
+				const auto Class=Node->GetClass()->GetFName();
+				if (Class==TEXT("NiagaraNodeCustomHlsl")) Unexamined.Add(TEXT("custom_hlsl"));
+				if (Class==TEXT("NiagaraNodeStaticSwitch") || Class==TEXT("NiagaraNodeIf") || Class==TEXT("NiagaraNodeSelect"))
+					Unexamined.Add(TEXT("conditional_execution"));
+				if (const auto* Nested=Cast<UNiagaraNodeFunctionCall>(Node)) Pending.Add(Nested);
+				const bool bWrite=IsParameterMapSetNode(Node);
+				if (!bWrite && !IsParameterMapGetNode(Node)) continue;
+				for (const auto* Pin:Node->Pins)
+				{
+					if (!Pin || Pin->bOrphanedPin || Pin->Direction!=(bWrite ? EGPD_Input : EGPD_Output) ||
+						(!bWrite && Pin->LinkedTo.IsEmpty())) continue;
+					const auto Name=Pin->PinName.ToString();
+					if (Name.StartsWith(TEXT("Particles.")) || Name.StartsWith(TEXT("Emitter.")) ||
+						Name.StartsWith(TEXT("System.")) || Name.StartsWith(TEXT("User.")))
+						(bWrite ? Writes : Reads).Add(Name);
+				}
+			}
 		}
 	}
 
@@ -2490,6 +2533,33 @@ namespace UeAgentNiagaraStageModuleAuthoring
 		}
 	}
 
+	TSharedRef<FJsonObject> GetDynamicInputDefaults(UNiagaraScript& Script)
+	{
+		const auto Inputs = MakeShared<FJsonObject>();
+		const auto* Source = Cast<UNiagaraScriptSource>(Script.GetSource(Script.GetExposedVersion().VersionGuid));
+		if (!Source || !Source->NodeGraph) return Inputs;
+		for (const auto& Pair : Source->NodeGraph->GetAllMetaData())
+		{
+			const auto* Variable = Pair.Value.Get();
+			const FString Name = Pair.Key.GetName().ToString();
+			if (!Variable || !Name.StartsWith(TEXT("Module.")) || Variable->GetIsStaticSwitch()) continue;
+			FResolvedModuleInput Input;
+			Input.InputVariable = Pair.Key;
+			FString Literal;
+			FString Kind;
+			TSharedPtr<FJsonValue> Value;
+			UE::UAI::Contract::FDiagnostic Error;
+			auto Entry = MakeShared<FJsonObject>();
+			if (Variable->DefaultMode == ENiagaraDefaultMode::Binding && Variable->DefaultBinding.IsValid())
+				Entry->SetStringField(TEXT("from"), Variable->DefaultBinding.GetName().ToString());
+			else if (TryGetLiteralScriptDefault(Input, Variable, Literal) &&
+				EncodeLiteralValue(Pair.Key.GetType(), Literal, Value, Kind, Error)) Entry->SetField(TEXT("value"), Value);
+			else continue;
+			Inputs->SetObjectField(Name, Entry);
+		}
+		return Inputs;
+	}
+
 	TSharedRef<FJsonObject> BuildModuleInputSchema(
 		UNiagaraNodeFunctionCall& ModuleNode, const UObject* OwningAsset)
 	{
@@ -2699,6 +2769,20 @@ namespace UeAgentNiagaraStageModuleAuthoring
 		UE::UAI::Contract::FDiagnostic& OutError)
 	{
 		bOutMatches = false;
+		bool bInherit = false;
+		if (Payload && Payload->TryGetBoolField(TEXT("reset_to_source"), bInherit) && bInherit)
+		{
+			bool Parent = false, Differs = false, Local = false;
+			if (UeAgentNiagaraStackValidation::InspectInputSource(ModuleNode, InputName, false, Parent, Differs, Local))
+			{
+				OutResolvedInputName = InputName;
+				bOutMatches = Parent ? !Differs : !Local;
+				return true;
+			}
+			OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("niagara_input_reset_unavailable"),
+				TEXT("The native stack has no reset action at this input."), TEXT("preflight"));
+			return false;
+		}
 		FNiagaraVariable Variable;
 		FGuid ScriptVariableGuid;
 		UEdGraphPin* InputPin = nullptr;
@@ -2962,6 +3046,20 @@ namespace UeAgentNiagaraStageModuleAuthoring
 		ON_SCOPE_EXIT {
 			if (Payload && !OutError.IsEmpty()) UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Payload, TEXT("input_apply"));
 		};
+		bool bInherit = false;
+		if (Payload && Payload->TryGetBoolField(TEXT("reset_to_source"), bInherit) && bInherit)
+		{
+			bool Parent = false, Differs = false, Local = false;
+			if (UeAgentNiagaraStackValidation::InspectInputSource(ModuleNode, InputName, true, Parent, Differs, Local))
+			{
+				bOutChanged = Parent ? Differs : Local;
+				OutResolvedInputName = InputName;
+				return true;
+			}
+			OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("niagara_input_reset_unavailable"),
+				TEXT("The native stack could not restore this input."), TEXT("niagara_authoring"));
+			return false;
+		}
 		const TSharedPtr<FJsonObject>* Value = nullptr;
 		FString Source;
 		if (Payload.IsValid()

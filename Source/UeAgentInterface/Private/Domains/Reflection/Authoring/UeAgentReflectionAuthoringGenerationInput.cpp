@@ -13,10 +13,16 @@
 #include "Engine/TextureCube.h"
 #include "Engine/Texture2D.h"
 #include "Engine/VolumeTexture.h"
+#include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
+#include "LevelSequence.h"
+#include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
+#include "Domains/Animation/BoneAuthoring/Output/UeAgentPhysicalObjectTracks.h"
 
 namespace UeAgentReflectionAuthoring::GenerationInput
 {
 namespace Native = UE::UAI::DomainAdapters::AssetDataSimpleEffect;
+namespace AnimationOutput = UE::UAI::BoneAuthoring::Output;
+namespace SequenceAnimation = UE::UAI::DomainAdapters::Sequence::Animation;
 namespace
 {
 const TCHAR* CubeFaces[] = {TEXT("positive_x"), TEXT("negative_x"), TEXT("positive_y"),
@@ -48,6 +54,9 @@ UE::UAI::Contract::FDiagnostic InvalidTarget(const FProfile& Profile, UObject& T
 }
 struct FPreparedInput
 {
+    TSharedPtr<FJsonObject> AnimationSource;
+    SequenceAnimation::FSeparationHints SeparationHints;
+    TSharedPtr<AnimationOutput::FProducerOutput> Publication;
     Native::FTextureSourcePreparedState Source;
     UE::UAI::Contract::FSourceLocation InputSource;
     FString SemanticAssetPath;
@@ -104,6 +113,27 @@ bool Prepare(const FProfile& Profile, UObject& Target, const TSharedPtr<const FJ
     const FString& SemanticAssetPath, TSharedPtr<FPreparedInput>& OutInput, UE::UAI::Contract::FDiagnostic& OutError)
 {
     OutInput.Reset();
+    if (Profile.TypeId == TEXT("sequence") && Extension && Extension->HasField(SequenceAnimation::Field))
+    {
+        const TSharedPtr<FJsonObject>* Source = nullptr;
+        UE::UAI::AssetEdit::FIssue Issue;
+        auto* Sequence = Cast<ULevelSequence>(&Target);
+        if (!Sequence || !Extension->TryGetObjectField(SequenceAnimation::Field, Source)
+            || !SequenceAnimation::Validate(*Sequence, *Source, Issue))
+        {
+            OutError = UE::UAI::Contract::FDiagnostic::Failure(Issue.Code.IsEmpty() ? TEXT("invalid_animation_source") : Issue.Code,
+                Issue.Message.IsEmpty() ? TEXT("Expected a Level Sequence animation document.") : Issue.Message, TEXT("generation_input"));
+            OutError.PropertyPath = FString::Join(Issue.Key, TEXT("."));
+            OutError.TargetPath = SemanticAssetPath;
+            return false;
+        }
+        OutInput = MakeShared<FPreparedInput>();
+        OutInput->AnimationSource = *Source;
+        OutInput->SemanticAssetPath = SemanticAssetPath;
+        if (auto* Batch=AnimationOutput::FSelectedBatch::Get())
+            OutInput->Publication=Batch->Producers.FindRef(SemanticAssetPath);
+        return true;
+    }
     if (Profile.GenerationInputField.IsEmpty() || !Extension.IsValid()
         || !Extension->HasField(Profile.GenerationInputField)) return true;
     auto* Texture = ResolveTarget(Profile, Target);
@@ -203,9 +233,53 @@ bool Prepare(const FProfile& Profile, UObject& Target, const TSharedPtr<const FJ
     return true;
 }
 
-bool Apply(UObject& Target, const TSharedPtr<FPreparedInput>& Input, UE::UAI::Contract::FDiagnostic& OutError)
+bool NeedsBoundary(const TSharedPtr<FPreparedInput>& Input)
+{
+    return Input && Input->Publication && Input->Publication->CaptureBoundary;
+}
+
+bool IncludesObjectTracks(const TSharedPtr<FPreparedInput>& Input)
+{
+    return Input && Input->Publication && Input->Publication->Objects.IsValid();
+}
+
+static bool NativeObjects(ULevelSequence& Sequence,const TSharedPtr<FPreparedInput>& Input,
+    UE::UAI::Contract::FDiagnostic& Error,bool Write)
+{
+    if (!IncludesObjectTracks(Input)) return true;
+    UE::UAI::AssetEdit::FIssue Issue;
+    const auto& Tracks=*Input->Publication->Objects;
+    if ((!Write || Tracks.Install(Sequence,Issue)) && Tracks.Verify(Sequence,Issue)) return true;
+    Error=UE::UAI::Contract::FDiagnostic::Failure(Issue.Code,Issue.Message,
+        Write?TEXT("generation_input"):TEXT("native_readback"));
+    Error.TargetPath=Input->SemanticAssetPath;
+    Error.PropertyPath=FString::Join(Issue.Key,TEXT("."));
+    return false;
+}
+
+bool Apply(UObject& Target, const TSharedPtr<FPreparedInput>& Input, UE::UAI::Contract::FDiagnostic& OutError, UObject* BeforeMovieSceneEdit,
+    const UE::UAI::Authoring::Timeline::FBoundedTranslationEdit* Translation)
 {
     if (!Input.IsValid()) return true;
+    if (Input->AnimationSource)
+    {
+        auto& Sequence=*CastChecked<ULevelSequence>(&Target);
+        if (!SequenceAnimation::Apply(Sequence, Input->AnimationSource, OutError,
+            Cast<ULevelSequence>(BeforeMovieSceneEdit),&Input->SeparationHints,Translation)) return false;
+        if (BeforeMovieSceneEdit && Input->Publication && Input->Publication->CaptureBoundary)
+        {
+            // Retain the isolated proposal, never the mutable editor target.
+            auto& Staged=Input->Publication->Staged;
+            Staged.Reset(DuplicateObject<ULevelSequence>(&Sequence,GetTransientPackage(),
+                MakeUniqueObjectName(GetTransientPackage(),ULevelSequence::StaticClass(),TEXT("PhysicalBoundary"))));
+            if (Staged.IsValid())
+            {
+                Staged->ClearFlags(RF_Standalone | RF_Public);
+                Staged->SetFlags(RF_Transient);
+            }
+        }
+        return NativeObjects(Sequence,Input,OutError,true);
+    }
     UE::UAI::ExecutionMutation::FExecutionMutationError Error;
     if (!Native::TryApplyTextureSourceReplacement(&Target, Input->Source, Error)) {
         Input->BindFailure(Error, &Target);
@@ -217,6 +291,12 @@ bool Apply(UObject& Target, const TSharedPtr<FPreparedInput>& Input, UE::UAI::Co
 bool Verify(UObject* Target, const TSharedPtr<FPreparedInput>& Input, UE::UAI::Contract::FDiagnostic& OutError)
 {
     if (!Input.IsValid()) return true;
+    if (Input->AnimationSource)
+    {
+        if (auto* Sequence = Cast<ULevelSequence>(Target)) return SequenceAnimation::Verify(*Sequence, Input->AnimationSource, OutError) && NativeObjects(*Sequence,Input,OutError,false);
+        OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("animation_sequence_missing"),TEXT("Cannot read the authored Sequence."),TEXT("native_readback"));
+        return false;
+    }
     UE::UAI::ExecutionMutation::FExecutionMutationError Error;
     if (!Native::TryVerifyTextureSourceAssembly(Target, Input->Source, Error)) {
         Input->BindFailure(Error, Target);

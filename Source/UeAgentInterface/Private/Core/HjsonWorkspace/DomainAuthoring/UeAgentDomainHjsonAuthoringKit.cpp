@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
+#include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
 
 #include "Algo/Unique.h"
 #include "Composition/HjsonImport/UeAgentSemanticWorkspaceImport.h"
@@ -988,7 +989,10 @@ namespace UE::UAI::HjsonWorkspace::DomainAuthoring
 
 		FString CanonicalDocument;
 		TArray<uint8> EntryBytes;
-		if (bReadableEntry)
+		bool bNativeReadable = false;
+		if (bReadableEntry && !TryWriteReadableNativeObject(Document.ToSharedRef(), TEXT("domain-export:") + EntryFile,
+			Resources, EntryBytes, bNativeReadable, OutError)) return false;
+		if (bReadableEntry && !bNativeReadable)
 		{
 			if (!TryCanonicalizeObject(Document, CanonicalDocument, OutError))
 			{
@@ -1011,7 +1015,7 @@ namespace UE::UAI::HjsonWorkspace::DomainAuthoring
 				return false;
 			}
 		}
-		else if (!TryCanonicalizeObject(Document, CanonicalDocument, OutError))
+		else if (!bReadableEntry && !TryCanonicalizeObject(Document, CanonicalDocument, OutError))
 		{
 			return false;
 		}

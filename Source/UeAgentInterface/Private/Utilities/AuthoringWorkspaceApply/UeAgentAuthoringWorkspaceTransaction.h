@@ -131,6 +131,7 @@ public:
   virtual bool RequiresPersistentReadback() const { return false; }
   virtual bool RequiresMemoryCheckpoint() const { return RequiresPersistentReadback(); }
   virtual bool RequiresCheckpointRollback() const { return false; }
+  virtual bool CanReloadDiskBeforeImage() const { return false; }
   virtual bool HasReleasedNativeState() const { return false; }
   virtual bool FinalizeVerification(FOperationFailure &OutFailure) { return true; }
   virtual bool PrepareCheckpointRestore(FOperationFailure &OutFailure) { return true; }
@@ -194,7 +195,12 @@ struct UEAGENTINTERFACE_API FExecutionResult {
   int32 RollbackAttempts = 0;
   bool bRollbackAttempted = false;
   bool bRollbackSucceeded = false;
+  bool bDiskRestored = false;
+  bool bMemoryRestored = false;
   FDurabilityResult Durability;
+  double CaptureMs = 0., CheckpointMs = 0., MutationMs = 0., FinishMs = 0.;
+  double SaveMs = 0.;
+  double ReadbackMs = 0.;
 
   bool IsApplied() const;
   TSharedRef<FJsonObject> ToJsonObject() const;

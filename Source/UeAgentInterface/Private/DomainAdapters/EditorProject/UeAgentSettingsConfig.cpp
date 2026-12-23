@@ -10,6 +10,7 @@
 #include "Misc/Paths.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringPropertyValues.h"
 
 namespace UE::UAI::DomainAdapters::EditorProject
 {
@@ -43,6 +44,98 @@ FString ConfigSection(UObject& Object, const FProperty& Property)
 	Object.OverrideConfigSection(Section);
 	return Section;
 }
+
+bool ReadConfigForMerge(const FString& FinalPath, FString& Existing, FConfigFile& Config,
+	UE::UAI::Contract::FDiagnostic& Error)
+{
+	if (!FPaths::FileExists(FinalPath)) return true;
+	if (!FFileHelper::LoadFileToString(Existing, *FinalPath))
+	{
+		Error = SettingsConfigFailure(TEXT("settings_config_read_failed"),
+			TEXT("The existing settings configuration file could not be read before staging."),
+			FinalPath, TEXT("/read_succeeded"));
+		return false;
+	}
+	Config.Read(FinalPath);
+	return true;
+}
+
+bool StageMergedSections(FConfigFile& Config, const TSet<FString>& ChangedSections,
+	const FString& Existing, const FString& StagingPath, UE::UAI::Contract::FDiagnostic& Error)
+{
+	// Native UpdateSections preserves text outside selected sections, including
+	// comments and the preamble. Do not regenerate unrelated settings from a map.
+	TArray<FString> Sections;
+	Config.GetKeys(Sections);
+	for (const FString& Section : Sections)
+		if (!ChangedSections.Contains(Section)) Config.Remove(Section);
+	if (!FFileHelper::SaveStringToFile(Existing, *StagingPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{ Error = SettingsConfigFailure(TEXT("settings_config_stage_failed"),
+		TEXT("The existing configuration text could not be written to the staging file."),
+		StagingPath, TEXT("/write_succeeded")); return false; }
+	if (!ChangedSections.IsEmpty())
+	{
+		Config.Dirty = true;
+		Config.UpdateSections(*StagingPath);
+		// UpdateSections is void; UE retains Dirty when its native write fails.
+		if (Config.Dirty || !FPaths::FileExists(StagingPath))
+		{ Error = SettingsConfigFailure(TEXT("settings_config_stage_failed"),
+			Config.Dirty ? TEXT("The native configuration writer retained unsaved staged sections.")
+				: TEXT("The native configuration writer did not create the staging file."),
+			StagingPath, Config.Dirty ? TEXT("/native_config_dirty") : TEXT("/staging_file_exists"),
+			Config.Dirty, !Config.Dirty); return false; }
+	}
+	return true;
+}
+}
+
+TSharedPtr<const FSettingsConfigBeforeValues> FSettingsConfigBeforeValues::Capture(UObject& Settings,
+	UE::UAI::Contract::FDiagnostic& Error)
+{
+	auto Before = MakeShared<FSettingsConfigBeforeValues>();
+	for (TFieldIterator<FProperty> It(Settings.GetClass()); It; ++It)
+	{
+		if (!It->HasAnyPropertyFlags(CPF_Config)) continue;
+		auto Value = UeAgentAuthoringPropertyValues::FPropertyValueStorage::CopyFrom(
+			*It, It->ContainerPtrToValuePtr<void>(&Settings), Error);
+		if (!Value) return nullptr;
+		Before->Values.Add(*It, MoveTemp(Value));
+	}
+	return Before;
+}
+
+bool FSettingsConfigBeforeValues::HasChanged(const UObject& Settings, const FProperty& Property) const
+{
+	const auto* Value = Values.Find(&Property);
+	if (!Value) return false;
+	for (int32 Index = 0; Index < Property.ArrayDim; ++Index)
+		if (!Property.Identical(Property.ContainerPtrToValuePtr<void>(&Settings, Index),
+			static_cast<const uint8*>((*Value)->GetValuePtr()) + Index * Property.GetElementSize())) return true;
+	return false;
+}
+
+bool FSettingsConfigBeforeValues::Restore(UObject& Settings, UE::UAI::Contract::FDiagnostic& Error) const
+{
+	TArray<FProperty*> Changed;
+	for (TFieldIterator<FProperty> It(Settings.GetClass()); It; ++It)
+		if (Values.Contains(*It) && HasChanged(Settings, **It)) Changed.Add(*It);
+	for (FProperty* Property : Changed)
+	{
+		Settings.PreEditChange(Property);
+		Property->CopyCompleteValue(Property->ContainerPtrToValuePtr<void>(&Settings),
+			Values.FindChecked(Property)->GetValuePtr());
+		FPropertyChangedEvent Event(Property, EPropertyChangeType::ValueSet);
+		Settings.PostEditChangeProperty(Event);
+	}
+	for (const auto& Pair : Values)
+	{
+		if (!HasChanged(Settings, *Pair.Key)) continue;
+		Error = SettingsConfigFailure(TEXT("settings_config_rollback_difference"),
+			TEXT("A native config value differs from its pre-apply value after rollback callbacks."),
+			Settings.GetPathName(), TEXT("/native_config/") + Pair.Key->GetName() + TEXT("/matches_before"));
+		return false;
+	}
+	return true;
 }
 
 FString SettingsConfigFilename(const UObject& Settings)
@@ -71,14 +164,7 @@ bool StageSettingsConfig(UObject& Settings, TFunctionRef<bool(const FProperty&)>
 	Settings.SaveConfig(CPF_Config, *FinalPath, &Native, false);
 	FConfigFile Staged;
 	FString Existing;
-	if (FPaths::FileExists(FinalPath))
-	{
-		if (!FFileHelper::LoadFileToString(Existing, *FinalPath))
-	{ Error = SettingsConfigFailure(TEXT("settings_config_read_failed"),
-			TEXT("The existing settings configuration file could not be read before staging."),
-			FinalPath, TEXT("/read_succeeded")); return false; }
-		Staged.Read(FinalPath);
-	}
+	if (!ReadConfigForMerge(FinalPath, Existing, Staged, Error)) return false;
 	TSet<FString> ChangedSections;
 	for (TFieldIterator<FProperty> It(Settings.GetClass()); It; ++It)
 	{
@@ -116,29 +202,22 @@ bool StageSettingsConfig(UObject& Settings, TFunctionRef<bool(const FProperty&)>
 			}
 		}
 	}
-	// Native UpdateSections preserves text outside the selected sections, including
-	// comments and the preamble. Do not regenerate unrelated settings from a parsed map.
-	TArray<FString> Sections;
-	Staged.GetKeys(Sections);
-	for (const FString& Section : Sections)
-		if (!ChangedSections.Contains(Section)) Staged.Remove(Section);
-	if (!FFileHelper::SaveStringToFile(Existing, *StagingPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
-	{ Error = SettingsConfigFailure(TEXT("settings_config_stage_failed"),
-		TEXT("The existing configuration text could not be written to the staging file."),
-		StagingPath, TEXT("/write_succeeded")); return false; }
-	if (!ChangedSections.IsEmpty())
-	{
-		Staged.Dirty = true;
-		Staged.UpdateSections(*StagingPath);
-		// UpdateSections is void; UE retains Dirty when its native write fails.
-		if (Staged.Dirty || !FPaths::FileExists(StagingPath))
-	{ Error = SettingsConfigFailure(TEXT("settings_config_stage_failed"),
-			Staged.Dirty ? TEXT("The native configuration writer retained unsaved staged sections.")
-				: TEXT("The native configuration writer did not create the staging file."),
-			StagingPath, Staged.Dirty ? TEXT("/native_config_dirty") : TEXT("/staging_file_exists"),
-			Staged.Dirty, !Staged.Dirty); return false; }
-	}
-	return true;
+	return StageMergedSections(Staged, ChangedSections, Existing, StagingPath, Error);
+}
+
+bool StageConfigSection(const FConfigFile& Config, const FString& Section,
+	const FString& FinalPath, const FString& StagingPath, UE::UAI::Contract::FDiagnostic& Error)
+{
+	FConfigFile ExistingConfig;
+	FString Existing;
+	if (!ReadConfigForMerge(FinalPath, Existing, ExistingConfig, Error)) return false;
+	FConfigFile Staged(Config);
+	// An empty removed section must still be selected so UpdateSections removes
+	// its old text instead of silently preserving the old keys.
+	Staged.FindOrAddSection(Section);
+	TSet<FString> ChangedSections;
+	ChangedSections.Add(Section);
+	return StageMergedSections(Staged, ChangedSections, Existing, StagingPath, Error);
 }
 
 bool ReadSettingsConfig(UObject& Snapshot, const UObject& Owner, const FString& Filename, UE::UAI::Contract::FDiagnostic& Error)

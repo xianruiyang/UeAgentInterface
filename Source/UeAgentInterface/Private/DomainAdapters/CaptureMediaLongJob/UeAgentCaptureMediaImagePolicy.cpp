@@ -14,7 +14,6 @@
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentBlueprintEditorCapture.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentLevelViewportSequenceCapture.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentPcgViewportCapture.h"
-#include "DomainAdapters/CaptureMediaLongJob/UeAgentSequenceCapture.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentTextureCapture.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentUmgWidgetCapture.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentViewportCapture.h"
@@ -296,6 +295,16 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		{
 			return ImageParameterSchema(TEXT(R"schema(
 "asset_path":{"type":"string","description":"Optional asset path; normally derived from subject_ref."},
+"draft":{"type":"string","description":"Sequence asset workspace returned by asset.open. Evaluate uncommitted animation in a transient sequence."},
+"debug_active_controls":{"description":"Mark the playing bone_animation anchors. True for all or a list of bone names. Yellow for component/world, blue for relative controls. Off by default.","anyOf":[{"type":"boolean"},{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]},
+"saved_animation":{"type":"object","description":"Play a saved AnimSequence from the start of the sequence playback range on a temporary binding. Exclusive with draft.","required":["binding","asset_path"],"properties":{"binding":{"type":"string"},"asset_path":{"type":"string"},
+"attachments":{"type":"array","description":"Preview-only static meshes in bone or socket local space. Defaults to identity. Does not write tracks or affect the solve.","items":{"type":"object","required":["bone","mesh"],"properties":{
+"bone":{"type":"string"},"mesh":{"type":"string"},"translation_cm":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+"rotation_xyzw":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}}}}}},
+"view":{"type":"object","description":"Temporary world camera. The eye and target travel together from time zero. Does not edit the viewport.","required":["eye_cm","target_cm","fov_degrees"],"properties":{
+"sequence_post_process":{"type":"boolean","default":false,"description":"Use post-processing from the active sequence camera when available, preserving this view's framing."},
+"eye_cm":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"target_cm":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},
+"velocity_cm_s":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"fov_degrees":{"type":"number","minimum":5,"maximum":170}}},
 "target":{"type":"string","enum":["viewport","camera","sequence_camera"],"default":"viewport"},
 "width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1},
 "fallback_to_viewport_camera":{"type":"boolean","default":true},
@@ -402,7 +411,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 					nullptr,
 					nullptr,
 					FString(),
-					&FSequenceCapture::Capture},
+					nullptr},
 				{AssetImagePolicy(TEXT("policy:image-capture:metasound/v1"),
 					TEXT("mechanics:capture:metasound-graph-widget/v1"), AssetEditorParameterSchema(),
 					TEXT("Capture the native graph editor for a MetaSound Source or Patch; this is a graph image, not rendered audio."),
@@ -474,7 +483,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 					&TryCaptureViewportBufferImage},
 				{{TEXT("policy:image-capture:viewport/v1"),
 					TEXT("mechanics:capture:level-viewport-visualization/v1"),
-					ViewportParameterSchema(TEXT(R"schema("cold_start_render_size":{"type":"object","additionalProperties":false,"required":["width","height"],"properties":{"width":{"type":"integer","minimum":1,"maximum":4096},"height":{"type":"integer","minimum":1,"maximum":4096}},"description":"Optional explicit extent for a zero-sized Editor viewport. Omission adapts to its window's single-monitor work area, bounded to 4096 per edge; display lookup failure uses primary monitor then 1280x720. Existing positive viewport extents take precedence. No native window geometry changes; max_size remains output downscaling."})schema")),
+					ViewportParameterSchema(TEXT(R"schema("depth_probe":{"type":"string","enum":["off","on"],"default":"off","description":"Explicit fixed-eye one-pixel yaw return probe plus bounded real mesh face overlap evidence. Default off never moves camera. The short result is not a global clean or zfight-cause claim; details remain operation artifacts."},"shadow_onepass":{"type":"string","enum":["preserve","off"],"default":"preserve","description":"Explicit temporary VSM OnePass-off diagnostic using tagged native Preview history. No arbitrary CVar execution; higher priority nonzero controls are left intact and rejected. Default preserves renderer settings. Bound-frame global RT shadow parameters and cleanup remain machine-only additional evidence, not final per-pixel pass attribution."},"temporal_check":{"type":"string","enum":["auto","off","on"],"default":"auto","description":"Eight real-frame captured-pixel flicker measurement for ordinary native Lit Level images. off retains single-frame capture; incomplete or incomparable windows return a short unmeasured status. Details are additional operation artifacts, never the default model body."},"render_width":{"type":"integer","minimum":1,"maximum":4096,"description":"Exact native Level viewport render width; provide render_height too. Changes only temporary RHI extent, not host window geometry or focus. max_size is subsequent output downscaling."},"render_height":{"type":"integer","minimum":1,"maximum":4096,"description":"Exact native Level viewport render height paired with render_width. Current camera/FOV and AA/screen-percentage policy remain native; temporal history is warmed, not promised converged."},"cold_start_render_size":{"type":"object","additionalProperties":false,"required":["width","height"],"properties":{"width":{"type":"integer","minimum":1,"maximum":4096},"height":{"type":"integer","minimum":1,"maximum":4096}},"description":"Optional explicit extent for a zero-sized Editor viewport. Omission adapts to its window's single-monitor work area, bounded to 4096 per edge; display lookup failure uses primary monitor then 1280x720. Existing positive viewport extents take precedence. No native window geometry changes; max_size remains output downscaling."})schema")),
 					TEXT("Use exact subject_ref capture-subject:viewport:active. Optional parameters select png/jpg/jpeg output, quality, maximum size, output path, warmup frames and a temporary view mode that is restored after capture."),
 					TEXT("Poll operation.status until terminal, read latest_signal.payload.artifact_ref, then verify the published image artifact before releasing the operation."),
 					TEXT("client.capture.image_execute(subject_ref='capture-subject:viewport:active', policy_id='policy:image-capture:viewport/v1', parameters={'format': 'png', 'max_size': 1024, 'restore_view_mode_after_capture': True})"),
@@ -813,6 +822,17 @@ AttemptedPaths->SetField(Pointer, Facts({
 			const bool bLevelSequence = Route.Descriptor.GetPolicyId() == TEXT("policy:image-capture:level-sequence/v1");
 
 			const TSharedRef<FJsonObject> Receipt = MakeShared<FJsonObject>();
+			FString DiagnosticPath, HeatmapPath;
+			if (Result.IsValid())
+			{
+				Result->TryGetStringField(TEXT("temporal_detail_file_path"), DiagnosticPath);
+				Result->TryGetStringField(TEXT("temporal_heatmap_file_path"), HeatmapPath);
+				if (!DiagnosticPath.IsEmpty() && FPaths::FileExists(DiagnosticPath)) OutResult.DiagnosticProducedPath = DiagnosticPath;
+				if (!HeatmapPath.IsEmpty() && FPaths::FileExists(HeatmapPath)) OutResult.AdditionalProducedPaths.Add(HeatmapPath);
+				const TArray<TSharedPtr<FJsonValue>>* ProbeFrames = nullptr;
+				if (Result->TryGetArrayField(TEXT("depth_probe_frame_file_paths"), ProbeFrames))
+					for (const auto& Path : *ProbeFrames) OutResult.AdditionalProducedPaths.Add(Path->AsString());
+			}
 			if (Route.Descriptor.GetPolicyId() == TEXT("policy:image-capture:asset-folder-thumbnail/v1"))
 			{
 				CopyReceiptField(Result, Receipt, TEXT("asset_catalog"));
@@ -834,7 +854,7 @@ AttemptedPaths->SetField(Pointer, Facts({
 				TEXT("width"), TEXT("height"), TEXT("bytes"), TEXT("format"),
 				TEXT("capture_mode"), TEXT("render_path"), TEXT("final_lit_composition"),
 				TEXT("scene_capture_buffer"), TEXT("warmup_frames_requested"),
-				TEXT("capture"), TEXT("viewport"),
+				TEXT("capture"), TEXT("viewport"), TEXT("temporal_evidence_error"),
 				TEXT("requested_view_mode"), TEXT("view_mode_before_capture"),
 				TEXT("view_mode_applied"), TEXT("view_mode_after_restore"),
 				TEXT("view_mode_left_applied"), TEXT("asset_path"),
@@ -842,7 +862,7 @@ AttemptedPaths->SetField(Pointer, Facts({
 				TEXT("use_project_dpi_scale"), TEXT("dpi_scale"),
 				TEXT("widget_execution_mode"), TEXT("preserve_alpha"),
 				TEXT("frame_index"), TEXT("time_seconds"), TEXT("frame_count"),
-				TEXT("camera_source"), TEXT("sequence_camera_frame_count"), TEXT("viewport_fallback_frame_count"),
+				TEXT("target"), TEXT("camera_source"), TEXT("sequence_camera_frame_count"), TEXT("viewport_fallback_frame_count"),
 				TEXT("fallback_to_viewport_camera"), TEXT("frame_sheet_created"), TEXT("individual_frame_files_created"),
 				TEXT("display_rate_numerator"), TEXT("display_rate_denominator"),
 				TEXT("tick_resolution_numerator"), TEXT("tick_resolution_denominator"),
@@ -850,6 +870,16 @@ AttemptedPaths->SetField(Pointer, Facts({
 			{
 				CopyReceiptField(Result, Receipt, Field);
 			}
+			if (bLevelSequence)
+			{
+				CopyReceiptField(Result, Receipt, TEXT("saved_animation"));
+				CopyReceiptField(Result, Receipt, TEXT("debug_active_controls"));
+				CopyReceiptField(Result, Receipt, TEXT("view"));
+			}
+			if (const auto Measurement = ProjectCaptureTemporalMeasurement(Result))
+				Receipt->SetField(TEXT("flicker"), Measurement);
+			if (const auto Measurement = ProjectCaptureDepthMeasurement(Result))
+				Receipt->SetField(TEXT("depth_probe"), Measurement);
 			const TSharedPtr<FJsonObject>* FrameSheet = nullptr;
 			if (Result.IsValid()
 				&& Result->TryGetObjectField(TEXT("frame_sheet"), FrameSheet)
@@ -956,6 +986,48 @@ AttemptedPaths->SetField(Pointer, Facts({
 			OutResult.CaptureReceipt = Receipt;
 			return true;
 		}
+	}
+
+	TSharedPtr<FJsonValue> ProjectCaptureTemporalMeasurement(const TSharedPtr<FJsonObject>& NativeResult)
+	{
+		const auto Value = NativeResult ? NativeResult->TryGetField(TEXT("flicker")) : nullptr;
+		if (!Value) return nullptr;
+		if (Value->Type == EJson::Object)
+		{
+			double Intensity = 0, Area = 0;
+			const auto Object = Value->AsObject();
+			if (Object->TryGetNumberField(TEXT("intensity_pct"), Intensity) && Object->TryGetNumberField(TEXT("area_pct"), Area)
+				&& FMath::IsFinite(Intensity) && FMath::IsFinite(Area) && Intensity >= 0 && Intensity <= 100 && Area >= 0 && Area <= 100)
+			{
+				const auto Compact = MakeShared<FJsonObject>();
+				Compact->SetNumberField(TEXT("intensity_pct"), Intensity);
+				Compact->SetNumberField(TEXT("area_pct"), Area);
+				return MakeShared<FJsonValueObject>(Compact);
+			}
+		}
+		if (Value->Type == EJson::String && (Value->AsString() == TEXT("未测") || Value->AsString() == TEXT("无法比较"))) return Value;
+		return MakeShared<FJsonValueString>(TEXT("未测"));
+	}
+
+	TSharedPtr<FJsonValue> ProjectCaptureDepthMeasurement(const TSharedPtr<FJsonObject>& NativeResult)
+	{
+		const TSharedPtr<FJsonObject>* Source = nullptr;
+		if (!NativeResult || !NativeResult->TryGetObjectField(TEXT("depth_probe"), Source)) return nullptr;
+		auto Compact = MakeShared<FJsonObject>();
+		FString Status, Coverage;
+		double Regions = 0, Witness = 0;
+		if (!(*Source)->TryGetStringField(TEXT("status"), Status)
+			|| (Status != TEXT("网格重叠已证") && Status != TEXT("疑似") && Status != TEXT("未证实"))) Status = TEXT("未测");
+		Compact->SetStringField(TEXT("status"), Status);
+		if (Status != TEXT("未测"))
+		{
+			if ((*Source)->TryGetNumberField(TEXT("regions"), Regions) && FMath::IsFinite(Regions) && Regions >= 0)
+				Compact->SetNumberField(TEXT("regions"), Regions);
+			if ((*Source)->TryGetStringField(TEXT("coverage"), Coverage)) Compact->SetStringField(TEXT("coverage"), Coverage);
+			if ((*Source)->TryGetNumberField(TEXT("witness_area_pct"), Witness) && FMath::IsFinite(Witness) && Witness > 0 && Witness <= 100)
+				Compact->SetNumberField(TEXT("witness_area_pct"), Witness);
+		}
+		return MakeShared<FJsonValueObject>(Compact);
 	}
 
 	FUeAgentCaptureMediaImagePolicyDescriptor::
@@ -1439,6 +1511,8 @@ AttemptedPaths->SetField(Pointer, Facts({
 		{
 			IFileManager::Get().Delete(
 				*OutResult.ProducedPath, false, true, true);
+			if (!OutResult.DiagnosticProducedPath.IsEmpty())
+				IFileManager::Get().Delete(*OutResult.DiagnosticProducedPath, false, true, true);
 			for (const FString& Path : OutResult.AdditionalProducedPaths)
 			{
 				IFileManager::Get().Delete(*Path, false, true, true);
@@ -1463,7 +1537,7 @@ AttemptedPaths->SetField(Pointer, Facts({
 			return false;
 		}
 		if (!Route->Descriptor.TryValidate(OutError)) return false;
-		if (IsViewportSequenceCapturePolicy(Request.GetPolicyId()))
+		if (IsViewportSequenceCapturePolicy(Request.GetPolicyId()) || Request.GetPolicyId() == TEXT("policy:image-capture:level-sequence/v1"))
 		{
 			OutError = Native(TEXT("capture_image_policy_requires_engine_frame_session"),
 				TEXT("This image policy must execute in an engine-frame capture session."), TEXT("capture_execute"), TEXT("execution_mode"),

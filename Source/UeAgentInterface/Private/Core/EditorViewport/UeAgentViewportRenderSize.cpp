@@ -1,4 +1,5 @@
 #include "Core/EditorViewport/UeAgentViewportRenderSize.h"
+#include "HAL/PlatformApplicationMisc.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Dom/JsonObject.h"
@@ -12,6 +13,27 @@
 
 namespace UE::UAI::EditorViewport
 {
+	namespace
+	{
+		TSharedPtr<FJsonObject> ReadHostWindowState(const TSharedPtr<FSceneViewport>& Viewport)
+		{
+			auto State = MakeShared<FJsonObject>();
+			State->SetBoolField(TEXT("application_foreground"), FPlatformApplicationMisc::IsThisApplicationForeground());
+			const auto Window = Viewport && FSlateApplication::IsInitialized() ? Viewport->FindWindow() : TSharedPtr<SWindow>();
+			State->SetBoolField(TEXT("window_available"), Window.IsValid());
+			if (Window)
+			{
+				const auto Position = Window->GetPositionInScreen();
+				const auto Size = Window->GetSizeInScreen();
+				State->SetArrayField(TEXT("screen_position"), {MakeShared<FJsonValueNumber>(Position.X), MakeShared<FJsonValueNumber>(Position.Y)});
+				State->SetArrayField(TEXT("screen_size"), {MakeShared<FJsonValueNumber>(Size.X), MakeShared<FJsonValueNumber>(Size.Y)});
+				State->SetBoolField(TEXT("visible"), Window->IsVisible());
+				State->SetBoolField(TEXT("minimized"), Window->IsWindowMinimized());
+			}
+			return State;
+		}
+	}
+
 	FIntPoint ResolveZeroViewportExtent(const TSharedPtr<FSceneViewport>& Viewport, FString& OutSource)
 	{
 		FVector2D DisplaySize = FVector2D::ZeroVector;
@@ -49,11 +71,20 @@ namespace UE::UAI::EditorViewport
 
 	FScopedRenderSize::~FScopedRenderSize() { Restore(); }
 
-	bool FScopedRenderSize::Apply(const TSharedPtr<FSceneViewport>& Viewport, FIntPoint Requested, UE::UAI::Contract::FDiagnostic& OutError)
+	bool FScopedRenderSize::Apply(const TSharedPtr<FSceneViewport>& Viewport, FIntPoint Requested, UE::UAI::Contract::FDiagnostic& OutError,
+		const FString& RequestedSource)
 	{
 		Restore();
+		NativeViewport.Reset();
+		OriginalSize = FIntPoint::ZeroValue;
+		RenderSize = FIntPoint::ZeroValue;
+		SizeAfterRestore = FIntPoint::ZeroValue;
+		bOriginallyFixed = false;
 		bChanged = false;
 		bRestored = true;
+		bRestoreSkipped = false;
+		WindowBefore = ReadHostWindowState(Viewport);
+		WindowAfter.Reset();
 		ExtentSource = TEXT("existing_viewport");
 		const auto SizeValue = [](FIntPoint Size) -> TSharedPtr<FJsonValue> {
 			auto Value = MakeShared<FJsonObject>();
@@ -76,10 +107,12 @@ namespace UE::UAI::EditorViewport
 		}
 		OriginalSize = Viewport->GetSizeXY();
 		RenderSize = OriginalSize;
+		SizeAfterRestore = OriginalSize;
+		NativeViewport = Viewport;
 		bOriginallyFixed = Viewport->HasFixedSize();
 		if (Requested == FIntPoint::ZeroValue && OriginalSize.X > 0 && OriginalSize.Y > 0) return true;
 		FIntPoint AspectSize = OriginalSize;
-		ExtentSource = TEXT("explicit_render_size");
+		ExtentSource = RequestedSource.IsEmpty() ? TEXT("explicit_render_size") : RequestedSource;
 		// A fully specified extent can initialize a window-bound native viewport
 		// before its first Slate layout. Only an inferred axis needs the old aspect.
 		if ((!Requested.X || !Requested.Y) && (OriginalSize.X <= 0 || OriginalSize.Y <= 0))
@@ -112,9 +145,23 @@ namespace UE::UAI::EditorViewport
 
 	void FScopedRenderSize::Restore()
 	{
-		if (!bApplied) return;
+		if (!bApplied)
+		{
+			if (NativeViewport.IsValid()) WindowAfter = ReadHostWindowState(NativeViewport.Pin());
+			return;
+		}
 		if (const auto Viewport = NativeViewport.Pin())
 		{
+			if (!Viewport->HasFixedSize() || Viewport->GetSizeXY() != RenderSize)
+			{
+				bRestoreSkipped = true;
+				bRestored = false;
+				bApplied = false;
+				SizeAfterRestore = Viewport->GetSizeXY();
+				WindowAfter = ReadHostWindowState(Viewport);
+				NativeViewport.Reset();
+				return;
+			}
 			// Restore a valid old RHI extent, then return geometry ownership to Slate.
 			// An initially unlaid viewport has no old extent; its next paint supplies it.
 			if (OriginalSize.X > 0 && OriginalSize.Y > 0)
@@ -122,6 +169,8 @@ namespace UE::UAI::EditorViewport
 			if (!bOriginallyFixed) Viewport->SetFixedViewportSize(0, 0);
 			bRestored = Viewport->HasFixedSize() == bOriginallyFixed
 				&& (OriginalSize.X <= 0 || OriginalSize.Y <= 0 || Viewport->GetSizeXY() == OriginalSize);
+			SizeAfterRestore = Viewport->GetSizeXY();
+			WindowAfter = ReadHostWindowState(Viewport);
 		}
 		bApplied = false;
 		NativeViewport.Reset();
@@ -139,6 +188,11 @@ namespace UE::UAI::EditorViewport
 		Result->SetNumberField(TEXT("render_height"), RenderSize.Y);
 		Result->SetBoolField(TEXT("fixed_size_before"), bOriginallyFixed);
 		Result->SetBoolField(TEXT("fixed_size_restored"), bRestored);
+		Result->SetBoolField(TEXT("restore_skipped_external_size_change"), bRestoreSkipped);
+		Result->SetNumberField(TEXT("native_width_after_restore"), SizeAfterRestore.X);
+		Result->SetNumberField(TEXT("native_height_after_restore"), SizeAfterRestore.Y);
+		if (WindowBefore) Result->SetObjectField(TEXT("host_window_before"), WindowBefore);
+		if (WindowAfter) Result->SetObjectField(TEXT("host_window_after_restore"), WindowAfter);
 		return Result;
 	}
 }

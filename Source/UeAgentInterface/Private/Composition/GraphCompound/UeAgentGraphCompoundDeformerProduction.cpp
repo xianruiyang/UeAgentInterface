@@ -1167,6 +1167,36 @@ namespace UE::UAI::Composition::GraphCompound
 		}
 	}
 
+	UOptimusDeformer* CreateOptimusSeed(UPackage& Package,FName Name,EObjectFlags Flags,
+		const FString& MeshPath,const FString& Target,FGraphCompoundRuntimeError& Error)
+	{
+		auto* Mesh=MeshPath.IsEmpty() ? nullptr : LoadObject<USkeletalMesh>(nullptr,*MeshPath);
+		if (!Mesh)
+		{
+			Error=DeformerFailure(TEXT("graph_compound_deformer_factory_failed"),
+				TEXT("Select an available skeletal mesh to create the Optimus Deformer."),Target);
+			Error.ActualValue=MakeShared<FJsonValueString>(MeshPath);
+			Error.ExpectedValue=MakeShared<FJsonValueString>(USkeletalMesh::StaticClass()->GetPathName());
+			return nullptr;
+		}
+		auto* Deformer=NewObject<UOptimusDeformer>(&Package,Name,Flags);
+		Deformer->Mesh=Mesh;
+		if (!Deformer->AddComponentBinding(nullptr,UOptimusComponentSourceBinding::GetPrimaryBindingName()))
+		{
+			Error=DeformerFailure(TEXT("animation_rig_graph_compile_incomplete"),
+				TEXT("The Deformer primary component binding could not be added."),Target,nullptr,
+				MakeShared<FJsonValueString>(UOptimusComponentSourceBinding::GetPrimaryBindingName().ToString()));
+			return nullptr;
+		}
+		if (!Deformer->Compile())
+		{
+			Error=DeformerFailure(TEXT("animation_rig_graph_compile_incomplete"),
+				TEXT("The newly created Deformer failed to compile."),Target);
+			return nullptr;
+		}
+		return Deformer;
+	}
+
 	UObject* TryCreateDeformerAsset(
 		const FPcgAnimationGraphRouteProfile& Profile,
 		const FGraphCompoundAnimationOperationRequest& Request,
@@ -1179,39 +1209,10 @@ namespace UE::UAI::Composition::GraphCompound
 			ObjectPath(Request.GetTargetRef())));
 		if (Spec.Kind == EGraphCompoundDeformerReadbackKind::DeformerGraphCreate)
 		{
-			USkeletalMesh* const Mesh =
-				LoadObject<USkeletalMesh>(nullptr, *Spec.SkeletalMeshRef);
-			UOptimusDeformer* const Deformer = NewObject<UOptimusDeformer>(
-				&Package, AssetName,
-				RF_Public | RF_Standalone | RF_Transactional);
-			if (!Mesh || !Deformer)
-			{
-				OutError = DeformerFailure(TEXT("graph_compound_deformer_factory_failed"),
-					!Mesh ? TEXT("The Skeletal Mesh required to create the Deformer could not be loaded.")
-						: TEXT("The Optimus Deformer object could not be created."), Request.GetTargetRef());
-				if (!Mesh)
-				{
-					OutError.ActualValue = MakeShared<FJsonValueString>(Spec.SkeletalMeshRef);
-					OutError.ExpectedValue = MakeShared<FJsonValueString>(USkeletalMesh::StaticClass()->GetPathName());
-					LocateDeformerInput(OutError, Spec.SkeletalMeshInputPointer);
-				}
-				return nullptr;
-			}
-			Deformer->Mesh = Mesh;
-			if (!Deformer->AddComponentBinding(
-					nullptr, UOptimusComponentSourceBinding::GetPrimaryBindingName()))
-			{
-				OutError = DeformerFailure(TEXT("animation_rig_graph_compile_incomplete"),
-					TEXT("The Deformer primary component binding could not be added."), Request.GetTargetRef(),
-					nullptr, MakeShared<FJsonValueString>(UOptimusComponentSourceBinding::GetPrimaryBindingName().ToString()));
-				return nullptr;
-			}
-			if (!Deformer->Compile())
-			{
-				OutError = DeformerFailure(TEXT("animation_rig_graph_compile_incomplete"),
-					TEXT("The newly created Deformer failed to compile."), Request.GetTargetRef());
-				return nullptr;
-			}
+			auto* Deformer=CreateOptimusSeed(Package,AssetName,RF_Public|RF_Standalone|RF_Transactional,
+				Spec.SkeletalMeshRef,Request.GetTargetRef(),OutError);
+			if (!Deformer && OutError.Code==TEXT("graph_compound_deformer_factory_failed"))
+				LocateDeformerInput(OutError,Spec.SkeletalMeshInputPointer);
 			return Deformer;
 		}
 		UMeshDeformerCollection* const Collection =

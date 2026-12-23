@@ -1807,7 +1807,7 @@ bool FPreparedUmgMutation::Prepare(UWidgetBlueprint& ScratchBlueprint,
 	OutExpectedCounters = FMutationCounters();
 	OutError.Reset();
 	if (!ValidateKnownFields(ProviderExtension,
-			{TEXT("parent_class"),
+			{TEXT("parent_class"), TEXT("folder_defaults"),
 				TEXT("compile"),
 				TEXT("save"),
 				TEXT("class_defaults"),

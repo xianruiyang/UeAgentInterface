@@ -23,6 +23,8 @@ namespace UeAgentMaterialAuthoring
 		FString AssetPath;
 		FString AssetKind;
 		FString SourceAssetPath;
+		FString CreationKind;
+		FString CreationParent;
 		TArray<TSharedPtr<FJsonValue>> Properties;
 		TSharedPtr<FJsonObject> Graph;
 		FGraphApplyContext GraphContext;
@@ -31,6 +33,7 @@ namespace UeAgentMaterialAuthoring
 		TSharedPtr<FJsonValue> InstanceLayers;
 		bool bCompile = true;
 		bool bSave = false;
+		bool bPreflightOnly = false;
 		TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure&)> FinalReadback;
 		TSharedPtr<UeAgentAuthoringOperationApply::IDurablePackageStager> PackageStager;
 	};

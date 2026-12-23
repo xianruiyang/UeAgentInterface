@@ -146,6 +146,7 @@ namespace UE::UAI::DomainAdapters::TimelineAnimation
 		TOptional<bool> IncludeSlots;
 		TOptional<bool> IncludeBindings;
 		TArray<FString> BoneRefs;
+		TOptional<FString> SkeletalMesh;
 		TArray<FTimelineAnimationBlendParameter> BlendParameters;
 		TArray<FTimelineAnimationBoneTrack> BoneTracks;
 		TArray<FTimelineAnimationPoseItem> Pose;

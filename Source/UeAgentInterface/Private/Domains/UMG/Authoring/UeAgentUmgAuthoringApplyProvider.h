@@ -25,6 +25,7 @@ namespace UeAgentUmgAuthoring
 		FString SourceAssetPath;
 		TArray<TSharedPtr<FJsonValue>> Properties;
 		TSharedPtr<FJsonObject> ProviderExtension;
+		bool bPreflightOnly = false;
 		TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure&)> FinalReadback;
 	};
 

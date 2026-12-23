@@ -94,7 +94,18 @@ minimized before its viewport has a drawable extent. It initializes that same
 selected Editor `FSceneViewport`; it does not substitute a SceneCapture or a
 different camera.
 
-For `viewport/v1`, optional `cold_start_render_size: {"width":1280,"height":720}`
+For `viewport/v1`, optional `render_width` and `render_height` request an exact
+temporary native render extent, even when the pane already has a positive size.
+Supply both as integers from 1 to 4096, for example
+`parameters={"render_width":1920,"render_height":1080}`. This renders the same
+Editor viewport at that extent without resizing or activating its host window;
+it does not enlarge a previously read smaller screenshot. The native renderer
+may still upscale from its own internal view resolution. The projection uses the requested
+aspect ratio with the existing camera/FOV. AA, screen percentage and temporal
+history remain native renderer policy, not a guarantee of internal 100% resolution
+or fully converged history. Do not combine this pair with `cold_start_render_size`.
+
+Optional `cold_start_render_size: {"width":1280,"height":720}`
 specifies render pixels, with integer dimensions from 1 to 4096. At zero native
 extent, omission uses the viewport window's single-monitor work area; unavailable
 window/display information falls back to the primary monitor, then 1280×720.
@@ -110,31 +121,246 @@ Initialization temporarily fixes the existing viewport's render extent and
 releases that fixed-size constraint on success and failure. The initialized RHI
 resource remains usable while minimized; subsequent normal Slate layout can
 resize it to the displayed viewport. No window geometry or persisted layout is
-written. The native allocation can issue an initial draw. Only this cold path
+written. The native allocation can issue an initial draw. Cold initialization and explicit-size capture
 then schedules two initialization draws in distinct Editor engine frames and
-captures on a later frame, so the renderer can process the first native view
+continues capture on a later frame, so the renderer can process the first native view
 before readback. It shares the sequence capture's ticker/cancel/cleanup owner;
 it neither recursively ticks the world nor produces an intermediate image.
-An already initialized viewport retains immediate capture. Requested single-image
+An initialized viewport without an explicit size and with `temporal_check="off"` retains immediate capture. Requested single-image
 warmup draws remain additional draws, not a promise of full world simulation or
 convergence of every temporal rendering effect.
 
 `capture.viewport_initialization` reports `performed`, `extent_source`
 (`existing_viewport`, `cold_start_request`, `zero_extent_window_display_work_area`,
 `zero_extent_primary_display_work_area`, or `zero_extent_fallback_1280x720`),
-`reason=zero_native_extent` when initialized,
+`explicit_render_size` is the source for the exact size pair; `reason` distinguishes
+`zero_native_extent` from `explicit_render_size`,
 `native_width_before`/`native_height_before`, `render_width`/`render_height`, and
-`fixed_size_before`/`fixed_size_restored`, `engine_frames_observed` and
+`fixed_size_before`/`fixed_size_restored`, `native_width_after_restore`/
+`native_height_after_restore`, `restore_skipped_external_size_change`,
+`host_window_before`/`host_window_after_restore`, `engine_frames_observed` and
 `initialization_draws`. Native capture dimensions and final
 artifact dimensions remain separate. An unavailable viewport, invalid request,
 or failed native initialization returns a diagnostic without activating the
 window. The other policies listed above retain their existing preparation
-contracts; this cold-start size parameter is specific to `viewport/v1`.
+contracts; these single-image sizing parameters are specific to `viewport/v1`.
+The scope restores both the prior RHI extent and its automatic/fixed-size policy;
+an intervening external size/policy change is left intact and reported instead.
+Host-window observations are Slate screen coordinates/units plus foreground,
+visible and minimized observations, not an OS layout snapshot or focus command.
 Warmup keeps the requested number of draws. Pixel readback synchronizes the
 queued rendering; capture does not present the window or flush after each draw.
 Configured/effective realtime state is restored after the temporary capture
 override. Explicit editor opening/focus and asset-editor policies with their own
 documented window-mutation permissions remain separate operations.
+
+### Frame-bound shadow evidence and an explicit OnePass contrast
+
+`viewport/v1` accepts `shadow_onepass: "preserve" | "off"`; omission preserves
+the renderer. `off` is a temporary diagnostic of the single existing
+`r.Shadow.Virtual.OnePassProjection` control, not arbitrary console execution.
+For example use `parameters={"shadow_onepass":"off","format":"png"}`.
+It affects this renderer global during the operation, not only one pixel/view;
+it never persists config or changes AA, exposure, lights or scene content.
+
+The additional details JSON records `primary_view.shadow_runtime` and, when
+sampled, `frames[].shadow_runtime`. Values are the integer render-thread shadow
+copies of VSM Enable, SMRT AdaptiveRayCount/RayCountLocal/SamplesPerRayLocal,
+OnePassProjection and MaxLightsPerPixel at the bound primary View hook. Frame
+IDs and monotonic RT time identify the observation. Missing values are null.
+`flags_at_game_thread_preparation_only` and its timestamp describe an earlier
+GT flag/priority snapshot, not RT flags per sample. `render_view_bound` validates
+the target View association; `readback_bound` additionally requires the internal
+rect used for flicker comparison. With temporal off, the observer arms after
+legacy warmup and does not install the AfterDOF passthrough/copy hook.
+
+These are globals at the hook, not the renderer's frozen VSM allocation/enable,
+actual OnePass pass choice, per-pixel light list or overflow. In particular the
+MaxLightsPerPixel value does not prove a pixel reached the encoding limit.
+All this evidence remains machine-side; the original primary image and compact
+flicker model projection are unchanged.
+
+Off uses its own tagged `SetByPreview` history entry. Normal/error/cancel cleanup
+removes only that entry and its tag registration, allowing UE to recompute the
+remaining history, including intervening same-value or higher-priority writes.
+It does not overwrite the old value/flags. A higher command-line/code/console
+nonzero setting is left intact and returns `viewport_shadow_override_unavailable`;
+an already-zero higher-priority value needs no override. The normal details
+contain `shadow_onepass_request` and `shadow_onepass_override` cleanup observations.
+Render-thread propagation is queued; subsequent bound frames provide the actual
+RT readback. Cancellation retains its normal terminal receipt rather than
+inventing image/detail artifacts; request-scoped native logs record cleanup
+value/flags, and a subsequent ordinary capture can observe the restored RT value.
+Keep the named operation and materialized additional-artifact index. A/B/restore
+images need comparable camera/render dimensions and lighting; absence of a change
+in one sample does not solve a previously observed dynamic shadow problem.
+
+
+### Read-only lighting conditions on the sampled View
+
+`primary_view.lighting_runtime` and `frames[].lighting_runtime` in the same
+additional JSON contain a small read-only GI/exposure condition snapshot. No new
+request parameter, renderer override, configuration write or model field is added.
+
+- RT `PreRenderView_RenderThread`: final-PP GI method/Lumen selection, relevant
+  lighting/GI/exposure and exclusion ShowFlags, View state/reflection exclusions,
+  actual feature level and shader platform. `render_thread_console_values` holds
+  only registered RT-safe copies of `r.Lumen.DiffuseIndirect.Allow`,
+  `r.EyeAdaptationQuality`, `r.EyeAdaptation.MethodOverride`, and the extended
+  luminance-range control; unavailable values are null, never false/zero.
+- `game_thread_conditions` travels with this same Family draw binding: actual
+  `sg.GlobalIlluminationQuality` read on GT, its GT flags/time/frame, the separate
+  `Scalability::GetQualityLevels()` GI result, and GT RHI name. The official getter
+  may report saved quality while temporary editor quality overrides are active;
+  do not substitute it for the live `sg` observation or read non-RT-safe `sg` on RT.
+- `exposure_conditions` records the Family fixed-EV override and the final-PP
+  auto/local-exposure selectors, bounds, bias, contrasts/detail and curve presence.
+  These are inputs, not the current histogram, evaluated curves or final exposure.
+  EyeAdaptation ShowFlag false can mean a clamped adaptation pass, not no pass.
+
+A non-Lumen final-PP selection, zero Lumen Allow, disabled GI/Lumen flags or an
+observed reflection/View-state exclusion can rule out the corresponding Lumen
+diffuse path. Their absence does not prove it executes: renderer-private
+platform/project/tracing-data gates, final pass selection and per-pixel GI remain
+unobserved. A quality group alone does not prove Lumen is enabled or disabled.
+The observation has no quality-control side effect; it does not make
+`scalability.export` or a config update a runtime quality API.
+### Captured-pixel flicker measurement
+
+`viewport/v1` accepts `temporal_check: "auto" | "off" | "on"` (default `auto`).
+For an ordinary native Lit Level image, auto uses one operation and the same
+viewport to measure eight actual rendered samples across different Editor engine
+frames. It performs the requested legacy warmup draws once, then four distinct
+engine-frame warmup draws. The first four samples use adjacent engine frames;
+the remaining samples are at least 50 ms apart. A roughly two-second optional
+sampling budget can yield an unmeasured result; readback in progress is not
+preempted. These counts do not guarantee temporal-history convergence.
+
+The primary image is the last available native sample, without averaging.
+Existing image/receipt fields remain. The only default model-facing addition is:
+
+```json
+"flicker": {"intensity_pct": 12, "area_pct": 0.8}
+```
+
+The numbers above are format examples, not measurements. Area is the union of
+marked unstable native pixels divided by the valid native view pixels, not the
+area of ROI bounding boxes. Intensity is the spatial 95th percentile of marked
+pixels' RMS adjacent-sample maximum RGB-channel differences, on a normalized
+8-bit captured-code scale, multiplied by 100. Equal-luma color changes count.
+Zero/zero means no marked instability in this short valid window, not absence of
+coplanar geometry or a guarantee against Z-fighting. Neither number identifies
+TSR or any other cause. Incomplete sampling yields `"flicker":"未测"`;
+incomparable view/conditions yield `"flicker":"无法比较"`, never numeric zero.
+
+`off` keeps the old single-image behavior and returns the short unmeasured state.
+`on` requests the measurement even for a different native view mode; unavailable
+post-process/view evidence can make it incomparable. Auto does not add sampling
+to asset previews, buffer captures, transform sheets or the separate explicit
+viewport-sequence policy. Their original capture contracts remain unchanged.
+No PIE, simulation, exposure/AA setting changes or independent-render fallback is
+started for this measurement.
+
+Actual rendered-view identity, AA/jitter, native/internal view rectangles,
+per-sample timing, algorithm/mask counts, ROI/heatmap and limitations are retained
+as operation-owned additional artifacts. The JSON report uses the generic file
+artifact publisher, not an image decoder. They do not expand the default model
+payload; only explicitly inspect/materialize `result.additional_artifacts` when
+the details are needed. A requested sequence continues to retain its own raw
+frames/sheet. Default ordinary images do not permanently store all eight frames.
+The view observer can require a public post-process passthrough copy; that and
+readback synchronization can change cadence and are recorded in the details.
+Resource/evidence failure affects the optional measurement, not an otherwise
+valid primary screenshot.
+
+### Optional local mesh-overlap and camera probe
+
+`viewport/v1` additionally accepts `depth_probe:"off"|"on"`, default `off`.
+Ordinary images never move the camera. Explicit `on` reuses the stationary
+window, then samples a fixed-eye local-yaw `A,+theta,A,-theta,A` trajectory in
+different engine frames. Theta is computed from the actual projection for an
+approximately one-pixel displacement at the image center. An additional static
+A sample and the two returns establish a temporal noise envelope. The primary
+remains a real native image at returned A, not an averaged or synthesized image.
+The original `flicker` numbers describe only the stationary window.
+
+In parallel, loaded component metadata is narrowed by the actual view and a
+50m eye neighborhood before reading triangles: at most 128 shapes and 100,000
+unique triangles, with a five-second mathematics budget. Real component world
+matrices and ISM/HISM instance matrices are used. CPU-readable render-LOD
+triangles are preferred; source LOD0 fallback, unresolved automatic LOD/Nanite,
+WPO/PDO/displacement, masked/nonopaque/two-sided/overlay material boundaries are
+reported as candidates or uncovered, not final rendered-surface confirmation.
+DynamicMesh snapshots are supported; other unavailable providers remain explicit.
+Hidden, unregistered and non-main-pass collision proxies are excluded. Bounds
+only narrow candidates. The existing SceneAnalysis BVH and full polygon regions
+provide positive-area same-facing overlap evidence; opposite contacts and
+reliably enclosed caps are distinguished.
+Uncaptured or unreliable neighbors whose bounds meet a candidate region leave
+its exterior/enclosure classification unresolved. Their bounds only downgrade
+certainty; they never prove containment or a geometry defect. Thus a partial
+viewport scope cannot silently certify an exposed face through an unread solid.
+The 0.01cm near-plane candidate range
+does not guarantee depth competition. This is a local snapshot, not a whole-map
+audit or a pixel-to-object identity buffer.
+
+Only the explicit diagnostic adds a compact model field, for example:
+
+```json
+"depth_probe":{"status":"网格重叠已证","regions":2,"coverage":"8/8局部"}
+```
+
+These are format examples. `regions` counts per-pair connected exterior mesh
+overlap regions, not unique defects or Z-fight causes. `疑似` and `未证实` do not mean clean; zero flicker
+never exempts geometry. When a comparable nonzero pose response exists inside
+confirmed projected overlap regions or reliable static near-face candidates,
+`witness_area_pct` reports the actual pixel
+union divided by valid native screenshot pixels. It is neither geometric cm² nor
+`flicker.area_pct`. Registration uses actual fixed-eye projection and a return-A
+noise envelope; texture/screen-space/dynamic effects can still explain residuals.
+TAA/TSR/jitter or external upscaling leaves this approximate pixel witness
+unpublished; geometry remains independent. No AA, exposure or objects are changed.
+
+The short fields have different scopes:
+
+| Field | Promise |
+| --- | --- |
+| `status` | An existential finding: at least one confirmed mesh-face relationship, only candidates, or no confirmation in this bounded snapshot. It is not a design-error verdict, rendered Z-fight cause, or completion/cleanliness status. |
+| `regions` | Connected regions per object/instance pair surviving the local face/enclosure checks. One physical face can occur in several pairs; do not treat the count as unique user defects or sum their areas. |
+| `coverage` | Prepared triangle-geometry shape rows / candidate component-or-instance metadata rows in the view/50m scope. It is not Actor count, visible pixel coverage, completed-pair percentage or whole-world coverage. `部分未证` preserves budget/provider/render/enclosure uncertainty and must not be read as a pass. |
+
+Unresolved enclosure candidates are not silently added to `regions`; their
+counts, references and per-face assessments remain in the additional JSON. A
+component's bounds can intersect the view while its overlap region is offscreen
+or too small to supply a comparable pixel center. Such geometric evidence does
+not imply a visible defect or a measurable `witness_area_pct`; absence of that
+field is not numeric zero. No reliable footprint yields the machine skip reason
+`no_comparable_reliable_overlap_or_near_candidate_pixels`.
+
+Sampling has a twelve-second soft operation budget and retains at most six CPU
+pixel frames within 128MiB; otherwise camera sampling is skipped and bounded
+geometry can still be reported. In-progress readback/polygon calls are not
+preempted. If the user changes the camera, probing stops without restoring over
+that new pose. Cancellation joins the operation-local CPU continuation before
+cleanup completes. Restoring camera/configuration cannot restore render history.
+An otherwise valid primary image remains available when diagnosis is incomplete.
+
+Complete frame identities, matrices, per-region geometry, coverage limitations,
+sampling/compute timings and retained-array bytes live in the same operation's
+JSON additional artifact, never the compact projection. Explicit probing also
+retains its bounded lossless native sample images; the report's
+`depth_probe.raw_frames[].raw_artifact_index` indexes that same Result's ordered
+`additional_artifacts`. Ordinary default screenshots still retain no raw sequence.
+Keep the full `Result`
+and public recovery name; `result.payload` alone is only a projection. After
+`finish()` has stored and released a terminal receipt, a later
+`client.operation.recover(saved_name).receipt()` can read that cached terminal
+receipt and expose `result.additional_artifacts` for explicit materialization.
+Do not recapture or finish an unrelated/released operation to fetch evidence.
+Geometry arrays use exact-position welding for analysis; their indices are
+local to that artifact, not MeshDescription vertex IDs or original render-buffer
+vertex identities. The actual triangle positions, winding and complete world
+matrix remain the evidence; collision geometry is not substituted.
 
 For ordinary scene, in-scene material and lighting evaluation, select the native
 `viewport/v1` policy (or `viewport-sequence/v1` for temporal observation). A size
@@ -221,7 +447,10 @@ and requests short realtime frame windows, including when the Editor is in the
 background. It restores its visibility delegate and realtime overrides without
 changing global performance settings. `realtime_state_restored` compares the
 configured and sustained states; outstanding one-off frames expire naturally.
-Materialize receipt artifacts before releasing the operation.
+Published receipt artifacts remain available after operation release.
+`operation.finish()` collects the terminal receipt and releases its temporary
+resources; materialize the retained primary/additional artifact handles explicitly
+when their files are needed.
 
 ## Image policy catalog
 
@@ -244,7 +473,7 @@ not maximum permitted values.
 | `policy:image-capture:viewport/v1` | active Level viewport; view-mode, visualization, warmup, restore, format and output fields |
 | `policy:image-capture:viewport-buffer/v1` | viewport buffer/depth/invert/format/output fields |
 | `policy:image-capture:viewport-sequence/v1` | viewport frame-sheet sampling fields |
-| `policy:image-capture:level-sequence/v1` | Level Sequence time/frame/sequence-sheet fields |
+| `policy:image-capture:level-sequence/v1` | Level Sequence time/frame/sequence-sheet fields, optional `view`, `saved_animation` and `debug_active_controls` |
 | `policy:image-capture:sound-cue/v1` | SoundCue graph image fields |
 | `policy:image-capture:state-tree/v1` | StateTree offscreen widget fields |
 | `policy:image-capture:texture/v1` | source texture mip/slice/format/statistics fields; distinct from native preview |
@@ -256,7 +485,14 @@ Every image policy publishes the available public capture metadata in
 their presence does not imply that all policies expose the same rendering state.
 
 Level Sequence capture evaluates the requested time and renders an independent final-color
-camera surface. An active sequence camera supplies its native camera view, including projection
+camera surface. An optional `view` takes distinct world-space `eye_cm` and `target_cm` triples,
+horizontal `fov_degrees` in [5,170] and optional `velocity_cm_s`. At each sequence time t
+the camera translates by velocity times t, with constant orientation. The receipt reports
+`camera_source="capture_view"`. Set `view.sequence_post_process=true` to retain
+the active sequence camera's evaluated post-processing across review angles.
+Each requested frame reports `sequence_post_process_applied`. If no camera is
+active, the explicit view keeps its default look and reports false.
+Without an explicit view, an active sequence camera supplies its native camera view, including projection
 and post-processing. Viewport fallback supplies camera geometry; it does not copy the Editor
 backbuffer, show flags or exposure history. The surface keeps a native view state for eye
 adaptation, with a camera cut at each explicit sequence-time jump. This is not a higher-resolution
@@ -266,6 +502,47 @@ post-process blend and exposure-history scope. A frame with `uses_primary_artifa
 uses the primary image; otherwise `raw_artifact_index`, when present, indexes
 `additional_artifact_refs`. Sheet-only samples have frame metadata without individual artifacts.
 Internal output file paths are not part of the public receipt.
+
+Use `saved_animation={binding,asset_path}` for a saved AnimSequence on an existing
+skeletal binding. Supply its object path and omit `draft`. The capture evaluates a
+transient playback track, without applying an animation draft or adding a permanent
+track to the source. When the AnimSequence ends at the playback range's exclusive
+end (rounded to sequence ticks), this copy includes one more **tick** so the
+terminal sample is addressable. The source range, ordinary sequence capture and
+draft capture keep their original bounds. Confirm `saved_animation` and the actual
+display times in the receipt.
+
+Optional `saved_animation.attachments` lists temporary static meshes. Each item specifies
+`bone` (bone or socket name) and `mesh` (static mesh object path). Optional local
+`translation_cm[3]`, unit `rotation_xyzw[4]` and `scale[3]` default to identity.
+After each jump the capture resolves the playing component, refreshes its pose and
+composes each local transform with the actual socket transform. An invalid part is
+reported at its array index. The parts have no collision, navigation or saved tracks.
+They are visible in scene captures during the operation and destroyed on completion or
+cancellation. A capture attachment does not establish a gameplay binding.
+
+Set `parameters.debug_active_controls` to `true` to overlay active bone controls
+or pass a nonempty array of bone names to filter them. Omit it or use `false`
+for clean playback. The capture projects each active control's bone-local offset
+through the actual playing mesh and camera at that sample. A yellow dot marks a
+sequence-world or mesh-component control. A blue dot marks a control relative to
+a bone or another binding. A shared pixel gets a blue center with a yellow ring.
+The markers remain visible through the mesh. They show the position achieved,
+including a held interval, and do not indicate key times or target accuracy.
+
+The sequence must carry the `bone_animation` source. With `saved_animation`,
+the binding and authored output must match. Saved playback uses the authored
+schedule without solving again. A draft uses the preview solver's active samples.
+The receipt echoes the option when enabled. Each frame reports
+`active_control_counts` with projected `world` and `local` counts before
+pixel merging and `clipped` for points outside the camera.
+
+For an edited sequence rendered from the scene camera, submit the ordered display frames
+in one operation. Set `create_frame_sheet=false` and `write_individual_frames=true` to
+publish full-resolution originals for encoding. The player and render target are shared
+throughout the operation. Each requested position is evaluated on a separate Editor frame.
+Each frame reports the player's absolute `actual_display_frame` and playback-range-relative
+`actual_time_seconds`. The existing `frame_index` and `time_seconds` describe the request.
 
 UMG capture renders design-time widget state and does not execute runtime Construct or input. It reuses a current generated class; only a missing class or a dirty/error Blueprint needs compilation. Repeated capture of an unchanged asset does not recompile its class or replace live PIE widgets. Its receipt records `dpi_scale`, `use_project_dpi_scale`, `widget_execution_mode`, canvas and crop separately from output resizing. Validate runtime interaction in PIE.
 
@@ -324,6 +601,22 @@ failure contract and for capture mechanics that do not require rendering.
 
 ## Media producers
 
+Viewport sequences and native preview sequences include `capture.clock_instance` and
+`capture.sampling_start_seconds`. Add each frame's `sample_time_seconds` to this
+monotonic start for the capture instant, not OS display time. A zero-size minimized
+Level viewport borrows the single-frame scoped render extent, initializes two draws
+before sampling and restores the override. See `capture.viewport_initialization`.
+Native timeline/sequence player time remains independent of the exposure clock.
+
+A live submix returns `latest_signal.payload.capture_receipt` with schema
+`uai.capture.submix.clock.v1`. It includes the same instance identifier,
+`first_callback_seconds`, `sample_rate_hz`, `channels`, `sample_frames`,
+`max_buffer_frames` and `max_callback_error_seconds`. The latter is the maximum
+absolute difference between elapsed callback time and the frame offset divided by
+the sample rate. The callback anchor approximates mix time, not hardware output
+latency. Only overlapping captures in the same instance share this reference.
+Do not sync live sound to independent seeks or imported PCM exports.
+
 `policy:media-recording:submix-wav/v1` accepts `media-source:audio-submix:master`
 or an exact SoundSubmix object path after that prefix. An unresolved explicit
 target fails; it does not select the master mix. `expected_duration` is in seconds.
@@ -358,3 +651,25 @@ Cancellation remains pending until native preview restoration completes on the g
 thread. Staging cleanup failures are reported separately from capture/publication
 failures and do not erase already published artifacts; a failed release is not a
 successful resource release.
+
+### Historical screenshot maintenance
+
+`capture.image.retention` operates on a reviewed batch in this project's
+`Saved/UeAgentInterface/LongRunningSession/Artifacts`. The explicit preview checks
+direct, GUID-named PNG files with their original capture publisher records, using
+the actual image SHA-256, publisher identity, locator and byte count. The exclusive
+UTC cutoff applies to both files in each pair and must be at least one day old.
+The v1 records contain the artifact ID and content digest. Their original kind and
+MIME are absent; the reader checks the PNG signature and freezes the entire marker
+digest together with the native identities of both files.
+The preview keeps indexed, pending, fresh, linked and unverifiable outputs.
+
+Call `client.capture.image_retention(action="preview", before_utc=cutoff)` until
+`status` reaches `planned`. Review `selected_images`, `image_bytes` and the skip
+counts. To permanently remove that selection, repeat the call with
+`action="commit"`, the same cutoff, and explicit `expected_images` and
+`expected_image_bytes` equal to the reviewed totals. Each request advances a short
+batch. `finished` includes separate counts and bytes actually removed for PNGs
+and markers, plus changed or unavailable members. A restarted Editor requires a
+new preview. Ordinary capture retention continues to use its registered automatic
+outputs and their terminal expiry.

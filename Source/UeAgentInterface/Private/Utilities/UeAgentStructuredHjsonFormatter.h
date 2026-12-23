@@ -293,6 +293,9 @@ public:
 	static bool TryWriteObjectFragments(TConstArrayView<FUeAgentStructuredHjsonObjectFragment> Fragments,
 		const FString& ArrayField, TArray<uint8>& OutUtf8, UE::UAI::Contract::FDiagnostic& OutError,
 		TArray<FIntPoint>* OutFragmentByteSpans);
+	static bool TryWriteObjectFragments(TConstArrayView<FUeAgentStructuredHjsonObjectFragment> Fragments,
+		const FString& ArrayField, TArray<uint8>& OutUtf8, UE::UAI::Contract::FDiagnostic& OutError,
+		TArray<FIntPoint>* OutFragmentByteSpans, bool bIndentArrayElements);
 	static bool TryWriteValue(
 		const UE::UAI::StateSemantic::FUeAgentCanonicalValue& Value,
 		FString& OutText,

@@ -13,6 +13,7 @@
 namespace UE::UAI::HjsonWorkspace
 {
 	class FHjsonNode;
+	enum class EMachineBucketOrganization : uint8;
 	struct FPreparedWorkspaceExport;
 	struct FAcceptedWorkspaceInventoryRow;
 	/** Metadata projection of this accepted row, without captured native values. */
@@ -24,10 +25,12 @@ namespace UE::UAI::HjsonWorkspace
 	bool TrySerializePublishedInventoryWithEnvelopeSpans(
 		const TArray<StateSemantic::FUeAgentCanonicalValueRef>& Rows, const TArray<FIntPoint>& EnvelopeSpans,
 		ContextResource::FUeAgentResourceTracker& Resources, TArray<uint8>& OutBytes,
-		TArray<FIntPoint>& OutSpans, FWorkspaceError& Error, const FString& Path);
+		TArray<FIntPoint>& OutSpans, FWorkspaceError& Error, const FString& Path, const FString* SharedEnvelopePath = nullptr,
+		const StateSemantic::FUeAgentCanonicalValuePtr& GeneratedEnvelopeRef = {});
 	/** Original machine-row writer's physical organization. This computes a
 	 * location only; callers still bind it to the accepted publication bytes. */
-	FString GetPublishedMachineEnvelopePath(const FString& Document, bool bScopedOwners);
+	FString GetPublishedMachineEnvelopePath(const FString& Document, EMachineBucketOrganization Organization, bool bPacked = false);
+	TOptional<EMachineBucketOrganization> FindPublishedMachineBucketOrganization(const FString& Document, const FString& Envelope);
 	bool TryPreservePendingAuthoringValues(FPreparedWorkspaceExport& Prepared,
 		const FAuthoringModelRef& ActualModel, ContextResource::FUeAgentResourceTracker& Resources,
 		FWorkspaceError& Error, TSet<FString>& OutPendingDocuments);
@@ -310,7 +313,8 @@ namespace UE::UAI::HjsonWorkspace
 	 * this synchronous projection; no second canonical snapshot is manufactured. */
 	bool TryBuildDirectAuthoringCapture(const FString& TargetKind, const FString& ProfileId,
 		const UeAgentAuthoringState::FStateSnapshot& Snapshot, ContextResource::FUeAgentResourceTracker& Resources,
-		TOptional<FCompositionSnapshotBinding>& OutBinding, FAuthoringModelPtr& OutModel, FWorkspaceError& OutError);
+		TOptional<FCompositionSnapshotBinding>& OutBinding, FAuthoringModelPtr& OutModel, FWorkspaceError& OutError,
+		FPreparedWorkspaceExport* ExplicitDestination = nullptr);
 
 	/** Original header-only publication producer for net-zero actual output and
 	 * a proved old consumer-state migration. Public bodies remain untouched. */

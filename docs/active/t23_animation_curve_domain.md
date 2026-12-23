@@ -1,9 +1,13 @@
 # T23 Animation/Curve HJSON Domain
 
+Open the 1D or 2D Blend Space factory with `create.inputs.skeleton`. Write the desired axes and samples in the draft and save with `asset.apply`. Pose, root-motion and Blend Space sampling are native queries.
+
+## Existing workspace carrier and domain mechanics
+
 Animation/Curve **HJSON** authoring uses
 `client.content_graph.import_inline(target, document)` for inline documents and
 `workspace.import_changes()` for an exported workspace. Independent readback uses
-`client.content_graph.structure(...)` or a fresh export. The shared
+`client.content_graph.compound(target, input={"section": "structure", "options": {}})` or a fresh export. The shared
 `client.content_graph.export_workspace(...)` command publishes the registered
 AnimSequence, BlendSpace or AnimMontage authoring workspace for existing assets. That
 semantic workspace exposes declared root UObject properties and AnimSequence
@@ -15,8 +19,8 @@ also expose extrapolation. UE5.6's Sequencer controller does not implement trans
 child extrapolation edits, so those fields and unsupported curve defaults are omitted.
 Supplying these unsupported fields is rejected at their exact input location,
 including a disabled `default_value`; they are not silently discarded after apply.
-The generated `examples/files/.../float_curves/index.hjson` and corresponding
-`transform_curves` guide provide complete new named-curve shapes. Every scalar
+Follow `examples/index.hjson` from the `float_curves/index.hjson` and corresponding
+`transform_curves` source entries to their read-only guides. They provide complete new named-curve shapes. Every scalar
 curve contains `channels.value`; transform curves nest these under
 `position/rotation/scale` and `x/y/z`. These examples reuse the animation owner's
 writable projection. CurveFloat/Vector/LinearColor assets separately publish

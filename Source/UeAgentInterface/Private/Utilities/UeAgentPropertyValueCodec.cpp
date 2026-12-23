@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/UeAgentPropertyValueCodec.h"
+#include "Async/ParallelFor.h"
+#include "UeAgentDraftBindings.h"
 #include "Utilities/UeAgentPropertySupportProof.h"
 #include "Utilities/UeAgentNativeNumberFormat.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
@@ -448,9 +450,13 @@ bool GetComponents(const TSharedPtr<FJsonValue> &Value, int32 ExpectedCount,
     OutComponents = &Value->AsArray();
   } else {
     TSharedPtr<FJsonObject> Object;
-    if (!GetObject(Value, Object, OutError) ||
-        !RequiredArray(Object, TEXT("components"), OutComponents, TEXT("missing_components"), OutError) ||
-        !OnlyFields(Object, {TEXT("components")}, TEXT("unexpected_component_fields"), OutError)) return false;
+    if (!GetObject(Value, Object, OutError)) return false;
+    // One required member in a one-member object also proves there are no
+    // extras. Avoid allocating an allowed-name list for each math sample.
+    if (Object->Values.Num() != 1 || !Object->TryGetArrayField(TEXT("components"), OutComponents) || !OutComponents) {
+      if (!RequiredArray(Object, TEXT("components"), OutComponents, TEXT("missing_components"), OutError) ||
+          !OnlyFields(Object, {TEXT("components")}, TEXT("unexpected_component_fields"), OutError)) return false;
+    }
   }
   return OutComponents->Num() == ExpectedCount ||
          ValueFailure(OutError, FString::Printf(TEXT("component_count_mismatch_expected_%d"), ExpectedCount), TEXT("The component array has the wrong number of elements."),
@@ -458,15 +464,32 @@ bool GetComponents(const TSharedPtr<FJsonValue> &Value, int32 ExpectedCount,
               Value->Type == EJson::Array ? FString() : TEXT("/components"));
 }
 
+// One slot per coordinate of a homogeneous math array. Identical
+// lexemes on either side (or the next element) use the same successful
+// decimal parse. No native conversion or semantic comparison is cached.
+struct FParsedComponent {
+  FString Lexeme;
+  double Value = 0.;
+};
+
 bool JsonNumber(const TSharedPtr<FJsonValue> &Value, double &OutNumber,
-                FDiagnostic& OutError) {
+                FDiagnostic& OutError, FParsedComponent* Previous = nullptr) {
   if (!Value.IsValid() || Value->Type != EJson::Number) {
     return ValueFailure(OutError, TEXT("expected_number"), TEXT("The component or literal must be a number."), Value, TEXT("finite number"));
   }
   FString Lexeme;
-  return (UE::UAI::StateSemantic::CanonicalJson::TryGetNumberLexeme(*Value, Lexeme)
-          && UE::UAI::StateSemantic::TryParseFiniteDecimal(Lexeme, OutNumber)) ||
-         ValueFailure(OutError, TEXT("number_not_finite"), TEXT("The number cannot be represented as a finite value."),
+  if (UE::UAI::StateSemantic::CanonicalJson::TryGetNumberLexeme(*Value, Lexeme)) {
+    if (Previous && !Previous->Lexeme.IsEmpty() && Previous->Lexeme.Len() == Lexeme.Len()
+        && FMemory::Memcmp(*Previous->Lexeme, *Lexeme, Lexeme.Len() * sizeof(TCHAR)) == 0) {
+      OutNumber = Previous->Value;
+      return true;
+    }
+    if (UE::UAI::StateSemantic::TryParseFiniteDecimal(Lexeme, OutNumber)) {
+      if (Previous) *Previous = {MoveTemp(Lexeme), OutNumber};
+      return true;
+    }
+  }
+  return ValueFailure(OutError, TEXT("number_not_finite"), TEXT("The number cannot be represented as a finite value."),
              MakeShared<FJsonValueString>(Lexeme), TEXT("finite number"));
 }
 
@@ -656,9 +679,31 @@ struct FObservedBuiltinShape {
   bool bTransform = false, bComplete = false, bFinite = true;
 };
 
+void ObserveFloatTuple(const void* Storage, bool bQuat, FObservedBuiltinShape& Out) {
+  const auto Add = [&](float Component) {
+    Out.Numbers.Add({static_cast<double>(Component), true, true});
+    Out.bFinite &= FMath::IsFinite(Component);
+  };
+  if (bQuat) {
+    const auto& Q = *static_cast<const FQuat4f*>(Storage);
+    Add(Q.X); Add(Q.Y); Add(Q.Z); Add(Q.W);
+  } else {
+    const auto& V = *static_cast<const FVector3f*>(Storage);
+    Add(V.X); Add(V.Y); Add(V.Z);
+  }
+  Out.bComplete = true;
+}
+
 bool ObserveBuiltinShapeInternal(const UScriptStruct* Struct, const void* Storage,
     const FString& Kind, FObservedBuiltinShape& Out) {
   Out = {}; if (!Struct || !Storage) return false;
+  // The closed float types have the exact component order and numeric width
+  // below. Keep the existing number writer, including its non-finite handling.
+  if ((Kind == TEXT("vector3") && Struct == TVariantStructure<FVector3f>::Get())
+      || (Kind == TEXT("quat") && Struct == TVariantStructure<FQuat4f>::Get())) {
+    ObserveFloatTuple(Storage, Kind == TEXT("quat"), Out);
+    return true;
+  }
   const auto Named = [&](std::initializer_list<const TCHAR*> Names) {
     for (const auto* Name : Names) {
       double Number = 0; const FNumericProperty* Property = nullptr;
@@ -713,6 +758,8 @@ TSharedPtr<FJsonValue> EncodeObservedBuiltinShape(const FObservedBuiltinShape& S
   FUeAgentStateSemanticError Error;
   const auto Group = [&](const TCHAR* Name, int32 First, int32 Count) {
     TArray<FUeAgentCanonicalValueRef> Values; TArray<TSharedPtr<FJsonValue>> Json;
+    if (bDirect) Values.Reserve(Count);
+    else Json.Reserve(Count);
     for (int32 Index = 0; Index < Count; ++Index) {
       const auto& Number = Shape.Numbers[First + Index];
       if (!bDirect) {
@@ -734,7 +781,7 @@ TSharedPtr<FJsonValue> EncodeObservedBuiltinShape(const FObservedBuiltinShape& S
       if (!FUeAgentCanonicalValue::TryDecimal(Lexeme, Resources.GetValue(), Value, Error)) return false;
       Values.Add(Value.ToSharedRef());
     }
-    if (!bDirect) { Object->SetArrayField(Name, Json); return true; }
+    if (!bDirect) { Object->SetArrayField(Name, MoveTemp(Json)); return true; }
     FUeAgentCanonicalValuePtr Array;
     if (!FUeAgentCanonicalValue::TryArray(Values, Resources.GetValue(), Array, Error)) return false;
     Fields.Emplace(Name, Array.ToSharedRef()); return true;
@@ -811,6 +858,23 @@ bool DecodeComponents(const UScriptStruct *Struct,
   return true;
 }
 
+bool DecodeOrientation(const TSharedPtr<FJsonValue>& Value, const FProperty* ConstraintsProperty,
+                       FQuat& Quat, FDiagnostic& OutError, FParsedComponent* Previous = nullptr) {
+  const TArray<TSharedPtr<FJsonValue>> *Components = nullptr;
+  if (!GetComponents(Value, 4, Components, OutError)) return false;
+  double Values[4];
+  for (int32 Index = 0; Index < 4; ++Index) {
+    if (!JsonNumber((*Components)[Index], Values[Index], OutError, Previous ? &Previous[Index] : nullptr) ||
+        (ConstraintsProperty &&
+         !ValidateNumericConstraints(ConstraintsProperty, Values[Index], OutError))) {
+      PrefixValueFailure(OutError, FString::Printf(TEXT("%s/%d"), Value->Type == EJson::Array ? TEXT("") : TEXT("/components"), Index), FString::Printf(TEXT("[%d]"), Index));
+      return false;
+    }
+  }
+  Quat = FQuat(Values[0], Values[1], Values[2], Values[3]);
+  return NormalizeQuaternionValue(Quat, OutError);
+}
+
 bool DecodeKnownStructValue(UScriptStruct *Struct,
                             const FProperty *ConstraintsProperty,
                             const TSharedPtr<FJsonValue> &Value,
@@ -851,20 +915,8 @@ bool DecodeKnownStructValue(UScriptStruct *Struct,
                             {TEXT("R"), TEXT("G"), TEXT("B"), TEXT("A")},
                             OutError);
   if (Kind == TEXT("quat")) {
-    const TArray<TSharedPtr<FJsonValue>> *Components = nullptr;
-    if (!GetComponents(Value, 4, Components, OutError))
-      return false;
-    double Values[4];
-    for (int32 Index = 0; Index < 4; ++Index) {
-      if (!JsonNumber((*Components)[Index], Values[Index], OutError) ||
-          (ConstraintsProperty &&
-           !ValidateNumericConstraints(ConstraintsProperty, Values[Index], OutError))) {
-        PrefixValueFailure(OutError, FString::Printf(TEXT("%s/%d"), Value->Type == EJson::Array ? TEXT("") : TEXT("/components"), Index), FString::Printf(TEXT("[%d]"), Index));
-        return false;
-      }
-    }
-    FQuat Quat(Values[0], Values[1], Values[2], Values[3]);
-    if (!NormalizeQuaternionValue(Quat, OutError)) return false;
+    FQuat Quat;
+    if (!DecodeOrientation(Value, ConstraintsProperty, Quat, OutError)) return false;
     if (Struct->GetName() == TEXT("Quat4f"))
       *static_cast<FQuat4f *>(OutValuePtr) = FQuat4f(Quat);
     else
@@ -2057,7 +2109,7 @@ EncodeInternalValue(FProperty *Property, const void *ValuePtr, UObject *Owner,
       return CustomValue.IsValid() ? CustomValue : MakeShared<FJsonValueNull>();
     }
     const UObject* Referenced = ObjectProperty->GetObjectPropertyValue(ValuePtr);
-    return MakeBuiltinReferencePath(Referenced ? Referenced->GetPathName() : FString(), Options, Depth);
+    return MakeBuiltinReferencePath(Referenced ? UE::UAI::AssetEdit::FDraftBindings::AuthoredPath(Referenced->GetPathName()) : FString(), Options, Depth);
   }
   if (const FInterfaceProperty *Interface =
           CastField<FInterfaceProperty>(Property)) {
@@ -2135,7 +2187,44 @@ EncodeInternalValue(FProperty *Property, const void *ValuePtr, UObject *Owner,
     TArray<TSharedPtr<FJsonValue>> ItemDefinitions;
     bool bHasItemDefinition = false;
     const int32 Limit = Helper.Num();
-    for (int32 Index = 0; Index < Limit; ++Index) {
+    Items.Reserve(Limit);
+    if (OutValueDefinition) ItemDefinitions.Reserve(Limit);
+    // Resolve the closed array shape on the owner. Only immutable copies
+    // of the native components enter the worker lanes. The normal JSON
+    // number writer and the field/template declarations remain the same.
+    auto EncodeTuples = [&] {
+      if (Limit < 256 || !IsInGameThread() || !Inner || Inner->ArrayDim != 1 ||
+          IsDirectRoot(Options, Depth + 1)) return false;
+      const auto* Field = CastField<FStructProperty>(Inner);
+      if (!Field || !Field->Struct) return false;
+      const bool bScoped = UeAgentAuthoringEncodedTypes::FScope::IsActive();
+      if (bScoped && Options.bCaptureTypeProvenance) return false;
+      const bool bQuat = Field->Struct == TVariantStructure<FQuat4f>::Get();
+      if (!bQuat && Field->Struct != TVariantStructure<FVector3f>::Get()) return false;
+      if (StructKind(Field->Struct) != (bQuat ? TEXT("quat") : TEXT("vector3"))) return false;
+      const auto Encode = [&](auto* Data) {
+        using FTuple = std::remove_cv_t<std::remove_pointer_t<decltype(Data)>>;
+        if (Inner->GetElementSize() != int32(sizeof(FTuple))) return false;
+        TArray<FTuple> Frozen;
+        Frozen.Append(Data, Limit);
+        Items.SetNum(Limit);
+        if (OutValueDefinition) ItemDefinitions.SetNum(Limit);
+        auto* Values = Items.GetData();
+        auto* Definitions = OutValueDefinition ? ItemDefinitions.GetData() : nullptr;
+        const FOptions Plain;
+        ParallelFor(TEXT("UaiEncodeFloatTuples"), Limit, FMath::Max(64, Limit / 8), [&](int32 Index) {
+          FObservedBuiltinShape Shape;
+          ObserveFloatTuple(&Frozen[Index], bQuat, Shape);
+          Values[Index] = EncodeObservedBuiltinShape(Shape, Plain, Depth + 1);
+          if (Definitions) Definitions[Index] = MakeShared<FJsonValueNull>();
+        });
+        if (bScoped && Options.RetiredTypeRecords) *Options.RetiredTypeRecords += Limit;
+        return true;
+      };
+      const void* Data = Helper.GetRawPtr(0);
+      return bQuat ? Encode(static_cast<const FQuat4f*>(Data)) : Encode(static_cast<const FVector3f*>(Data));
+    };
+    if (!EncodeTuples()) for (int32 Index = 0; Index < Limit; ++Index) {
       TSharedPtr<FJsonObject> ItemDefinition;
       Items.Add(EncodeInternal(Array->Inner, Helper.GetRawPtr(Index), Owner,
                                Options, Depth + 1, false,
@@ -2168,7 +2257,7 @@ EncodeInternalValue(FProperty *Property, const void *ValuePtr, UObject *Owner,
     }
     if (OutValueDefinition && (bHasItemDefinition || bOwnedElements || bStructuredOwnedElements || ElementTemplate)) {
       *OutValueDefinition = MakeShared<FJsonObject>();
-      (*OutValueDefinition)->SetArrayField(TEXT("items"), ItemDefinitions);
+      (*OutValueDefinition)->SetArrayField(TEXT("items"), MoveTemp(ItemDefinitions));
       if (ElementTemplate) {
         // The descriptor is independent of each captured item's schema/value.
         (*OutValueDefinition)->SetObjectField(TEXT("element_definition"), CaptureFieldDefinition(Array->Inner, ElementDefinition, Options.bShareImmutableFieldDefinitions));
@@ -2178,11 +2267,7 @@ EncodeInternalValue(FProperty *Property, const void *ValuePtr, UObject *Owner,
       else if (bStructuredOwnedElements) (*OutValueDefinition)->SetStringField(TEXT("element_kind"), TEXT("structured_owned_item"));
     }
     TSharedPtr<FJsonObject> Object = MakeShared<FJsonObject>();
-    Object->SetArrayField(TEXT("items"), Items);
-    if (Limit < Helper.Num()) {
-      Object->SetBoolField(TEXT("truncated"), true);
-      Object->SetNumberField(TEXT("count"), Helper.Num());
-    }
+    Object->SetArrayField(TEXT("items"), MoveTemp(Items));
     return MakeObjectValue(Object);
   }
   if (const FSetProperty *Set = CastField<FSetProperty>(Property)) {
@@ -3237,7 +3322,7 @@ bool TryEncodePathOnlyAssetReferences(FProperty* Property, const void* ValuePtr,
       [&](const FProperty* Field, const void* Data, bool bSingleElement) {
     if (!bSingleElement && Field->ArrayDim > 1) {
       for (int32 Index = 0; Index < Field->ArrayDim; ++Index)
-        if (!HasPathValue(Field, static_cast<const uint8*>(Data) + Index * Field->ElementSize, true)) return false;
+        if (!HasPathValue(Field, static_cast<const uint8*>(Data) + Index * Field->GetElementSize(), true)) return false;
       return true;
     }
     if (const auto* Array = CastField<FArrayProperty>(Field)) {
@@ -3283,6 +3368,13 @@ bool DecodeObjectReference(const TSharedPtr<FJsonValue>& Value, UClass* Property
   if (Resolver && !Resolver(Value, ReferenceValue, OutError)) return false;
   TOptional<FString> Path;
   if (!DecodeReferencePath(ReferenceValue, Path, OutError)) return false;
+  if (Path.IsSet())
+  {
+    FString Resolved;UE::UAI::AssetEdit::FIssue Issue;
+    if (!UE::UAI::AssetEdit::FDraftBindings::Resolve(Path.GetValue(),MetaClass!=nullptr,false,Resolved,Issue))
+    { OutError=FDiagnostic::Failure(Issue.Code,Issue.Message);return false; }
+    Path=MoveTemp(Resolved);
+  }
   if (Path.IsSet()) {
     Referenced = FindObject<UObject>(nullptr, *Path.GetValue());
     if (!Referenced) Referenced = StaticLoadObject(PropertyClass, nullptr, *Path.GetValue());
@@ -3319,6 +3411,28 @@ bool DecodeEnumValue(const UEnum* Enum, const TSharedPtr<FJsonValue>& Value, int
     if (!UeAgentAuthoringTypeDescriptors::TryResolveEnumValueName(Enum, Selected, OutRaw))
       return ValueFailure(OutError, TEXT("unknown_enum_value"), TEXT("The selected value is not a member of the enum."),
           MakeShared<FJsonValueString>(Selected), Enum->GetPathName(), Value->Type == EJson::Object ? TEXT("/selected") : FString());
+  return true;
+}
+
+bool NormalizeEnumAuthoringValue(const UEnum* Enum, const TSharedPtr<FJsonValue>& Value,
+    TSharedPtr<FJsonValue>& OutValue, FDiagnostic& OutError) {
+  OutValue.Reset();
+  int64 Raw = 0;
+  if (!DecodeEnumValue(Enum, Value, Raw, OutError)) return false;
+  // A native observation may contain Hidden/MAX entries; an authored selection
+  // must belong to the same public candidate set advertised by its descriptor.
+  const TArray<FString> Names = UeAgentAuthoringTypeDescriptors::ReadEnumCandidateNames(Enum, nullptr);
+  const bool bCandidate = Names.ContainsByPredicate([&](const FString& Name) {
+    int64 Candidate = 0;
+    return UeAgentAuthoringTypeDescriptors::TryResolveEnumValueName(Enum, Name, Candidate) && Candidate == Raw;
+  });
+  if (!bCandidate)
+    return ValueFailure(OutError, TEXT("enum_value_not_authorable"), TEXT("The selected enum value is not an exposed authoring candidate."),
+        Value->Type == EJson::Object ? Value->AsObject()->TryGetField(TEXT("selected")) : Value,
+        TEXT("an exposed enum candidate"), Value->Type == EJson::Object ? TEXT("/selected") : FString());
+  const auto Object = MakeShared<FJsonObject>();
+  Object->SetStringField(TEXT("selected"), EncodeEnumValueName(Enum, Raw));
+  OutValue = MakeShared<FJsonValueObject>(Object);
   return true;
 }
 
@@ -3366,6 +3480,50 @@ TSharedRef<FJsonObject> MakeTransformVectorComparisonDefinition() {
   const auto Definition = MakeShared<FJsonObject>();
   Definition->SetStringField(TEXT("comparison_semantics"), TransformVectorComparison);
   return Definition;
+}
+
+int32 EqualMathPrefix(const TSharedPtr<FJsonObject>& ElementType,
+    TConstArrayView<TSharedPtr<FJsonValue>> Left, TConstArrayView<TSharedPtr<FJsonValue>> Right,
+    bool bStoredValues) {
+  FString Kind, StructPath;
+  if (!ElementType || !ElementType->TryGetStringField(TEXT("kind"), Kind)
+      || (Kind != TEXT("vector3") && Kind != TEXT("quat"))
+      || !ElementType->TryGetStringField(TEXT("struct_path"), StructPath)) return 0;
+  const UScriptStruct* Struct = FindObject<UScriptStruct>(nullptr, *StructPath);
+  const bool bRotation = Kind == TEXT("quat");
+  if (!Struct || (bRotation ? Struct != TVariantStructure<FQuat4f>::Get()
+                             : Struct != TVariantStructure<FVector3f>::Get())
+      || UeAgentAuthoringTypeDescriptors::GetStructKind(Struct) != Kind) return 0;
+
+  const int32 Count = FMath::Min(Left.Num(), Right.Num());
+  FDiagnostic Error;
+  FParsedComponent Previous[4];
+  for (int32 Index = 0; Index < Count; ++Index) {
+    if (!Left[Index] || !Right[Index]) return Index;
+    if (bRotation && !bStoredValues) {
+      // Match DecodeKnownStructValue: normalize in double, then store as
+      // Quat4f before the intent comparator evaluates orientation.
+      FQuat A, B;
+      if (!DecodeOrientation(Left[Index], nullptr, A, Error, Previous)
+          || !DecodeOrientation(Right[Index], nullptr, B, Error, Previous)
+          || !AreRotationsEquivalent(FQuat(FQuat4f(A)), FQuat(FQuat4f(B)), Error)) return Index;
+    } else {
+      // For an ordinary vector or a stored quaternion DecodeComponents writes
+      // these float32 numbers verbatim. Only certify identical native values.
+      const TArray<TSharedPtr<FJsonValue>> *A = nullptr, *B = nullptr;
+      const int32 Width = bRotation ? 4 : 3;
+      if (!GetComponents(Left[Index], Width, A, Error)
+          || !GetComponents(Right[Index], Width, B, Error)) return Index;
+      for (int32 Axis = 0; Axis < Width; ++Axis) {
+        double X, Y;
+        float FX, FY;
+        if (!JsonNumber((*A)[Axis], X, Error, &Previous[Axis]) || !TryConvertFloat32(X, FX, Error)
+            || !JsonNumber((*B)[Axis], Y, Error, &Previous[Axis]) || !TryConvertFloat32(Y, FY, Error)
+            || FMemory::Memcmp(&FX, &FY, sizeof(float)) != 0) return Index;
+      }
+    }
+  }
+  return Count;
 }
 
 TOptional<FValueComparison> CompareCanonicalValues(const TSharedPtr<FJsonObject>& Type,
@@ -3427,13 +3585,13 @@ TOptional<FValueComparison> CompareCanonicalValues(const TSharedPtr<FJsonObject>
     if (!Literals() || A->Type != EJson::String || B->Type != EJson::String)
       return Invalid(TEXT("A 64-bit integer comparison requires decimal string literals."));
     if (Kind == TEXT("int64")) {
-      int64 X, Y;
+      int64 X = 0, Y = 0;
       if (!UE::UAI::StateSemantic::TryParseInt64Decimal(A->AsString(), X)
           || !UE::UAI::StateSemantic::TryParseInt64Decimal(B->AsString(), Y))
         return Invalid(TEXT("A comparison input is not a valid signed 64-bit decimal integer."));
       return Decide(X == Y);
     }
-    uint64 X, Y;
+    uint64 X = 0, Y = 0;
     if (!UE::UAI::StateSemantic::TryParseUInt64Decimal(A->AsString(), X)
         || !UE::UAI::StateSemantic::TryParseUInt64Decimal(B->AsString(), Y))
       return Invalid(TEXT("A comparison input is not a valid unsigned 64-bit decimal integer."));
@@ -3597,6 +3755,12 @@ TOptional<FValueComparison> CompareCanonicalValues(const TSharedPtr<FJsonObject>
       return FValueComparison();
     }
   }
+  // The decoder above has already checked shape, finite values and destination
+  // ranges. Identical native components must produce identical encodings.
+  // Keep the structural comparison below for precise per-component differences.
+  if ((Kind == TEXT("vector3") || Kind == TEXT("quat"))
+      && FMemory::Memcmp(X.GetStructMemory(), Y.GetStructMemory(), Struct->GetStructureSize()) == 0)
+    return FValueComparison();
   // All other specialized struct shapes reuse their authoring decoder and encoder.
   auto Compared = UE::UAI::StateSemantic::CanonicalJson::CompareJsonValues(
       EncodeStructValue(Struct, X.GetStructMemory(), nullptr, {}),
@@ -3630,8 +3794,8 @@ static FValueComparison ComparePropertyValuesInternal(FProperty* Property, const
   if (!bSingleElement && Property->ArrayDim > 1) {
     for (int32 Index = 0; Index < Property->ArrayDim; ++Index) {
       const auto Compared = ComparePropertyValuesInternal(Property,
-          static_cast<const uint8*>(LeftValuePtr) + Index * Property->ElementSize,
-          static_cast<const uint8*>(RightValuePtr) + Index * Property->ElementSize, Owner, Options, true);
+          static_cast<const uint8*>(LeftValuePtr) + Index * Property->GetElementSize(),
+          static_cast<const uint8*>(RightValuePtr) + Index * Property->GetElementSize(), Owner, Options, true);
       if (!Compared.bEquivalent) return Compared.WithPrefix(FString::Printf(TEXT("/items/%d"), Index));
     }
     return FValueComparison();

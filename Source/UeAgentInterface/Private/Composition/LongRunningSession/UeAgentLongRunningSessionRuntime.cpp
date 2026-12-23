@@ -12,6 +12,7 @@
 #include "Core/StateSemantic/UeAgentStateSemantic.h"
 #include "Utilities/AuthoringWorkspaceApply/UeAgentAuthoringDurableTransaction.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaImagePolicy.h"
+#include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaLongJobContract.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "HAL/PlatformTime.h"
@@ -277,8 +278,32 @@ namespace UE::UAI::Composition::LongRunningSession
 			return true;
 		}
 
+		bool CanShareReceiptSignal(const FLongRunningOperationSnapshot& Snapshot)
+		{
+			if (!Snapshot.GetLatestSignal().IsSet()) return false;
+			const auto& Type = Snapshot.GetLatestSignal()->GetTypeId();
+			// Deferred commands can already contain their sealed result while
+			// cleanup is running. Capture progress is live until terminal.
+			if (Type == TEXT("uai.command.result.v1")) return true;
+			if (!Snapshot.IsTerminal() || !Snapshot.GetErrorCode().IsEmpty()) return false;
+			const auto* Image = CaptureMediaLongJob::FindCaptureMediaLongJobFamilyContract(
+				CaptureMediaLongJob::EUeAgentCaptureMediaLongJobFamily::ImageCapture);
+			return Image && Type == Image->GetSignalTypeId();
+		}
+
+		void AddDuration(const FLongRunningOperationSnapshot& Snapshot,const TSharedRef<FJsonObject>& Root)
+		{
+			const auto& D=Snapshot.GetDuration();
+			if (D.WallMs<=0.) return;
+			auto Times=MakeShared<FJsonObject>();
+			Times->SetNumberField(TEXT("accepted_to_release"),D.WallMs);
+			Times->SetNumberField(TEXT("accepted_to_start"),D.QueueMs);
+			Times->SetNumberField(TEXT("join_release"),D.CleanupMs);
+			if (D.AfterStopMs>=0.) Times->SetNumberField(TEXT("cancel_to_release"),D.AfterStopMs);
+			Root->SetObjectField(TEXT("timing_ms"),Times);
+		}
 		TSharedRef<FJsonObject> SnapshotObject(
-			const FLongRunningOperationSnapshot& Snapshot, FDiagnostic& OutError)
+			const FLongRunningOperationSnapshot& Snapshot, FDiagnostic& OutError, bool bOmitResult = false)
 		{
 			const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 			Root->SetStringField(TEXT("schema"), TEXT("uai.long_running.snapshot.v1"));
@@ -300,6 +325,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				TEXT("stop_requested"), Snapshot.IsStopRequested());
 			Root->SetBoolField(TEXT("terminal"), Snapshot.IsTerminal());
 			Root->SetBoolField(TEXT("cleanup_complete"), Snapshot.IsCleanupComplete());
+			AddDuration(Snapshot,Root);
 			if (!Snapshot.GetProgressDiagnostic().IsEmpty())
 				Root->SetObjectField(TEXT("progress_diagnostic"), Snapshot.GetProgressDiagnostic().ToPublicJson());
 			Root->SetBoolField(TEXT("retry_safe"), false);
@@ -308,16 +334,16 @@ namespace UE::UAI::Composition::LongRunningSession
 				Root->SetStringField(TEXT("error_code"), Snapshot.GetErrorCode());
 				Root->SetObjectField(TEXT("diagnostic"), Snapshot.GetDiagnostic().ToPublicJson());
 			}
-			TryAddLatestSignal(Snapshot, Root, OutError);
+			if (!bOmitResult || !CanShareReceiptSignal(Snapshot)) TryAddLatestSignal(Snapshot, Root, OutError);
 			return Root;
 		}
 
 		FUeAgentOperationResult SnapshotResult(
 			const FUeAgentOperationRequest& Request,
-			const FLongRunningOperationSnapshot& Snapshot)
+			const FLongRunningOperationSnapshot& Snapshot, bool bOmitResult = false)
 		{
 			FDiagnostic PayloadError;
-			const auto Root = SnapshotObject(Snapshot, PayloadError);
+			const auto Root = SnapshotObject(Snapshot, PayloadError, bOmitResult);
 			if (!PayloadError.IsEmpty())
 				return Failure(Request, RuntimeFailure(TEXT("long_running_session_signal_encoding_failed"), Snapshot.GetOperationId(), TEXT("The latest operation signal could not be encoded."), PayloadError));
 			return ResultObject(Request, Root, Snapshot.GetDiagnostic());
@@ -354,7 +380,7 @@ namespace UE::UAI::Composition::LongRunningSession
 			const FLongRunningOperationReceipt& Receipt,
 			const FString& OverrideStatus,
 			const FLongRunningOperationSnapshot* Snapshot,
-			FDiagnostic& OutError)
+			FDiagnostic& OutError, bool bOmitResult = false)
 		{
 			const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 			Root->SetStringField(TEXT("schema"), TEXT("uai.long_running.receipt.v1"));
@@ -370,8 +396,9 @@ namespace UE::UAI::Composition::LongRunningSession
 			if (!Receipt.GetDiagnostic().IsEmpty()) Root->SetObjectField(TEXT("diagnostic"), Receipt.GetDiagnostic().ToPublicJson());
 			Root->SetBoolField(TEXT("retry_safe"), Receipt.IsRetrySafe());
 			Root->SetBoolField(TEXT("cleanup_complete"), Snapshot && Snapshot->IsCleanupComplete());
+			if (Snapshot) AddDuration(*Snapshot,Root);
 			FDiagnostic PayloadError;
-			if (Snapshot && !TryAddLatestSignal(*Snapshot, Root, PayloadError))
+			if (Snapshot && !(bOmitResult && CanShareReceiptSignal(*Snapshot)) && !TryAddLatestSignal(*Snapshot, Root, PayloadError))
 			{
 				// The receipt owns the terminal diagnostic; the earlier snapshot only supplies the signal.
 				PayloadError.Append(Receipt.GetDiagnostic());
@@ -381,10 +408,10 @@ namespace UE::UAI::Composition::LongRunningSession
 		}
 		FUeAgentOperationResult ReceiptResult(const FUeAgentOperationRequest& Request, const FOperationRef& Ref,
 			const FLongRunningOperationReceipt& Receipt, const FString& OverrideStatus = FString(),
-			const FLongRunningOperationSnapshot* Snapshot = nullptr)
+			const FLongRunningOperationSnapshot* Snapshot = nullptr, bool bOmitResult = false)
 		{
 			FDiagnostic Error;
-			const auto Root = ReceiptObject(Ref, Receipt, OverrideStatus, Snapshot, Error);
+			const auto Root = ReceiptObject(Ref, Receipt, OverrideStatus, Snapshot, Error, bOmitResult);
 			return Error.IsEmpty() ? ResultObject(Request, Root, Receipt.GetDiagnostic()) : Failure(Request, MoveTemp(Error));
 		}
 		bool SealMetadataWire(const FLongRunningOperationSnapshot& Snapshot, const FLongRunningOperationReceipt* Receipt,
@@ -394,7 +421,10 @@ namespace UE::UAI::Composition::LongRunningSession
 			const auto SnapshotJson = SnapshotObject(Snapshot, Error);
 			if (!Error.IsEmpty() || !Json::TryCanonicalize(SnapshotJson, SnapshotWire, Error)) return false;
 			if (Receipt) {
-				const auto ReceiptJson = ReceiptObject(OperationRefFromSnapshot(Snapshot), *Receipt, FString(), &Snapshot, Error);
+				const auto ReceiptJson = ReceiptObject(OperationRefFromSnapshot(Snapshot), *Receipt, FString(), &Snapshot, Error, true);
+				// Both immutable wire envelopes carry the same terminal signal.
+				if (CanShareReceiptSignal(Snapshot))
+					ReceiptJson->SetField(TEXT("latest_signal"), SnapshotJson->TryGetField(TEXT("latest_signal")));
 				if (!Error.IsEmpty() || !Json::TryCanonicalize(ReceiptJson, ReceiptWire, Error)) return false;
 			}
 			return true;
@@ -470,53 +500,59 @@ namespace UE::UAI::Composition::LongRunningSession
 				return false;
 			}
 
+			// Post-order traversal. Each frame owns only its sorted member
+			// pointers. Children are consumed once, in canonical order. Do not
+			// hash every value, re-sort its parent, or render paths on success.
 			struct FWork final
 			{
-				TSharedPtr<FJsonValue> Value;
-				bool bExpanded = false;
-				FString Path;
+				using FPair = TPair<FString,TSharedPtr<FJsonValue>>;
+				const FJsonValue* Value;
+				TArray<const FPair*> Keys;
+				int32 Next = 0;
+				explicit FWork(const FJsonValue* In) : Value(In)
+				{
+					if (Value && Value->Type == EJson::Object)
+					{
+						const auto& Fields = Value->AsObject()->Values;
+						Keys.Reserve(Fields.Num());
+						for (const auto& Pair : Fields) Keys.Add(&Pair);
+						Keys.Sort([](const FPair& A,const FPair& B){ return A.Key < B.Key; });
+					}
+				}
 			};
 			TArray<FWork> Work;
-			Work.Add({RootValue, false, RootPath});
-			TMap<const FJsonValue*, FUeAgentCanonicalValuePtr> Built;
+			Work.Emplace(RootValue.Get());
+			TArray<FUeAgentCanonicalValuePtr> Built;
+			auto Path = [&]() {
+				FString Result = RootPath;
+				for (int32 Depth = 0; Depth+1 < Work.Num(); ++Depth)
+				{
+					const auto& Parent = Work[Depth];
+					const int32 Id = Parent.Next-1;
+					Result += TEXT("/");
+					Result += Parent.Value->Type == EJson::Array ? FString::FromInt(Id) : PathKey(Parent.Keys[Id]->Key);
+				}
+				return Result;
+			};
 			while (!Work.IsEmpty())
 			{
-				const FWork Current = Work.Pop(EAllowShrinking::No);
-				if (!Current.Value.IsValid())
+				auto& Current = Work.Last();
+				if (!Current.Value)
 				{
 					OutError = InputValueFailure(TEXT("long_running_session_canonical_value_invalid"),
-						TEXT("A nested JSON value is missing."), Current.Path, Current.Value, TEXT("JSON value"), false, SourceKind);
+						TEXT("A nested JSON value is missing."), Path(), TSharedPtr<FJsonValue>(), TEXT("JSON value"), false, SourceKind);
 					return false;
 				}
-				const bool bContainer = Current.Value->Type == EJson::Array
-					|| Current.Value->Type == EJson::Object;
-				if (bContainer && !Current.bExpanded)
+				const bool Array = Current.Value->Type == EJson::Array;
+				const int32 Count = Array ? Current.Value->AsArray().Num() : Current.Keys.Num();
+				if (Current.Next < Count)
 				{
-					Work.Add({Current.Value, true, Current.Path});
-					if (Current.Value->Type == EJson::Array)
-					{
-						const TArray<TSharedPtr<FJsonValue>>& Items =
-							Current.Value->AsArray();
-						for (int32 Index = Items.Num() - 1; Index >= 0; --Index)
-						{
-							Work.Add({Items[Index], false, Current.Path + TEXT("/") + FString::FromInt(Index)});
-						}
-					}
-					else
-					{
-						TArray<FString> Keys;
-						Current.Value->AsObject()->Values.GetKeys(Keys);
-						Keys.Sort();
-						for (int32 Index = Keys.Num() - 1; Index >= 0; --Index)
-						{
-							Work.Add({
-								Current.Value->AsObject()->Values.FindRef(Keys[Index]),
-								false, Current.Path + TEXT("/") + PathKey(Keys[Index])});
-						}
-					}
+					const int32 Id = Current.Next++;
+					const auto* Child = Array ? Current.Value->AsArray()[Id].Get() : Current.Keys[Id]->Value.Get();
+					Work.Emplace(Child);
 					continue;
 				}
-
+				const int32 First = Built.Num()-Count;
 				FUeAgentCanonicalValuePtr Converted;
 				FUeAgentStateSemanticError StateError;
 				bool bConverted = false;
@@ -551,48 +587,18 @@ namespace UE::UAI::Composition::LongRunningSession
 				case EJson::Array:
 				{
 					TArray<FUeAgentCanonicalValueRef> Items;
-					const TArray<TSharedPtr<FJsonValue>>& Values = Current.Value->AsArray();
-					for (int32 Index = 0; Index < Values.Num(); ++Index)
-					{
-						const TSharedPtr<FJsonValue>& Item = Values[Index];
-						const FUeAgentCanonicalValuePtr* Found = Built.Find(Item.Get());
-						if (!Found || !Found->IsValid())
-						{
-							OutError = ValueFailure(TEXT("long_running_session_canonical_child_missing"),
-								TEXT("The canonical array element was not produced."),
-								Current.Path + TEXT("/") + FString::FromInt(Index),
-								MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), SourceKind);
-							return false;
-						}
-						Items.Add(Found->ToSharedRef());
-					}
-					bConverted = FUeAgentCanonicalValue::TryArray(
-						Items, Resources, Converted, StateError);
+					Items.Reserve(Count);
+					for (int32 Id = 0; Id < Count; ++Id) Items.Add(Built[First+Id].ToSharedRef());
+					bConverted = FUeAgentCanonicalValue::TryArray(Items, Resources, Converted, StateError);
 					break;
 				}
 				case EJson::Object:
 				{
-					TArray<FString> Keys;
-					Current.Value->AsObject()->Values.GetKeys(Keys);
-					Keys.Sort();
 					TArray<TPair<FString, FUeAgentCanonicalValueRef>> Items;
-					for (const FString& Key : Keys)
-					{
-						const TSharedPtr<FJsonValue> Child =
-							Current.Value->AsObject()->Values.FindRef(Key);
-						const FUeAgentCanonicalValuePtr* Found = Built.Find(Child.Get());
-						if (!Found || !Found->IsValid())
-						{
-							OutError = ValueFailure(TEXT("long_running_session_canonical_child_missing"),
-								TEXT("The canonical object member was not produced."),
-								Current.Path + TEXT("/") + PathKey(Key),
-								MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), SourceKind);
-							return false;
-						}
-						Items.Emplace(Key, Found->ToSharedRef());
-					}
-					bConverted = FUeAgentCanonicalValue::TryObject(
-						Items, Resources, Converted, StateError);
+					Items.Reserve(Count);
+					for (int32 Id = 0; Id < Count; ++Id)
+						Items.Emplace(Current.Keys[Id]->Key, Built[First+Id].ToSharedRef());
+					bConverted = FUeAgentCanonicalValue::TryObject(Items, Resources, Converted, StateError);
 					break;
 				}
 				default:
@@ -601,23 +607,17 @@ namespace UE::UAI::Composition::LongRunningSession
 				if (!bConverted)
 				{
 					OutError = StateError.IsEmpty() ? ValueFailure(TEXT("long_running_session_canonical_value_failed"),
-						TEXT("The JSON value kind cannot be converted to a canonical value."), Current.Path,
+						TEXT("The JSON value kind cannot be converted to a canonical value."), Path(),
 						MakeShared<FJsonValueNumber>(static_cast<int32>(Current.Value->Type)),
 						MakeShared<FJsonValueString>(TEXT("null, boolean, string, number, array or object")), SourceKind) : MoveTemp(StateError);
-					if (OutError.Source.JsonPath.IsEmpty()) OutError.Source.JsonPath = Current.Path;
+					if (OutError.Source.JsonPath.IsEmpty()) OutError.Source.JsonPath = Path();
 					return false;
 				}
-				Built.Add(Current.Value.Get(), Converted);
+				Built.SetNum(First, EAllowShrinking::No);
+				Built.Add(MoveTemp(Converted));
+				Work.Pop(EAllowShrinking::No);
 			}
-			const FUeAgentCanonicalValuePtr* Found = Built.Find(RootValue.Get());
-			if (!Found || !Found->IsValid())
-			{
-				OutError = ValueFailure(TEXT("long_running_session_canonical_root_missing"),
-					TEXT("The canonical root value was not produced."), RootPath,
-					MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), SourceKind);
-				return false;
-			}
-			OutValue = *Found;
+			OutValue = MoveTemp(Built[0]);
 			return true;
 		}
 
@@ -698,7 +698,7 @@ namespace UE::UAI::Composition::LongRunningSession
 			, PieRuntimeScenarioFactory(MoveTemp(InPieRuntimeScenarioFactory))
 			, Owner(
 				MakeShared<FRejectingDefaultPort, ESPMode::ThreadSafe>(),
-				[]() { return FPlatformTime::Seconds(); }, SealMetadataWire)
+				[]() { return FPlatformTime::Seconds(); }, SealMetadataWire, Config.OnTerminal)
 		{
 			for (const FUeAgentLongRunningSessionActivationProfile& Profile
 				: ActivationProfiles)
@@ -931,6 +931,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				FCriticalSection Mutex;
 				TSharedRef<FUeAgentResourceTracker, ESPMode::ThreadSafe> Resources;
 				bool bComplete = false;
+				int64 Sequence=0;
 				bool bCancelRequested = false;
 				bool bSignalDelivered = false;
 				UE::UAI::Contract::FDiagnostic Error;
@@ -938,8 +939,9 @@ namespace UE::UAI::Composition::LongRunningSession
 			};
 		public:
 			using FWork = TFunction<void(TFunction<bool()>, TFunction<void(CommandEdge::FUeAgentCommandResult)>)>;
-			FDeferredCommandPort(TSharedRef<FUeAgentResourceTracker, ESPMode::ThreadSafe> Resources, FWork InWork)
-				: Work(MoveTemp(InWork)), WorkState(MakeShared<FWorkState, ESPMode::ThreadSafe>(MoveTemp(Resources))) {}
+			FDeferredCommandPort(TSharedRef<FUeAgentResourceTracker, ESPMode::ThreadSafe> Resources, FWork InWork,
+				TFunction<TSharedPtr<FJsonObject>(int64&)> InProgress)
+				: Work(MoveTemp(InWork)), Progress(MoveTemp(InProgress)), WorkState(MakeShared<FWorkState, ESPMode::ThreadSafe>(MoveTemp(Resources))) {}
 
 			bool Start(const FLongRunningOperationRequest& Request, const FUeAgentCancellationToken& Cancellation,
 				FLongRunningWorkIdentity& OutIdentity, FExecutionMutationError& OutError) override
@@ -964,7 +966,7 @@ namespace UE::UAI::Composition::LongRunningSession
 						}
 						FScopeLock Lock(&State->Mutex);
 						if (bProjected)
-							State->Signal.Emplace(TEXT("uai.command.result.v1"), 1, Canonical.ToSharedRef());
+							State->Signal.Emplace(TEXT("uai.command.result.v1"), ++State->Sequence, Canonical.ToSharedRef());
 						else
 							State->Error = MoveTemp(Error);
 						State->bComplete = true;
@@ -982,6 +984,16 @@ namespace UE::UAI::Composition::LongRunningSession
 				{
 					Signal = WorkState->Signal;
 					WorkState->bSignalDelivered = true;
+				}
+				else if (!WorkState->bComplete && Progress)
+				{
+					if (const auto Payload=Progress(Seen))
+					{
+						FUeAgentCanonicalValuePtr Value;
+						FDiagnostic Failed;
+						if (TryCanonicalStateValue(MakeShared<FJsonValueObject>(Payload), *WorkState->Resources, Value, Failed))
+							Signal.Emplace(TEXT("uai.command.progress.v1"), ++WorkState->Sequence, Value.ToSharedRef());
+					}
 				}
 				OutObservation = FLongRunningWorkObservation(Identity.GetGeneration(),
 					!WorkState->bComplete ? ELongRunningWorkState::Running
@@ -1015,6 +1027,8 @@ namespace UE::UAI::Composition::LongRunningSession
 			}
 		private:
 			FWork Work;
+			TFunction<TSharedPtr<FJsonObject>(int64&)> Progress;
+			int64 Seen=0;
 			TSharedRef<FWorkState, ESPMode::ThreadSafe> WorkState;
 		};
 
@@ -1342,6 +1356,8 @@ namespace UE::UAI::Composition::LongRunningSession
 					? SnapshotResult(Request, Snapshot)
 					: Failure(Request, OwnerError, Ref.OperationId);
 			}
+			bool bOmitResult = false;
+			Root->TryGetBoolField(TEXT("omit_terminal_result"), bOmitResult);
 			if (Profile.CommandId == TEXT("operation.resume"))
 			{
 				int64 ExpectedGeneration = 0;
@@ -1357,7 +1373,7 @@ namespace UE::UAI::Composition::LongRunningSession
 						CallDeadline,
 						Snapshot,
 						OwnerError)
-					? SnapshotResult(Request, Snapshot)
+					? SnapshotResult(Request, Snapshot, bOmitResult)
 					: Failure(Request, OwnerError, Ref.OperationId);
 			}
 			if (Profile.CommandId == TEXT("operation.cancel"))
@@ -1436,7 +1452,7 @@ namespace UE::UAI::Composition::LongRunningSession
 			{
 				return Failure(Request, OwnerError, Ref.OperationId);
 			}
-			return ReceiptResult(Request, Ref, Receipt, TEXT("released"), &Snapshot);
+			return ReceiptResult(Request, Ref, Receipt, TEXT("released"), &Snapshot, bOmitResult);
 		}
 
 		FUeAgentOperationResult Execute(
@@ -1596,7 +1612,7 @@ namespace UE::UAI::Composition::LongRunningSession
 
 	CommandEdge::FUeAgentCommandResult FUeAgentLongRunningSessionRuntime::AcceptDeferredCommand(
 		const CommandEdge::FUeAgentCommandRequest& Request, const FUeAgentCallerContext& CallerContext,
-		FDeferredCommandPort::FWork Work)
+		FDeferredCommandPort::FWork Work, TFunction<TSharedPtr<FJsonObject>(int64&)> Progress)
 	{
 		using namespace CommandEdge;
 		auto Fail = [&](const UE::UAI::Contract::FDiagnostic& Diagnostic) {
@@ -1632,7 +1648,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				Descriptor, Context.ToSharedRef(), Resources, FUeAgentOperationDeadline(),
 				{CallerContext.GetCallerId(), Request.GetRequestId(), Request.GetCommandId(), FString()});
 			if (!State->Owner.Accept(OperationRequest,
-				MakeShared<FDeferredCommandPort, ESPMode::ThreadSafe>(Resources, MoveTemp(Work)), Snapshot, Error))
+				MakeShared<FDeferredCommandPort, ESPMode::ThreadSafe>(Resources, MoveTemp(Work),MoveTemp(Progress)), Snapshot, Error))
 				return Fail(Error);
 		}
 		UE::UAI::Contract::FDiagnostic SignalError;
@@ -1643,16 +1659,18 @@ namespace UE::UAI::Composition::LongRunningSession
         return FUeAgentCommandResult::Success(Request, PayloadText);
 	}
 
-	void FUeAgentLongRunningSessionRuntime::Pump()
+	bool FUeAgentLongRunningSessionRuntime::Pump(TFunction<void()> AfterPoll)
 	{
-		if (State->bPolling.Exchange(true)) return;
-		Async(EAsyncExecution::ThreadPool, [SharedState = State]()
+		if (State->bPolling.Exchange(true)) return false;
+		Async(EAsyncExecution::ThreadPool, [SharedState = State, AfterPoll = MoveTemp(AfterPoll)]()
 		{
 			ON_SCOPE_EXIT { SharedState->bPolling.Store(false); };
 			if (SharedState->bShutdownRequested.Load())
 				SharedState->Owner.RequestShutdown(TEXT("editor_shutdown"));
 			SharedState->Owner.PollStarted();
+			if (AfterPoll && !SharedState->bShutdownRequested.Load()) AfterPoll();
 		});
+		return true;
 	}
 
 	void FUeAgentLongRunningSessionRuntime::RequestShutdown()

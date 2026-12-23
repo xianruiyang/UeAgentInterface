@@ -9,6 +9,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "UObject/Class.h"
+#include "UObject/UnrealType.h"
 
 namespace UE::UAI::Composition::HjsonImport
 {
@@ -42,13 +43,36 @@ namespace UE::UAI::Composition::HjsonImport
 			return true;
 		}
 	}
-	bool CaptureReflectedObjectRecord(const UObject& Object,
+bool ProjectObjectFieldEdit(const UObject& Owner,const FString& Field,const FString& Category,
+	const TSharedPtr<FJsonValue>& Value,const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,
+	TArray<TSharedPtr<FJsonValue>>& Changes,UE::UAI::Contract::FDiagnostic& Error)
+{
+	auto Selected=Policy;
+	Selected.IncludeProperty=[&,Qualified=Policy.IncludeProperty](const FProperty* Property,const void* Data,const UObject* Source)
+	{ return Property && Property->GetFName()==FName(*Field) && (!Qualified || Qualified(Property,Data,Source)); };
+	UeAgentAuthoringState::FStateSnapshot Snapshot;
+	if (!UeAgentDetailsAuthoringService::CaptureObjectSnapshot(&Owner,Selected,Snapshot,Error)) return false;
+	TSharedPtr<FJsonObject> Native,Definitions;
+	HjsonWorkspace::FWorkspaceError Projection;
+	if (!HjsonWorkspace::TryProjectReflectedRecord(Snapshot,Native,Definitions,Projection,true))
+	{ Error=Projection.GetDiagnostic(); return false; }
+	const TSharedPtr<FJsonObject>* Group=nullptr;
+	const TSharedPtr<FJsonObject>* Row=nullptr;
+	if (!Native->TryGetObjectField(Category,Group) || !(*Group)->TryGetObjectField(Field,Row))
+	{
+		Error=Contract::FDiagnostic::Failure(TEXT("property_missing"),TEXT("The selected property is unavailable at this location."));
+		return false;
+	}
+	(*Row)->SetField(TEXT("value"),Value);
+	return ProjectRecordChanges(Snapshot,Owner,Native,Changes,Error);
+}
+
+bool CaptureReflectedObjectRecord(const UObject& Object,
 		const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,
 		TSharedPtr<FJsonObject>& OutProperties, TSharedPtr<FJsonObject>& OutDefinitions, UE::UAI::Contract::FDiagnostic& OutError)
 	{
 		UeAgentAuthoringState::FStateSnapshot Snapshot;
-		TSharedPtr<FJsonObject> Document;
-		if (!UeAgentDetailsAuthoringService::CaptureObjectProperties(&Object, Policy, Snapshot, Document, OutError)) return false;
+			if (!UeAgentDetailsAuthoringService::CaptureObjectSnapshot(&Object, Policy, Snapshot, OutError)) return false;
 		HjsonWorkspace::FWorkspaceError Error;
 		if (!HjsonWorkspace::TryProjectReflectedRecord(Snapshot, OutProperties, OutDefinitions, Error, true))
 		{ OutError = Error.GetDiagnostic(); return false; }
@@ -61,9 +85,8 @@ namespace UE::UAI::Composition::HjsonImport
 		UeAgentAuthoringObjectApply::FPreparedApply& OutPrepared, UE::UAI::Contract::FDiagnostic& OutError)
 	{
 		UeAgentAuthoringState::FStateSnapshot Snapshot;
-		TSharedPtr<FJsonObject> Document;
-		if (!Properties.IsValid()) return true;
-		if (!UeAgentDetailsAuthoringService::CaptureObjectProperties(&Object, Policy, Snapshot, Document, OutError)) return false;
+			if (!Properties.IsValid()) return true;
+		if (!UeAgentDetailsAuthoringService::CaptureObjectSnapshot(&Object, Policy, Snapshot, OutError)) return false;
 		TArray<TSharedPtr<FJsonValue>> Changes;
 		if (!ProjectRecordChanges(Snapshot, Object, Properties, Changes, OutError)) return false;
 		UeAgentAuthoringObjectApply::FOptions Options;

@@ -59,6 +59,12 @@ FProfile Profile(const TCHAR *TypeId, const TCHAR *DisplayName,
   return Result;
 }
 
+FProfile ConstructorProfile(const TCHAR* TypeId, const TCHAR* DisplayName, const TCHAR* ClassPath) {
+  FProfile Result = Profile(TypeId, DisplayName, ClassPath);
+  Result.bUseClassConstructor = true;
+  return Result;
+}
+
 FProfile TextureSourceProfile(const TCHAR* TypeId, const TCHAR* DisplayName, const TCHAR* ClassPath) {
   FProfile Result = Profile(TypeId, DisplayName, ClassPath);
   Result.GenerationInputSemanticId = FString::Printf(TEXT("uai.semantic.reflection.%s.generation_input"), TypeId);
@@ -215,22 +221,22 @@ const TArray<FProfile> Profiles = {
 	MaterialFunctionInstanceProfile(TEXT("material_layer_instance"), TEXT("Material Layer Instance"), TEXT("/Script/Engine.MaterialFunctionMaterialLayerInstance")),
 	MaterialFunctionInstanceProfile(TEXT("material_layer_blend_instance"), TEXT("Material Layer Blend Instance"), TEXT("/Script/Engine.MaterialFunctionMaterialLayerBlendInstance")),
 	DataObjectProfile(),
+	Profile(TEXT("skeleton_definition"), TEXT("SkeletonDefinition"), TEXT("/Script/UeAgentInterface.UeAgentSkeletonDefinition")),
 	Profile(TEXT("physical_material"), TEXT("Physical Material"),
-		TEXT("/Script/PhysicsCore.PhysicalMaterial"), nullptr, false),
+		TEXT("/Script/PhysicsCore.PhysicalMaterial")),
 	Profile(TEXT("recursive_dataasset"), TEXT("Recursive Data Asset"),
 		TEXT("/Script/UeAgentInterface.UeAgentRecursiveDataAsset"), nullptr, false),
 	Profile(TEXT("curve_float"), TEXT("Curve Float"),
-		TEXT("/Script/Engine.CurveFloat"), nullptr, false, TEXT("curve"), TEXT("json_object")),
+		TEXT("/Script/Engine.CurveFloat"), nullptr, true, TEXT("curve"), TEXT("json_object")),
 	Profile(TEXT("curve_linear_color"), TEXT("Curve Linear Color"),
-		TEXT("/Script/Engine.CurveLinearColor"), nullptr, false, TEXT("curve"), TEXT("json_object")),
+		TEXT("/Script/Engine.CurveLinearColor"), nullptr, true, TEXT("curve"), TEXT("json_object")),
 	Profile(TEXT("curve_vector"), TEXT("Curve Vector"),
-		TEXT("/Script/Engine.CurveVector"), nullptr, false, TEXT("curve"), TEXT("json_object")),
+		TEXT("/Script/Engine.CurveVector"), nullptr, true, TEXT("curve"), TEXT("json_object")),
 	Profile(TEXT("specular_profile"), TEXT("Specular Profile"),
 		TEXT("/Script/Engine.SpecularProfile"), nullptr, false),
-    Profile(TEXT("input_action"), TEXT("Input Action"),
-            TEXT("/Script/EnhancedInput.InputAction"), nullptr, false),
+    ConstructorProfile(TEXT("input_action"), TEXT("Input Action"), TEXT("/Script/EnhancedInput.InputAction")),
     Profile(TEXT("input_mapping_context"), TEXT("Input Mapping Context"),
-            TEXT("/Script/EnhancedInput.InputMappingContext"), nullptr, false),
+            TEXT("/Script/EnhancedInput.InputMappingContext")),
     Profile(TEXT("sound_attenuation"), TEXT("Sound Attenuation"),
             TEXT("/Script/Engine.SoundAttenuation"), nullptr, false),
     Profile(TEXT("sound_concurrency"), TEXT("Sound Concurrency"),
@@ -242,7 +248,7 @@ const TArray<FProfile> Profiles = {
     Profile(TEXT("audio_effect_preset"), TEXT("Submix EQ Preset"),
             TEXT("/Script/AudioMixer.SubmixEffectSubmixEQPreset"), nullptr, false),
     Profile(TEXT("deformer_graph"), TEXT("Deformer Graph"),
-            TEXT("/Script/OptimusCore.OptimusDeformer")),
+            TEXT("/Script/OptimusCore.OptimusDeformer"), nullptr, true, TEXT("graph"), TEXT("json_object")),
     Profile(TEXT("deformer_source"), TEXT("Deformer Source Library"),
             TEXT("/Script/OptimusCore.OptimusSource")),
     MlDeformerProfile(),

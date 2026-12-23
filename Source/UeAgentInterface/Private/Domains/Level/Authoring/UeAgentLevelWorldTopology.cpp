@@ -10,10 +10,12 @@
 #include "Engine/Level.h"
 #include "Engine/LevelStreaming.h"
 #include "Engine/LevelStreamingDynamic.h"
+#include "Engine/LevelStreamingVolume.h"
 #include "Engine/World.h"
 #include "LevelUtils.h"
 #include "Misc/PackageName.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
+#include "UObject/UnrealType.h"
 #include "WorldPartition/WorldPartition.h"
 #include "WorldPartition/DataLayer/DataLayerAsset.h"
 #include "WorldPartition/DataLayer/DataLayerInstance.h"
@@ -37,9 +39,47 @@ ULevelStreaming* FindStreaming(const UWorld& World, const FString& Package) {
   return nullptr;
 }
 
+bool ResolveStreamingVolumes(const UWorld& World, const FJsonObject& Row,
+    TArray<TObjectPtr<ALevelStreamingVolume>>& Volumes, UE::UAI::Contract::FDiagnostic& Error) {
+  const TCHAR* Field = TEXT("streaming_volumes");
+  const TArray<TSharedPtr<FJsonValue>>* Paths = nullptr;
+  if (!Row.TryGetArrayField(Field, Paths))
+    return Fail(Error, Row, Field, TEXT("Expected an array of persistent-level streaming volume Actor paths."));
+  const FString Prefix = World.PersistentLevel->GetPathName() + TEXT(".");
+  for (const TSharedPtr<FJsonValue>& Entry : *Paths) {
+    FString Path;
+    ALevelStreamingVolume* Volume = nullptr;
+    if (Entry.IsValid() && Entry->TryGetString(Path) && Path.StartsWith(Prefix, ESearchCase::CaseSensitive)) {
+      Volume = FindObject<ALevelStreamingVolume>(World.PersistentLevel, *Path.RightChop(Prefix.Len()));
+    }
+    if (!IsValid(Volume) || Volume->GetLevel() != World.PersistentLevel || Volume->GetPathName() != Path)
+      return Fail(Error, Row, Field, FString::Printf(TEXT("Entry %d must identify an existing LevelStreamingVolume in this World's persistent level: '%s'."),
+          Volumes.Num(), *Path));
+    if (Volumes.Contains(Volume))
+      return Fail(Error, Row, Field, TEXT("A streaming volume may occur only once in a level's binding list: ") + Path);
+    Volumes.Add(Volume);
+  }
+  return true;
+}
+
+void SetStreamingVolumes(ULevelStreaming& Streaming, TArray<TObjectPtr<ALevelStreamingVolume>> Volumes) {
+  if (Streaming.EditorStreamingVolumes == Volumes) return;
+  Streaming.Modify();
+  for (ALevelStreamingVolume* Volume : Streaming.EditorStreamingVolumes) if (Volume) Volume->Modify();
+  for (ALevelStreamingVolume* Volume : Volumes) if (!Streaming.EditorStreamingVolumes.Contains(Volume)) Volume->Modify();
+  Streaming.EditorStreamingVolumes = MoveTemp(Volumes);
+  FPropertyChangedEvent Changed(FindFProperty<FProperty>(ULevelStreaming::StaticClass(),
+      GET_MEMBER_NAME_CHECKED(ULevelStreaming, EditorStreamingVolumes)));
+  Streaming.PostEditChangeProperty(Changed);
+}
+
 TSharedRef<FJsonObject> CaptureStreaming(const ULevelStreaming& Streaming) {
   auto Row = MakeShared<FJsonObject>();
   Row->SetStringField(TEXT("streaming_class"), Streaming.GetClass()->GetPathName());
+  TArray<TSharedPtr<FJsonValue>> Volumes;
+  for (const ALevelStreamingVolume* Volume : Streaming.EditorStreamingVolumes)
+    if (IsValid(Volume)) Volumes.Add(MakeShared<FJsonValueString>(Volume->GetPathName()));
+  Row->SetArrayField(TEXT("streaming_volumes"), MoveTemp(Volumes));
   Row->SetBoolField(TEXT("editor_visible"), Streaming.GetShouldBeVisibleInEditor());
   Row->SetObjectField(TEXT("transform"), BuildTransformState(Streaming.LevelTransform, ETransformFrame::ActorWorld));
   if (const auto* Dynamic = Cast<ULevelStreamingDynamic>(&Streaming)) {
@@ -130,12 +170,14 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
       if (!Existing) {
         Row->SetStringField(TEXT("streaming_class"), ULevelStreamingDynamic::StaticClass()->GetPathName());
         Row->SetBoolField(TEXT("editor_visible"), true);
+        Row->SetArrayField(TEXT("streaming_volumes"), {});
         Row->SetObjectField(TEXT("transform"), BuildTransformState(FTransform::Identity, ETransformFrame::ActorWorld));
       }
       const auto Input = Pair.Value->AsObject();
       for (const auto& Field : Input->Values) {
         if (Field.Key != TEXT("streaming_class") && Field.Key != TEXT("editor_visible")
-            && Field.Key != TEXT("initially_loaded") && Field.Key != TEXT("initially_visible") && Field.Key != TEXT("transform"))
+            && Field.Key != TEXT("initially_loaded") && Field.Key != TEXT("initially_visible") && Field.Key != TEXT("transform")
+            && Field.Key != TEXT("streaming_volumes"))
           return Fail(Error, *Input, Field.Key, TEXT("Unknown streaming relation field; Editor loaded state is not a persistent streaming setting."));
         Row->SetField(Field.Key, Field.Value);
       }
@@ -146,6 +188,10 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
       if (!Class || Class->HasAnyClassFlags(CLASS_Abstract) || (Existing && Existing->GetClass() != Class))
         return Fail(Error, *Row, TEXT("streaming_class"), TEXT("Expected a concrete LevelStreaming class; changing an existing relation's class requires removing and re-adding it."));
       const auto* Defaults = Cast<ULevelStreamingDynamic>(Class->GetDefaultObject());
+      if (Input->HasField(TEXT("streaming_volumes"))) {
+        TArray<TObjectPtr<ALevelStreamingVolume>> Volumes;
+        if (!ResolveStreamingVolumes(World, *Input, Volumes, Error)) return false;
+      }
       for (const TCHAR* Field : {TEXT("editor_visible"), TEXT("initially_loaded"), TEXT("initially_visible")}) {
         bool Value;
         if (Row->HasField(Field) && !Row->TryGetBoolField(Field, Value))
@@ -167,6 +213,27 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
       Normalized->SetObjectField(Pair.Key, Row);
     }
     Desired->SetObjectField(TEXT("streaming_levels"), Normalized);
+    if (Extension->Values.Num() == 1) {
+      // A membership-only edit owns the streaming objects in the main World.
+      // A nonidentity editor transform can also move actors in a child map.
+      const auto Identity = BuildTransformState(FTransform::Identity,ETransformFrame::ActorWorld);
+      const auto Trivial = [&](const FJsonValue& V) {
+        if (V.Type!=EJson::Object) return false;
+        const auto R=V.AsObject();
+        const TArray<TSharedPtr<FJsonValue>>* Volumes=nullptr;
+        const TSharedPtr<FJsonObject>* Transform=nullptr;
+        return R->TryGetArrayField(TEXT("streaming_volumes"),Volumes) && Volumes->IsEmpty() &&
+            R->TryGetObjectField(TEXT("transform"),Transform) && FJsonValue::CompareEqual(FJsonValueObject(*Transform),FJsonValueObject(Identity));
+      };
+      const auto Original=Before->GetObjectField(TEXT("streaming_levels"));
+      bMembershipOnly=true;
+      for (const auto& R : Original->Values) {
+        auto Retained=Normalized->TryGetField(R.Key);
+        if (Retained ? !FJsonValue::CompareEqual(*R.Value,*Retained) : !Trivial(*R.Value)) { bMembershipOnly=false; break; }
+      }
+      for (const auto& R : Normalized->Values)
+        if (!Original->HasField(R.Key) && !Trivial(*R.Value)) { bMembershipOnly=false; break; }
+    }
   }
   if (Extension->HasField(TEXT("data_layers"))) {
     const TSharedPtr<FJsonObject>* Input = nullptr;
@@ -254,7 +321,8 @@ bool FWorldTopologyEdit::ApplyState(UWorld& World, const TSharedPtr<FJsonObject>
   for (ULevelStreaming* Streaming : Current) {
     if (Streaming && !Levels->HasField(Streaming->GetWorldAssetPackageName())) {
       Removed.Add(Streaming->GetWorldAssetPackageName(), Streaming);
-      if (ULevel* Loaded = Streaming->GetLoadedLevel(); Loaded && Loaded->bAlreadyMovedActors) {
+      SetStreamingVolumes(*Streaming, {});
+      if (ULevel* Loaded = Streaming->GetLoadedLevel(); Loaded && Loaded->bAlreadyMovedActors && !Streaming->LevelTransform.Equals(FTransform::Identity)) {
         FLevelUtils::RemoveEditorTransform(Streaming);
         Loaded->bAlreadyMovedActors = false;
       }
@@ -267,6 +335,7 @@ bool FWorldTopologyEdit::ApplyState(UWorld& World, const TSharedPtr<FJsonObject>
   for (const auto& Pair : Levels->Values) {
     const auto Row = Pair.Value->AsObject();
     ULevelStreaming* Streaming = FindStreaming(World, Pair.Key);
+    if (Streaming && FJsonValue::CompareEqual(FJsonValueObject(CaptureStreaming(*Streaming)),*Pair.Value)) continue;
     if (!Streaming) {
       if (const auto* Previous = Removed.Find(Pair.Key); Previous && Previous->IsValid()) {
         Streaming = Previous->Get();
@@ -283,6 +352,9 @@ bool FWorldTopologyEdit::ApplyState(UWorld& World, const TSharedPtr<FJsonObject>
     if (!Streaming || !Streaming->GetLoadedLevel())
       return Fail(Error, *Levels, Pair.Key, TEXT("Unreal could not load the requested streaming map."));
     Streaming->Modify();
+    TArray<TObjectPtr<ALevelStreamingVolume>> Volumes;
+    if (!ResolveStreamingVolumes(World, *Row, Volumes, Error)) return false;
+    SetStreamingVolumes(*Streaming, MoveTemp(Volumes));
     FTransformPatch Patch;
     if (!ParseTransformPatch(Row->GetObjectField(TEXT("transform")), ETransformFrame::ActorWorld, Patch, Error)) return false;
     FTransform Transform = Streaming->LevelTransform;

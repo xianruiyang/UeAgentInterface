@@ -1,4 +1,6 @@
 #include "Core/HjsonWorkspace/UeAgentSemanticWorkspaceResolver.h"
+#include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
+#include "Core/HjsonWorkspace/UeAgentMachineBucket.h"
 #include "Core/ArtifactPublisher/UeAgentArtifactPublisher.h"
 #include "Containers/StringConv.h"
 #include "Containers/StringView.h"
@@ -118,6 +120,7 @@ namespace UE::UAI::HjsonWorkspace
 		bool bPrepareHandoff = false;
 		FHjsonOperationCheckpoint AcceptanceCheckpoint;
 		bool bEstablishFileObservation = false;
+		bool bRetainOptionalFileProofs = true;
 		TSharedPtr<const FPublishedSemanticDirectory> PreparedPublicationDirectory;
 		FString PreparedPublicationRoot;
 		FString FileObservationRoot;
@@ -588,18 +591,18 @@ static bool IsPublicSemanticFileCandidate(const FString& Path)
 		FDefinitionProjectionHints DefinitionHints;
 		TSet<FString> AddedHandles, RemovedOriginalHandles;
 		int32 UnitCount;
-		bool bScopedBuckets;
+		EMachineBucketOrganization BucketOrganization;
 
-		FPublishedSemanticDirectory(const FAuthoringModel& Model, const FWorkspaceLayoutPlan& Layout, bool bScoped)
+		FPublishedSemanticDirectory(const FAuthoringModel& Model, const FWorkspaceLayoutPlan& Layout, EMachineBucketOrganization InOrganization)
 			: OriginalDeclarations(Model.GetSharedDeclarations()), OriginalIndex(Model.GetSharedUnitIndex()),
 			OriginalDocuments(Layout.GetPhysicalPlacements()), OriginalPublicRefs(Layout.GetMachineManifest().PublicRefMapping),
-				DefinitionHints(Layout.GetDefinitionProjectionHints()), UnitCount(Model.GetUnitCount()), bScopedBuckets(bScoped) {}
+				DefinitionHints(Layout.GetDefinitionProjectionHints()), UnitCount(Model.GetUnitCount()), BucketOrganization(InOrganization) {}
 		FPublishedSemanticDirectory(const FAuthoringModel& Current,
 			TSharedRef<const FWorkspacePlacementStorage> Placements, const FDefinitionProjectionHints& Names,
-			TSharedRef<const TSet<FString>> Handles, int32 Count, bool bScoped)
+			TSharedRef<const TSet<FString>> Handles, int32 Count, EMachineBucketOrganization InOrganization)
 			: OriginalDeclarations(Current.GetSharedDeclarations()), OriginalIndex(Current.GetSharedUnitIndex()),
 			OriginalDocuments(Placements, true), OriginalPublicRefs(Placements, FWorkspacePlacementView::EColumn::PublicRef),
-			OriginalHandles(Handles), DefinitionHints(Names), UnitCount(Count), bScopedBuckets(bScoped) {}
+			OriginalHandles(Handles), DefinitionHints(Names), UnitCount(Count), BucketOrganization(InOrganization) {}
 
 		TOptional<FSemanticUnit::FDeclarationView> FindDeclaration(const FString& Id) const {
 			if (RemovedOriginalRows.Contains(Id)) return {};
@@ -693,7 +696,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		const auto Inventory = GetAcceptedWorkspaceInventory(Root);
 		const auto* Publication = FindAcceptedWorkspacePublication(Root);
 		const auto Names = GetAcceptedDefinitionProjectionHints(TargetKind);
-		if (!Session || !Inventory || !Publication || !Publication->ScopedMachineBuckets.IsSet())
+		if (!Session || !Inventory || !Publication || !Publication->BucketOrganization.IsSet())
 			return FailWorkspaceDataflowHandoff(Error, TEXT("publication.observed_origin"),
 				TEXT("accepted row directory, publication and explicit observation owner"), Root, TEXT("missing"),
 				TEXT("complete observation's same-generation input"), TEXT("formal Source / publication entry"));
@@ -777,7 +780,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			PublishedComparisonBytes += After - Before; Session->RetainedBytes += After - Before;
 		}
 		auto Origin = MakeShared<FPublishedSemanticDirectory>(Current, Placements, *Names, Handles,
-			AcceptedRows, Publication->ScopedMachineBuckets.GetValue());
+			AcceptedRows, Publication->BucketOrganization.GetValue());
 		Origin->ChangedRows = MoveTemp(BeforeRows);
 		for (const auto& Change : Differences.Changes) {
 			if (!Change.Before) { if (Change.After) Origin->RemovedOriginalRows.Add(Change.UnitId); continue; }
@@ -820,7 +823,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		return true;
 	}
 	bool PrepareCompleteWorkspacePublicationDirectory(const FString& WorkspaceRoot, const FAuthoringModel& Model,
-		const FWorkspaceLayoutPlan& Layout, bool bScopedBuckets, FWorkspaceError& Error)
+		const FWorkspaceLayoutPlan& Layout, EMachineBucketOrganization BucketOrganization, FWorkspaceError& Error)
 	{
 		// A pure plan-only caller owns no Source session. The final publisher
 		// separately requires the real read scope and prepared directory.
@@ -830,7 +833,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			return FailWorkspaceDataflowHandoff(Error, TEXT("publication.complete_directory"),
 				TEXT("completed declarations/placements/allocator handles"), WorkspaceRoot, TEXT("producer handoff absent"),
 				TEXT("explicit complete-input formatter result"), TEXT("composition / original layout allocator"));
-		auto Next = MakeShared<FPublishedSemanticDirectory>(Model, Layout, bScopedBuckets);
+		auto Next = MakeShared<FPublishedSemanticDirectory>(Model, Layout, BucketOrganization);
 		Next->OriginalHandles = Namespace->Handles;
 		ActiveReadState->PreparedPublicationDirectory = MoveTemp(Next);
 		ActiveReadState->PreparedPublicationRoot = WorkspaceRoot.IsEmpty() ? ActiveReadState->FileObservationRoot : NormalizeObservationRoot(WorkspaceRoot);
@@ -951,7 +954,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			for (const auto& File : Files) {
 				const FString& Path = File.GetRelativePath();
 				const bool bInventory = Path.StartsWith(TEXT(".uai/inventory/"));
-				if (!bInventory && !Path.StartsWith(TEXT(".uai/baselines/"))) continue;
+				if (!bInventory && !Path.StartsWith(TEXT(".uai/baselines/")) && !IsMachineBucketPath(Path)) continue;
 				const bool bPrepared = File.GetGeneratedFragmentSpans() && File.GetGeneratedFragmentIdentities();
 				const auto* Expected = AcceptedHash(Path);
 				// Newly formatted records already carry their own baseline ranges.
@@ -961,10 +964,10 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					Error.SetSourceFailure(TEXT("workspace_explicit_publication_span_bytes_unbound"),
 						TEXT("Stage=explicit_file_versions; missing same-byte accepted machine file. Producer=original machine formatter or accepted publication bytes; no alternate reader selected."), Path); return false;
 				}
-				OrdinalIdentities.FindOrAdd(Path.Replace(TEXT("/inventory/"), TEXT("/baselines/")));
+				OrdinalIdentities.FindOrAdd(MachineBaselinePath(Path));
 				if (bInventory) {
 					PreservedInventories.Add(Path);
-					if (bPersistEnvelopeRanges) Established.FindOrAdd(Path.Replace(TEXT("/inventory/"), TEXT("/baselines/")));
+					if (bPersistEnvelopeRanges) Established.FindOrAdd(MachineBaselinePath(Path));
 					}
 				if (!File.GetGeneratedFragmentSpans()) Established.Add(Path);
 			}
@@ -980,7 +983,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				return true;
 				};
 			if (!Inventory.Visit([&](const FAcceptedWorkspaceInventoryRow& Row) {
-				const FString Shard = Row.EnvelopePath.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+				const FString Shard = MachineInventoryPath(Row.EnvelopePath);
 				auto* Identities = OrdinalIdentities.Find(Row.EnvelopePath); if (!Identities) return true;
 				if (Row.InventoryOrdinal < 0 || Identities->Contains(Row.InventoryOrdinal)) {
 					Error.SetSourceFailure(TEXT("workspace_publication_row_identity_invalid"), TEXT("The accepted physical row has no unique original ordinal."), Row.UnitId); return false;
@@ -988,7 +991,16 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				Identities->Add(Row.InventoryOrdinal, Row.SharedUnitIdentity ? Row.SharedUnitIdentity.ToSharedRef()
 					: MakeShared<const FString, ESPMode::ThreadSafe>(Row.UnitId));
 				if (bPersistEnvelopeRanges && PreservedInventories.Contains(Shard) && !Row.bPersistedEnvelopeSpan) UpgradeInventoryFiles.Add(Shard);
-				if (Row.EnvelopeSpan.IsValid() && !Store(Row.EnvelopePath, Row.InventoryOrdinal, Row.EnvelopeSpan)) return false;
+				if (IsMachineBucketPath(Row.EnvelopePath)) {
+					if (!Row.EnvelopeSpan.IsValid() || Row.EnvelopeSpan.End > MAX_int32) {
+						Error.SetSourceFailure(TEXT("workspace_publication_row_span_missing"), TEXT("The accepted record has no physical capture section."), Row.UnitId); return false;
+					}
+					if (Model && ModelSpans) {
+						const int32 Index = Model->FindUnitIndex(Row.UnitId);
+						if (ModelSpans->IsValidIndex(Index))
+							(*ModelSpans)[Index].Value = {int32(Row.EnvelopeSpan.Begin), int32(Row.EnvelopeSpan.End)};
+					}
+				} else if (Row.EnvelopeSpan.IsValid() && !Store(Row.EnvelopePath, Row.InventoryOrdinal, Row.EnvelopeSpan)) return false;
 				++BoundRows;
 				return Store(Shard, Row.InventoryOrdinal, Row.InventorySpan);
 				})) return false;
@@ -1036,7 +1048,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			for (auto& File : Files) {
 				const FString Path = File.GetRelativePath();
 				if (!UpgradeInventoryFiles.Contains(Path)) continue;
-				const FString EnvelopePath = Path.Replace(TEXT("/inventory/"), TEXT("/baselines/"));
+				const FString EnvelopePath = MachineBaselinePath(Path);
 				const auto& Identities = BoundIdentities.FindChecked(EnvelopePath);
 				TArray<FUeAgentCanonicalValuePtr> Metadata; Metadata.SetNum(Identities->Num());
 				if (!Inventory.VisitBucket(EnvelopePath, [&](const FAcceptedWorkspaceInventoryRow& Row) {
@@ -1057,7 +1069,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				File = FExportFilePlan(Path, MoveTemp(Bytes), Hash, MoveTemp(Spans), Identities);
 				Established.Remove(Path);
 				}
-			for (auto& File : Files) if (const auto* Identities = BoundIdentities.Find(File.GetRelativePath().Replace(TEXT("/inventory/"), TEXT("/baselines/")))) {
+			for (auto& File : Files) if (const auto* Identities = BoundIdentities.Find(MachineBaselinePath(File.GetRelativePath()))) {
 				auto* Ranges = Established.Find(File.GetRelativePath());
 				const auto Existing = File.GetGeneratedFragmentSpans();
 				const auto* ActualRanges = Ranges ? Ranges : Existing.Get();
@@ -1073,7 +1085,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					if (Model && ModelSpans) {
 						const int32 Index = Model->FindUnitIndex(*(*(*Identities))[I]);
 						if (ModelSpans->IsValidIndex(Index)) {
-							if (File.GetRelativePath().StartsWith(TEXT(".uai/inventory/"))) (*ModelSpans)[Index].Key = Span;
+							if (File.GetRelativePath().StartsWith(TEXT(".uai/inventory/")) || IsMachineBucketPath(File.GetRelativePath())) (*ModelSpans)[Index].Key = Span;
 							else (*ModelSpans)[Index].Value = Span;
 							}
 						}
@@ -1097,10 +1109,44 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		FUeAgentResourceTracker& Resources, FWorkspaceError& Error, bool bPersistEnvelopeRanges,
 		const FAuthoringModel* Model, TArray<TPair<FIntPoint, FIntPoint>>* ModelSpans)
 	{
-		if (!ActiveReadState || !ActiveReadState->bEstablishFileObservation) return true;
+		if (!ActiveReadState) return true;
+		{
+			// The complete planner may recover exact bytes without the former file plan.
+			// Reattach only the ordinal proof from this same accepted generation and digest.
+			const auto Session = WorkspaceSourceObservations.FindRef(NormalizeObservationRoot(WorkspaceRoot));
+			const auto* Publication = FindAcceptedWorkspacePublication(WorkspaceRoot);
+			for (auto& File : Files) {
+				const FString& Path = File.GetRelativePath();
+				if ((File.GetGeneratedFragmentSpans() && File.GetGeneratedFragmentIdentities()) || !IsMachineBucketPath(Path)) continue;
+				const auto* Version = Session && Publication && Session->Generation == Publication->Generation ? Session->Files.Find(Path) : nullptr;
+				const auto* Hash = FindAcceptedSemanticSourceHash(WorkspaceRoot, Path);
+				if (!Version || !Hash || *Hash != Version->Hash || *Hash != File.GetContentHash()
+					|| !Version->FragmentSpans || !Version->FragmentIdentities || Version->FragmentSpans->Num() != Version->FragmentIdentities->Num()) {
+					if (ActiveReadState->bEstablishFileObservation) continue; // Original verified input can establish these ordinals below.
+					Error.SetSourceFailure(TEXT("workspace_publication_spans_missing"), TEXT("The retained record's original ordinal bindings are unavailable for these bytes."), Path); return false;
+				}
+				FMachineBucketView Bucket;
+				if (!Bucket.Open(File.GetCanonicalUtf8(), Path, Error)) return false;
+				if (Bucket.Num() != Version->FragmentSpans->Num()) {
+					Error.SetSourceFailure(TEXT("workspace_publication_row_binding_invalid"), TEXT("The retained row directory does not cover the accepted records."), Path); return false;
+				}
+				for (int32 I = 0; I < Bucket.Num(); ++I) {
+					const auto Meta = Bucket.Section(I,false);
+					if ((*Version->FragmentSpans)[I] != Meta) {
+						Error.SetSourceFailure(TEXT("workspace_publication_row_binding_invalid"), TEXT("The retained ordinal does not address its original record."), Path); return false;
+					}
+					if (Model && ModelSpans) {
+						const int32 Index = Model->FindUnitIndex(*(*Version->FragmentIdentities)[I]);
+						if (ModelSpans->IsValidIndex(Index)) (*ModelSpans)[Index] = {Meta, Bucket.Section(I,true)};
+					}
+				}
+				File = File.WithGeneratedFragmentSpans(*Version->FragmentSpans, Version->FragmentIdentities);
+			}
+		}
+		if (!ActiveReadState->bEstablishFileObservation) return true;
 		const bool bNeedsOriginalRanges = Files.ContainsByPredicate([](const FExportFilePlan& File) {
 			return (!File.GetGeneratedFragmentSpans() || !File.GetGeneratedFragmentIdentities()) && (File.GetRelativePath().StartsWith(TEXT(".uai/baselines/"))
-				|| File.GetRelativePath().StartsWith(TEXT(".uai/inventory/"))); });
+				|| File.GetRelativePath().StartsWith(TEXT(".uai/inventory/")) || IsMachineBucketPath(File.GetRelativePath())); });
 		const bool bNeedsPreservedUpgrade = bPersistEnvelopeRanges && Files.ContainsByPredicate([&](const FExportFilePlan& File) {
 			if (!File.GetRelativePath().StartsWith(TEXT(".uai/inventory/"))) return false;
 			const auto* Accepted = FindAcceptedSemanticSourceHash(WorkspaceRoot, File.GetRelativePath());
@@ -1130,7 +1176,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			return FailWorkspaceDataflowHandoff(Error, TEXT("publication.directory"),
 				TEXT("same-generation declarations/placements/names"), Root, TEXT("missing"),
 				TEXT("sealed publication metadata"), TEXT("complete or changed-row publication producer"));
-		for (const auto& File : Plan.GetFiles()) if ((File.GetRelativePath().StartsWith(TEXT(".uai/baselines/")) || File.GetRelativePath().StartsWith(TEXT(".uai/inventory/")))
+		for (const auto& File : Plan.GetFiles()) if ((File.GetRelativePath().StartsWith(TEXT(".uai/baselines/")) || File.GetRelativePath().StartsWith(TEXT(".uai/inventory/")) || IsMachineBucketPath(File.GetRelativePath()))
 			&& (!File.GetGeneratedFragmentSpans() || !File.GetGeneratedFragmentIdentities()
 				|| File.GetGeneratedFragmentSpans()->Num() != File.GetGeneratedFragmentIdentities()->Num())) {
 			Error.SetSourceFailure(TEXT("workspace_publication_spans_missing"),
@@ -1145,7 +1191,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					return FailWorkspaceDataflowHandoff(Error, TEXT("publication.file_versions"), File.Key, Root,
 						TEXT("retained public document has no exact old raw input"), TEXT("same observer's comparison bytes"),
 						TEXT("explicit Source byte observation / actual public formatter"));
-			} else if (File.Key.StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive)) {
+			} else if (File.Key.StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive) || IsMachineBucketPath(File.Key)) {
 				if (!Version || Version->Hash != File.Value || !Version->FragmentSpans || !Version->FragmentIdentities
 					|| Version->FragmentSpans->Num() != Version->FragmentIdentities->Num())
 					return FailWorkspaceDataflowHandoff(Error, TEXT("publication.file_versions"), File.Key, Root,
@@ -1551,8 +1597,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				int32 InventoryOrdinal = INDEX_NONE;
 			};
 			TArray<FRow> Rows;
-			TOptional<bool> ScopedMachineBuckets;
-			TOptional<bool> GetScopedMachineBuckets() const override { return ScopedMachineBuckets; }
+			TOptional<EMachineBucketOrganization> BucketOrganization;
+			TOptional<EMachineBucketOrganization> GetMachineBucketOrganization() const override { return BucketOrganization; }
 			TSharedPtr<const FDefinitionProjectionHints> ProjectionHints;
 			TSharedPtr<const FDefinitionProjectionHints> GetProjectionHints() const override { return ProjectionHints; }
 			int32 Num() const override { return Rows.Num(); }
@@ -1606,10 +1652,9 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				return VisitRows([&](const FRow& Row) { return Row.Syntax->GetEnvelopeRef() == Path; }, Visitor);
 				}
 			FString GetInventoryPath(const FString& Document) const override {
-				if (ScopedMachineBuckets.IsSet()) return GetPublishedMachineEnvelopePath(Document, ScopedMachineBuckets.GetValue())
-					.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+				if (BucketOrganization.IsSet()) return MachineInventoryPath(GetPublishedMachineEnvelopePath(Document, BucketOrganization.GetValue(), !Rows.IsEmpty() && IsMachineBucketPath(Rows[0].Syntax->GetEnvelopeRef())));
 				for (const auto& Row : Rows) if (Row.Syntax->GetDocumentPath() == Document)
-					return Row.Syntax->GetEnvelopeRef().Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+					return MachineInventoryPath(Row.Syntax->GetEnvelopeRef());
 				return {};
 			}
 			void VisitHashes(TFunctionRef<void(const FString&, const FString&)> Visitor) const override {
@@ -1632,13 +1677,13 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			}
 			void CompletePhysicalOrganization() {
 				if (Rows.IsEmpty()) return;
-				bool bScoped = true, bPrefix = true;
+				const auto Organization = FindPublishedMachineBucketOrganization(Rows[0].Syntax->GetDocumentPath(), Rows[0].Syntax->GetEnvelopeRef());
+				if (!Organization.IsSet()) return;
 				for (const auto& Row : Rows) {
-					bScoped &= Row.Syntax->GetEnvelopeRef() == GetPublishedMachineEnvelopePath(Row.Syntax->GetDocumentPath(), true);
-					bPrefix &= Row.Syntax->GetEnvelopeRef() == GetPublishedMachineEnvelopePath(Row.Syntax->GetDocumentPath(), false);
+					if (!Row.Syntax->GetEnvelopeRef().Equals(GetPublishedMachineEnvelopePath(Row.Syntax->GetDocumentPath(),
+						Organization.GetValue(), IsMachineBucketPath(Row.Syntax->GetEnvelopeRef())), ESearchCase::CaseSensitive)) return;
 				}
-				if (bScoped) ScopedMachineBuckets = true;
-				else if (bPrefix) ScopedMachineBuckets = false;
+				BucketOrganization = Organization;
 			}
 		};
 
@@ -3807,6 +3852,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			TSet<FString> Keys;
 			bool bPartial = false;
 			bool bRequirePartial = false;
+			bool bComparePublishedMembers = false;
 		};
 		bool HasIndependentNativeMembers(const FKeyedItemProjectionContract& Contract)
 		{
@@ -3832,7 +3878,24 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				const auto* Previous = PreviousDocumentReads.Find(Pair.Key);
 				const auto* Pending = Previous ? Previous->KeyedPending.Find(Result.Pointer) : nullptr;
 				const auto* References = Previous ? Previous->KeyedReferences.Find(Result.Pointer) : nullptr;
-				if (!Current.bComparedText || !Current.DiffBaseDocument) return Result;
+				if (!Current.bComparedText || !Current.DiffBaseDocument) {
+					// Explicit full may reopen a changed author document after restart. The
+					// inventory reader already verified the paired baseline and its row span.
+					// Only its captured members may replace the unavailable old text here.
+					if (ActiveReadState->bEstablishFileObservation && !Current.DiffBaseDocument
+						&& ActiveReadState->PublishedFileHashes && Current.Parsed
+						&& Current.Parsed->Find(Result.Pointer) == &Visible
+						&& Captured.GetKind() == EHjsonNodeKind::Object) {
+						const FString& Baseline = Captured.GetProvenance().GetSourceUnit();
+						const FString* Published = ActiveReadState->PublishedFileHashes->Find(Current.SourceUnit);
+						const FString* ExpectedBaseline = ActiveReadState->PublishedFileHashes->Find(Baseline);
+						const FString* ReadBaseline = ActiveReadState->HashOnlyDocuments.Find(ActiveReadState->FileObservationRoot / Baseline);
+						Result.bComparePublishedMembers = Published && *Published != Current.ContentHash
+							&& ExpectedBaseline && ReadBaseline && *ExpectedBaseline == *ReadBaseline
+							&& (Baseline.StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive) || IsMachineBucketPath(Baseline));
+					}
+					return Result;
+				}
 				// Unchanged text can acquire a different meaning when a readable
 				// reference is rebound. Carry the original owner's actual lookups,
 				// including misses, rather than trusting the raw range alone.
@@ -3910,7 +3973,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			const TMap<FString, FString>& PublicRefs, FUeAgentResourceTracker& Resources,
 			FUeAgentCanonicalValuePtr& Out, bool& bChanged, int32& VisibleCount, int32& CapturedCount, FWorkspaceError& Error)
 		{
-			if (HasIndependentNativeMembers(Contract) && !Selection.bPartial)
+			if (HasIndependentNativeMembers(Contract) && !Selection.bPartial && !Selection.bComparePublishedMembers)
 				return FailNode(Error, TEXT("workspace_keyed_range_selection_missing"),
 					TEXT("The member reader is missing its matching old tree/range selection. No complete desired-value resolver was selected."), VisibleItems);
 			// The identity directory is needed for removals. Value conversion and
@@ -3981,7 +4044,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			TOptional<bool>& OutManagedSemanticChanged,
 			TSet<FString>& OutResolvedKeyedOperationRoots,
 			FHjsonNodePtr& OutValueSources,
-			FWorkspaceError& OutError, bool bDeclarationOnly = false, const FAuthoringModel* PublishedModel = nullptr)
+			FWorkspaceError& OutError, bool bDeclarationOnly = false, const FAuthoringModel* PublishedModel = nullptr,
+			const FString* PropertyWorld = nullptr)
 		{
 			const FString& InventoryUnitId = InventoryIdentity.Get();
 			OutManagedSemanticChanged.Reset();
@@ -4110,6 +4174,18 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				|| !OptionalResolvedString(TEXT("target_identity_key"), TargetIdentityKey))
 			{
 				return false;
+			}
+			const auto* KeyParts = Envelope ? Envelope->Get(TEXT("target_key_parts")) : nullptr;
+			if (&Row != Envelope && Row.Get(TEXT("target_key_parts")))
+				return Fail(OutError, TEXT("semantic_workspace_envelope_mismatch"), TEXT("Property identity parts belong to the published machine envelope."), InventoryUnitId);
+			if (KeyParts) {
+				FString Decoded;
+				if (!PropertyWorld || KeyParts->GetKind() != EHjsonNodeKind::String || Envelope->Get(TEXT("target_identity_key"))
+					|| !TryDecodeLevelPropertyKey(KeyParts->GetText(), SemanticTypeRef, FieldSetRef, *PropertyWorld, Decoded))
+					return Fail(OutError, TEXT("semantic_workspace_envelope_mismatch"), TEXT("The published property identity cannot be decoded using its workspace and field binding."), InventoryUnitId);
+				if (Row.Get(TEXT("target_identity_key")) && !TargetIdentityKey.Equals(Decoded, ESearchCase::CaseSensitive))
+					return Fail(OutError, TEXT("semantic_workspace_envelope_mismatch"), TEXT("The authored target identity differs from its captured property binding."), InventoryUnitId);
+				TargetIdentityKey = MoveTemp(Decoded);
 			}
 			ESemanticUnitKind UnitKind;
 			if (!ParseUnitKind(KindText, UnitKind))
@@ -4375,6 +4451,15 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 								return FailField(OutError, TEXT("keyed_item_root_field_read_only"),
 									FString::Printf(TEXT("Required read-only root field '%s' was removed."), *Field.Key), Row, Field.Key);
 							if (!TryCanonicalValue(*VisibleField, Resources, VisibleValue, OutError, nullptr, Contract.bInterpretSemanticValues)) return false;
+							if (Contract.bReadOnlyRootsAreDefinitionReferences) {
+								FUeAgentCanonicalValuePtr Internal;
+								if (!TryMapKeyedDefinitionReferences(VisibleValue.ToSharedRef(), [&](const FString& Name) -> const FString* {
+									if (!Name.StartsWith(TEXT("collection:"), ESearchCase::CaseSensitive)) return nullptr;
+									const auto* Id = FindObservedPublicRef(&PublicRefToUnitId, Name);
+									return Id && Id->StartsWith(TEXT("property_definition:"), ESearchCase::CaseSensitive) ? Id : nullptr;
+								}, Resources, Internal, Error)) return FailAtNode(OutError, MoveTemp(Error), *VisibleField);
+								VisibleValue = MoveTemp(Internal);
+							}
 							if (!TryCompareValues(Value.ToSharedRef(), VisibleValue.ToSharedRef(),
 								VisibleField->GetProvenance().GetJsonPointer(), Resources, Comparison, Error))
 							{
@@ -4435,6 +4520,11 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 						if (ActiveRowReferenceRecorder && ActiveRowReferenceRecorder->bComplete)
 							MemberSelection.Document->KeyedReferences.Add(MemberSelection.Pointer, ActiveRowReferenceRecorder->Lookups);
 						else MemberSelection.Document->KeyedReferences.Remove(MemberSelection.Pointer);
+						if (MemberSelection.bComparePublishedMembers) {
+							UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=explicit_cold_keyed_members document=%s root=%s actual_operations=%d first_member=%s"),
+								*MemberSelection.Document->SourceUnit, *Contract.RootField, Resolved->GetObjectItems().Num(),
+								Resolved->GetObjectItems().IsEmpty() ? TEXT("") : *Resolved->GetObjectItems()[0].Key);
+						}
 						UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=keyed_source_members root=%s complete_identities=%d interpreted_visible=%d interpreted_captured=%d actual_operations=%d range_candidates=%s"),
 							*Contract.RootField, VisibleItems->GetEntries().Num(), InterpretedVisible,
 							InterpretedCaptured, Resolved->GetObjectItems().Num(), MemberSelection.bPartial ? TEXT("true") : TEXT("false"));
@@ -4688,7 +4778,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				return true;
 			}
 			const double ProofBeginStarted = FPlatformTime::Seconds();
-			auto Observation = TryBeginWorkspaceFileObservation(Path);
+			auto Observation = !ActiveReadState || ActiveReadState->bRetainOptionalFileProofs
+				? TryBeginWorkspaceFileObservation(Path) : FWorkspaceFileProofPtr();
 			const double BodyReadStarted = FPlatformTime::Seconds();
 			if (ActiveReadState) ActiveReadState->FileProofBeginSeconds += BodyReadStarted - ProofBeginStarted;
 			TArray<uint8> LocalBytes;
@@ -4701,7 +4792,10 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			if (OutByteHash) *OutByteHash = ActualByteHash;
 			const double TextEncodingStarted = FPlatformTime::Seconds();
 			if (ActiveReadState) ActiveReadState->FileByteHashSeconds += TextEncodingStarted - ByteHashStarted;
-			if (!bNeedText && PublishedHash && ActualByteHash == *PublishedHash && IsNonNullAsciiWorkspaceText(Bytes)) {
+			if (Path.EndsWith(TEXT(".uair"), ESearchCase::CaseSensitive)) {
+				if (bNeedText) return false;
+				OutText.Reset(); OutHash = ActualByteHash; OutCharacters = 0;
+			} else if (!bNeedText && PublishedHash && ActualByteHash == *PublishedHash && IsNonNullAsciiWorkspaceText(Bytes)) {
 				OutText.Reset(); OutHash = ActualByteHash; OutCharacters = Bytes.Num();
 				if (OutDecodedUtf8Bytes) *OutDecodedUtf8Bytes = Bytes.Num();
 				++ActiveReadState->DirectHashOnlyFiles; ActiveReadState->DirectHashOnlyBytes += Bytes.Num();
@@ -5102,7 +5196,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		bool ParseInventory(
 			const FHjsonNode& Manifest,
 			TArray<FInventoryRow>& OutRows,
-			FWorkspaceError& OutError, const TArray<FInventoryParsedStrings>* ParsedStrings = nullptr)
+			FWorkspaceError& OutError, const TArray<FInventoryParsedStrings>* ParsedStrings = nullptr, TOptional<bool> ExpectedSharedPaths = {},
+			const FMachineBucketView* Packed = nullptr, int32 FirstOrdinal = 0)
 		{
 			OutRows.Reset();
 			const FHjsonNode* Inventory =
@@ -5113,6 +5208,32 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			{
 				return FailField(OutError, TEXT("semantic_workspace_inventory_invalid"),
 					TEXT("Workspace metadata requires a unit_inventory array."), Manifest, TEXT("unit_inventory"), MakeShared<FJsonValueString>(TEXT("array")), false);
+			}
+			const FHjsonNode* Paths = Manifest.Get(TEXT("paths"));
+			if (ExpectedSharedPaths.IsSet() && ExpectedSharedPaths.GetValue() != (Paths != nullptr))
+				return FailField(OutError, TEXT("semantic_workspace_inventory_paths_invalid"),
+					TEXT("The inventory path table does not match its workspace publication format."), Manifest, TEXT("paths"));
+			TSharedPtr<const FString> SharedEnvelope;
+			TArray<FString> Documents;
+			if (Paths) {
+				const FHjsonNode* Ref = Paths->GetKind() == EHjsonNodeKind::Object ? Paths->Get(TEXT("envelope_ref")) : nullptr;
+				const FHjsonNode* Table = Paths->GetKind() == EHjsonNodeKind::Object ? Paths->Get(TEXT("document_paths")) : nullptr;
+				FString Safe;
+				const FString Baseline = TEXT(".uai/baselines/") + FPaths::GetCleanFilename(Manifest.GetProvenance().GetSourceUnit());
+				if (!Ref || Ref->GetKind() != EHjsonNodeKind::String || !SafeRelativePath(Ref->GetText(), Safe)
+					|| !Safe.Equals(Baseline, ESearchCase::CaseSensitive) || !Safe.EndsWith(TEXT(".hjson"), ESearchCase::CaseSensitive)
+					|| !Table || Table->GetKind() != EHjsonNodeKind::Array)
+					return FailField(OutError, TEXT("semantic_workspace_inventory_paths_invalid"),
+						TEXT("The shard requires its matching baseline file and an array of relative document paths."), Manifest, TEXT("paths"));
+				SharedEnvelope = MakeShared<const FString>(MoveTemp(Safe));
+				Documents.Reserve(Table->GetItems().Num());
+				for (const auto& Entry : Table->GetItems()) {
+					FString Document;
+					if (Entry->GetKind() != EHjsonNodeKind::String || !SafeRelativePath(Entry->GetText(), Document))
+						return FailNode(OutError, TEXT("semantic_workspace_inventory_paths_invalid"),
+							TEXT("The document table contains an invalid relative path."), *Entry, MakeShared<FJsonValueString>(TEXT("relative path")), false);
+					Documents.Add(MoveTemp(Document));
+				}
 			}
 			FWorkspaceError Diagnostics;
 			FInventoryIdentitySet UnitIds;
@@ -5137,6 +5258,11 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					const FInventoryItemFields Fields(Item.Get(),
 						ParsedStrings && ParsedStrings->IsValidIndex(ItemIndex) ? &(*ParsedStrings)[ItemIndex] : nullptr);
 					FInventoryRowSyntax Row;
+					if (Packed) {
+						const auto Span = Packed->Section(FirstOrdinal + ItemIndex, true);
+						Row.EnvelopeRef = Manifest.GetProvenance().GetSourceUnitBacking();
+						Row.StoredEnvelopeSpan = {Span.X, Span.Y};
+					}
 					FString UnitId;
 					FStringView ContentHashText, EditHashText, EnvelopeRef, KindText;
 					const FHjsonNode* SourceNode = &Item.Get();
@@ -5173,6 +5299,26 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 								TEXT("envelope_span must contain the original baseline UTF-8 byte begin/end as two ordered nonnegative integers."), Diagnostic ? *Diagnostic : *Span);
 							}
 						}
+					if (Packed) {
+						FString Safe;
+						if (!Row.StoredEnvelopeSpan.IsValid() || !SafeRelativePath(Row.DocumentPath, Safe) || !Safe.Equals(Row.DocumentPath, ESearchCase::CaseSensitive))
+							return Fields.FailItemField(OutError, TEXT("semantic_workspace_inventory_document_index_invalid"),
+								TEXT("Invalid physical document path or captured range in compact inventory."), Item.Get(), TEXT("document_path"));
+					}
+					const auto* DocumentIndex = Item->Get(TEXT("document_index"));
+					if (Paths || DocumentIndex) {
+						int64 Ordinal = INDEX_NONE;
+						if (!SharedEnvelope || !DocumentIndex || DocumentIndex->GetKind() != EHjsonNodeKind::Integer
+							|| !ReadInventorySpanInteger(DocumentIndex->GetLexeme(), Ordinal)
+							|| Ordinal < 0 || Ordinal >= Documents.Num() || !Row.StoredEnvelopeSpan.IsValid()
+							|| Fields.DocumentPath || Fields.Envelope || Fields.EnvelopeRef
+							|| (Fields.ParsedStrings && (Fields.ParsedStrings->Find(TEXT("document_path")) || Fields.ParsedStrings->Find(TEXT("envelope_ref")))))
+							return Fields.FailItemField(OutError, TEXT("semantic_workspace_inventory_document_index_invalid"),
+								TEXT("A shared-path row requires a valid document index and baseline span, without inline path or envelope fields."),
+								Item.Get(), TEXT("document_index"));
+						Row.DocumentPath = Documents[static_cast<int32>(Ordinal)];
+						Row.EnvelopeRef = SharedEnvelope;
+					}
 					if (Row.DocumentPath.IsEmpty())
 					{
 						Row.DocumentPath = Row.LogicalPath;
@@ -5822,7 +5968,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		}
 
 		bool ParsePublishedInventoryInput(const FString& Text, const FString& Path, int64 SourceBytes,
-			FUeAgentResourceTracker& Resources, TArray<FResolvedWorkspaceInventory::FRow>& OutRows, FWorkspaceError& Error)
+			FUeAgentResourceTracker& Resources, TArray<FResolvedWorkspaceInventory::FRow>& OutRows, FWorkspaceError& Error, TOptional<bool> ExpectedSharedPaths = {})
 		{
 			TArray<FInventoryParsedStrings> ParsedStrings;
 			const auto SelectScalar = [&](const FHjsonScalarLocation& Location, const FHjsonParsedScalar& Scalar) {
@@ -5865,7 +6011,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			const auto ConsumeInventory = [&](const FHjsonNode& InventoryRoot, FWorkspaceError& RowError) {
 				TArray<FInventoryRow> Rows;
 				double PartStarted = FPlatformTime::Seconds();
-				if (!ParseInventory(InventoryRoot, Rows, RowError, &ParsedStrings)) return false;
+				if (!ParseInventory(InventoryRoot, Rows, RowError, &ParsedStrings, ExpectedSharedPaths)) return false;
 				RowsSeconds += FPlatformTime::Seconds() - PartStarted;
 				PartStarted = FPlatformTime::Seconds();
 				for (int32 Index = 0; Index < Rows.Num(); ++Index) {
@@ -5900,11 +6046,11 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		}
 
 		bool ReadPublishedInventoryDocument(const FString& Root, const FString& Path, const FString& ExpectedHash,
-			FUeAgentResourceTracker& Resources, TArray<FResolvedWorkspaceInventory::FRow>& OutRows, FWorkspaceError& Error)
+			FUeAgentResourceTracker& Resources, TArray<FResolvedWorkspaceInventory::FRow>& OutRows, FWorkspaceError& Error, TOptional<bool> ExpectedSharedPaths = {})
 		{
 			FString Text; int64 SourceBytes = 0;
 			if (!ReadPublishedInventoryInput(Root, Path, ExpectedHash, Resources, Text, SourceBytes, Error)
-				|| !ParsePublishedInventoryInput(Text, Path, SourceBytes, Resources, OutRows, Error)) return false;
+				|| !ParsePublishedInventoryInput(Text, Path, SourceBytes, Resources, OutRows, Error, ExpectedSharedPaths)) return false;
 			const double Started = FPlatformTime::Seconds(); Text.Empty();
 			if (ActiveReadState) ActiveReadState->PublishedInventoryRetireSeconds += FPlatformTime::Seconds() - Started;
 			return true;
@@ -6068,7 +6214,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				const int64 BStart = B.SourceOrigin.IsSet() ? B.SourceOrigin.GetValue().GetByteStart() : B.SourceNode->GetProvenance().GetByteStart();
 				return AStart < BStart;
 			});
-			for (const auto& File : Candidate.FileHashes) if (File.Key.StartsWith(TEXT(".uai/inventory/"), ESearchCase::CaseSensitive)) {
+			for (const auto& File : Candidate.FileHashes) if (File.Key.StartsWith(TEXT(".uai/inventory/"), ESearchCase::CaseSensitive) || IsMachineBucketPath(File.Key)) {
 				Parsed.InventoryHashes.Add(File.Key, File.Value);
 			}
 			Parsed.ReferenceMapHash = Candidate.ReferenceMapHash;
@@ -6118,7 +6264,12 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			if (IsReparsePoint(FullPath)) return Fail(Error, TEXT("workspace_reparse_point_rejected"),
 				TEXT("The captured document or an ancestor is a reparse point."), Path);
 			FString Hash, ByteHash;
-			if (ActiveReadState->bEstablishFileObservation) {
+			if (IsMachineBucketPath(Path)) {
+				if (!TryReadPublishedWorkspaceBytes(Root, Path, ExpectedByteHash, Read.Utf8, Error)) return false;
+				FMachineBucketView File;
+				if (!File.Open(Read.Utf8, Path, Error)) return false;
+				Hash = ByteHash = ExpectedByteHash;
+			} else if (ActiveReadState->bEstablishFileObservation) {
 				// Explicit complete-input establishment also accepts supported old
 				// physical encodings. Its parser addresses their decoded UTF-8.
 				int64 Characters = 0;
@@ -6179,7 +6330,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		{
 			Out = nullptr; FString Text; FSemanticWorkspaceReadState::FCapturedDocument* Read = nullptr;
 			if (!ReadCapturedDocumentBytes(Root, Path, ExpectedByteHash, Resources, Read, Text, Error)) return false;
-			if (ActiveReadState->bEstablishFileObservation) {
+			if (ActiveReadState->bEstablishFileObservation && !IsMachineBucketPath(Path)) {
 				// Explicit complete-input establishment is a distinct caller, not a
 				// failed sparse row request selecting a different parser.
 				if (Read->Envelopes.IsEmpty()) {
@@ -6188,6 +6339,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				}
 				Out = Read; return true;
 			}
+			if (IsMachineBucketPath(Path) && !RequiredId.IsEmpty() && Read->Envelopes.Contains(RequiredId)) { Out=Read; return true; }
 			if (RequiredId.IsEmpty() || !ActiveReadState->PublishedEnvelopeSpan)
 				return Fail(Error, TEXT("workspace_publication_row_span_missing"), TEXT("A local baseline read requires a stable unit and the accepted formatter's row-span producer. No whole-file parser was selected."), Path);
 			if (!Read->Envelopes.Contains(RequiredId)) {
@@ -6211,6 +6363,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			TMap<FString, FString> PublishedHashes;
 			mutable FResolvedWorkspaceInventory Loaded;
 			mutable TSet<FString> LoadedShards;
+			mutable TMap<FString,int32> AddressedRecords;
 			mutable TMap<FString, FIntPoint> ShardRanges;
 			struct FDeclarationSlot {
 				FSemanticUnit::FDeclarationView View;
@@ -6248,7 +6401,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				// them beside the original inventory rows; full output must not lose
 				// this input and parse the same immutable baseline again to recover it.
 				const auto Session = WorkspaceSourceObservations.FindRef(Root);
-				const FString Envelope = Path.Replace(TEXT("/inventory/"), TEXT("/baselines/"));
+				const FString Envelope = MachineBaselinePath(Path);
 				const auto* Version = Session ? Session->Files.Find(Envelope) : nullptr;
 				if (Session && Session->Generation == Publication.Generation && Version
 					&& Version->Hash == PublishedHashes.FindRef(Envelope) && Version->FragmentSpans && Version->FragmentIdentities
@@ -6265,12 +6418,51 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					}
 				LoadedShards.Add(Path); ShardRanges.Add(Path, {First, Loaded.Rows.Num() - First}); return true;
 			}
+			// The same validated logical row feeds both the sparse and complete directory.
+			// The persisted offset table supplies both sections, never a second inventory file.
+			bool ReadPackedRows(const FString& Path, int32 First, int32 RequestedCount, TArray<FResolvedWorkspaceInventory::FRow>& Rows) const
+			{
+				auto Resources = MakeSemanticWorkspaceResourceTracker();
+				FSemanticWorkspaceReadState::FCapturedDocument* Document = nullptr; FString Text;
+				if (!ReadCapturedDocumentBytes(Root, Path, PublishedHashes.FindChecked(Path), Resources, Document, Text, ReadError)) return false;
+				FMachineBucketView File;
+				if (!File.Open(Document->Utf8, Path, ReadError, false, Publication.MachineRecordVersion)) return false;
+				const int32 Count = RequestedCount == INDEX_NONE ? File.Num() : RequestedCount;
+				if (First < 0 || Count < 0 || int64(First)+Count > File.Num()) return Fail(ReadError, TEXT("workspace_publication_row_binding_invalid"),
+					TEXT("The published row ordinal is outside the verified machine file."), Path);
+				TArray<FHjsonNodeRef> Items; Items.Reserve(Count);
+				for (int32 I = 0; I < Count; ++I) {
+					FHjsonNodePtr Item;
+					if (!File.ReadObject(File.Section(First+I,false), false, Resources, Item, ReadError,
+						FString::Printf(TEXT("/unit_inventory/%d"), First+I))) return false;
+					Items.Add(Item.ToSharedRef());
+				}
+				const FSourceProvenance Source(Path,TEXT(""),0,0,0,Document->Utf8.Num(),FString());
+				TArray<TPair<FString,FHjsonNodeRef>> Fields;
+				Fields.Emplace(TEXT("unit_inventory"), MakeShared<FHjsonNode>(EHjsonNodeKind::Array,Source,FString(),FString(),
+					false,MoveTemp(Items),TArray<TPair<FString,FHjsonNodeRef>>{}));
+				FHjsonNode Directory(EHjsonNodeKind::Object, Source, FString(), FString(), false, {}, MoveTemp(Fields));
+				TArray<FInventoryRow> Parsed;
+				if (!ParseInventory(Directory, Parsed, ReadError, nullptr, false, &File, First)) return false;
+				for (int32 I = 0; I < Parsed.Num(); ++I) {
+					auto& Row = Rows.Emplace_GetRef(FResolvedWorkspaceInventory::FRow{Parsed[I].Syntax});
+					Row.InventoryOrdinal = First+I;
+					const auto Meta = File.Section(Row.InventoryOrdinal,false);
+					Row.InventorySpan = {Meta.X,Meta.Y}; Row.EnvelopeSpan = Row.Syntax->StoredEnvelopeSpan;
+					if (ActiveReadState->bEstablishFileObservation)
+						Document->Envelopes.Add(Row.Syntax->GetUnitId(),{Row.EnvelopeSpan.Begin,Row.EnvelopeSpan.End,0,0});
+				}
+				if (ActiveReadState) ActiveReadState->PublishedInventoryRowsRead += Count;
+				return true;
+			}
 			bool ReadShard(const FString& Path) const
 			{
 				if (LoadedShards.Contains(Path)) return true;
 				if (!ValidateShardPath(Path)) return false;
 				auto Resources = MakeSemanticWorkspaceResourceTracker(); TArray<FResolvedWorkspaceInventory::FRow> Rows;
-				if (!ReadPublishedInventoryDocument(Root, Path, PublishedHashes.FindChecked(Path), Resources, Rows, ReadError)) return false;
+				if (Publication.MachineRecordVersion) {
+					if (!ReadPackedRows(Path,0,INDEX_NONE,Rows)) return false;
+				} else if (!ReadPublishedInventoryDocument(Root, Path, PublishedHashes.FindChecked(Path), Resources, Rows, ReadError, Publication.bSharedInventoryPaths)) return false;
 				return AdoptShard(Path, MoveTemp(Rows));
 			}
 
@@ -6282,7 +6474,18 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					if (!Organization->FindDeclaration(Id)) return nullptr;
 					FString Envelope; int32 Ordinal = INDEX_NONE;
 					if (!FindPublishedRowAddress(Id, Envelope, Ordinal)) return nullptr;
-					const FString Shard = Envelope.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+					const FString Shard = MachineInventoryPath(Envelope);
+					if (Publication.MachineRecordVersion && !LoadedShards.Contains(Shard)) {
+						if (const int32* Index = AddressedRecords.Find(Id)) return &Loaded.Rows[*Index];
+						if (!ValidateShardPath(Shard)) return nullptr;
+						TArray<FResolvedWorkspaceInventory::FRow> Selected;
+						if (!ReadPackedRows(Shard, Ordinal, 1, Selected)) return nullptr;
+						if (Selected.Num()!=1 || !Selected[0].Syntax->GetUnitId().Equals(Id,ESearchCase::CaseSensitive)) {
+							Fail(ReadError,TEXT("workspace_publication_row_binding_invalid"),TEXT("Published compact row has a different identity."),Id); return nullptr;
+						}
+						const int32 Index = Loaded.Rows.Add(MoveTemp(Selected[0]));
+						AddressedRecords.Add(Id,Index); return &Loaded.Rows[Index];
+					}
 					if (!ReadShard(Shard)) return nullptr;
 					const auto Range = ShardRanges.FindChecked(Shard); const int32 Index = Range.X + Ordinal;
 					if (Ordinal < 0 || Ordinal >= Range.Y || !Loaded.Rows.IsValidIndex(Index) || Loaded.Rows[Index].Syntax->GetUnitId() != Id) {
@@ -6298,23 +6501,31 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					return &Loaded.Rows[Declared->RowIndex];
 				}
 				for (const auto& Row : Loaded.Rows) { if (ActiveReadState) ++ActiveReadState->PublicationRowComparisons; if (Row.Syntax->GetUnitId() == Id) return &Row; }
-				// Stable placement already addresses standalone roots/items. Reuse
-				// that real producer's naming rule against this publication's file
-				// namespace, then verify the complete UnitId in the original shard.
-				// Packed fields must be supplied by their addressed document. An
-				// unknown id is not permission to scan every unrelated shard.
-				const FString Suffix = GetStableProjectionIdentitySuffix(Id);
+				// A historical standalone filename can identify the inventory bucket.
+				// Its full row identity is still checked before use.
+				FString Suffix;
 				for (const auto& File : PublishedHashes) {
-					if (!IsPublicSemanticFileCandidate(File.Key)
-						|| (!File.Key.EndsWith(Suffix + TEXT(".hjson"), ESearchCase::CaseSensitive)
+					if (!IsPublicSemanticFileCandidate(File.Key) || !File.Key.Contains(TEXT("--"))) continue;
+					if (Suffix.IsEmpty()) Suffix = GetStableProjectionIdentitySuffix(Id);
+					if (!File.Key.EndsWith(Suffix + TEXT(".hjson"), ESearchCase::CaseSensitive)
 							&& !(File.Key.Contains(Suffix + TEXT("/"), ESearchCase::CaseSensitive)
-								&& File.Key.EndsWith(TEXT("/state.hjson"), ESearchCase::CaseSensitive)))) continue;
+								&& File.Key.EndsWith(TEXT("/state.hjson"), ESearchCase::CaseSensitive))) continue;
 					const FString Shard = GetInventoryPath(File.Key);
 					if (!PublishedHashes.Contains(Shard) || LoadedShards.Contains(Shard)) continue;
 					const int32 First = Loaded.Rows.Num();
 					if (!ReadShard(Shard)) return nullptr;
 					for (int32 Index = First; Index < Loaded.Rows.Num(); ++Index)
 						if (Loaded.Rows[Index].Syntax->GetUnitId() == Id) return &Loaded.Rows[Index];
+				}
+				// A cold publication has the verified inventory, but no live placement map.
+				// Resolve the exact identity from its published buckets, independent of filenames.
+				for (const FHjsonNode* Entry : InventoryEntries) {
+					const FString& Shard = Entry->GetText();
+					if (LoadedShards.Contains(Shard)) continue;
+					const int32 First = Loaded.Rows.Num();
+					if (!ReadShard(Shard)) return nullptr;
+					for (int32 Index = First; Index < Loaded.Rows.Num(); ++Index)
+						if (Loaded.Rows[Index].Syntax->GetUnitId().Equals(Id, ESearchCase::CaseSensitive)) return &Loaded.Rows[Index];
 				}
 				FailWorkspaceDataflowHandoff(ReadError, FString(TEXT("publication.row_lookup.")) + Consumer,
 					TEXT("addressed row for ") + Id, Root / ManifestPath, TEXT("not in addressed/loaded shard"),
@@ -6324,6 +6535,10 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			bool PrepareDocumentMetadata(const FString& Path) const override { return ReadShard(GetInventoryPath(Path)); }
 			bool PrepareDocumentsMetadata(const TArray<FString>& Documents, FString& FailedDocument) const override
 			{
+				if (Publication.MachineRecordVersion) {
+					for (const auto& Document : Documents) if (!PrepareDocumentMetadata(Document)) { FailedDocument=Document; return false; }
+					return true;
+				}
 				struct FParseWork {
 					FString Path, Text; const FString* Document = nullptr; int64 Bytes = 0;
 					TArray<FResolvedWorkspaceInventory::FRow> Rows; FWorkspaceError Error;
@@ -6351,7 +6566,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 						ON_SCOPE_EXIT { ActiveReadState = PreviousState; };
 						auto Resources = MakeSemanticWorkspaceResourceTracker();
 						const double WorkStarted = FPlatformTime::Seconds();
-						Work.bParsed = ParsePublishedInventoryInput(Work.Text, Work.Path, Work.Bytes, Resources, Work.Rows, Work.Error);
+						Work.bParsed = ParsePublishedInventoryInput(Work.Text, Work.Path, Work.Bytes, Resources, Work.Rows, Work.Error, Publication.bSharedInventoryPaths);
 						Work.WorkSeconds = FPlatformTime::Seconds() - WorkStarted;
 					});
 					WallSeconds += FPlatformTime::Seconds() - Started;
@@ -6404,14 +6619,13 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			TOptional<FString> FindPublicRef(const FString& Ref) const override {
 				return Organization ? Organization->FindUnitByPublicRef(Ref) : FAcceptedWorkspaceInventory::FindPublicRef(Ref);
 			}
-			TOptional<bool> GetScopedMachineBuckets() const override { return Publication.ScopedMachineBuckets; }
+			TOptional<EMachineBucketOrganization> GetMachineBucketOrganization() const override { return Publication.BucketOrganization; }
 			FString GetInventoryPath(const FString& Document) const override {
-				if (!Publication.ScopedMachineBuckets.IsSet()) return Loaded.GetInventoryPath(Document);
-				return GetPublishedMachineEnvelopePath(Document, Publication.ScopedMachineBuckets.GetValue())
-					.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+				if (!Publication.BucketOrganization.IsSet()) return Loaded.GetInventoryPath(Document);
+				return MachineInventoryPath(GetPublishedMachineEnvelopePath(Document, Publication.BucketOrganization.GetValue(), Publication.MachineRecordVersion != 0));
 			}
 			void VisitDocuments(TFunctionRef<void(const FString&)> Visitor) const override {
-				if (!Publication.ScopedMachineBuckets.IsSet()) { Loaded.VisitDocuments(Visitor); return; }
+				if (!Publication.BucketOrganization.IsSet()) { Loaded.VisitDocuments(Visitor); return; }
 				for (const auto& File : PublishedHashes)
 					if (IsPublicSemanticFileCandidate(File.Key)
 						&& PublishedHashes.Contains(GetInventoryPath(File.Key))) Visitor(File.Key);
@@ -6438,10 +6652,10 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			}
 			bool VisitBucket(const FString& Path, TFunctionRef<bool(const FAcceptedWorkspaceInventoryRow&)> Visitor,
 				bool bRequireEnvelopeSpan = true) const override {
-				const FString Shard = Path.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+				const FString Shard = MachineInventoryPath(Path);
 				if (!ReadShard(Shard)) return false;
 				const auto Range = ShardRanges.FindChecked(Shard);
-				for (int32 Index = Range.X; bRequireEnvelopeSpan && Index < Range.X + Range.Y; ++Index) {
+				for (int32 Index = Range.X; bRequireEnvelopeSpan && !Publication.MachineRecordVersion && Index < Range.X + Range.Y; ++Index) {
 					const auto Row = Loaded.Rows[Index]; FAcceptedWorkspaceByteSpan Span;
 					if (!ReadEnvelopeSpanAtOrdinal(Row.Syntax->GetUnitId(), Path, Row.InventoryOrdinal, Span)) return false;
 					Loaded.Rows[Index].EnvelopeSpan = Span;
@@ -6455,7 +6669,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					const auto Range = ShardRanges.FindChecked(File->GetText());
 					if (!Loaded.VisitRange(Range.X, Range.Y, Visitor)) return false;
 					if (ActiveReadState) if (auto* Captured = ActiveReadState->CapturedDocuments.Find(Root /
-						File->GetText().Replace(TEXT("/inventory/"), TEXT("/baselines/")))) {
+						MachineBaselinePath(File->GetText()))) {
 							const int64 Bytes = Captured->Utf8.GetAllocatedSize();
 						ActiveReadState->CapturedLiveBytes -= Bytes; ActiveReadState->CapturedRetiredBytes += Bytes;
 						Captured->Utf8.Empty();
@@ -6488,7 +6702,12 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				auto Resources = MakeSemanticWorkspaceResourceTracker();
 				FSemanticWorkspaceReadState::FCapturedDocument* Document = nullptr;
 				TOptional<FSourceProvenance> Origin;
-				if (ActiveReadState && ActiveReadState->bEstablishFileObservation) {
+				if (Publication.MachineRecordVersion) {
+					FString Text; FMachineBucketView File;
+					if (!ReadCapturedDocumentBytes(Root, Path, *Hash, Resources, Document, Text, ReadError) || !File.Open(Document->Utf8,Path,ReadError,false,Publication.MachineRecordVersion)) return {};
+					const auto Span = File.Section(Ordinal,true);
+					Origin.Emplace(Path, TEXT("/") + EscapeJsonPointerSegment(Id), 0, 0, Span.X, Span.Y, Id);
+				} else if (ActiveReadState && ActiveReadState->bEstablishFileObservation) {
 					if (!ReadCapturedEnvelopeDirectory(Root, Path, *Hash, Resources, Document, ReadError, Id)) return {};
 					Origin = Document->FindOrigin(Path, Id);
 				} else {
@@ -6513,7 +6732,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 						TOptional<FSemanticUnit> Unit; TOptional<bool> Changed; TSet<FString> Roots; FHjsonNodePtr Sources;
 						const TMap<FString, FString> NoPublicRemapping;
 						if (!ParseSemanticUnit(Envelope, &Envelope, Identity, LexToString(Kind),
-							Pointer, NoPublicRemapping, Resources, Unit, Changed, Roots, Sources, Failure, true) || !Unit) return false;
+							Pointer, NoPublicRemapping, Resources, Unit, Changed, Roots, Sources, Failure, true, nullptr,
+							Publication.PropertyWorldPath.IsSet() ? &Publication.PropertyWorldPath.GetValue() : nullptr) || !Unit) return false;
 						TArray<FString> Keys; for (const auto& Field : Values->GetEntries()) Keys.Add(Field.Key);
 						const auto* Type = Values->Get(TEXT("type"));
 						Declaration = Unit->GetDeclarationForCapturedShape(Keys, Type && Type->GetKind() == EHjsonNodeKind::Object);
@@ -6521,7 +6741,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					}, ReadError, &Include)) return {};
 				// FDeclarationView contains identities/type/shape, not source
 				// coordinates or syntax nodes. The temporary row tree dies here.
-				const auto* Range = ShardRanges.Find(Path.Replace(TEXT("/baselines/"), TEXT("/inventory/")));
+				const auto* Range = ShardRanges.Find(MachineInventoryPath(Path));
 				const int32 RowIndex = Range && Ordinal >= 0 && Ordinal < Range->Y ? Range->X + Ordinal : INDEX_NONE;
 				if (!Loaded.Rows.IsValidIndex(RowIndex) || Loaded.Rows[RowIndex].Syntax->GetUnitId() != Id) {
 					Fail(ReadError, TEXT("workspace_declaration_row_binding_invalid"), TEXT("The inventory producer did not hand off the declaration's original physical row/ordinal. No alternative search was selected."), Id); return {};
@@ -6594,6 +6814,45 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					TEXT("not in selected declaration rows"), TEXT("current native owner to published row binding"),
 					TEXT("scoped current observation / Source publication binding"));
 			}
+			bool VisitPublishedTargetIdentities(const TArray<FString>& Targets,
+				TFunctionRef<void(const FSemanticUnit::FDeclarationView&)> Visitor) const override {
+				TSet<FString> Requested;
+				for (const FString& Target : Targets) Requested.Add(Target);
+				TMap<FString, TArray<FSemanticUnit::FDeclarationView>> CachedMatches, SelectedMatches;
+				const auto ReadCached = [&] {
+					CachedMatches.Reset();
+					for (const auto& Pair : Declarations) if (Requested.Contains(Pair.Value.View.GetTargetIdentityKey()))
+						CachedMatches.FindOrAdd(Pair.Value.View.GetTargetIdentityKey()).Add(Pair.Value.View);
+				};
+				ReadCached();
+				bool bSelectedRead = false;
+				for (const FString& Target : Targets) {
+					const auto* Matches = CachedMatches.Find(Target);
+					if (!Matches) {
+						if (!bSelectedRead) {
+							// Same rows as the single-identity reader, frozen before lazy
+							// declaration reads. Never enumerate the logical publication.
+							TArray<TSharedRef<const FInventoryRowSyntax>> Selected;
+							for (const auto& Row : Loaded.Rows) Selected.Add(Row.Syntax);
+							for (const auto& Row : Selected) {
+								const auto Declaration = FindPublishedDeclaration(Row->GetUnitId());
+								if (Declaration && Requested.Contains(Declaration->GetTargetIdentityKey()))
+									SelectedMatches.FindOrAdd(Declaration->GetTargetIdentityKey()).Add(*Declaration);
+							}
+							// Preserve the single-reader distinction: local declaration
+							// reads populate Declarations, Organization reads may not.
+							ReadCached(); bSelectedRead = true;
+						}
+						Matches = SelectedMatches.Find(Target);
+					}
+					if (!Matches) return FailWorkspaceDataflowHandoff(ReadError, TEXT("publication.target_identity"),
+						TEXT("addressed declaration for ") + Target, Root / ManifestPath,
+						TEXT("not in selected declaration rows"), TEXT("current native owner to published row binding"),
+						TEXT("scoped current observation / Source publication binding"));
+					for (const auto& Declaration : *Matches) Visitor(Declaration);
+				}
+				return true;
+			}
 			bool ReadEnvelopeSpanAtOrdinal(const FString& Id, const FString& Path, int32 Ordinal, FAcceptedWorkspaceByteSpan& Out) const {
 				const auto Session = WorkspaceSourceObservations.FindRef(Root);
 				const auto* Version = Session ? Session->Files.Find(Path) : nullptr;
@@ -6605,6 +6864,13 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 							*Id, *Path, Ordinal, Version && Version->FragmentSpans ? Version->FragmentSpans->Num() : 0,
 							Session && Session->Generation == Publication.Generation ? TEXT("true") : TEXT("false"),
 							Version && Version->Hash == PublishedHashes.FindRef(Path) ? TEXT("true") : TEXT("false")), Id);
+				if (Publication.MachineRecordVersion) {
+					// Each version retains its original metadata range. The next directory
+					// boundary is the start of this same ordinal's captured section.
+					const auto* Row = FindRow(Id);
+					if (!Row || Row->InventoryOrdinal != Ordinal || Row->Syntax->GetEnvelopeRef() != Path) return false;
+					Out = Row->EnvelopeSpan; return Out.IsValid();
+				}
 				const auto Span = (*Version->FragmentSpans)[Ordinal];
 				Out = {Span.X, Span.Y};
 				return Out.IsValid();
@@ -6612,7 +6878,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			bool FindPublishedRowAddress(const FString& Id, FString& Path, int32& Ordinal) const {
 				const auto Document = Organization ? Organization->FindDocument(Id) : TOptional<FString>();
 				if (!Document) return Fail(ReadError, TEXT("workspace_publication_row_location_missing"), TEXT("The same-publication directory has no physical document for this unit."), Id);
-				Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->bScopedBuckets);
+				Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->BucketOrganization, Publication.MachineRecordVersion != 0);
 					const auto Session = WorkspaceSourceObservations.FindRef(Root);
 					const auto* Version = Session ? Session->Files.Find(Path) : nullptr;
 					if (!Session || Session->Generation != Publication.Generation || !Version || Version->Hash != PublishedHashes.FindRef(Path)
@@ -6625,6 +6891,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				if (Organization) { FString Path; int32 Ordinal = INDEX_NONE;
 					return FindPublishedRowAddress(Id, Path, Ordinal) && ReadEnvelopeSpanAtOrdinal(Id, Path, Ordinal, Out); }
 				const auto* Row = FindRow(Id); if (!Row) return false;
+				if (Publication.MachineRecordVersion) { Out=Row->EnvelopeSpan; return Out.IsValid(); }
 				return ReadEnvelopeSpanAtOrdinal(Id, Row->Syntax->GetEnvelopeRef(), Row->InventoryOrdinal, Out);
 			}
 
@@ -6692,7 +6959,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				FString Path;
 				if (Organization) {
 					const auto Document = Organization->FindDocument(Id); if (!Document) return nullptr;
-					Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->bScopedBuckets);
+					Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->BucketOrganization, Publication.MachineRecordVersion != 0);
 				} else {
 					const auto* Row = FindRow(Id); if (!Row) return nullptr; Path = Row->Syntax->GetEnvelopeRef();
 				}
@@ -6710,7 +6977,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				FString Path;
 				if (Organization) {
 					const auto Document = Organization->FindDocument(Id); if (!Document) return true;
-					Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->bScopedBuckets);
+					Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->BucketOrganization, Publication.MachineRecordVersion != 0);
 				} else {
 					const auto* Row = FindRow(Id); if (!Row) { Error = ReadError; return !Error.HasErrors(); }
 					Path = Row->Syntax->GetEnvelopeRef();
@@ -6724,7 +6991,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				FString Path;
 				if (Organization) {
 					const auto Document = Organization->FindDocument(Id); if (!Document) return true;
-					Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->bScopedBuckets);
+					Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->BucketOrganization, Publication.MachineRecordVersion != 0);
 				} else {
 					const auto* Row = FindRow(Id, TEXT("keyed_member_names")); if (!Row) return !ReadError.HasErrors(); Path = Row->Syntax->GetEnvelopeRef();
 				}
@@ -6740,7 +7007,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				FString Path;
 				if (Organization) {
 					const auto Document = Organization->FindDocument(Id); if (!Document) return true;
-					Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->bScopedBuckets);
+					Path = GetPublishedMachineEnvelopePath(Document.GetValue(), Organization->BucketOrganization, Publication.MachineRecordVersion != 0);
 				} else {
 					const auto* Row = FindRow(Id); if (!Row) { if (ReadError.HasErrors()) Error = ReadError; return !ReadError.HasErrors(); } Path = Row->Syntax->GetEnvelopeRef();
 				}
@@ -6769,7 +7036,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			};
 			if (!Publication.bDirectDataflow) return Missing(TEXT("workspace_schema=/4"));
 			TArray<FString> MissingFields;
-			if (!Publication.ScopedMachineBuckets.IsSet()) MissingFields.Add(TEXT("machine_bucket_organization"));
+			if (!Publication.BucketOrganization.IsSet()) MissingFields.Add(TEXT("machine_bucket_organization"));
 			if (!Publication.PublishedUnitCount.IsSet()) MissingFields.Add(TEXT("published_unit_count"));
 			if (!Publication.ExpandedAuthorDocuments.IsSet()) MissingFields.Add(TEXT("expanded_author_documents"));
 			if (!MissingFields.IsEmpty()) return Missing(FString::Join(MissingFields, TEXT(",")));
@@ -6777,7 +7044,13 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			Directory->Root = Root; Directory->Manifest = Parsed.ManifestDocument;
 			Directory->Publication = Publication;
 			if (const auto* Files = Parsed.Manifest->Get(TEXT("unit_inventory_files"))) {
-				for (const auto& File : Files->GetItems()) Directory->InventoryEntries.Add(&File.Get());
+				for (const auto& File : Files->GetItems()) {
+					if ((Publication.MachineRecordVersion != 0) != IsMachineBucketPath(File->GetText())) {
+						Fail(Error, TEXT("semantic_workspace_inventory_path_invalid"), TEXT("An inventory shard does not match the publication encoding."), File->GetText());
+						return {};
+					}
+					Directory->InventoryEntries.Add(&File.Get());
+				}
 				Directory->InventoryEntries.Sort([](const FHjsonNode& A, const FHjsonNode& B) {
 					return A.GetText().Compare(B.GetText(), ESearchCase::CaseSensitive) < 0;
 					});
@@ -6808,7 +7081,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				// This is the committed owner's expected byte table. Actual bytes
 				// are verified only by the selected row/declaration consumer.
 				Candidate->FileHashes.Add(File.Key, File.Value);
-				if (File.Key.StartsWith(TEXT(".uai/inventory/"), ESearchCase::CaseSensitive)) MachinePaths.Add(File.Key);
+				if (File.Key.StartsWith(TEXT(".uai/inventory/"), ESearchCase::CaseSensitive) || IsMachineBucketPath(File.Key)) MachinePaths.Add(File.Key);
 			}
 			// Exact accepted table bytes, not a full semantic fingerprint or an
 			// invented cache token, bind this request's reference lookup origin.
@@ -6831,7 +7104,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			if (!ActiveReadState->bEstablishFileObservation) {
 				if (!Session || Session->Generation != Publication.Generation) return Missing(TEXT("Windows observation publication_generation"));
 				if (!Session->PublishedDirectory || Session->PublishedDirectory->UnitCount != Publication.PublishedUnitCount.GetValue()
-					|| Session->PublishedDirectory->bScopedBuckets != Publication.ScopedMachineBuckets.GetValue()) return Missing(TEXT("same-generation publication declarations/placements/names"));
+					|| Session->PublishedDirectory->BucketOrganization != Publication.BucketOrganization.GetValue()) return Missing(TEXT("same-generation publication declarations/placements/names"));
 				Directory->Organization = Session->PublishedDirectory;
 				ActiveReadState->SelectedFilePaths.Append(Pending);
 			}
@@ -7800,7 +8073,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				InventoryOwner->VisitDocuments([&](const FString& Path) { Add(Path); });
 				InventoryOwner->VisitContentFiles([&](const FString& Path) { Add(Path); });
 				for (const auto& File : OutParsed.GeneratedSource->FileHashes)
-					if (File.Key.StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive)) Add(File.Key);
+					if (File.Key.StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive) || IsMachineBucketPath(File.Key)) Add(File.Key);
 				// The only consumer is this path union. The row loop already wrote
 				// actual paths here; unit-indexed slices and an all-unit override map
 				// merely regrouped the same strings before discarding their keys.
@@ -8189,6 +8462,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		OutHash = Sha256(OutBytes);
 		if (OutHash.Equals(*AcceptedHash, ESearchCase::CaseSensitive))
 			return !ActiveReadState->SourceProof || ActiveReadState->SourceProof->TryIncludeObservedInput(Path, *AcceptedHash, Error);
+		if (IsMachineBucketPath(RelativePath)) return Fail(Error, TEXT("workspace_source_version_changed"), TEXT("The accepted machine record bytes changed after resolution."), RelativePath);
 		// Accepted text may have a BOM/alternate encoding. Such input remains
 		// legal, but is not already the canonical UTF-8 output being reused.
 		FString Text; FFileHelper::BufferToString(Text, OutBytes.GetData(), OutBytes.Num());
@@ -8300,7 +8574,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				&& !Candidate->Inventory->GetGeneratedLayout()->GetPhysicalFiles().Contains(File.GetRelativePath())
 				&& !ContentInputs.Contains(FWorkspacePlacementStorage::FKey{&File.GetRelativePath()})) continue;
 			Candidate->FileHashes.Add(File.GetRelativePath(), File.GetContentHash());
-			if (File.GetRelativePath().StartsWith(TEXT(".uai/inventory/"), ESearchCase::CaseSensitive)) {
+			if (File.GetRelativePath().StartsWith(TEXT(".uai/inventory/"), ESearchCase::CaseSensitive) || IsMachineBucketPath(File.GetRelativePath())) {
 				InventoryFiles.Add(File.GetRelativePath(), &File);
 				if (!Candidate->Inventory) {
 					InventorySourceNames.Add(File.GetRelativePath(), MakeShared<const FString>(File.GetRelativePath()));
@@ -8353,7 +8627,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		int32 Rows = 0;
 		VisitRows([&](const FAcceptedWorkspaceInventoryRow& Generated) {
 			const FString EditHash = Generated.ReadEditHash();
-			const FString Path = Generated.EnvelopePath.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+			const FString Path = MachineInventoryPath(Generated.EnvelopePath);
 			auto* Shard = Shards.Find(Path);
 			if (!Shard) return;
 			++ExpectedShardRows.FindOrAdd(Path);
@@ -8757,7 +9031,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			&& Observed->GetByteHash() == Hash ? Observed->Proof : FWorkspaceFileProofPtr();
 		if (const auto* Read = ActiveReadState->CapturedDocuments.Find(FullPath); Read && Read->ByteHash == Hash && Read->ByteProof)
 			Proof = Read->ByteProof; // This request's actual file read survives optional global memo admission.
-		if (Proof) {
+		if (Proof && !IsMachineBucketPath(Path)) {
 			TArray<uint8> Fragment;
 			auto& State = *ActiveReadState;
 			if (!State.CapturedReferencePaths) {
@@ -9028,7 +9302,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				TEXT("base_revision"),
 				BaseRevision,
 				OutError)
-			|| (Schema != GetDirectWorkspaceSchemaId() && !RequiredString(
+			|| (!IsDirectWorkspaceSchema(Schema) && !RequiredString(
 				*Parsed.Manifest, TEXT("semantic_fingerprint"), ExpectedFingerprint, OutError)))
 		{
 			return false;
@@ -9043,6 +9317,13 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					.GetSourceUnit(),
 				Parsed.Manifest->Get(TEXT("workspace_schema"))->GetProvenance().GetJsonPointer(),
 				MakeShared<FJsonValueString>(Schema), MakeShared<FJsonValueString>(GetSemanticWorkspaceSchemaId()));
+		}
+		const FString* PropertyWorld = nullptr;
+		if (UsesLevelPropertyKeySchema(Schema)) {
+			const auto* World = Parsed.Manifest->Get(TEXT("property_world_path"));
+			if (!World || World->GetKind() != EHjsonNodeKind::String) return Fail(OutError, TEXT("workspace_publication_invalid"),
+				TEXT("The /6 property identity world dictionary must be a string."), Parsed.Manifest->GetProvenance().GetSourceUnit());
+			PropertyWorld = &World->GetText();
 		}
 		ESemanticWorkspaceMode Mode;
 		if (!ParseMode(ModeText, Mode))
@@ -9584,7 +9865,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 						ManagedSemanticChanged,
 						UnitResolvedKeyedOperationRoots,
 						UnitValueSources,
-						OutError, false, Parsed.GeneratedSource ? Parsed.GeneratedSource->Model.Get() : nullptr)
+						OutError, false, Parsed.GeneratedSource ? Parsed.GeneratedSource->Model.Get() : nullptr, PropertyWorld)
 					|| !Unit.IsSet())
 				{
 					return false;
@@ -10175,8 +10456,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 				Model,
 				OutError, nullptr, nullptr,
 				Parsed.PriorRowsOwner ? Parsed.PriorRowsOwner->CompilerProof.Get() : nullptr,
-				bAllowManagedUnitEdits || Schema == GetDirectWorkspaceSchemaId() ? nullptr : &ExpectedFingerprint,
-				Schema != GetDirectWorkspaceSchemaId())
+				bAllowManagedUnitEdits || IsDirectWorkspaceSchema(Schema) ? nullptr : &ExpectedFingerprint,
+				!IsDirectWorkspaceSchema(Schema))
 			|| !Model.IsValid())
 		{
 			if (OutError.GetCode() == TEXT("semantic_workspace_fingerprint_mismatch"))
@@ -10273,7 +10554,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		FWorkspaceTextHash WorkspaceMaterial, CanonicalMaterial;
 		const auto* InputSchema = Parsed.Manifest->Get(TEXT("workspace_schema"));
 		const bool bByteCheckpointInput = Source.GetKind() == EWorkspaceSourceKind::Directory && Mode == ESemanticWorkspaceMode::State
-			&& InputSchema && InputSchema->GetText() == GetDirectWorkspaceSchemaId();
+			&& InputSchema && IsDirectWorkspaceSchema(InputSchema->GetText());
 		if (bByteCheckpointInput && !ActiveReadState) return Fail(OutError, TEXT("workspace_read_scope_unavailable"),
 			TEXT("A direct workspace input requires its accepted Source read scope. No legacy fingerprint builder was selected."), ResolutionRoot);
 		if (!bByteCheckpointInput) {
@@ -10579,7 +10860,7 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 					const auto* Origin = Row.SourceOrigin.IsSet() ? &Row.SourceOrigin.GetValue()
 						: Row.SourceNode ? &Row.SourceNode->GetProvenance() : nullptr;
 					if (Origin && !Row.Syntax->GetEnvelopeRef().IsEmpty()
-						&& Origin->GetSourceUnit().Equals(Row.Syntax->GetEnvelopeRef().Replace(TEXT("/baselines/"), TEXT("/inventory/")), ESearchCase::CaseSensitive))
+						&& Origin->GetSourceUnit().Equals(MachineInventoryPath(Row.Syntax->GetEnvelopeRef()), ESearchCase::CaseSensitive))
 						Entry.InventorySpan = {Origin->GetByteStart(), Origin->GetByteEnd()};
 					if (Parsed.RowProofs.IsValidIndex(Index)) Entry.EnvelopeSpan = Parsed.RowProofs[Index].EnvelopeSpan;
 					if (!Entry.EnvelopeSpan.IsValid()) Entry.EnvelopeSpan = Row.GeneratedEnvelopeSpan;
@@ -10656,6 +10937,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 	bool FResolvedWorkspaceSourceProof::TryIncludeObservedInput(const FString& Path, const FString& Hash, FWorkspaceError& Error,
 		FWorkspaceFileProofPtr ActualProof) const
 	{
+		const bool bRetainProof = !ActiveReadState || ActiveReadState->bRetainOptionalFileProofs;
+		if (!bRetainProof) ActualProof.Reset();
 		if (auto* Existing = State->Files.Find(Path)) {
 			if (Existing->Hash != Hash) return Fail(Error, TEXT("workspace_source_version_changed"), TEXT("One request attempted to consume two versions of the same input."), Path);
 			// The actual reader checked this same leaf before/after IO. Do not
@@ -10666,7 +10949,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 			return true;
 		}
 		FState::FFile Input{Hash, MoveTemp(ActualProof)};
-		if (!Input.Proof) if (const auto* Actual = ObservedSourceFiles.Find(Path); Actual && Actual->ContentHash == Hash) Input.Proof = Actual->Proof;
+		if (!Input.Proof) if (const auto* Actual = ObservedSourceFiles.Find(Path); Actual && Actual->ContentHash == Hash
+			&& (bRetainProof || Actual->KeepUntilNotification != 0)) Input.Proof = Actual->Proof;
 		if (ActiveReadState && ActiveReadState->CapturedReferenceRoot == State->Root)
 			State->CapturedReferencePaths = ActiveReadState->CapturedReferencePaths;
 		State->Files.Add(Path, MoveTemp(Input)); return true;
@@ -10676,6 +10960,19 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		const auto* File = State->Files.Find(Path);
 		return File && File->Hash.Equals(TextHash, ESearchCase::CaseSensitive);
 	}
+	int32 FResolvedWorkspaceSourceProof::ReleaseOptionalReadLeases() const
+	{
+		int32 Released = 0;
+		for (auto& Input : State->Files) {
+			const auto* Observed = ObservedSourceFiles.Find(Input.Key);
+			// A publication write still bridging its real notification is a
+			// different lifetime. Keep that lease; only read-cache aliases retire.
+			if (Observed && Observed->KeepUntilNotification != 0 && Observed->Proof == Input.Value.Proof) continue;
+			if (Input.Value.Proof) { Input.Value.Proof.Reset(); ++Released; }
+		}
+		return Released;
+	}
+
 	bool FResolvedWorkspaceSourceProof::HasCurrentByteObservation(const FString& Path, const FString& ByteHash) const
 	{
 		const auto* File = State->Files.Find(Path);
@@ -10692,6 +10989,16 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		return ActiveReadState->SourceProof->HasObservedContent(Path, *Accepted)
 			&& ActiveReadState->SourceProof->HasCurrentByteObservation(Path, ByteHash);
 	}
+bool TryGetObservedWorkspaceFileBytes(const FString& Root, const FString& Path,
+	void* CurrentFile, FString& OutHash, FWorkspaceFileProofPtr& OutProof)
+{
+	if (!CurrentFile || !ObservedSourceRoot.Equals(Root, ESearchCase::CaseSensitive)) return false;
+	const auto* File = ObservedSourceFiles.Find(Path);
+	if (!File || !File->bByteHashObserved || !File->Proof || !File->Proof->IsCurrentHandle(CurrentFile)) return false;
+	OutHash = File->GetByteHash();
+	OutProof = File->Proof;
+	return true;
+}
 	bool TryReadAcceptedSemanticSourceByteHash(const FString& Root, const FString& RelativePath,
 		FString& OutHash, FWorkspaceError& Error)
 	{
@@ -10772,7 +11079,8 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		// This consumer is already reading the actual file. Transfer that same
 		// byte/hash observation to Source rather than discarding it and making
 		// the next checkpoint or row reader observe the same contents again.
-		auto Observation = TryBeginWorkspaceFileObservation(Path);
+		auto Observation = !ActiveReadState || ActiveReadState->bRetainOptionalFileProofs
+			? TryBeginWorkspaceFileObservation(Path) : FWorkspaceFileProofPtr();
 		TArray<uint8> Bytes;
 		const bool bRead = CurrentFile ? FWorkspaceReadPathScope::ReadBytes(CurrentFile, Bytes)
 			: !IsReparsePoint(Path) && FFileHelper::LoadFileToArray(Bytes, *Path);
@@ -10852,6 +11160,26 @@ static bool AcknowledgeSourceNotifications(FWorkspaceSourceObservation& Session,
 		OutProof = ActiveReadState->SourceProof;
 		return true;
 	}
+	int32 ReleaseOptionalSemanticSourceReadLeasesForPublication(const FString& WorkspaceRoot)
+	{
+		FString Root = FPaths::ConvertRelativePathToFull(WorkspaceRoot);
+		FPaths::NormalizeDirectoryName(Root);
+		if (!ActiveReadState || ActiveReadState->ResolvedRoot != Root) return 0;
+		// Publication keeps the same accepted hashes and checkpoint calls. A
+		// missing optional kernel cache entry uses their existing actual-byte
+		// reader; do not refill the cache and starve the mandatory commit lease.
+		ActiveReadState->bRetainOptionalFileProofs = false;
+		int32 Released = ActiveReadState->SourceProof ? ActiveReadState->SourceProof->ReleaseOptionalReadLeases() : 0;
+		const FString Prefix = Root + TEXT("/");
+		for (auto& Observed : ObservedSourceFiles) {
+			if (Observed.Key.StartsWith(Prefix, ESearchCase::CaseSensitive)
+				&& Observed.Value.KeepUntilNotification == 0 && Observed.Value.Proof) {
+				Observed.Value.Proof.Reset(); ++Released;
+			}
+		}
+		return Released;
+	}
+
 	bool TryMakeSemanticWorkspaceSourceCheckpoint(const FString& WorkspaceRoot,
 		FHjsonOperationCheckpoint& OutCheckpoint, FWorkspaceError& OutError)
 	{
@@ -11136,6 +11464,9 @@ bool FUeAgentSourceCheckpointTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("write fixture input"), FFileHelper::SaveStringToFile(Before, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))) return false;
 	auto State = MakeShared<FResolvedWorkspaceSourceProof::FState>(); State->Root = Root;
 	State->Files.Add(Path, {Sha256Text(Before), nullptr}); FResolvedWorkspaceSourceProof Proof(State); FWorkspaceError Error;
+	FSemanticWorkspaceReadScope OwnedScope;
+	ActiveReadState->ResolvedRoot = Root;
+	ActiveReadState->SourceProof = MakeShared<const FResolvedWorkspaceSourceProof>(State);
 	TestTrue(TEXT("unchanged actual bytes with no optional lease"), Proof.ValidateAll(Error));
 	TestTrue(TEXT("checkpoint hands its actual byte proof to its next consumer"), State->Files.FindChecked(Path).Proof.IsValid());
 	{
@@ -11146,6 +11477,11 @@ bool FUeAgentSourceCheckpointTest::RunTest(const FString&)
 		FWorkspaceCurrentFileScope Current([&](const FString& Requested) { return Guard.GetCurrentObservationHandle(Requested); });
 		TestTrue(TEXT("source body read from borrowed publisher guard with no lease"), Proof.ValidateAll(Error));
 	}
+	TestTrue(TEXT("publication retires optional read aliases"), ReleaseOptionalSemanticSourceReadLeasesForPublication(Root) > 0);
+	TestEqual(TEXT("retirement retains the accepted input hash"), State->Files.FindChecked(Path).Hash, Sha256Text(Before));
+	TestFalse(TEXT("retirement releases the checkpoint read lease"), State->Files.FindChecked(Path).Proof.IsValid());
+	TestTrue(TEXT("unchanged bytes still validate after pressure handoff"), Proof.ValidateAll(Error));
+	TestFalse(TEXT("publication checkpoint does not refill optional kernel leases"), State->Files.FindChecked(Path).Proof.IsValid());
 	if (!TestTrue(TEXT("write independent changed input"), FFileHelper::SaveStringToFile(After, *Path, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))) return false;
 	Error.Reset(); TestFalse(TEXT("real byte change rejected"), Proof.ValidateAll(Error));
 	TestTrue(TEXT("consumer mismatch retains actual body/path diagnosis"), Error.GetDiagnostic().PublicMessage.Contains(Path)
@@ -11215,14 +11551,14 @@ bool FUeAgentPublishedInventoryProjectionTest::RunTest(const FString&)
 	const bool bOwned = Root.IsEmpty();
 	if (bOwned) {
 		Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("tmp/uai-tests/inventory-projection-") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
-		Path = GetPublishedMachineEnvelopePath(TEXT("targets/a.hjson"), true).Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+		Path = MachineInventoryPath(GetPublishedMachineEnvelopePath(TEXT("targets/a.hjson"), EMachineBucketOrganization::OwnerHash));
 		const FString Kind = LexToString(ESemanticUnitKind::PropertySet);
 		Text = FString::Printf(TEXT("{ unit_inventory: [{ unit_id: \"unit:中文\", unit_kind: \"%s\", public_ref: \"item/a/value\", logical_path: \"targets/a/value\", document_path: \"targets/a.hjson\", unit_pointer: \"/value\", content_hash: \"hash-a\", edit_hash: \"edit-a\", envelope_ref: \".uai/baselines/fixture.hjson\", envelope_span: [0, 64], content_files: [] }] }"), *Kind);
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(Root / Path), true);
 		if (!FFileHelper::SaveStringToFile(Text, *(Root / Path), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
 	} else {
 		if (!TestFalse(TEXT("real fixture document supplied"), FixtureDocument.IsEmpty())) return false;
-		Path = GetPublishedMachineEnvelopePath(FixtureDocument, true).Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+		Path = MachineInventoryPath(GetPublishedMachineEnvelopePath(FixtureDocument, EMachineBucketOrganization::OwnerHash));
 		if (!FFileHelper::LoadFileToString(Text, *(Root / Path))) return false;
 	}
 	ON_SCOPE_EXIT { if (bOwned) { IFileManager::Get().Delete(*(Root / Path)); IFileManager::Get().DeleteDirectory(*Root, false, true); } };
@@ -11272,7 +11608,7 @@ bool FUeAgentPublishedInventoryProjectionTest::RunTest(const FString&)
 			[](const FString&, const FString&) { return true; })) return false;
 		FPublishedWorkspaceDirectory Directory;
 		Directory.Root = Root; Directory.PublishedHashes.Add(Path, Sha256Text(Text));
-		Directory.Publication.ScopedMachineBuckets = true; // The fixture uses the real scoped shard naming contract.
+		Directory.Publication.BucketOrganization = EMachineBucketOrganization::OwnerHash; // The fixture uses the real scoped shard naming contract.
 		Directory.InventoryEntries.Add(&PreparationSyntax->Get(TEXT("files"))->GetItems()[0].Get());
 		const int32 Queries = ActiveReadState->PublishedInventoryDocumentQueries;
 		const int64 Slots = ActiveReadState->PublishedInventoryDocumentSlots;
@@ -11286,8 +11622,8 @@ bool FUeAgentPublishedInventoryProjectionTest::RunTest(const FString&)
 	}
 	if (bOwned) {
 		const FString FirstDocument = TEXT("targets/parallel-a/state.hjson"), SecondDocument = TEXT("targets/parallel-b/state.hjson");
-		const FString FirstPath = GetPublishedMachineEnvelopePath(FirstDocument, true).Replace(TEXT("/baselines/"), TEXT("/inventory/"));
-		const FString SecondPath = GetPublishedMachineEnvelopePath(SecondDocument, true).Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+		const FString FirstPath = MachineInventoryPath(GetPublishedMachineEnvelopePath(FirstDocument, EMachineBucketOrganization::OwnerHash));
+		const FString SecondPath = MachineInventoryPath(GetPublishedMachineEnvelopePath(SecondDocument, EMachineBucketOrganization::OwnerHash));
 		if (!TestNotEqual(TEXT("independent source parser inputs use different physical shards"), FirstPath, SecondPath)) return false;
 		const FString FirstText = Text.Replace(TEXT("unit_kind: \"property_set\""), TEXT("unit_kind: \"not-a-kind\""));
 		const FString SecondText = TEXT("{ unit_inventory: [");
@@ -11306,7 +11642,7 @@ bool FUeAgentPublishedInventoryProjectionTest::RunTest(const FString&)
 		FHjsonNodePtr HeaderSyntax;
 		if (!TryParseHjsonSelectedNodes(Header, TEXT("ordered-parser-inputs"), Resources, HeaderSyntax, Error,
 			[](const FString&, const FString&) { return true; })) return false;
-		FPublishedWorkspaceDirectory Directory; Directory.Root = Root; Directory.Publication.ScopedMachineBuckets = true;
+		FPublishedWorkspaceDirectory Directory; Directory.Root = Root; Directory.Publication.BucketOrganization = EMachineBucketOrganization::OwnerHash;
 		Directory.PublishedHashes.Add(FirstPath, Sha256Text(FirstText)); Directory.PublishedHashes.Add(SecondPath, Sha256Text(SecondText));
 		for (const auto& Item : HeaderSyntax->Get(TEXT("files"))->GetItems()) Directory.InventoryEntries.Add(&Item.Get());
 		FString FailedDocument;
@@ -11342,7 +11678,7 @@ bool FUeAgentPublishedInventoryProjectionTest::RunTest(const FString&)
 		if (!TryParseHjsonSelectedNodes(TEXT("{ unit_inventory_files: [\"") + Path + TEXT("\"] }"), ManifestPath,
 			Resources, ManifestRoot, Error, [](const FString&, const FString&) { return true; })) return false;
 		FPublishedWorkspaceDirectory Directory;
-		Directory.Root = Root; Directory.Publication.ScopedMachineBuckets = true;
+		Directory.Root = Root; Directory.Publication.BucketOrganization = EMachineBucketOrganization::OwnerHash;
 		Directory.PublishedHashes.Add(Path, Sha256Text(Text));
 		Directory.Manifest = MakeShared<FHjsonDocument>(ManifestPath, ManifestRoot.ToSharedRef());
 		// Match the formal owner: these are borrowed entries of this exact
@@ -11389,7 +11725,7 @@ bool FUeAgentPublishedInventoryProjectionTest::RunTest(const FString&)
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(Root / DocumentPath), true);
 		if (!FFileHelper::SaveStringToFile(Original, *(Root / DocumentPath), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)) return false;
 		auto Directory = MakeShared<FPublishedWorkspaceDirectory>();
-		Directory->Root = Root; Directory->Publication.ScopedMachineBuckets = true;
+		Directory->Root = Root; Directory->Publication.BucketOrganization = EMachineBucketOrganization::OwnerHash;
 		Directory->Publication.PublishedUnitCount = Rows.Num();
 		Directory->PublishedHashes.Add(Path, Sha256Text(Text));
 		Directory->PublishedHashes.Add(DocumentPath, Sha256Text(Original));
@@ -11503,12 +11839,12 @@ bool FUeAgentExplicitPublicationSpanTest::RunTest(const FString&)
 	const FString FixtureDocument = FPlatformMisc::GetEnvironmentVariable(TEXT("UAI_TEST_HJSON_SPAN_DOCUMENT"));
 	if (!FixtureRoot.IsEmpty() || !FixtureDocument.IsEmpty()) {
 		if (!TestFalse(TEXT("both optional fixture inputs supplied"), FixtureRoot.IsEmpty() || FixtureDocument.IsEmpty())) return false;
-		BaselinePath = GetPublishedMachineEnvelopePath(FixtureDocument, true);
+		BaselinePath = GetPublishedMachineEnvelopePath(FixtureDocument, EMachineBucketOrganization::OwnerHash);
 		if (!TestTrue(TEXT("read original Large baseline bytes"), FFileHelper::LoadFileToString(BaselineText, *(FixtureRoot / BaselinePath)))
 			|| !TestTrue(TEXT("read corresponding original inventory bytes"), FFileHelper::LoadFileToString(InventoryText,
-				*(FixtureRoot / BaselinePath.Replace(TEXT("/baselines/"), TEXT("/inventory/")))))) return false;
+				*(FixtureRoot / MachineInventoryPath(BaselinePath))))) return false;
 		}
-	const FString InventoryPath = BaselinePath.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+	const FString InventoryPath = MachineInventoryPath(BaselinePath);
 	FHjsonNodePtr Baseline, InventoryRoot;
 	const auto IncludeAll = [](const FString&, const FString&) { return true; };
 	// Selected-node entry intentionally avoids persistent syntax/cache writes.

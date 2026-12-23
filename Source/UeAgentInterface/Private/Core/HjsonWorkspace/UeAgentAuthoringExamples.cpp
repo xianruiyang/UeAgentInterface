@@ -76,6 +76,80 @@ namespace UE::UAI::HjsonWorkspace
 	};
 	namespace
 	{
+		// The publisher already owns a digest for each physical file. It narrows the
+		// candidates from that publication; only equal bytes retain a prior path.
+		class FExampleFileNames
+		{
+			FString Directory;
+			TSet<FString> Used;
+			TMap<FString, TArray<FString>> PublishedByDigest;
+			const TMap<FString, const FExportFilePlan*>* PreviousFiles;
+			const FPublishedExampleFiles* Published;
+			int32 NextNumber = 1;
+		public:
+			FExampleFileNames(const TCHAR* InDirectory, const TMap<FString, const FExportFilePlan*>* Previous,
+				const FPublishedExampleFiles* Source) : Directory(InDirectory), PreviousFiles(Previous), Published(Source)
+			{
+				const FString Prefix = Directory + TEXT("/");
+				const auto Add = [&](const FString& Path, const FString& Digest) {
+					if (!Path.StartsWith(Prefix) || FPaths::GetPath(Path) != Directory || !Path.EndsWith(TEXT(".hjson"))) return;
+					Used.Add(Path.ToLower());
+					PublishedByDigest.FindOrAdd(Digest).Add(Path);
+				};
+				if (Published && Published->FileHashes) {
+					for (const auto& File : *Published->FileHashes) Add(File.Key, File.Value);
+				} else if (PreviousFiles) {
+					for (const auto& File : *PreviousFiles) Add(File.Key, File.Value->GetContentHash());
+				}
+				for (auto& Group : PublishedByDigest) Group.Value.Sort();
+			}
+
+			FString FindPublished(const TArray<uint8>& Bytes, const FString& Digest) const
+			{
+				const auto* Paths = PublishedByDigest.Find(Digest);
+				if (!Paths) return {};
+				for (const FString& Path : *Paths) {
+					if (const auto* File = PreviousFiles ? PreviousFiles->Find(Path) : nullptr;
+						File && (*File)->GetContentHash() == Digest) {
+						if ((*File)->GetCanonicalUtf8() == Bytes) return Path;
+					} else if (Published) {
+						TArray<uint8> PriorBytes;
+						if (Published->ReadBytes(Path, Digest, PriorBytes) && PriorBytes == Bytes) return Path;
+					}
+				}
+				return {};
+			}
+
+			FString Allocate(const FString& Name)
+			{
+				FString Path;
+				if (Name.IsEmpty()) {
+					do { Path = Directory / (FString::FromInt(NextNumber++) + TEXT(".hjson")); }
+					while (Used.Contains(Path.ToLower()));
+				} else {
+					const FString Base = MakeAuthoringContentPathSegment(Name);
+					const FString Stem = AllocateReadableName(Base, [&](const FString& Candidate) {
+						return Used.Contains((Directory / (Candidate + TEXT(".hjson"))).ToLower());
+					});
+					Path = Directory / (Stem + TEXT(".hjson"));
+				}
+				Used.Add(Path.ToLower());
+				return Path;
+			}
+		};
+
+		FString GuideBusinessName(const FString& Source)
+		{
+			FString Name = FPaths::GetBaseFilename(Source);
+			if (Name == TEXT("index")) Name = FPaths::GetCleanFilename(FPaths::GetPath(Source));
+			const int32 Marker = Name.Len() - 26;
+			if (Marker > 0 && Name.Mid(Marker, 2) == TEXT("--")) {
+				bool bOldSuffix = true;
+				for (int32 I = Marker + 2; I < Name.Len(); ++I) bOldSuffix &= FChar::IsHexDigit(Name[I]);
+				if (bOldSuffix) Name.LeftInline(Marker);
+			}
+			return Name;
+		}
 		using FValue = TSharedPtr<FJsonValue>;
 		using FObject = TSharedPtr<FJsonObject>;
 		FValue Text(const FString& Value) { return MakeShared<FJsonValueString>(Value); }
@@ -443,7 +517,7 @@ namespace UE::UAI::HjsonWorkspace
 		const TSharedPtr<FJsonObject>& PreviousIndex, const TSet<FString>* ReplacedDocuments,
 		const TMap<FString, FUeAgentCanonicalValueRef>* PreviousGuides,
 		const TMap<FString, TArray<FString>>* ReplacedPointers,
-		TMap<FString, FUeAgentCanonicalValueRef>* ProducedGuides)
+		TMap<FString, FUeAgentCanonicalValueRef>* ProducedGuides, TSet<FString>* FinalGuidePaths)
 	{
 		const double PublicationStart = FPlatformTime::Seconds();
 		if (OutProof) OutProof->Reset();
@@ -463,6 +537,18 @@ namespace UE::UAI::HjsonWorkspace
 		const auto Index = MakeShared<FJsonObject>();
 		Index->SetBoolField(TEXT("read_only"), true);
 		Index->SetStringField(TEXT("usage"), TEXT("Read only the guide for the file being edited. Copy example values into business HJSON, replacing <...> using current queries/definitions. Examples are not defaults or required fields. Preserve retained identities; new items omit captured instance/definition IDs."));
+		if (bSharedBodies) {
+			Index->SetStringField(TEXT("guide_layout"), TEXT("shared_body_v1"));
+			Index->SetStringField(TEXT("usage"), TEXT("Find your editable file path in files. Its key is edit_file; its value locates the read-only guide. Apply at pointers to that editable file. Examples may be shared. Copy values into business HJSON, replace placeholders, and preserve retained identities."));
+		}
+		if (PreviousIndex) {
+			FString PriorLayout;
+			const bool bMarked = PreviousIndex->TryGetStringField(TEXT("guide_layout"), PriorLayout);
+			if (bSharedBodies != bMarked || (bMarked && PriorLayout != TEXT("shared_body_v1"))) {
+				OutError.SetSourceFailure(TEXT("workspace_example_layout_invalid"), TEXT("The guide index layout differs from its publication schema."), TEXT("examples/index.hjson"));
+				return false;
+			}
+		}
 		const auto FileIndex = MakeShared<FJsonObject>();
 		if (PreviousIndex) if (const auto Before = GetObject(PreviousIndex, TEXT("files")))
 			for (const auto& File : Before->Values)
@@ -482,7 +568,7 @@ namespace UE::UAI::HjsonWorkspace
 			for (const auto& File : Files) SourceHashes.Add(File.GetRelativePath(), File.GetContentHash());
 		const auto FindPreviousGuide = [&](const FGuideProof& Proof) -> const FExportFilePlan* {
 			const auto* Found = PreviousFiles && !Proof.FilePath.IsEmpty() ? PreviousFiles->Find(Proof.FilePath) : nullptr;
-			return Found && *Found && (*Found)->GetContentHash().Equals(Proof.FileHash, ESearchCase::CaseSensitive) ? *Found : nullptr;
+			return Found && *Found && (!bSharedBodies || Proof.FilePath.StartsWith(TEXT("examples/shared/"), ESearchCase::CaseSensitive)) && (*Found)->GetContentHash().Equals(Proof.FileHash, ESearchCase::CaseSensitive) ? *Found : nullptr;
 		};
 		for (const auto& Document : Documents) {
 			if (bTrackGuideExclusivity && DocumentValues.Contains(Document.Path)) NonExclusiveGuides.Add(Document.Path);
@@ -541,16 +627,16 @@ namespace UE::UAI::HjsonWorkspace
 				Value = Member(*Content, TEXT("value"));
 			}
 		};
-		TMap<FString, FString> SharedRecipes;
+		FExampleFileNames TypeNames(TEXT("examples/types"), PreviousFiles, Published);
+		TMap<int32, TArray<int32>> TypeFilesBySize;
 		// A definition and the resolver's document scope are immutable throughout
 		// this publication. Repeated fields of that type otherwise rebuild and
-		// serialize the very same recipe before SharedRecipes can deduplicate it.
+		// serialize the very same recipe before the byte comparison can deduplicate it.
 		struct FResolvedRecipe { FString Path; FUeAgentCanonicalValuePtr GuideText; };
 		TMap<const FJsonObject*, TMap<FString, FResolvedRecipe>> GlobalTypeRecipes;
 		int32 RecipeTextValues = 0;
 		int32 ReusedTypeRecipes = 0;
 		int32 ReusedGlobalRecipes = 0;
-		TSet<FString> UsedPaths;
 		// A scope is the COMPLETE ordered fallback chain, not only the longest
 		// catalog. A missing alias in that catalog must still consult its parents.
 		struct FLookupScope {
@@ -600,17 +686,15 @@ namespace UE::UAI::HjsonWorkspace
 		{
 			TArray<uint8> Bytes;
 			if (!TrySerializeSemanticHjsonObject(Value, Bytes, OutError, CurrentDocument)) return false;
-			const FString Identity = Hash(Bytes);
-			if (const auto* Found = SharedRecipes.Find(Identity)) { OutPath = *Found; return true; }
-			const FString Stem = TEXT("examples/types/") + MakeAuthoringContentPathSegment(Name);
-			// These are generated reading aids, reached through the current guide.
-			// Their already-computed recipe identity is stable across encounter order;
-			// sequential # aliases otherwise rewrite unrelated guides after an edit.
-			OutPath = AllocateReadableName(Stem + TEXT("--") + Identity.Right(24),
-				[&](const FString& Candidate) { return UsedPaths.Contains(Candidate.ToLower()); }) + TEXT(".hjson");
-			UsedPaths.Add(OutPath.LeftChop(6).ToLower());
-			SharedRecipes.Add(Identity, OutPath);
-			Files.Emplace(OutPath, Bytes, Identity);
+			auto& Candidates = TypeFilesBySize.FindOrAdd(Bytes.Num());
+			for (int32 Index : Candidates) if (Files[Index].GetCanonicalUtf8() == Bytes) {
+				OutPath = Files[Index].GetRelativePath(); return true;
+			}
+			const FString Digest = Hash(Bytes);
+			OutPath = TypeNames.FindPublished(Bytes, Digest);
+			if (OutPath.IsEmpty()) OutPath = TypeNames.Allocate(Name);
+			Candidates.Add(Files.Num());
+			Files.Emplace(OutPath, MoveTemp(Bytes), Digest);
 			return true;
 		};
 		// Evaluate the authoritative generator in the current lookup scope. A
@@ -813,7 +897,7 @@ namespace UE::UAI::HjsonWorkspace
 				for (const auto& Field : Value->GetObjectItems())
 				{
 					// Never infer a creation shape from current instances, nor traverse data arrays.
-					if (!IsGuideDocumentChild(Field.Key)) continue;
+					if (Field.Value->GetKind() != EUeAgentValueKind::Object || !IsGuideDocumentChild(Field.Key)) continue;
 					if (!Visit(Field.Value, Path + TEXT("/") + Pointer(Field.Key))) return false;
 				}
 				return true;
@@ -898,6 +982,60 @@ namespace UE::UAI::HjsonWorkspace
 			double WorkSeconds = 0; bool bSucceeded = false;
 		};
 		TArray<FGuideEncoding> Encoding;
+		struct FSharedGuide {
+			TArray<uint8> Bytes;
+			const FExportFilePlan* Prior = nullptr;
+			TArray<const FString*> Sources;
+			const TArray<uint8>& Body() const { return Prior ? Prior->GetCanonicalUtf8() : Bytes; }
+		};
+		TArray<FSharedGuide> SharedBodies;
+		TMap<int32, TArray<int32>> SharedBySize;
+		TMap<FString, int32> BodyBySource;
+		const auto CollectGuide = [&](const FString& Source, TArray<uint8>&& Generated, const FExportFilePlan* Prior) {
+			const auto& Bytes = Prior ? Prior->GetCanonicalUtf8() : Generated;
+			auto& Candidates = SharedBySize.FindOrAdd(Bytes.Num());
+			int32 Body = INDEX_NONE;
+			for (const int32 Index : Candidates)
+				if (SharedBodies[Index].Body() == Bytes) { Body = Index; break; }
+			if (Body == INDEX_NONE) {
+				Body = SharedBodies.AddDefaulted();
+				Candidates.Add(Body);
+				SharedBodies[Body].Bytes = MoveTemp(Generated);
+			}
+			if (Prior) { SharedBodies[Body].Prior = Prior; SharedBodies[Body].Bytes.Empty(); }
+			SharedBodies[Body].Sources.Add(&Source);
+			BodyBySource.Add(Source, Body);
+		};
+		// Property instructions often share the complete ordered set of string-valued pointers.
+		// Reuse their original encoding only after an exact comparison. Other guide shapes
+		// still deduplicate by actual serialized bytes, including every nested field.
+		TMap<uint32, TArray<const FString*>> StringShapes;
+		TArray<TPair<const FString*, const FString*>> Aliases;
+		auto FindSameStringShape = [&](const FString& Path, const FGuideEntries& Entries) -> const FString* {
+			uint32 Key = 0;
+			for (const auto& E : Entries) {
+				if (E.Value->GetKind() != EUeAgentValueKind::String) return nullptr;
+				Key = HashCombineFast(Key, HashCombineFast(GetTypeHash(E.Key), GetTypeHash(E.Value->GetText())));
+			}
+			auto& Candidates = StringShapes.FindOrAdd(Key);
+			for (const auto* Prior : Candidates) {
+				const auto& Other = Guides.FindChecked(*Prior);
+				bool bSame = Other.Num() == Entries.Num();
+				for (int32 I = 0; bSame && I < Entries.Num(); ++I)
+					bSame = Other[I].Key.Equals(Entries[I].Key, ESearchCase::CaseSensitive)
+						&& Other[I].Value->GetText().Equals(Entries[I].Value->GetText(), ESearchCase::CaseSensitive);
+				if (bSame) return Prior;
+			}
+			Candidates.Add(&Path);
+			return nullptr;
+		};
+		auto BindGuide = [&](const FString& Source, const FString& Physical, const FString& Digest) {
+			FileIndex->SetStringField(Source, Physical);
+			if (auto* Candidate = CandidateGuides.Find(Source)) {
+				(*Candidate)->FilePath = Physical;
+				(*Candidate)->FileHash = Digest;
+			}
+		};
 		const int32 EncodingWidth = FMath::Max(1, FTaskGraphInterface::Get().GetNumWorkerThreads() + 1);
 		int32 EncodingBatches = 0; double EncodingWall = 0, EncodingWork = 0;
 		int64 GuideAtKeys = 0;
@@ -918,9 +1056,11 @@ namespace UE::UAI::HjsonWorkspace
 				if (Work.BorrowedEntries) {
 					FUeAgentStructuredHjsonObjectView At;
 					At.Entries = Work.BorrowedEntries;
-					const FUeAgentStructuredHjsonObjectFieldView RootFields[] {
+					const FUeAgentStructuredHjsonObjectFieldView LegacyFields[] {
 						{AtKey, At}, {EditFileKey, *Work.SourcePath}, {ReadOnlyKey, *BorrowedReadOnly}};
-					const FUeAgentStructuredHjsonObjectView Root{MakeArrayView(RootFields)};
+					const FUeAgentStructuredHjsonObjectFieldView SharedFields[] {{AtKey, At}, {ReadOnlyKey, *BorrowedReadOnly}};
+					FUeAgentStructuredHjsonObjectView Root;
+					Root.Fields = bSharedBodies ? MakeArrayView(SharedFields, 2) : MakeArrayView(LegacyFields, 3);
 					Work.bSucceeded = TrySerializeSemanticHjsonObject(Root, Work.Bytes, Failure, Work.GuidePath);
 				} else Work.bSucceeded = TrySerializeSemanticHjsonObject(*Work.Value, Work.Bytes, Failure, Work.GuidePath);
 				Work.WorkSeconds = FPlatformTime::Seconds() - WorkStarted;
@@ -931,13 +1071,13 @@ namespace UE::UAI::HjsonWorkspace
 				EncodingWork += Work.WorkSeconds;
 				OutError.Reset(); // Original serializer's per-document boundary.
 				if (!Work.bSucceeded) { OutError = *Work.Error; return false; }
-				const FString ContentHash = Hash(Work.Bytes);
-				Files.Emplace(Work.GuidePath, MoveTemp(Work.Bytes), ContentHash);
-				if (auto* Candidate = CandidateGuides.Find(*Work.SourcePath)) {
-					(*Candidate)->FilePath = Files.Last().GetRelativePath();
-					(*Candidate)->FileHash = Files.Last().GetContentHash();
+				if (bSharedBodies) {
+					CollectGuide(*Work.SourcePath, MoveTemp(Work.Bytes), nullptr);
+				} else {
+					const FString Digest = Hash(Work.Bytes);
+					Files.Emplace(Work.GuidePath, MoveTemp(Work.Bytes), Digest);
+					BindGuide(*Work.SourcePath, Work.GuidePath, Digest);
 				}
-				FileIndex->SetStringField(*Work.SourcePath, Work.GuidePath);
 			}
 			Encoding.Reset(); return true;
 		};
@@ -946,12 +1086,19 @@ namespace UE::UAI::HjsonWorkspace
 			if (const auto* Reused = ReusedGuides.Find(Path))
 			{
 				if (!FlushEncoding()) return false;
-				Files.Add(*FindPreviousGuide(**Reused));
-				FileIndex->SetStringField(Path, (*Reused)->FilePath);
+				const auto* PriorFile = FindPreviousGuide(**Reused);
+				if (bSharedBodies) CollectGuide(Path, {}, PriorFile);
+				else {
+					Files.Add(*PriorFile);
+					BindGuide(Path, (*Reused)->FilePath, (*Reused)->FileHash);
+				}
 				continue;
 			}
 			const auto& Entries = Guides.FindChecked(Path);
 			if (Entries.IsEmpty()) continue;
+			if (bSharedBodies) if (const FString* Existing = FindSameStringShape(Path, Entries)) {
+				Aliases.Emplace(&Path, Existing); continue;
+			}
 			GuideAtKeys += Entries.Num();
 			++GeneratedGuideFiles;
 			const FString GuidePath = TEXT("examples/files/") + Path;
@@ -975,9 +1122,14 @@ namespace UE::UAI::HjsonWorkspace
 			FUeAgentStateSemanticError StateError;
 			if (!FUeAgentCanonicalValue::TryObject(Entries, Resources, At, StateError)
 				|| !FUeAgentCanonicalValue::TryBoolean(true, Resources, ReadOnly, StateError)
-				|| !FUeAgentCanonicalValue::TryString(Path, Resources, EditFile, StateError)
-				|| !FUeAgentCanonicalValue::TryObject({{TEXT("read_only"), ReadOnly.ToSharedRef()},
-					{TEXT("edit_file"), EditFile.ToSharedRef()}, {TEXT("at"), At.ToSharedRef()}}, Resources, Guide, StateError))
+				|| (!bSharedBodies && !FUeAgentCanonicalValue::TryString(Path, Resources, EditFile, StateError)))
+			{
+				if (!FlushEncoding()) return false;
+				OutError.SetFailure(StateError, GuidePath); return false;
+			}
+			FGuideEntries RootEntries{{TEXT("read_only"), ReadOnly.ToSharedRef()}, {TEXT("at"), At.ToSharedRef()}};
+			if (EditFile) RootEntries.Emplace(TEXT("edit_file"), EditFile.ToSharedRef());
+			if (!FUeAgentCanonicalValue::TryObject(MoveTemp(RootEntries), Resources, Guide, StateError))
 			{
 				// Earlier documents retain their original serialization-error
 				// priority before this later constructor diagnostic is returned.
@@ -992,6 +1144,31 @@ namespace UE::UAI::HjsonWorkspace
 		if (!FlushEncoding()) return false;
 		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=example_encoding_tasks batches=%d width=%d task_wall_s=%.6f worker_elapsed_sum_s=%.6f catalog_and_hash_callback=original_order fields_wrapper_copies=0 guide_at_keys=%lld exact_duplicate_key_copies=0 borrowed_roots=%d canonical_roots=%d"),
 			EncodingBatches, EncodingWidth, EncodingWall, EncodingWork, GuideAtKeys, BorrowedRoots, CanonicalRoots);
+		for (const auto& Alias : Aliases) {
+			SharedBodies[BodyBySource.FindChecked(*Alias.Value)].Sources.Add(Alias.Key);
+			if (ProducedGuides) {
+				const auto Body = ProducedGuides->FindChecked(*Alias.Value);
+				ProducedGuides->Add(*Alias.Key, Body);
+			}
+		}
+		if (!SharedBodies.IsEmpty()) {
+			FExampleFileNames Names(TEXT("examples/shared"), PreviousFiles, Published);
+			for (auto& Body : SharedBodies) {
+				if (Body.Prior) Files.Add(*Body.Prior);
+				else {
+					const FString Digest = Hash(Body.Bytes);
+					FString Path = Names.FindPublished(Body.Bytes, Digest);
+					if (Path.IsEmpty()) Path = Names.Allocate(Body.Sources.Num() > 1 ? FString() : GuideBusinessName(*Body.Sources[0]));
+					Files.Emplace(MoveTemp(Path), MoveTemp(Body.Bytes), Digest);
+				}
+				const auto& File = Files.Last();
+				for (const FString* Source : Body.Sources) BindGuide(*Source, File.GetRelativePath(), File.GetContentHash());
+			}
+		}
+		if (FinalGuidePaths) {
+			FinalGuidePaths->Reset();
+			for (const auto& File : FileIndex->Values) FinalGuidePaths->Add(File.Value->AsString());
+		}
 		Index->SetObjectField(TEXT("files"), FileIndex);
 		if (!PublishObject(TEXT("examples/index.hjson"), Index)) return false;
 		const double ProofStart = FPlatformTime::Seconds();

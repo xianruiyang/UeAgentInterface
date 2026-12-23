@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringIdentity.h"
+#include "Utilities/AuthoringCore/UeAgentPropertyIdentityBinding.h"
+#include <type_traits>
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -26,6 +28,7 @@ namespace UeAgentAuthoringIdentity
 			const FString& Expected;
 			int32 Written = 0;
 			bool bEqual = true, bTerminated = false;
+			bool bExact = false;
 			void AppendRun(FStringView Value, bool bLowerCase, int32 NullIndex)
 			{
 				const int32 Begin = Written;
@@ -33,7 +36,8 @@ namespace UeAgentAuthoringIdentity
 				if (!bEqual || bTerminated || Value.IsEmpty()) return;
 				if (Begin > Expected.Len() || Value.Len() > Expected.Len() - Begin) { bEqual = false; return; }
 				if (!bLowerCase) {
-					bEqual = FCString::Strnicmp(Value.GetData(), *Expected + Begin, Value.Len()) == 0;
+					bEqual = bExact ? FMemory::Memcmp(Value.GetData(), *Expected + Begin, Value.Len() * sizeof(TCHAR)) == 0
+						: FCString::Strnicmp(Value.GetData(), *Expected + Begin, Value.Len()) == 0;
 					bTerminated = bEqual && NullIndex != INDEX_NONE;
 					return;
 				}
@@ -41,7 +45,8 @@ namespace UeAgentAuthoringIdentity
 				for (int32 Offset = 0; Offset < Value.Len(); Offset += UE_ARRAY_COUNT(Lower)) {
 					const int32 Count = FMath::Min<int32>(UE_ARRAY_COUNT(Lower), Value.Len() - Offset);
 					for (int32 Index = 0; Index < Count; ++Index) Lower[Index] = FChar::ToLower(Value[Offset + Index]);
-					if (FCString::Strnicmp(Lower, *Expected + Begin + Offset, Count) != 0) { bEqual = false; return; }
+					if (bExact ? FMemory::Memcmp(Lower, *Expected + Begin + Offset, Count * sizeof(TCHAR)) != 0
+						: FCString::Strnicmp(Lower, *Expected + Begin + Offset, Count) != 0) { bEqual = false; return; }
 					if (NullIndex >= Offset && NullIndex < Offset + Count) { bTerminated = true; return; }
 				}
 			}
@@ -582,7 +587,7 @@ namespace UeAgentAuthoringIdentity
 
 	template<typename Destination>
 	static void WriteCanonicalKey(Destination& Key, const FModelDescriptor& Model, const FString& TargetKind,
-		const FKeyPattern& Pattern, const TMap<FString, FString>& Selectors)
+		const FKeyPattern& Pattern, const TMap<FString, FString>& Selectors, FIntPoint* PropertyRange = nullptr)
 	{
 		ReserveCanonicalKey(Key, Model, TargetKind, Pattern, Selectors);
 		AppendEscapedKeyPart(Key, Model.ModelId); Key.AppendChar(TEXT('|'));
@@ -593,7 +598,13 @@ namespace UeAgentAuthoringIdentity
 			const FSelectorDescriptor* Descriptor = FindSelector(Model, Name);
 			if (Index > 0) Key.AppendChar(TEXT('&'));
 			AppendEscapedKeyPart(Key, Name); Key.AppendChar(TEXT('='));
+			if constexpr (std::is_same_v<Destination, FString>) {
+				if (PropertyRange && Name == TEXT("property_path")) PropertyRange->X = Key.Len();
+			}
 			AppendEscapedKeyPart(Key, Selectors.FindChecked(Name), !Descriptor || !Descriptor->bCaseSensitive);
+			if constexpr (std::is_same_v<Destination, FString>) {
+				if (PropertyRange && Name == TEXT("property_path")) PropertyRange->Y = Key.Len();
+			}
 		}
 	}
 
@@ -632,7 +643,7 @@ namespace UeAgentAuthoringIdentity
 		FCanonicalIdentity* OutIdentity,
 		FDiagnostic& OutError,
 		const FRegistry* Registry,
-		FKeyValidation* Validation = nullptr, FKeyGenerationComparison* GenerationComparison = nullptr)
+		FKeyValidation* Validation = nullptr, FKeyGenerationComparison* GenerationComparison = nullptr, FIntPoint* PropertyRange = nullptr)
 	{
 		if (OutIdentity) *OutIdentity = FCanonicalIdentity();
 		const FRegistry& ResolvedRegistry = Registry ? *Registry : FRegistry::Get();
@@ -738,7 +749,7 @@ namespace UeAgentAuthoringIdentity
 			Validation->OutTargetKind = CanonicalTargetKind;
 		} else {
 			FString Key;
-			WriteCanonicalKey(Key, Model, CanonicalTargetKind, *SelectedPattern, CanonicalSelectors);
+			WriteCanonicalKey(Key, Model, CanonicalTargetKind, *SelectedPattern, CanonicalSelectors, PropertyRange);
 			OutIdentity->ModelId = Model.ModelId;
 			OutIdentity->TargetKind = CanonicalTargetKind;
 			OutIdentity->KeyPattern = SelectedPattern->PatternId;
@@ -765,6 +776,55 @@ namespace UeAgentAuthoringIdentity
 		FCanonicalIdentity Built;
 		const bool bBuilt = BuildCanonicalIdentityImpl(ModelId, TargetKind, Selectors, &Built, OutError, Registry);
 		OutIdentity = MoveTemp(Built); return bBuilt;
+	}
+
+	FPropertyIdentityBinding::FPropertyIdentityBinding(const FString& InModel, const FString& InKind,
+		TConstArrayView<TPair<FStringView, FStringView>> Inputs) : Model(InModel), Kind(InKind)
+	{
+		for (const auto& Input : Inputs) Fixed.Emplace(FString(Input.Key), FString(Input.Value));
+	}
+
+	bool FPropertyIdentityBinding::Build(const FString& PropertyPath, FCanonicalIdentity& Out, FDiagnostic& Error)
+	{
+		static const FString Field(TEXT("property_path"));
+		if (Bound) {
+			FString Normalized = PropertyPath;
+			if (bTrim) Normalized.TrimStartAndEndInline();
+			if (!Normalized.IsEmpty() && Normalized.Len() == FCString::Strlen(*Normalized)) {
+				// Nonempty replacement preserves the complete selector-name set,
+				// so the same immutable registry still selects the original pattern.
+				Out = *Bound;
+				Out.CanonicalKey.Reserve(Prefix.Len() + Normalized.Len() + Suffix.Len());
+				Out.CanonicalKey.AppendChars(*Prefix, Prefix.Len());
+				AppendEscapedKeyPart(Out.CanonicalKey, Normalized, bLower);
+				Out.CanonicalKey.AppendChars(*Suffix, Suffix.Len());
+				Out.Selectors.FindChecked(Field) = MoveTemp(Normalized);
+				Error.Reset(); return true;
+			}
+		}
+		TArray<TPair<FStringView, FStringView>, TInlineAllocator<8>> Views;
+		int32 VariableInputs = 0;
+		bool bHasExactVariable = false;
+		for (const auto& In : Fixed) {
+			const bool bVariable = In.Key.Equals(Field, ESearchCase::CaseSensitive);
+			Views.Emplace(FStringView(In.Key), FStringView(bVariable ? PropertyPath : In.Value));
+			bHasExactVariable |= bVariable;
+			VariableInputs += int32(NormalizeId(In.Key) == Field);
+		}
+		FIntPoint Range(INDEX_NONE, INDEX_NONE);
+		TConstArrayView<TPair<FStringView, FStringView>> Inputs(Views);
+		if (!BuildCanonicalIdentityImpl(Model, Kind, Inputs, &Out, Error, nullptr, nullptr, nullptr, &Range)) return false;
+		if (!Bound && bHasExactVariable && VariableInputs == 1 && Range.X >= 0 && Range.Y >= Range.X && Range.Y <= Out.CanonicalKey.Len()
+			&& Out.CanonicalKey.Len() == FCString::Strlen(*Out.CanonicalKey)) {
+			const auto Descriptor = FRegistry::Get().FindModelView(Model);
+			const auto* Selector = Descriptor ? FindSelector(*Descriptor, Field) : nullptr;
+			if (Selector) {
+				Prefix = Out.CanonicalKey.Left(Range.X); Suffix = Out.CanonicalKey.Mid(Range.Y);
+				bTrim = Selector->bTrimValue; bLower = !Selector->bCaseSensitive;
+				Bound.Emplace(Out); Bound->CanonicalKey.Empty(); Bound->Selectors.FindChecked(Field).Empty();
+			}
+		}
+		return true;
 	}
 
 	bool CompareCanonicalIdentityFromViews(const FString& ModelId, const FString& TargetKind,
@@ -839,13 +899,44 @@ namespace UeAgentAuthoringIdentity
 	}
 
 	bool ValidateCanonicalKey(const FString& CanonicalKey, const FRegistry& Registry, const FModelView& QueryModel,
-		FString& OutModelId, FString& OutTargetKind, FDiagnostic& OutError)
+		FString& OutModelId, FString& OutTargetKind, FDiagnostic& OutError, const FCanonicalIdentity* Current)
 	{
 		OutModelId.Reset(); OutTargetKind.Reset();
 		if (!QueryModel) {
 			OutError = IdentityFailure(TEXT("target_identity_model_unavailable"), TEXT("Canonical key validation requires the selected registry model."),
 				TEXT("target_identity"), FString(), TEXT("identity_model"));
 			return false;
+		}
+		// Native exact-identity queries have the decoded input too. Verify the
+		// complete current spelling with the same registered model and key writer.
+		// Malformed, noncanonical or independently supplied keys keep the parser
+		// and its original diagnostic sequence.
+		if (Current && &CanonicalKey == &Current->CanonicalKey && !QueryModel->TargetKind.IsEmpty()
+			&& QueryModel->ModelId.Len() == FCString::Strlen(*QueryModel->ModelId)
+			&& QueryModel->TargetKind.Len() == FCString::Strlen(*QueryModel->TargetKind)
+			&& QueryModel->ModelId.Equals(Current->ModelId, ESearchCase::CaseSensitive)
+			&& QueryModel->TargetKind.Equals(Current->TargetKind, ESearchCase::CaseSensitive)) {
+			const auto* Pattern = QueryModel->KeyPatterns.FindByPredicate([&](const FKeyPattern& P) {
+				return !P.Selectors.ContainsByPredicate([&](const FString& Name) { return !Current->Selectors.Contains(Name); });
+			});
+			if (Pattern && Pattern->PatternId.Len() == FCString::Strlen(*Pattern->PatternId)
+				&& Pattern->PatternId.Equals(Current->KeyPattern, ESearchCase::CaseSensitive)) {
+				const bool bNormalized = !Pattern->Selectors.ContainsByPredicate([&](const FString& Name) {
+					const auto& Value = Current->Selectors.FindChecked(Name);
+					const auto* Descriptor = FindSelector(*QueryModel, Name);
+					return !Descriptor || Name.Len() != FCString::Strlen(*Name) || Value.IsEmpty() || Value.Len() != FCString::Strlen(*Value)
+						|| (Descriptor->bTrimValue && (FChar::IsWhitespace(Value[0]) || FChar::IsWhitespace(Value[Value.Len() - 1])));
+				});
+				if (bNormalized) {
+					FKeyComparison Comparison{CanonicalKey};
+					Comparison.bExact = true;
+					WriteCanonicalKey(Comparison, *QueryModel, QueryModel->TargetKind, *Pattern, Current->Selectors);
+					if (Comparison.Matches() && !Comparison.bTerminated) {
+						OutModelId = QueryModel->ModelId; OutTargetKind = QueryModel->TargetKind;
+						OutError.Reset(); return true;
+					}
+				}
+			}
 		}
 		return ParseCanonicalKeyParts(CanonicalKey, OutError, [&](const FString& ModelId, const FString& Kind,
 			const FString& Pattern, TMap<FString, FString>& Selectors) {

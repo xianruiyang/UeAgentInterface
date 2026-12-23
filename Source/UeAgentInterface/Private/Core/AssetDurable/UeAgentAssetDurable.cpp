@@ -6,6 +6,7 @@
 #include "Utilities/UeAgentNativeOperationFeedback.h"
 
 #include "Core/Contract/UeAgentContract.h"
+#include "Algo/AllOf.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "HAL/FileManager.h"
@@ -47,6 +48,8 @@ namespace UE::UAI::AssetDurable
 			TEXT("uai.c8d.asset_durable.journal.v2");
 		const TCHAR* JournalSchemaV3 =
 			TEXT("uai.c8d.asset_durable.journal.v3");
+		const TCHAR* JournalSchemaV4 =
+			TEXT("uai.c8d.asset_durable.journal.v4");
 		const TCHAR* FenceStateSchemaV1 =
 			TEXT("uai.c8d.asset_durable.fence_state.v1");
 
@@ -125,10 +128,27 @@ namespace UE::UAI::AssetDurable
 				+ Role;
 		}
 
+		// Mirror the already validated final filename. Keep volume/share roots
+		// distinct and keep the placement independent of inventory insertion order.
+		FString ArtifactRelativePath(const FDurableArtifact& Artifact)
+		{
+			const FString Path = FullPath(Artifact.GetFinalPath());
+			FString Project = FullPath(FPaths::ProjectDir());
+			Project.RemoveFromEnd(TEXT("/"));
+			if (Path.StartsWith(Project + TEXT("/"), ESearchCase::IgnoreCase))
+				return TEXT("project") / Path.Mid(Project.Len() + 1);
+			if (Path.StartsWith(TEXT("//"))) return TEXT("share") / Path.Mid(2);
+			if (Path.Len() > 2 && Path[1] == TEXT(':') && Path[2] == TEXT('/'))
+				return TEXT("volume") / Path.Left(1) / Path.Mid(3);
+			return TEXT("root") / Path.Mid(1);
+		}
+
 		FString BackupDataPath(
 			const FAssetDurableSessionRef& Session,
 			const FDurableArtifact& Artifact)
 		{
+			if (!Session->UsesLegacyArtifactPaths())
+				return Session->GetTransactionRoot() / TEXT("backups/data") / ArtifactRelativePath(Artifact);
 			return Session->GetTransactionRoot()
 				/ TEXT("backups")
 				/ (ArtifactToken(Artifact.GetArtifactId())
@@ -139,6 +159,8 @@ namespace UE::UAI::AssetDurable
 			const FAssetDurableSessionRef& Session,
 			const FDurableArtifact& Artifact)
 		{
+			if (!Session->UsesLegacyArtifactPaths())
+				return Session->GetTransactionRoot() / TEXT("backups/markers") / ArtifactRelativePath(Artifact);
 			return Session->GetTransactionRoot()
 				/ TEXT("backups")
 				/ (ArtifactToken(Artifact.GetArtifactId())
@@ -149,11 +171,21 @@ namespace UE::UAI::AssetDurable
 			const FAssetDurableSessionRef& Session,
 			const FDurableArtifact& Artifact)
 		{
+			if (!Session->UsesLegacyArtifactPaths())
+				return Session->GetStagingRoot() / ArtifactRelativePath(Artifact);
 			return Session->GetStagingRoot()
 				/ (ArtifactToken(Artifact.GetArtifactId())
 					+ FPaths::GetExtension(
 						Artifact.GetFinalPath(),
 						true));
+		}
+
+		bool TryPrepareParent(const FString& Path, const TCHAR* Code, FAssetDurableError& OutError)
+		{
+			const FString Parent = FPaths::GetPath(Path);
+			if (IFileManager::Get().MakeDirectory(*Parent, true)) return true;
+			OutError = MakeFileOperationFailure(Code, TEXT("Creating the transaction artifact directory failed."), TEXT("asset_durable"), Parent);
+			return false;
 		}
 
 		const FDurableArtifact* FindArtifact(
@@ -843,7 +875,7 @@ namespace UE::UAI::AssetDurable
 				MakeShared<FJsonObject>();
 			Payload->SetStringField(
 				TEXT("schema"),
-				JournalSchemaV3);
+				Session->UsesLegacyArtifactPaths() ? JournalSchemaV3 : JournalSchemaV4);
 			Payload->SetStringField(
 				TEXT("journal_id"),
 				Session->GetJournalId());
@@ -1343,87 +1375,70 @@ namespace UE::UAI::AssetDurable
 				return false;
 			}
 			IFileManager::Get().MakeDirectory(*CompletedRoot, true);
-			FString ArchivePath = CompletedPath;
-			bool bNeedsCopy = true;
-			if (IFileManager::Get().FileExists(*CompletedPath))
-			{
-				TArray<uint8> CurrentBytes;
-				TArray<uint8> CompletedBytes;
-				if (!FFileHelper::LoadFileToArray(
-						CurrentBytes,
-						*Session->GetJournalPath()))
-				{
-					OutError = MakeFileOperationFailure(TEXT("durable_journal_archive_failed"), TEXT("The active journal could not be read for archive comparison."), TEXT("asset_durable"), Session->GetJournalPath());
-					return false;
-				}
-				if (!FFileHelper::LoadFileToArray(
-						CompletedBytes,
-						*CompletedPath))
-				{
-					OutError = MakeFileOperationFailure(TEXT("durable_journal_archive_failed"), TEXT("The completed journal could not be read for archive comparison."), TEXT("asset_durable"), CompletedPath);
-					return false;
-				}
-				if (!TryCharge(
-						Resources,
-						TEXT("/c8d/journal/archive_collision"),
-						0,
-						2,
-						CurrentBytes.Num() + CompletedBytes.Num(),
-						0,
-						1,
-						OutError))
-				{
-					return false;
-				}
-				if (CurrentBytes == CompletedBytes)
-				{
-					bNeedsCopy = false;
-				}
-				else
-				{
-					FString Hash = Sha256Bytes(CurrentBytes);
-					Hash.RemoveFromStart(TEXT("sha256:"));
-					ArchivePath = CompletedRoot / FString::Printf(
-						TEXT("%s.%s.%s.json"),
-						*Session->GetJournalId(),
-						*Session->GetCurrentPhase(),
-						*Hash.Left(12));
-					if (!IsWithin(ArchivePath, CompletedRoot))
-					{
-						OutError = BackendFailure(TEXT("durable_journal_root_invalid"), TEXT("The conflict archive path is outside the completed journal root."), FString());
-						OutError.InternalContext = ArchivePath;
+			TArray<uint8> JournalBytes;
+			bool bLoaded = false;
+			auto SameArchive = [&](const FString& Path, bool& bSame) {
+				if (!bLoaded) {
+					if (!FFileHelper::LoadFileToArray(JournalBytes, *Session->GetJournalPath())) {
+						OutError = MakeFileOperationFailure(TEXT("durable_journal_archive_failed"), TEXT("The active journal could not be read for archive comparison."), TEXT("asset_durable"), Session->GetJournalPath());
 						return false;
 					}
-					if (IFileManager::Get().FileExists(*ArchivePath))
-					{
-						TArray<uint8> ExistingBytes;
-						if (!FFileHelper::LoadFileToArray(
-								ExistingBytes,
-								*ArchivePath))
-						{
-							OutError = MakeFileOperationFailure(TEXT("durable_journal_archive_collision"), TEXT("The existing conflict archive could not be read for comparison."), TEXT("asset_durable"), ArchivePath);
-							return false;
-						}
-						if (ExistingBytes != CurrentBytes)
-						{
-							OutError = BackendFailure(TEXT("durable_journal_archive_collision"), TEXT("The conflict archive already contains different journal data."), FString());
-							OutError.InternalContext = ArchivePath;
-							return false;
-						}
-						bNeedsCopy = false;
+					if (!TryCharge(Resources, TEXT("/c8d/journal/archive_collision"), 0, 1, JournalBytes.Num(), 0, 0, OutError)) return false;
+					bLoaded = true;
+				}
+				TArray<uint8> OtherBytes;
+				if (!FFileHelper::LoadFileToArray(OtherBytes, *Path)) {
+					OutError = MakeFileOperationFailure(TEXT("durable_journal_archive_collision"), TEXT("The existing journal could not be read for comparison."), TEXT("asset_durable"), Path);
+					return false;
+				}
+				if (!TryCharge(Resources, TEXT("/c8d/journal/archive_collision"), 0, 1, OtherBytes.Num(), 0, 1, OutError)) return false;
+				bSame = JournalBytes == OtherBytes;
+				return true;
+			};
+			auto PlaceArchive = [&](const FString& Path, bool& bPlaced) {
+				bPlaced = false;
+				if (!IFileManager::Get().FileExists(*Path)) {
+					if (IFileManager::Get().Copy(*Path, *Session->GetJournalPath(), false, true) == COPY_OK) {
+						bPlaced = true;
+						return true;
+					}
+					// A concurrent archive may have claimed the same name. Compare
+					// its actual bytes; never overwrite it or accept it by name.
+					if (!IFileManager::Get().FileExists(*Path)) {
+						OutError = MakeFileOperationFailure(TEXT("durable_journal_archive_failed"), TEXT("Copying the terminal durability journal into the archive failed."), TEXT("asset_durable"), Path);
+						return false;
 					}
 				}
-			}
-			if (bNeedsCopy
-					&& IFileManager::Get().Copy(
-						*ArchivePath,
-						*Session->GetJournalPath(),
-						false,
-						true)
-						!= COPY_OK)
-			{
-				OutError = MakeFileOperationFailure(TEXT("durable_journal_archive_failed"), TEXT("Copying the terminal durability journal into the archive failed."), TEXT("asset_durable"), ArchivePath);
-				return false;
+				return SameArchive(Path, bPlaced);
+			};
+			bool bPlaced = false;
+			if (!PlaceArchive(CompletedPath, bPlaced)) return false;
+			if (!bPlaced) {
+				const FString PhaseStem = Session->GetJournalId() + TEXT(".") + Session->GetCurrentPhase();
+				const FString PhasePath = CompletedRoot / (PhaseStem + TEXT(".json"));
+				if (!IsWithin(PhasePath, CompletedRoot)) {
+					OutError = BackendFailure(TEXT("durable_journal_root_invalid"), TEXT("The conflict archive is outside the completed journal root."), FString());
+					return false;
+				}
+				// Retain previously published conflict copies, including the old
+				// 12-hex names. Exact equality also handles holes in the numbering.
+				TArray<FString> Siblings;
+				IFileManager::Get().FindFiles(Siblings, *(CompletedRoot / (PhaseStem + TEXT(".*.json"))), true, false);
+				TSet<FString> Occupied;
+				for (const FString& Name : Siblings) {
+					const FString Suffix = FPaths::GetBaseFilename(Name).Mid(PhaseStem.Len() + 1);
+					const bool bNumber = !Suffix.IsEmpty() && Suffix[0] != TEXT('0') && Algo::AllOf(Suffix, [](TCHAR Ch) { return Ch >= TEXT('0') && Ch <= TEXT('9'); });
+					const bool bLegacy = Suffix.Len() == 12 && Algo::AllOf(Suffix, [](TCHAR Ch) { return FChar::IsHexDigit(Ch); });
+					if (!bNumber && !bLegacy) continue;
+					Occupied.Add(Name);
+					if (!SameArchive(CompletedRoot / Name, bPlaced)) return false;
+					if (bPlaced) break;
+				}
+				if (!bPlaced && !PlaceArchive(PhasePath, bPlaced)) return false;
+				for (int64 Number = 2; !bPlaced; ++Number) {
+					const FString Name = FString::Printf(TEXT("%s.%lld.json"), *PhaseStem, Number);
+					if (!Occupied.Contains(Name) && !PlaceArchive(CompletedRoot / Name, bPlaced)) return false;
+				}
 			}
 			if (!IFileManager::Get().DeleteDirectory(
 					*Session->GetTransactionRoot(),
@@ -1665,7 +1680,7 @@ namespace UE::UAI::AssetDurable
 				|| !Payload->TryGetStringField(TEXT("schema"), Schema)
 				|| (Schema != JournalSchemaV1
 					&& Schema != JournalSchemaV2
-					&& Schema != JournalSchemaV3)
+					&& Schema != JournalSchemaV3 && Schema != JournalSchemaV4)
 				|| !Payload->TryGetStringField(
 					TEXT("journal_id"),
 					JournalId)
@@ -1786,11 +1801,11 @@ namespace UE::UAI::AssetDurable
 			const TArray<TSharedPtr<FJsonValue>>* ArtifactValues = nullptr;
 			FJournalFields Fields{Payload, FString(), OutError};
 			if (!Fields.String(TEXT("schema"), Schema)) return false;
-			if (Schema != JournalSchemaV1 && Schema != JournalSchemaV2 && Schema != JournalSchemaV3)
+			if (Schema != JournalSchemaV1 && Schema != JournalSchemaV2 && Schema != JournalSchemaV3 && Schema != JournalSchemaV4)
 			{
 				OutError = JournalFailure(TEXT("The durability journal schema version is unsupported."), TEXT("schema"));
 				OutError.ActualValue = MakeShared<FJsonValueString>(Schema);
-				OutError.ExpectedValue = MakeShared<FJsonValueString>(FString::Printf(TEXT("%s, %s, or %s"), JournalSchemaV1, JournalSchemaV2, JournalSchemaV3));
+				OutError.ExpectedValue = MakeShared<FJsonValueString>(FString::Printf(TEXT("%s, %s, %s, or %s"), JournalSchemaV1, JournalSchemaV2, JournalSchemaV3, JournalSchemaV4));
 				return false;
 			}
 			if (!Fields.String(TEXT("journal_id"), JournalId)
@@ -1812,11 +1827,8 @@ namespace UE::UAI::AssetDurable
 				OutError.ActualEvidence = MakeShared<FJsonValueString>(FString::Printf(TEXT("%.17g"), FencingTokenNumber));
 				return false;
 			}
-			const bool bTypedJournal =
-				Schema == JournalSchemaV2
-				|| Schema == JournalSchemaV3;
-			const bool bStateBoundJournal =
-				Schema == JournalSchemaV3;
+			const bool bTypedJournal = Schema != JournalSchemaV1;
+			const bool bStateBoundJournal = Schema == JournalSchemaV3 || Schema == JournalSchemaV4;
 			TArray<FString> History;
 			for (const TSharedPtr<FJsonValue>& Value : *HistoryValues)
 			{
@@ -2106,7 +2118,7 @@ namespace UE::UAI::AssetDurable
 				Request,
 				FDurableInventory(
 					MoveTemp(Artifacts),
-					InventoryHash),
+					InventoryHash, Schema != JournalSchemaV4),
 				JournalId,
 				FullPath(JournalPath),
 				FullPath(JournalRoot),
@@ -2807,10 +2819,12 @@ namespace UE::UAI::AssetDurable
 
 	FDurableInventory::FDurableInventory(
 		TArray<FDurableArtifact> InArtifacts,
-		FString InInventoryHash)
+		FString InInventoryHash,
+		bool bInLegacyArtifactPaths)
 		: Artifacts(MoveTemp(InArtifacts))
 		, InventoryHash(
 			NormalizedText(MoveTemp(InInventoryHash)))
+		, bLegacyArtifactPaths(bInLegacyArtifactPaths)
 	{
 		FAssetDurableError Error;
 		if (Artifacts.IsEmpty())
@@ -3314,6 +3328,8 @@ namespace UE::UAI::AssetDurable
 				BackupMarkerPath(Session, Artifact);
 			const bool bExists = IFileManager::Get().FileExists(
 				*Artifact.GetFinalPath());
+			if (!TryPrepareParent(MarkerPath, TEXT("durable_backup_root_unavailable"), OutError)
+				|| (bExists && !TryPrepareParent(DataPath, TEXT("durable_backup_root_unavailable"), OutError))) return false;
 			if (bExists
 					&& IFileManager::Get().Copy(
 						*DataPath,
@@ -3418,12 +3434,9 @@ namespace UE::UAI::AssetDurable
 				OutError.ExpectedEvidence = MakeShared<FJsonValueString>(FullPath(Header->GetFinalPath()));
 				return false;
 			}
-			const FString ScratchHeader =
-				Session->GetStagingRoot()
-				/ (Sha256(Target.GetPackageName()).Mid(7)
-					+ FPaths::GetExtension(
-						Header->GetFinalPath(),
-						true));
+			// Keep native companions adjacent and isolate packages with the same leaf name.
+			const FString ScratchHeader = Session->GetTransactionRoot() / TEXT("scratch")
+				/ ArtifactRelativePath(*Header);
 			const FString ScratchPayload =
 				FPaths::ChangeExtension(
 					ScratchHeader,
@@ -3432,6 +3445,8 @@ namespace UE::UAI::AssetDurable
 				StagedArtifactPath(Session, *Header);
 			const FString PayloadStage =
 				StagedArtifactPath(Session, *Payload);
+			if (!TryPrepareParent(ScratchHeader, TEXT("durable_stage_root_unavailable"), OutError)
+				|| !TryPrepareParent(HeaderStage, TEXT("durable_stage_root_unavailable"), OutError)) return false;
 			IFileManager::Get().Delete(*ScratchHeader);
 			IFileManager::Get().Delete(*ScratchPayload);
 			IFileManager::Get().Delete(*HeaderStage);
@@ -3886,6 +3901,8 @@ namespace UE::UAI::AssetDurable
 			const bool bExists =
 				IFileManager::Get().FileExists(
 					*Artifact.GetFinalPath());
+			if (!TryPrepareParent(MarkerPath, TEXT("durable_backup_root_unavailable"), OutError)
+				|| (bExists && !TryPrepareParent(DataPath, TEXT("durable_backup_root_unavailable"), OutError))) return false;
 			if (bExists
 					&& IFileManager::Get().Copy(
 						*DataPath,
@@ -3955,6 +3972,7 @@ namespace UE::UAI::AssetDurable
 			}
 			const FString StagePath =
 				StagedArtifactPath(Session, *Artifact);
+			if (!TryPrepareParent(StagePath, TEXT("durable_stage_root_unavailable"), OutError)) return false;
 			IFileManager::Get().Delete(
 				*StagePath,
 				false,
@@ -4641,6 +4659,7 @@ namespace UE::UAI::AssetDurable
 			if (OutError.IsEmpty()) OutError = BackendFailure(TEXT("durable_enlist_inventory_failed"), TEXT("The durability backend failed to build the combined inventory without returning a diagnostic."), FString());
 			return false;
 		}
+		CombinedInventory.InheritArtifactLayout(Session->GetInventory());
 		if (!TryValidateInventory(
 				CombinedRequest,
 				CombinedInventory,
@@ -4705,7 +4724,7 @@ namespace UE::UAI::AssetDurable
 		}
 		const FDurableInventory DeltaInventory(
 			NewArtifacts,
-			DeltaInventoryHash);
+			DeltaInventoryHash, Session->UsesLegacyArtifactPaths());
 		TArray<FDurableArtifactState> DeltaPreMutationStates;
 		if (!TryCaptureArtifactStates(
 				DeltaInventory,
@@ -5190,6 +5209,30 @@ namespace UE::UAI::AssetDurable
 			false,
 			false);
 		return true;
+	}
+
+	bool TryConfirmUnchangedNativeDelete(
+		const FAssetDurableSessionRef& Session, const int64 CurrentFencingToken,
+		TFunctionRef<bool()> ConfirmOriginalNativeState,
+		FUeAgentResourceTracker& Resources, FAssetDurableError& OutError)
+	{
+		OutError = FAssetDurableError();
+		if (!TryCheckFence(Session, CurrentFencingToken, OutError)
+			|| Session->GetCurrentPhase() != TEXT("native_mutating")
+			|| Session->GetRequest().GetTargets().ContainsByPredicate([](const FAssetDurableTarget& Target)
+				{ return Target.GetIntent() != EAssetDurableIntent::Delete; })
+			|| !ConfirmOriginalNativeState())
+			return false;
+
+		TArray<FDurableArtifactState> Original, Observed;
+		if (!TryResolvePreMutationStates(Session, Resources, Original, OutError)
+			|| !TryCaptureArtifactStates(Session->GetInventory(), TEXT("/c8d/delete/refused"), Resources, Observed, OutError))
+			return false;
+		OutError = CompareArtifactStates(Session->GetInventory(), Original, Observed, TEXT("original_state"));
+		if (!OutError.IsEmpty()) return false;
+
+		const FAssetDurableSessionRef Confirmed = Advance(Session, TEXT("reconciled_original"));
+		return TryWriteJournal(Confirmed, Resources, OutError) && TryArchiveTerminal(Confirmed, Resources, OutError);
 	}
 
 	bool TryAcknowledgeAssetDurability(

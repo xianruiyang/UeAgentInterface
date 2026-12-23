@@ -1,6 +1,7 @@
 #include "Utilities/UeAgentEditorCPUThrottleScope.h"
 
 #include "Async/Async.h"
+#include "Containers/Ticker.h"
 #include "Editor.h"
 #include "Editor/EditorEngine.h"
 #include "Templates/Atomic.h"
@@ -41,4 +42,13 @@ namespace UE::UAI::EditorRuntime
 
 	FScopedCPUThrottleExemption::FScopedCPUThrottleExemption() : Impl(MakeUnique<FImpl>()) {}
 	FScopedCPUThrottleExemption::~FScopedCPUThrottleExemption() = default;
+
+	void FScopedCPUThrottleExemption::BridgeTicks(TSharedPtr<FScopedCPUThrottleExemption> Ticks, double GraceSeconds)
+	{
+		// The operation, its workspace and its asset may already have been
+		// released. Never retain any of them or change an editor setting.
+		const double Until = FPlatformTime::Seconds() + GraceSeconds;
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+			[Ticks = MoveTemp(Ticks), Until](float) { return Ticks.IsValid() && FPlatformTime::Seconds() < Until; }));
+	}
 }

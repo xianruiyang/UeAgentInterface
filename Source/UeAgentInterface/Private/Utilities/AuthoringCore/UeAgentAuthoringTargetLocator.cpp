@@ -2,6 +2,7 @@
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringTargetLocator.h"
 
+#include "Utilities/AuthoringCore/UeAgentPropertyIdentityBinding.h"
 #include "Containers/ArrayView.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -220,7 +221,9 @@ namespace UeAgentAuthoringTargetLocator
 		const UeAgentAuthoringIdentity::FRegistry& ResolvedRegistry = Registry ? *Registry : UeAgentAuthoringIdentity::FRegistry::Get();
 		const FString ModelId = NormalizeId(Query.ModelId);
 		const FString TargetKind = NormalizeId(Query.TargetKind);
-		if (ModelId.IsEmpty() || (Query.CanonicalKey.TrimStartAndEnd().IsEmpty() && Query.Selectors.IsEmpty()))
+		const FStringView TrimmedKey = FStringView(Query.CanonicalKey).TrimStartAndEnd();
+	const bool bHasCanonicalKey = !TrimmedKey.IsEmpty();
+	if (ModelId.IsEmpty() || (!bHasCanonicalKey && Query.Selectors.IsEmpty()))
 		{
 			OutResult.Diagnostic = PropertyFailure(TEXT("target_query_invalid"), ModelId.IsEmpty()
 				? TEXT("A target query requires an identity model.") : TEXT("A target query requires selectors or a canonical identity key."),
@@ -243,13 +246,13 @@ namespace UeAgentAuthoringTargetLocator
 			return false;
 		}
 		UeAgentAuthoringIdentity::FCanonicalIdentity ParsedCanonicalIdentity;
-		const bool bHasCanonicalKey = !Query.CanonicalKey.TrimStartAndEnd().IsEmpty();
-		if (bHasCanonicalKey)
+			if (bHasCanonicalKey)
 		{
 			FDiagnostic ParseError;
 			FString ParsedModelId, ParsedTargetKind;
 			const bool bParsed = Query.Selectors.IsEmpty()
-				? UeAgentAuthoringIdentity::ValidateCanonicalKey(Query.CanonicalKey, ResolvedRegistry, ModelView, ParsedModelId, ParsedTargetKind, ParseError)
+				? UeAgentAuthoringIdentity::ValidateCanonicalKey(Query.CanonicalKey, ResolvedRegistry, ModelView, ParsedModelId, ParsedTargetKind, ParseError,
+					!bCollectSuccessCandidates && Candidates.Num() == 1 ? &Candidates[0] : nullptr)
 				: UeAgentAuthoringIdentity::ParseCanonicalKey(Query.CanonicalKey, ParsedCanonicalIdentity, ParseError, &ResolvedRegistry);
 			if (!bParsed)
 			{
@@ -553,6 +556,22 @@ namespace UeAgentAuthoringTargetLocator
 	}
 
 	using FPropertyIdentityViews = TArray<TPair<FStringView, FStringView>, TInlineAllocator<3>>;
+	static void AppendPropertyIdentityInputs(const FString& RootOwnerPath, const FString& PropertyPath,
+		const FString& NotificationOwnerPath, FPropertyIdentityViews& Selectors)
+	{
+		Selectors.Add({FStringView(TEXT("owner_path")), FStringView(RootOwnerPath)});
+		Selectors.Add({FStringView(TEXT("property_path")), FStringView(PropertyPath)});
+		if (!NotificationOwnerPath.IsEmpty()) Selectors.Add({FStringView(TEXT("notification_owner_path")), FStringView(NotificationOwnerPath)});
+	}
+
+	UeAgentAuthoringIdentity::FPropertyIdentityBinding BindNativeObjectProperties(const FString& OwnerPath)
+	{
+		FPropertyIdentityViews Selectors;
+		const FString Variable;
+		AppendPropertyIdentityInputs(OwnerPath, Variable, OwnerPath, Selectors);
+		return {TEXT("property_identity"), TEXT("property"), Selectors};
+	}
+
 	static bool PropertyIdentityInputs(const FString& RootOwnerPath, const FString& PropertyPath,
 		const FString& NotificationOwnerPath, FPropertyIdentityViews& Selectors, FDiagnostic& OutError)
 	{
@@ -563,9 +582,7 @@ namespace UeAgentAuthoringTargetLocator
 				RootOwnerPath.IsEmpty() ? TEXT("owner_path") : TEXT("property_path"), TEXT("non-empty path"), MakeShared<FJsonValueString>(FString()));
 			return false;
 		}
-		Selectors.Add({FStringView(TEXT("owner_path")), FStringView(RootOwnerPath)});
-		Selectors.Add({FStringView(TEXT("property_path")), FStringView(PropertyPath)});
-		if (!NotificationOwnerPath.IsEmpty()) Selectors.Add({FStringView(TEXT("notification_owner_path")), FStringView(NotificationOwnerPath)});
+		AppendPropertyIdentityInputs(RootOwnerPath, PropertyPath, NotificationOwnerPath, Selectors);
 		return true;
 	}
 

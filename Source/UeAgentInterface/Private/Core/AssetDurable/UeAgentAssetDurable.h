@@ -214,16 +214,20 @@ namespace UE::UAI::AssetDurable
 	public:
 		FDurableInventory(
 			TArray<FDurableArtifact> InArtifacts = {},
-			FString InInventoryHash = FString());
+			FString InInventoryHash = FString(),
+			bool bInLegacyArtifactPaths = false);
 
 		const TArray<FDurableArtifact>& GetArtifacts() const;
 		const FString& GetInventoryHash() const;
+		bool UsesLegacyArtifactPaths() const { return bLegacyArtifactPaths; }
+		void InheritArtifactLayout(const FDurableInventory& Previous) { bLegacyArtifactPaths = Previous.bLegacyArtifactPaths; }
 		bool IsValid() const;
 		const FAssetDurableError* GetValidationDiagnostic() const;
 
 	private:
 		TArray<FDurableArtifact> Artifacts;
 		FString InventoryHash;
+		bool bLegacyArtifactPaths;
 		TSharedPtr<const FAssetDurableError> ValidationDiagnostic;
 	};
 
@@ -280,6 +284,7 @@ namespace UE::UAI::AssetDurable
 		const FString& GetJournalRoot() const;
 		const FString& GetTransactionRoot() const;
 		const FString& GetStagingRoot() const;
+		bool UsesLegacyArtifactPaths() const { return Inventory.UsesLegacyArtifactPaths(); }
 		const TArray<FString>& GetPhaseHistory() const;
 		const FString& GetCurrentPhase() const;
 		const TArray<FDurableArtifactState>& GetPreMutationStates() const;
@@ -635,6 +640,14 @@ namespace UE::UAI::AssetDurable
 		FUeAgentResourceTracker& Resources,
 		FDurableReceipt& OutReceipt,
 		FAssetDurableError& OutError);
+
+	// A refused native delete may leave the complete original state in place.
+	// The caller supplies the native identity/lifecycle proof. The journal owner
+	// verifies the original bytes and fence before acknowledging that state.
+	UEAGENTINTERFACE_API bool TryConfirmUnchangedNativeDelete(
+		const FAssetDurableSessionRef& Session, int64 CurrentFencingToken,
+		TFunctionRef<bool()> ConfirmOriginalNativeState,
+		FUeAgentResourceTracker& Resources, FAssetDurableError& OutError);
 
 	UEAGENTINTERFACE_API bool TryAcknowledgeAssetDurability(
 		const FAssetDurableSessionRef& Session,

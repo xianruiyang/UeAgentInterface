@@ -16,6 +16,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "Math/UnrealMathUtility.h"
 #include "Misc/PackageName.h"
 #include "Serialization/JsonWriter.h"
 #include "Serialization/JsonSerializer.h"
@@ -691,6 +692,25 @@ namespace UE::UAI::Composition::SimpleAuthoring::Modeling
 				OutSize = FVector(Radius * 2.0);
 				return true;
 			}
+			if (Profile.OperationKey == TEXT("hemisphere"))
+			{
+				double Radius = 0.0;
+				double Longitude = 0.0;
+				if (!Payload->TryGetNumberField(TEXT("radius_cm"), Radius)
+					|| !Payload->TryGetNumberField(TEXT("longitude_segments"), Longitude)
+					|| Longitude < 3.0 || Longitude > static_cast<double>(MAX_int32))
+				{
+					return false;
+				}
+				const int32 Segments = static_cast<int32>(Longitude);
+				const double HalfSweep = UE_DOUBLE_PI / Segments;
+				const int32 QuarterRemainder = Segments % 4;
+				const double YAngle = HalfSweep * (FMath::Min(QuarterRemainder, 4 - QuarterRemainder) * 0.5);
+				// The equator starts on +X. Other cardinal extrema may lie between vertices.
+				const double NegativeX = (Segments % 2 == 0) ? 1.0 : FMath::Cos(HalfSweep);
+				OutSize = FVector(Radius * (1.0 + NegativeX), Radius * (2.0 * FMath::Cos(YAngle)), Radius);
+				return true;
+			}
 			if (Profile.OperationKey == TEXT("stairs"))
 			{
 				double Count = 0.0;
@@ -856,7 +876,8 @@ namespace UE::UAI::Composition::SimpleAuthoring::Modeling
 					Payload,
 					ExpectedSize)
 				&& TryReadBounds(Actor, Bounds, TriangleCount)
-				&& Bounds.GetSize().Equals(ExpectedSize, 0.5);
+			&& Bounds.GetSize().Equals(ExpectedSize, 0.5)
+			&& (Profile.OperationKey != TEXT("hemisphere") || FMath::IsNearlyZero(Bounds.Min.Z));
 		}
 
 		bool TryBuildPrimitiveState(

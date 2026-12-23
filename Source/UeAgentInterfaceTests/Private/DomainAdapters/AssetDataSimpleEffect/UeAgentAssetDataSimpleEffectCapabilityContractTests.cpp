@@ -57,7 +57,7 @@ bool FUeAgentAssetDataSimpleEffectCapabilityContractTest::RunTest(const FString&
 		const FString CandidateRef = Contract->GetStringField(TEXT("candidate_ref"));
 		TestTrue(*(ContractId + TEXT(" has canonical candidate ref")),
 			ProfileId == TEXT("generic_default_create")
-				? CandidateRef.StartsWith(TEXT("factory_"))
+				? CandidateRef.StartsWith(TEXT("uai://factory/asset-data/generic_default_create/native/"))
 				: CandidateRef.StartsWith(TEXT("uai://factory/")));
 		TestTrue(*(ContractId + TEXT(" freezes catalog revision")),
 			!Contract->GetStringField(TEXT("catalog_source_id")).IsEmpty() &&

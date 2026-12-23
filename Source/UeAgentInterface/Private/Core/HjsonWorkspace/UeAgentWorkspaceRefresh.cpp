@@ -63,7 +63,7 @@ namespace UE::UAI::HjsonWorkspace
 	bool TryPrepareIncrementalWorkspaceExport(const FString& WorkspaceRoot, const FString& Target,
 		const FString& ProfileId, ContextResource::FUeAgentResourceTracker& Resources,
 		TArray<FString>& OutManagedPaths, FHjsonOperationCheckpoint& OutSourceCheckpoint, FWorkspaceError& OutError,
-		bool bAllowProfileChange, bool bAllowAppliedCommittedInput)
+		bool bAllowProfileChange, bool bAllowAppliedCommittedInput, TOptional<bool>* OutHasUnappliedEdits)
 	{
 		// Both explicit full and incremental preparation consume the formal
 		// directory-state Source owner. A formatter memo or an optional lease
@@ -86,15 +86,22 @@ namespace UE::UAI::HjsonWorkspace
 				TEXT("Incremental export requires the existing workspace profile; choose a new workspace or explicit full export."), WorkspaceRoot);
 			return false;
 		}
+		auto Remaining = Workspace.ToSharedRef();
 		if (!Workspace->GetEditedUnitIds().IsSet() || !Workspace->GetEditedUnitIds()->IsEmpty()
 			|| !Workspace->GetStructuralEdits().IsEmpty()) {
 			if (bAllowAppliedCommittedInput) {
-				if (!TryPrepareCommittedAuthoringWriteback(WorkspaceRoot, Workspace.ToSharedRef(), OutError)) return false;
+				auto AuthorResources = MakeSemanticWorkspaceResourceTracker();
+				if (!TryResolveUnconsumedAuthoring(WorkspaceRoot, Workspace.ToSharedRef(), AuthorResources, Remaining, OutError)) return false;
 			} else {
 			OutError.SetSourceFailure(TEXT("workspace_incremental_unapplied_edits"),
 				TEXT("The workspace contains unapplied authored edits or lacks an exact edit baseline; import them or export to a new workspace."), WorkspaceRoot);
 			return false;
 			}
+		}
+		if (OutHasUnappliedEdits) {
+			OutHasUnappliedEdits->Reset();
+			if (!Remaining->GetStructuralEdits().IsEmpty()) *OutHasUnappliedEdits = true;
+			else if (Remaining->GetEditedUnitIds().IsSet()) *OutHasUnappliedEdits = !Remaining->GetEditedUnitIds()->IsEmpty();
 		}
 		OutManagedPaths = Workspace->GetManagedUnitPaths();
 		OutManagedPaths.AddUnique(TEXT(".uai/workspace.hjson"));

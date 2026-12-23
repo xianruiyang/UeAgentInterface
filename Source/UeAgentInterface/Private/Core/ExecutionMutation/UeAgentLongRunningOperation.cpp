@@ -328,7 +328,8 @@ namespace UE::UAI::ExecutionMutation
 		const bool bInStopRequested,
 		TOptional<FLongRunningOperationSignal> InLatestSignal,
 		const bool bInCleanupComplete,
-		FExecutionMutationError InProgressDiagnostic)
+		FExecutionMutationError InProgressDiagnostic,
+		const FOperationDuration InDuration)
 		: OperationId(NormalizeText(MoveTemp(InOperationId)))
 		, OwnerLeaseId(NormalizeText(MoveTemp(InOwnerLeaseId)))
 		, ServerSessionId(NormalizeText(MoveTemp(InServerSessionId)))
@@ -341,7 +342,8 @@ namespace UE::UAI::ExecutionMutation
 		, LatestSignal(MoveTemp(InLatestSignal))
 		, bCleanupComplete(bInCleanupComplete)
 		, ProgressDiagnostic(MoveTemp(InProgressDiagnostic))
-	{
+	, Duration(InDuration)
+		{
 		if (!Diagnostic.IsEmpty())
 		{
 			Diagnostic.Schema = TEXT("uai.operation.failure/1");
@@ -547,7 +549,23 @@ namespace UE::UAI::ExecutionMutation
 			ELongRunningOperationStatus PendingTerminalStatus =
 				ELongRunningOperationStatus::None;
 			FExecutionMutationError PendingTerminalDiagnostic;
+			double AcceptedAt=FPlatformTime::Seconds(),StartedAt=0.,StoppingAt=0.,JoiningAt=0.,ReleasedAt=0.;
 			bool bStopRequested = false;
+			void MarkStop()
+			{
+				if (!bStopRequested) StoppingAt=FPlatformTime::Seconds();
+				bStopRequested=true;
+			}
+			FOperationDuration Duration() const
+			{
+				FOperationDuration D;
+				if (!bReleased || ReleasedAt<=0. || Request.GetOrigin().CommandId!=TEXT("asset.apply")) return D;
+				D.WallMs=1000.*(ReleasedAt-AcceptedAt);
+				D.QueueMs=1000.*((StartedAt>0.?StartedAt:ReleasedAt)-AcceptedAt);
+				if (JoiningAt>0.) D.CleanupMs=1000.*(ReleasedAt-JoiningAt);
+				if (StoppingAt>0.) D.AfterStopMs=1000.*(ReleasedAt-StoppingAt);
+				return D;
+			}
 			bool bStopDelivered = false;
 			bool bJoined = false;
 			bool bReleased = false;
@@ -561,10 +579,11 @@ namespace UE::UAI::ExecutionMutation
 
 		FState(
 			TSharedRef<ILongRunningOperationPort, ESPMode::ThreadSafe> InPort,
-			FUeAgentMonotonicClock InClock, FMetadataProjector InMetadataProjector)
+			FUeAgentMonotonicClock InClock, FMetadataProjector InMetadataProjector, FTerminalObserver InTerminalObserver)
 			: DefaultPort(MoveTemp(InPort))
 			, Clock(MoveTemp(InClock))
 			, MetadataProjector(MoveTemp(InMetadataProjector))
+			, TerminalObserver(MoveTemp(InTerminalObserver))
 		{
 		}
 
@@ -602,7 +621,7 @@ namespace UE::UAI::ExecutionMutation
 				Operation.bStopRequested,
 				Operation.LatestSignal,
 				Operation.bReleased,
-				Operation.ProgressDiagnostic);
+				Operation.ProgressDiagnostic,Operation.Duration());
 		}
 
 		static bool ValidateAccess(
@@ -630,6 +649,27 @@ namespace UE::UAI::ExecutionMutation
 			return true;
 		}
 
+		static constexpr int64 MaxWireBytes = 1024 * 1024;
+		// Count only literal characters and field names. Stop as soon as the
+		// wire cache could not fit even without punctuation and escaping.
+		static bool FitsWire(const StateSemantic::FUeAgentCanonicalValue& Value, int64& Remaining)
+		{
+			using namespace StateSemantic;
+			switch (Value.GetKind())
+			{
+			case EUeAgentValueKind::String: Remaining-=Value.GetText().Len(); break;
+			case EUeAgentValueKind::Object:
+				for (const auto& Field : Value.GetObjectItems())
+					if ((Remaining-=Field.Key.Len())<0 || !FitsWire(*Field.Value,Remaining)) return false;
+				break;
+			case EUeAgentValueKind::Array:
+				for (const auto& Item : Value.GetArrayItems())
+					if (!FitsWire(*Item,Remaining)) return false;
+				break;
+			default: break;
+			}
+			return Remaining>=0;
+		}
 		void SealMetadata(FOperation& Operation)
 		{
 			if (!MetadataProjector) return;
@@ -638,11 +678,14 @@ namespace UE::UAI::ExecutionMutation
 			if (Snapshot.IsTerminal()) Receipt.Emplace(Operation.Request.GetOperationId(), Operation.WorkIdentity,
 				Operation.Status, Operation.Diagnostic, Operation.bRetrySafe);
 			FString SnapshotWire, ReceiptWire;
-			bool bValid = MetadataProjector(Snapshot, Receipt.IsSet() ? &Receipt.GetValue() : nullptr, SnapshotWire, ReceiptWire);
+			int64 Remaining = MaxWireBytes / (sizeof(TCHAR) * (Receipt.IsSet() ? 2 : 1));
+			bool bValid = (!Snapshot.GetLatestSignal().IsSet() ||
+				FitsWire(*Snapshot.GetLatestSignal()->GetPayload(),Remaining)) &&
+				MetadataProjector(Snapshot, Receipt.IsSet() ? &Receipt.GetValue() : nullptr, SnapshotWire, ReceiptWire);
 			int64 Bytes = SnapshotWire.GetAllocatedSize() + ReceiptWire.GetAllocatedSize();
 			// One current wire generation, never history. Oversized results keep
 			// the original GT path; this is a cache budget, not a public limit.
-			if (Bytes > 1024 * 1024) bValid = false;
+			if (Bytes > MaxWireBytes) bValid = false;
 			if (!bValid) { SnapshotWire.Empty(); ReceiptWire.Empty(); Bytes = 0; }
 			const int64 OldBytes = Operation.WireBytes;
 			int64 Total = MetadataBytes.load();
@@ -679,13 +722,16 @@ namespace UE::UAI::ExecutionMutation
 			bool bStateLocked = false, bOperationLocked = false;
 		};
 
-		static void SetTerminal(FOperation& Operation, const ELongRunningOperationStatus Status,
+		void SetTerminal(FOperation& Operation, const ELongRunningOperationStatus Status,
 			FExecutionMutationError Diagnostic, const bool bRetrySafe)
 		{
+			if (Operation.bReleased && Operation.ReleasedAt==0.) Operation.ReleasedAt=FPlatformTime::Seconds();
 			Operation.Phase = ELongRunningOperationPhase::Terminal;
 			Operation.Status = Status;
 			Operation.Diagnostic = MoveTemp(Diagnostic);
 			Operation.bRetrySafe = bRetrySafe;
+			if (Operation.bReleased && TerminalObserver)
+				TerminalObserver(Operation.Request.GetOperationId(), FDateTime::UtcNow());
 		}
 
 		static void SetPendingStateUnknown(FOperation& Operation, FExecutionMutationError Diagnostic, const bool bRequestStop)
@@ -699,7 +745,7 @@ namespace UE::UAI::ExecutionMutation
 			if (!Operation.bStopRequested)
 			{
 				Operation.Cancellation->Request(Diagnostic.Code);
-				Operation.bStopRequested = true;
+				Operation.MarkStop();
 				Operation.StopReason = Diagnostic.Code;
 			}
 			Operation.Phase = ELongRunningOperationPhase::StopRequested;
@@ -708,6 +754,7 @@ namespace UE::UAI::ExecutionMutation
 		TSharedRef<ILongRunningOperationPort, ESPMode::ThreadSafe> DefaultPort;
 		FUeAgentMonotonicClock Clock;
 		FMetadataProjector MetadataProjector;
+		FTerminalObserver TerminalObserver;
 		std::atomic<int64> MetadataBytes{0};
 		mutable FCriticalSection Mutex;
 		TMap<
@@ -717,10 +764,10 @@ namespace UE::UAI::ExecutionMutation
 
 	FLongRunningOperationOwner::FLongRunningOperationOwner(
 		TSharedRef<ILongRunningOperationPort, ESPMode::ThreadSafe> InPort,
-		FUeAgentMonotonicClock InClock, FMetadataProjector InMetadataProjector)
+		FUeAgentMonotonicClock InClock, FMetadataProjector InMetadataProjector, FTerminalObserver InTerminalObserver)
 		: State(MakeShared<FState, ESPMode::ThreadSafe>(
 			MoveTemp(InPort),
-			MoveTemp(InClock), MoveTemp(InMetadataProjector)))
+			MoveTemp(InClock), MoveTemp(InMetadataProjector), MoveTemp(InTerminalObserver)))
 	{
 		checkf(State->Clock, TEXT("Long-running clock must be provided."));
 	}
@@ -921,6 +968,7 @@ namespace UE::UAI::ExecutionMutation
 			Operation->ActiveDeadline = CallDeadline
 				? *CallDeadline
 				: Operation->Request.GetDeadline();
+			if (Operation->StartedAt==0.) Operation->StartedAt=FPlatformTime::Seconds();
 			Operation->bAdvanceInProgress = true;
 		}
 
@@ -1036,13 +1084,13 @@ namespace UE::UAI::ExecutionMutation
 						{
 							Operation->bReleased = true;
 							Operation->Port.Reset();
-							FState::SetTerminal(*Operation, ELongRunningOperationStatus::Failed,
+							State->SetTerminal(*Operation, ELongRunningOperationStatus::Failed,
 								DiagnosticOr(PortError, TEXT("native_start_rejected"),
 									TEXT("The native operation rejected Start and confirmed that no resource requires cleanup.")), false);
 							OutSnapshot = FState::MakeSnapshot(*Operation);
 							return true;
 						}
-						FState::SetTerminal(
+						State->SetTerminal(
 							*Operation,
 							ELongRunningOperationStatus::StateUnknown,
 							DiagnosticOr(
@@ -1072,7 +1120,7 @@ namespace UE::UAI::ExecutionMutation
 				case EPortAction::Start:
 					if (!StartedIdentity.IsValid())
 					{
-						FState::SetTerminal(*Operation,
+						State->SetTerminal(*Operation,
 				ELongRunningOperationStatus::StateUnknown,
 				FExecutionMutationError::Failure(TEXT("native_identity_invalid"),
 					TEXT("The native start returned an invalid work identity, so its execution state cannot be confirmed."), TEXT("long_running")),
@@ -1100,7 +1148,7 @@ namespace UE::UAI::ExecutionMutation
 						Operation->StopReason = Request
 							? Request->Reason
 							: FString(TEXT("cancellation_requested"));
-						Operation->bStopRequested = true;
+							Operation->MarkStop();
 						Operation->Phase =
 							ELongRunningOperationPhase::StopRequested;
 						continue;
@@ -1207,7 +1255,7 @@ namespace UE::UAI::ExecutionMutation
 							if (!Operation->bStopRequested) {
 								Operation->Cancellation->Request(TEXT("deadline_exceeded"));
 								Operation->StopReason = TEXT("deadline_exceeded");
-								Operation->bStopRequested = true;
+								Operation->MarkStop();
 								Operation->Phase = ELongRunningOperationPhase::StopRequested;
 								continue;
 							}
@@ -1238,6 +1286,7 @@ namespace UE::UAI::ExecutionMutation
 									? Observation.GetDiagnostic()
 									: FExecutionMutationError());
 					}
+					Operation->JoiningAt=FPlatformTime::Seconds();
 					Operation->Phase =
 						ELongRunningOperationPhase::Joining;
 					continue;
@@ -1248,9 +1297,7 @@ namespace UE::UAI::ExecutionMutation
 				case EPortAction::Release:
 					Operation->bReleased = true;
 					Operation->Port.Reset();
-					Operation->Phase =
-						ELongRunningOperationPhase::Terminal;
-					Operation->bRetrySafe = false;
+					State->SetTerminal(*Operation, Operation->Status, MoveTemp(Operation->Diagnostic), false);
 					OutSnapshot = FState::MakeSnapshot(*Operation);
 					return true;
 				default:
@@ -1312,17 +1359,17 @@ namespace UE::UAI::ExecutionMutation
 			Operation->StopReason = Request
 				? Request->Reason
 				: NormalizedReason;
-			Operation->bStopRequested = true;
+				Operation->MarkStop();
 			if (Operation->Phase
 				== ELongRunningOperationPhase::Accepted
 				&& !Operation->bAdvanceInProgress
 				&& !Operation->bPortCallInFlight)
 			{
-				FState::SetTerminal(*Operation,
+				Operation->bReleased = true; // Cancelled before Start acquired native resources.
+				State->SetTerminal(*Operation,
 				ELongRunningOperationStatus::Cancelled,
 				FExecutionMutationError::Failure(Operation->StopReason, Operation->StopReason, TEXT("cancellation")),
 				true);
-				Operation->bReleased = true; // Cancelled before Start acquired native resources.
 				Operation->Port.Reset();
 				OutSnapshot = FState::MakeSnapshot(*Operation);
 				return true;

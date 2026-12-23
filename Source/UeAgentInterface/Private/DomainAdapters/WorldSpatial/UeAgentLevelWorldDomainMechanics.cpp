@@ -1,4 +1,5 @@
 #include "DomainAdapters/WorldSpatial/UeAgentLevelWorldDomainMechanics.h"
+#include "DomainAdapters/WorldSpatial/UeAgentReadEditorWorld.h"
 #include "DomainAdapters/WorldRead/SceneAnalysis/UeAgentSceneAnalysis.h"
 #include "Core/HjsonWorkspace/UeAgentWorkspaceRefresh.h"
 #include "Core/HjsonWorkspace/UeAgentCommittedWorkspaceExport.h"
@@ -13,6 +14,8 @@
 #include "DomainAdapters/WorldSpatial/UeAgentLevelSemanticWorkspaceAdapter.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "HAL/FileManager.h"
+#include "Serialization/Archive.h"
 #include "CommandEdge/UeAgentCommandProtocol.h"
 #include "CommandRegistry/UeAgentImmutableCommandRegistry.h"
 #include "Components/ActorComponent.h"
@@ -49,6 +52,7 @@
 #include "EngineUtils.h"
 #include "Factories/WorldFactory.h"
 #include "FileHelpers.h"
+#include "HAL/PlatformApplicationMisc.h"
 #include "GameFramework/Actor.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
@@ -88,6 +92,18 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 
 	namespace
 	{
+		UWorld* ReloadPublishedWorldForReadback(const FString& Filename)
+		{
+			const bool bForegroundBefore = FPlatformApplicationMisc::IsThisApplicationForeground();
+			// EditorLoadingAndSavingUtils::LoadMap hardcodes progress UI on. This
+			// is an unattended durability/readback step, not a user Open Map action.
+			const bool bLoaded = FEditorFileUtils::LoadMap(Filename, false, false);
+			UE_LOG(LogTemp, Display, TEXT("UAI level readback ui progress_dialog_requested=false foreground_before=%s foreground_after=%s loaded=%s"),
+				bForegroundBefore ? TEXT("true") : TEXT("false"),
+				FPlatformApplicationMisc::IsThisApplicationForeground() ? TEXT("true") : TEXT("false"),
+				bLoaded ? TEXT("true") : TEXT("false"));
+			return bLoaded && GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		}
 		const FString SchemaId = TEXT("uai.world.edit/1");
 		const FString ProviderId = TEXT("level-world-domain-provider");
 
@@ -334,8 +350,21 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 		{
 			TArray<uint8> Bytes;
 			const FString Filename = MapFilename(PackageName);
-			const bool bRead = FFileHelper::LoadFileToArray(Bytes, *Filename);
-			if (!bRead || Bytes.IsEmpty())
+			bool bRead = false;
+			int64 Size = 0;
+			if (OutRevision)
+			{
+				bRead = FFileHelper::LoadFileToArray(Bytes, *Filename);
+				Size = Bytes.Num();
+			}
+			else if (TUniquePtr<FArchive> Reader{IFileManager::Get().CreateFileReader(*Filename)})
+			{
+				Size = Reader->TotalSize();
+				uint8 First = 0;
+				if (Size > 0) Reader->Serialize(&First, 1);
+				bRead = !Reader->IsError();
+			}
+			if (!bRead || Size <= 0)
 				return Fail(OutError, LevelNativeFact(TEXT("level_world_domain_persisted_map_missing"),
 					bRead ? TEXT("The persisted map file is empty.") : TEXT("The persisted map file could not be read."),
 					bRead ? TEXT("/persisted_map/byte_count") : TEXT("/persisted_map/read_succeeded"),
@@ -1148,7 +1177,8 @@ LevelField(Extension, TEXT("data_layers")), MakeShared<FJsonValueString>(TEXT("a
 			TSharedRef<FJsonObject>& OutBundle,
 			FWorkspaceError& OutError,
 			TFunction<Contract::FSourceLocation(const FString&, const FString&)>* OutSourceResolver,
-			const StateSemantic::FUeAgentCanonicalSnapshot* CurrentSnapshot)
+			const StateSemantic::FUeAgentCanonicalSnapshot* CurrentSnapshot,
+			const TArray<FDocumentValueSourceBinding>* DocumentSourceBindings = nullptr)
 		{
 			const double BundleStarted = FPlatformTime::Seconds();
 			OutBundle = MakeShared<FJsonObject>();
@@ -1200,6 +1230,24 @@ LevelField(Extension, TEXT("data_layers")), MakeShared<FJsonValueString>(TEXT("a
 				}
 			}
 			const double BindingsFinished = FPlatformTime::Seconds();
+			TMap<FString, FString> BoundSourceUnits;
+			if (DocumentSourceBindings) for (const auto& Binding : *DocumentSourceBindings)
+				BoundSourceUnits.FindOrAdd(Binding.DocumentIdentity) = Binding.UnitId;
+			TArray<FString> PropertyTargets;
+			TSet<FString> RequestedPropertyTargets;
+			for (const FChangeDraft& Change : Changes) {
+				const auto& Identity = Change.GetIdentity();
+				if (Identity.GetSelector(TEXT("property_path")).IsEmpty()
+					|| Identity.GetSemanticId() == UeAgentLevelAuthoring::ActorStateSemanticId
+					|| Identity.GetSemanticId() == UeAgentLevelAuthoring::ComponentStateSemanticId
+					|| Identity.GetSemanticId() == UeAgentLevelAuthoring::WorldStateSemanticId) continue;
+				FString Key = Identity.GetSelector(TEXT("authoring_target_identity_key"));
+				if (Key.IsEmpty()) Key = Identity.GetCanonicalKey();
+				if (!RequestedPropertyTargets.Contains(Key)) { RequestedPropertyTargets.Add(Key); PropertyTargets.Add(MoveTemp(Key)); }
+			}
+			const double SourceLookupStarted = FPlatformTime::Seconds();
+			const auto PropertySourceUnits = Workspace->GetModel()->FindUnitIdsForTargetIdentities(PropertyTargets);
+			const double SourceLookupSeconds = FPlatformTime::Seconds() - SourceLookupStarted;
 			for (const FChangeDraft& Change : Changes)
 			{
 				const FUeAgentCanonicalIdentity& Identity = Change.GetIdentity();
@@ -1207,23 +1255,20 @@ LevelField(Extension, TEXT("data_layers")), MakeShared<FJsonValueString>(TEXT("a
 				// original authored action. It is not a native property identity or
 				// a source row to search merely for a possible diagnostic.
 				if (Identity.GetTargetKind() == TEXT("authoring_keyed_item_desired_state")) continue;
-				const FString AuthoringKey = Identity.GetSelector(TEXT("authoring_target_identity_key"));
-				const FSemanticUnit* SourceUnit = nullptr;
-				bool bAmbiguousSource = false;
-				// The capture's explicit authoring binding is the source identity.
-				// Its canonical observation key also carries this observation's
-				// selectors/revision and is not a second source namespace to scan.
-				const auto SourceUnits = Workspace->GetModel()->FindUnitsForTargetIdentity(
-					AuthoringKey.IsEmpty() ? Identity.GetCanonicalKey() : AuthoringKey);
-				for (const FSemanticUnit* Unit : SourceUnits)
-				{
-					if (SourceUnit) { bAmbiguousSource = true; break; }
-					SourceUnit = Unit;
-				}
-				const FString SourceUnitId = !bAmbiguousSource && SourceUnit ? SourceUnit->GetUnitId() : FString();
 				ON_SCOPE_EXIT
 				{
 					if (!OutError.HasErrors()) return;
+					const FString AuthoringKey = Identity.GetSelector(TEXT("authoring_target_identity_key"));
+					const FString Key = AuthoringKey.IsEmpty() ? Identity.GetCanonicalKey() : AuthoringKey;
+					const auto* PropertySources = PropertySourceUnits.Find(Key);
+					FString SourceUnitId;
+					if (PropertySources) {
+						if (PropertySources->Num() == 1) SourceUnitId = (*PropertySources)[0];
+					} else {
+						// Provider/state changes need a source only on failure.
+						const auto Sources = Workspace->GetModel()->FindUnitsForTargetIdentity(Key);
+						if (Sources.Num() == 1) SourceUnitId = Sources[0]->GetUnitId();
+					}
 					auto Diagnostic = OutError.GetDiagnostic();
 					SupplementLevelSemanticSource(Workspace, SourceUnitId, TEXT("/value"), Diagnostic);
 					OutError.SetFailure(MoveTemp(Diagnostic));
@@ -1370,8 +1415,12 @@ LevelField(Extension, TEXT("data_layers")), MakeShared<FJsonValueString>(TEXT("a
 				Property->SetStringField(TEXT("property_path"), *PropertyPath);
 				Property->SetField(TEXT("value"), Value);
 				const FString SourceKey = Identity.GetSelector(TEXT("authoring_target_identity_key"));
-				UE::UAI::Composition::HjsonImport::AttachSemanticPropertySource(
-					Workspace, SourceKey.IsEmpty() ? Identity.GetCanonicalKey() : SourceKey, *Property);
+				const FString TargetKey = SourceKey.IsEmpty() ? Identity.GetCanonicalKey() : SourceKey;
+				const auto* SourceIds = PropertySourceUnits.Find(TargetKey);
+				const TArray<FString> EmptySources;
+				UE::UAI::Composition::HjsonImport::AttachSemanticPropertySourceFromUnits(
+					Workspace, SourceIds ? *SourceIds : EmptySources, *Property, FString(),
+					BoundSourceUnits.FindRef(Identity.GetCanonicalKey()));
 				PropertiesByKey.FindOrAdd(UnitKey).Add(
 					MakeShared<FJsonValueObject>(Property));
 			}
@@ -1837,10 +1886,11 @@ LevelField(Extension, TEXT("data_layers")), MakeShared<FJsonValueString>(TEXT("a
 				};
 			}
 			UE_LOG(LogTemp, Display, TEXT("UAI import projection unchanged_native_actors=%d"), UnchangedNativeActors);
-			UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=level_bundle changes=%d bindings_s=%.6f properties_s=%.6f actors_s=%.6f components_and_units_s=%.6f source_binding_s=%.6f total_s=%.6f"),
+			UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=level_bundle changes=%d bindings_s=%.6f properties_s=%.6f actors_s=%.6f components_and_units_s=%.6f source_binding_s=%.6f total_s=%.6f source_targets=%d source_bindings=%d source_lookup_s=%.6f"),
 				Changes.Num(), BindingsFinished - BundleStarted, PropertiesFinished - BindingsFinished,
 				ActorsFinished - PropertiesFinished, ComponentsFinished - ActorsFinished,
-				FPlatformTime::Seconds() - ComponentsFinished, FPlatformTime::Seconds() - BundleStarted);
+				FPlatformTime::Seconds() - ComponentsFinished, FPlatformTime::Seconds() - BundleStarted,
+				PropertyTargets.Num(), BoundSourceUnits.Num(), SourceLookupSeconds);
 			return true;
 		}
 
@@ -2439,7 +2489,8 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
 			if (!GetAcceptedSemanticWorkspace(WorkspaceRoot)) {
 				FResolvedSemanticWorkspacePtr Source;
 				if (!TryLoadHjsonImportSource(FWorkspaceSource::Directory(WorkspaceRoot), ESemanticWorkspaceMode::State,
-					Resources, Source, OutError)) return false;
+					Resources, Source, OutError)
+					|| !ValidateAcceptedSemanticWorkspace(WorkspaceRoot, Resources, OutError)) return false;
 			}
 			UeAgentLevelAuthoring::FLevelAuthoringCapture Capture;
 			auto LogicalScope = MakeShared<TArray<UeAgentLevelAuthoring::FLevelActorCaptureScope>>();
@@ -2485,6 +2536,7 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
 				{TEXT("uai:query"), TEXT("uai:operate"), TEXT("authoring.write"),
 					TEXT("authoring.structure")},
 				TEXT("level-semantic-import"));
+			TArray<FDocumentValueSourceBinding> DocumentSourceBindings;
 			if (!UE::UAI::Composition::HjsonImport::TryPrepareSemanticWorkspaceImport(
 				FWorkspaceSource::Directory(WorkspaceRoot),
 				ESemanticWorkspaceMode::State,
@@ -2493,7 +2545,8 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
 				DomainAuthoring::BuildSemanticWorkspaceImportDescriptor(TEXT("level.semantic_workspace"), *Capture.Model),
 				TEXT("level-semantic-import"),
 				TEXT("level-semantic-import"),
-				Caller, false, FString(), FString(), Resources, OutPrepared, ImportError, Capture.bScopedPreflight ? &Coverage : nullptr)
+				Caller, false, FString(), FString(), Resources, OutPrepared, ImportError, Capture.bScopedPreflight ? &Coverage : nullptr,
+				&DocumentSourceBindings)
 			|| !OutPrepared.IsValid())
 		{
 			OutError.SetFailure(!ImportError.IsEmpty() ? MoveTemp(ImportError) : LevelNativeFact(TEXT("level_semantic_preparation_missing"),
@@ -2502,7 +2555,8 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
 			return false;
 		}
 		if (!TryBuildLevelSemanticWorkspaceBundleWithSnapshot(OutPrepared->GetWorkspace(),
-			OutPrepared->GetChangeSetDraft().GetChanges(), OutBundle, OutError, OutSourceResolver, Capture.CanonicalSnapshot.Get())) return false;
+			OutPrepared->GetChangeSetDraft().GetChanges(), OutBundle, OutError, OutSourceResolver,
+			Capture.CanonicalSnapshot.Get(), &DocumentSourceBindings)) return false;
 			if (Capture.bScopedPreflight) Capture.AttributionScope = LogicalScope;
 			if (OutPartitionReadScope) *OutPartitionReadScope = MoveTemp(PartitionScope);
 		if (OutCapture) *OutCapture = MoveTemp(Capture);
@@ -3606,7 +3660,7 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
 					ULevel::ScanLevelAssets(PackageName);
 					if (bExists)
 					{
-						World = UEditorLoadingAndSavingUtils::LoadMap(MapFilename(PackageName));
+						World = ReloadPublishedWorldForReadback(MapFilename(PackageName));
 						bRecovered = World != nullptr;
 						if (!bRecovered) RecoveryError = LevelNativeFact(TEXT("level_world_domain_recovery_reload_failed"),
 							TEXT("The original persisted world could not be reloaded during recovery."), TEXT("/recovery/world_loaded"),
@@ -3823,7 +3877,7 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
 				return false;
 			}
 			WorldPartitionLoadResult.ActorReferences.Reset();
-			World = UEditorLoadingAndSavingUtils::LoadMap(MapFilename(PackageName));
+			World = ReloadPublishedWorldForReadback(MapFilename(PackageName));
 			if (!World)
 			{
 				return Fail(OutError, LevelNativeFact(TEXT("level_world_domain_reload_failed"),
@@ -3920,6 +3974,30 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
                     return Fail(OutError, MoveTemp(ProjectionError));
                   return true;
                 }
+
+	bool ReadEditorWorld(const FString& Package, const FString& Object, TFunctionRef<bool(UWorld&)> Read,
+		FWorkspaceError& Error, bool bReportTiming)
+	{
+		const double Started = FPlatformTime::Seconds();
+		FMapRestoreContext Restore;
+		UWorld* World = nullptr;
+		if (!OpenWorld(Package, Object, false, false, Restore, World, Error)) return false;
+		const double Opened = FPlatformTime::Seconds();
+		bool bRead = ReadPersistedMap(Package, nullptr, Error);
+		const double Checked = FPlatformTime::Seconds();
+		if (bRead) bRead = Read(*World);
+		const double Observed = FPlatformTime::Seconds();
+		FWorkspaceError RestoreError;
+		if (!Restore.Restore(RestoreError))
+		{
+			if (Error.HasErrors()) { Error.Append(RestoreError); return false; }
+			return Fail(Error, RestoreError.GetDiagnostic());
+		}
+		if (bReportTiming) UE_LOG(LogTemp, Display,
+			TEXT("UAI export timing phase=level_world_export_shell open_s=%.6f persisted_check_s=%.6f export_s=%.6f restore_s=%.6f total_s=%.6f persisted_revision_generated=false"),
+			Opened - Started, Checked - Opened, Observed - Checked, FPlatformTime::Seconds() - Observed, FPlatformTime::Seconds() - Started);
+		return bRead;
+	}
 
         bool TryExecuteContentGraph(
 		const FString& CommandId,
@@ -4020,43 +4098,12 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
 				TEXT("The level-world domain requires a content_graph command."), TEXT("/command_id"),
 				MakeShared<FJsonValueString>(CommandId), MakeShared<FJsonValueString>(TEXT("content_graph command")), Target));
 		}
-		const bool bTimeWorkspaceExport = CommandId == TEXT("content_graph.export_workspace");
-		const double OpenStarted = bTimeWorkspaceExport ? FPlatformTime::Seconds() : 0;
-		FMapRestoreContext Restore;
-		UWorld* World = nullptr;
-		if (!OpenWorld(PackageName, ObjectName, false, false,
-				Restore, World, OutError))
-			return false;
-		const double OpenFinished = bTimeWorkspaceExport ? FPlatformTime::Seconds() : 0;
-		// This branch only needs the existing persisted/readable/nonempty error
-		// contract. Its former revision text had no consumer, including export.
-		bool bCaptured = ReadPersistedMap(PackageName, nullptr, OutError);
-		const double RevisionFinished = bTimeWorkspaceExport ? FPlatformTime::Seconds() : 0;
-		if (bCaptured)
+		const bool bExport = CommandId == TEXT("content_graph.export_workspace");
+		bOutReadOnly = ReadEditorWorld(PackageName, ObjectName, [&](UWorld& World)
 		{
-			if (CommandId == TEXT("content_graph.export_workspace"))
-			{
-				bCaptured = ExportWorldWorkspace(
-					*World, Params, OutPayloadJson, OutError, PreparedExport);
-			}
-			else
-			{
-				bCaptured = CaptureWorld(*World, CommandId, Params,
-					OutPayloadJson, OutError);
-			}
-		}
-		const double ExportFinished = bTimeWorkspaceExport ? FPlatformTime::Seconds() : 0;
-		FWorkspaceError RestoreError;
-		if (!Restore.Restore(RestoreError))
-		{
-			if (OutError.HasErrors()) { OutError.Append(RestoreError); return false; }
-			return Fail(OutError, RestoreError.GetDiagnostic());
-		}
-		bOutReadOnly = bCaptured;
-		if (bTimeWorkspaceExport) UE_LOG(LogTemp, Display,
-			TEXT("UAI export timing phase=level_world_export_shell open_s=%.6f persisted_check_s=%.6f export_s=%.6f restore_s=%.6f total_s=%.6f persisted_revision_generated=false"),
-			OpenFinished - OpenStarted, RevisionFinished - OpenFinished, ExportFinished - RevisionFinished,
-			FPlatformTime::Seconds() - ExportFinished, FPlatformTime::Seconds() - OpenStarted);
-		return bCaptured;
+			return bExport ? ExportWorldWorkspace(World, Params, OutPayloadJson, OutError, PreparedExport)
+				: CaptureWorld(World, CommandId, Params, OutPayloadJson, OutError);
+		}, OutError, bExport);
+		return bOutReadOnly;
 	}
 }

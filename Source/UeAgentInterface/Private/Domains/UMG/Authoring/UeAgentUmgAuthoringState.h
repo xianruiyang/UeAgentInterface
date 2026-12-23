@@ -15,6 +15,7 @@ class UWidgetBlueprint;
 namespace UeAgentUmgAuthoring
 {
 	UEAGENTINTERFACE_API TSet<FName> WidgetStructuralProperties();
+	UEAGENTINTERFACE_API UWidgetBlueprint* CreateFolderSeed(UClass* ParentClass, UObject* Outer, FName Name, EObjectFlags Flags, UE::UAI::Contract::FDiagnostic& OutError);
 	UEAGENTINTERFACE_API UWidgetBlueprint* CreateFactorySeed(
 		UClass* ParentClass,
 		UObject* Outer,

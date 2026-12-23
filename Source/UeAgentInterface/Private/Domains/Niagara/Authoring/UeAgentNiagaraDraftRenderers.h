@@ -1,0 +1,13 @@
+#pragma once
+
+#include "UeAgentDocumentProvider.h"
+
+struct FVersionedNiagaraEmitter;
+namespace UeAgentNiagaraAuthoring
+{
+struct FAssetApplyRequest;
+void ReadDraftRenderers(const FVersionedNiagaraEmitter& Emitter, FJsonObject& Owner);
+void FindRendererTypes(const FJsonObject& Request,TSharedPtr<FJsonObject>& Out);
+bool PlanRendererBinding(UObject& Asset, const UE::UAI::AssetEdit::FDocumentEdit& Edit,
+	FAssetApplyRequest& Request, UE::UAI::AssetEdit::FIssue& Issue);
+}

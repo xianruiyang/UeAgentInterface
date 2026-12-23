@@ -76,6 +76,7 @@ namespace UeAgentPCGAuthoring
 	UEAGENTINTERFACE_API TSharedRef<UeAgentAuthoringOperationApply::IApplyProvider> MakeApplyProvider(
 		TSharedPtr<const UE::UAI::HjsonWorkspace::FGraphAuthoringConnectionContext> Connections = nullptr);
 	UEAGENTINTERFACE_API bool ApplyAsset(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult, const FString& RequestId = FString());
+	bool CheckAssetDraft(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult);
 	UEAGENTINTERFACE_API bool ApplyAssetWorkspace(
 		const FString& WorkspaceRoot,
 		const FString& ExpectedAssetPath,

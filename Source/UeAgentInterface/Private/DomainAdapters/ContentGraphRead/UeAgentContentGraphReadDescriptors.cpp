@@ -154,6 +154,19 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 			},
 			TEXT(R"json({"type":"object","properties":{"severity":{"type":"array","items":{"type":"string","enum":["info","warning","error"]},"uniqueItems":true},"include_resolved":{"type":"boolean"}},"additionalProperties":false})json"),
 			OutError);
+		TArray<FString> CompoundForms = {
+			TEXT(R"json({"type":"object","properties":{"sections":{"type":"array","items":{"type":"string","enum":["summary","structure","items","relations","properties","parameters","diagnostics"]},"uniqueItems":true},"roots":{"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true},"include_closure":{"type":"boolean"},"localization_capability":{"type":"string","enum":["localization.diff","localization.target.read","localization.culture.read","localization.query_targets","localization.report","localization.validate","string_table.diff","string_table.validate"]},"parameters":{"type":"object"}},"additionalProperties":false})json")
+		};
+		for (const auto& Descriptor : Descriptors)
+		{
+			if (Descriptor.GetOperationKind() != EUeAgentDescriptorOperationKind::Query
+				|| Descriptor.GetQueryBinding()->GetQueryKind() == EUeAgentQueryKind::RuntimeProbe) continue;
+			const FString Section = Descriptor.GetIdentity().GetDescriptorId().RightChop(FString(TEXT("uai.query.content_graph.")).Len());
+			// The exact read and its public section validate against the same native input contract.
+			CompoundForms.Add(FString::Printf(TEXT(R"json({"type":"object","properties":{"section":{"type":"string","const":"%s"},"options":%s},"required":["section","options"],"additionalProperties":false})json"),
+				*Section, *Descriptor.GetInputSchema().GetJsonValue()));
+		}
+		const FString CompoundSchema = TEXT("{\"type\":\"object\",\"oneOf\":[") + FString::Join(CompoundForms,TEXT(",")) + TEXT("]}");
 		Add(
 			Descriptors,
 			TEXT("uai.query.content_graph.compound"),
@@ -161,7 +174,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 			TEXT("content_graph.read.compound"),
 			EUeAgentQueryKind::State,
 			GraphPlanes(),
-			TEXT(R"json({"type":"object","properties":{"sections":{"type":"array","items":{"type":"string","enum":["summary","structure","items","relations","properties","parameters","diagnostics"]},"uniqueItems":true},"roots":{"type":"array","items":{"type":"string","minLength":1},"uniqueItems":true},"include_closure":{"type":"boolean"},"localization_capability":{"type":"string","enum":["localization.diff","localization.target.read","localization.culture.read","localization.query_targets","localization.report","localization.validate","string_table.diff","string_table.validate"]},"parameters":{"type":"object"}},"additionalProperties":false})json"),
+			*CompoundSchema,
 			OutError);
 
 		if (!OutError.IsEmpty())

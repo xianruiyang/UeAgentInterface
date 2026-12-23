@@ -174,7 +174,8 @@ namespace UE::UAI::AssetPreview
 			}
 			if (const auto* Material = Cast<UMaterialInterface>(Asset))
 			{
-				if (Material->GetMaterial()->MaterialDomain == MD_UI) return false;
+				const UMaterial* Base=Material->GetMaterial();
+				if (Base && Base->MaterialDomain==MD_UI) return false;
 			}
 			for (const UClass* Type = Asset->GetClass(); Type; Type = Type->GetSuperClass())
 			{
@@ -777,6 +778,19 @@ namespace UE::UAI::AssetPreview
 			}
 		}
 		UObject* Asset = FindObject<UObject>(nullptr, *UeAgentAuthoringAssetIdentity::ToObjectPath(AssetPath));
+		return !Asset || CaptureNativeConfiguration(*Asset,Entries,OutError);
+	}
+	bool SupportsNativeConfiguration(const UObject* Asset)
+	{
+		if (!Asset) return false;
+		FNativeViewportBinding Binding;
+		return IsAudioPreview(Asset) || IsWidgetPreview(Asset) || FindNativeBinding(Asset,Binding,GetTargets(Asset)[0]);
+	}
+	bool CaptureNativeConfiguration(UObject& Native,TArray<UeAgentAuthoringState::FStateEntry>& Entries,UE::UAI::Contract::FDiagnostic& OutError)
+	{
+		Entries.Reset();
+		UObject* Asset=&Native;
+		const FString AssetPath=Native.GetPathName();
 		for (const FString& Target : GetTargets(Asset))
 		{
 		FNativeViewportBinding Binding;

@@ -373,6 +373,8 @@ namespace UE::UAI::BindingGateway::Query
 					InPublicContainer(TEXT("interaction"), {TEXT("viewport_state.interaction.editor_primitives"), TEXT("editor_primitives"), true, EUeAgentQueryPublicIdentityField::ObjectRole}),
 					InPublicContainer(TEXT("interaction"), {TEXT("viewport_state.interaction.game_primitives"), TEXT("game_primitives"), true, EUeAgentQueryPublicIdentityField::ObjectRole}),
 					InPublicContainer(TEXT("interaction"), {TEXT("viewport_state.interaction.widget_mode"), TEXT("widget_mode"), true, EUeAgentQueryPublicIdentityField::ObjectRole}),
+					InPublicContainer(TEXT("interaction"), {TEXT("viewport_state.interaction.show_widget"), TEXT("show_widget"), false, EUeAgentQueryPublicIdentityField::ObjectRole}),
+					InPublicContainer(TEXT("interaction"), {TEXT("viewport_state.interaction.selection_outline"), TEXT("selection_outline"), false, EUeAgentQueryPublicIdentityField::ObjectRole}),
 				},
 				{
 					{TEXT("viewport_ref"), TEXT("string"), true, TEXT("Readable identity of the observed viewport.")},
@@ -382,7 +384,7 @@ namespace UE::UAI::BindingGateway::Query
 					{TEXT("realtime_override_reason"), TEXT("string"), true, TEXT("Active Editor override reason, or empty when none.")},
 					{TEXT("game_view"), TEXT("boolean"), true, TEXT("Current game-view state.")},
 					{TEXT("show_flags"), TEXT("array"), true, TEXT("Curated viewport show flags.")},
-					{TEXT("interaction"), TEXT("object"), true, TEXT("Mode widgets, selection, pivot, editor/game primitives and widget mode.")},
+					{TEXT("interaction"), TEXT("object"), true, TEXT("Mode widgets, selection, pivot, editor/game primitives, widget mode, and independently observed show_widget/selection_outline when available.")},
 				},
 				TEXT("Pass this complete public payload directly as viewport.state_restore input.snapshot for the same viewport; machine revision and observation identities remain internal."),
 				false,
@@ -991,6 +993,10 @@ namespace UE::UAI::BindingGateway::Query
 				{
 					{TEXT("package_name"), TEXT("package_name"), true},
 					{TEXT("loaded"), TEXT("loaded"), true},
+					{TEXT("streaming_class"), TEXT("streaming_class"), true},
+					ArrayField(TEXT("streaming_volumes"), {ScalarField(TEXT("actor_path"), true),
+						ScalarField(TEXT("usage"), true), ScalarField(TEXT("disabled"), true),
+						ScalarField(TEXT("editor_preview_only"), true), ArrayField(TEXT("contains_points"))}, true),
 					{TEXT("visible"), TEXT("visible"), true},
 					{TEXT("editor_visible"), TEXT("editor_visible"), true},
 					{TEXT("should_be_loaded"), TEXT("should_be_loaded"), true},

@@ -36,7 +36,7 @@ bool TryGetSequenceNumberAnyField(const TSharedPtr<FJsonObject>& Obj, const TArr
 	return false;
 }
 
-bool AddLevelSequenceFrameRequest(UMovieScene* MovieScene, const double RelativeTimeSeconds, const int32 FrameIndex, TArray<FLevelSequenceFrameRequest>& OutFrames, UE::UAI::Contract::FDiagnostic& OutError, const FString& InputPointer)
+bool AddLevelSequenceFrameRequest(UMovieScene* MovieScene, const double RelativeTimeSeconds, const double FrameIndex, TArray<FLevelSequenceFrameRequest>& OutFrames, UE::UAI::Contract::FDiagnostic& OutError, const FString& InputPointer)
 {
 	using namespace CaptureDiagnostics;
 	if (!MovieScene)
@@ -61,13 +61,13 @@ bool AddLevelSequenceFrameRequest(UMovieScene* MovieScene, const double Relative
 
 	const FFrameRate TickResolution = MovieScene->GetTickResolution();
 	const double AbsoluteTimeSeconds = TickResolution.AsSeconds(StartTick) + RelativeTimeSeconds;
-	const FFrameNumber EvalTick = TickResolution.AsFrameTime(AbsoluteTimeSeconds).RoundToFrame();
-	if (EvalTick.Value < StartTick.Value || EvalTick.Value >= EndExclusiveTick.Value)
+	const FFrameTime EvalTick = TickResolution.AsFrameTime(AbsoluteTimeSeconds);
+	if (EvalTick < StartTick || EvalTick >= EndExclusiveTick)
 	{
 		OutError = Input(TEXT("preview_frame_range_exceeds_sequence"), TEXT("The requested sample evaluates outside the sequence playback range."),
 			TEXT("sequence_capture"), InputPointer,
 			Facts({ { TEXT("sample_index"), Number(OutFrames.Num()) }, { TEXT("frame_index"), Number(FrameIndex) },
-				{ TEXT("relative_time_seconds"), Number(RelativeTimeSeconds) }, { TEXT("evaluation_tick"), Number(EvalTick.Value) } }),
+				{ TEXT("relative_time_seconds"), Number(RelativeTimeSeconds) }, { TEXT("evaluation_tick"), Number(EvalTick.AsDecimal()) } }),
 			Facts({ { TEXT("minimum_tick"), Number(StartTick.Value) }, { TEXT("maximum_tick_exclusive"), Number(EndExclusiveTick.Value) } }));
 		OutError.TargetPath = MovieScene->GetPathName();
 		return false;
@@ -149,8 +149,10 @@ bool ResolveLevelSequenceFrameSequence(ULevelSequence* Sequence, const TSharedPt
 				return false;
 			}
 
-			const int32 FrameIndex = bUseTime ? FMath::RoundToInt(TimeValue / SecondsPerFrame) : FMath::RoundToInt(FrameValue);
-			const double RelativeTimeSeconds = bUseTime ? TimeValue : static_cast<double>(FrameIndex) * SecondsPerFrame;
+			const double FrameIndex = bUseTime ? TimeValue / SecondsPerFrame : FrameValue;
+			const auto Start=MovieScene->GetPlaybackRange().GetLowerBoundValue();
+			const double Origin=Params->HasField(TEXT("draft")) ? MovieScene->GetTickResolution().AsSeconds(Start) : 0.;
+			const double RelativeTimeSeconds = bUseTime ? TimeValue : FrameIndex*SecondsPerFrame-Origin;
 			if (RelativeTimeSeconds < -KINDA_SMALL_NUMBER || !AddLevelSequenceFrameRequest(MovieScene, RelativeTimeSeconds, FrameIndex, OutFrames, OutError, Pointer))
 			{
 				if (OutError.IsEmpty())
@@ -210,7 +212,7 @@ bool ResolveLevelSequenceFrameSequence(ULevelSequence* Sequence, const TSharedPt
 				return false;
 			}
 			// Generated samples depend on start, interval and count; do not attribute them to one arbitrary input field.
-			if (!AddLevelSequenceFrameRequest(MovieScene, TimeSeconds, FMath::RoundToInt(TimeSeconds / SecondsPerFrame), OutFrames, OutError, FString())) return false;
+			if (!AddLevelSequenceFrameRequest(MovieScene, TimeSeconds, TimeSeconds / SecondsPerFrame, OutFrames, OutError, FString())) return false;
 		}
 		return true;
 	}
@@ -221,11 +223,11 @@ bool ResolveLevelSequenceFrameSequence(ULevelSequence* Sequence, const TSharedPt
 			TEXT("sequence_capture"), TEXT("/") + FrameIntervalField, Number(FrameIntervalValue), MakeShared<FJsonValueString>(TEXT("frame interval >= 0")));
 		return false;
 	}
-	const int32 StartFrameIndex = bHasStartFrame ? FMath::RoundToInt(StartFrameValue) : 0;
-	const int32 FrameInterval = FMath::Max(0, FMath::RoundToInt(FrameIntervalValue));
+	const double StartFrameIndex = bHasStartFrame ? StartFrameValue : 0.;
+	const double FrameInterval = FrameIntervalValue;
 	for (int32 Index = 0; Index < RequestedCount; ++Index)
 	{
-		const int32 FrameIndex = StartFrameIndex + FrameInterval * Index;
+		const double FrameIndex = StartFrameIndex + FrameInterval * Index;
 		if (FrameIndex < 0)
 		{
 			OutError = Input(TEXT("invalid_frame_index"), TEXT("The generated sequence frame index must not be negative."),

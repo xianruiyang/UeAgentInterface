@@ -1,6 +1,7 @@
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingGeometryEffectCapabilities.h"
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingGeometryEffectBoundarySemantics.h"
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingGeometryEffectBoolean.h"
+#include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingProfileGeometry.h"
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingMetricMaterial.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Dom/JsonObject.h"
@@ -893,7 +894,33 @@ namespace UE::UAI::DomainAdapters::ModelingGeometryEffect
 								StepHeight));
 				}
 				Mesh.ReverseOrientation(false);
-				Mesh.EnableAttributes();
+				// The boxes share vertices across perpendicular tread and riser faces.
+				UE::Geometry::FMeshNormals::InitializeMeshToPerTriangleNormals(&Mesh);
+				return true;
+			}
+
+			if (OperationKey == TEXT("hemisphere"))
+			{
+				double Radius = 0.0;
+				int32 LongitudeSegments = 0;
+				int32 LatitudeSegments = 0;
+				if (!ReadNumber(Parameters, TEXT("radius_cm"), Radius, OutError)
+					|| !ReadInteger(Parameters, TEXT("longitude_segments"), LongitudeSegments, OutError)
+					|| !ReadInteger(Parameters, TEXT("latitude_segments"), LatitudeSegments, OutError))
+				{
+					return false;
+				}
+
+				FString Error;
+				if (!UE::UAI::ModelingProfileGeometry::BuildHemisphere(
+						Radius, LongitudeSegments, LatitudeSegments, Mesh, Error))
+				{
+					OutError = NativeFact(TEXT("modeling_geometry_hemisphere_failed"), Error,
+						TEXT("/after/typed_parameters"),
+						MakeShared<FJsonValueString>(OperationKey),
+						MakeShared<FJsonValueString>(TEXT("non-degenerate closed hemisphere geometry")));
+					return false;
+				}
 				return true;
 			}
 
@@ -1079,7 +1106,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometryEffect
 			else
 			{
 				TArray<TSharedPtr<FJsonValue>> SupportedKeys;
-				for (const TCHAR* Supported : {TEXT("ramp"), TEXT("ramp_corner"), TEXT("stairs"), TEXT("box"), TEXT("cylinder"), TEXT("plane"), TEXT("sphere")})
+				for (const TCHAR* Supported : {TEXT("ramp"), TEXT("ramp_corner"), TEXT("stairs"), TEXT("box"), TEXT("cylinder"), TEXT("plane"), TEXT("sphere"), TEXT("hemisphere")})
 					SupportedKeys.Add(MakeShared<FJsonValueString>(Supported));
 				OutError = NativeFact(TEXT("modeling_geometry_primitive_operation_unsupported"),
 					TEXT("The modeling primitive operation is not supported."), TEXT("/operation_key"),

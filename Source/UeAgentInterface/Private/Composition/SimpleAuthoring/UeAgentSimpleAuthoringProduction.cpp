@@ -2,6 +2,7 @@
 
 #include "Dom/JsonValue.h"
 #include "Misc/ScopeLock.h"
+#include "Misc/ScopeExit.h"
 
 namespace UE::UAI::Composition::SimpleAuthoring
 {
@@ -77,6 +78,44 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			FUeAgentCanonicalSnapshotPtr PreState;
 		};
 
+		// Keeps the already-applied hook's real request/facts until C9 finishes.
+		// Recovery delegates to that same hook; it does not rebuild native edits.
+		class FVerificationRecoveryHook final : public IMutationHook
+		{
+		public:
+			explicit FVerificationRecoveryHook(TSharedRef<FUeAgentGenericEffectMutationHook, ESPMode::ThreadSafe> InHook)
+				: Hook(MoveTemp(InHook)) {}
+			bool Execute(const FExecutionMutationRequest& Request, const FLockFenceLease& Lease,
+				FUeAgentResourceTracker& Resources, FMutationFacts& OutFacts, FExecutionMutationError& OutError) override
+			{
+				const bool bApplied = Hook->Execute(Request, Lease, Resources, OutFacts, OutError);
+				AppliedRequest.Emplace(Request);
+				AppliedFacts.Emplace(OutFacts);
+				return bApplied;
+			}
+			bool Rollback(const FExecutionMutationRequest& Request, const FMutationFacts& Facts,
+				FUeAgentResourceTracker& Resources, bool& bConfirmed, FExecutionMutationError& OutError) override
+			{
+				return Hook->Rollback(Request, Facts, Resources, bConfirmed, OutError);
+			}
+			bool RollbackAfterVerification(FUeAgentResourceTracker& Resources, bool& bConfirmed, FExecutionMutationError& OutError)
+			{
+				bConfirmed = false;
+				if (!AppliedRequest.IsSet() || !AppliedFacts.IsSet())
+				{
+					OutError = ProductionFailure(TEXT("simple_authoring_rollback_context_missing"),
+						TEXT("The applied request and mutation facts are unavailable for verification recovery."), TEXT("rollback_context"));
+					return false;
+				}
+				return Rollback(AppliedRequest.GetValue(), AppliedFacts.GetValue(), Resources, bConfirmed, OutError);
+			}
+			void ReleaseVerificationContext() { AppliedRequest.Reset(); AppliedFacts.Reset(); }
+		private:
+			TSharedRef<FUeAgentGenericEffectMutationHook, ESPMode::ThreadSafe> Hook;
+			TOptional<FExecutionMutationRequest> AppliedRequest;
+			TOptional<FMutationFacts> AppliedFacts;
+		};
+
 		struct FExecutionRecord
 		{
 			FPlanningPreflightPlanPtr Plan;
@@ -84,6 +123,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				ResolvedTarget;
 			TArray<FUeAgentCandidateBinding> ChangeTargets;
 			FUeAgentCanonicalSnapshotPtr PreState;
+			TSharedPtr<FVerificationRecoveryHook, ESPMode::ThreadSafe> RecoveryHook;
 		};
 
 		class FProductionStore final
@@ -623,6 +663,31 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				return true;
 			}
 
+			bool RollbackPublished(const FString& JournalId, bool bMemoryConfirmed,
+				FUeAgentResourceTracker& Resources, FExecutionMutationError& OutError)
+			{
+				FAssetDurableSessionPtr Session;
+				{
+					FScopeLock Lock(&Mutex);
+					Session = PersistedByJournal.FindRef(JournalId);
+				}
+				if (!Session)
+				{
+					OutError = ProductionFailure(TEXT("simple_authoring_durable_session_missing"),
+						TEXT("The published durable session is unavailable for verification recovery."), TEXT("durable_session"));
+					return false;
+				}
+				FDurableReceipt Restored;
+				const bool bRestored = Rollback(MakeShared<FProductionDurableSession, ESPMode::ThreadSafe>(Session.ToSharedRef()),
+					Session->GetRequest().GetFencingToken(), bMemoryConfirmed, Resources, Restored, OutError);
+				if (bRestored)
+				{
+					FScopeLock Lock(&Mutex);
+					PersistedByJournal.Remove(JournalId);
+				}
+				return bRestored;
+			}
+
 		private:
 			TSharedRef<FProductionStore, ESPMode::ThreadSafe> Store;
 			TSharedRef<
@@ -656,9 +721,11 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					ESPMode::ThreadSafe> InUeHook,
 				TSharedRef<
 					FProductionDurablePort,
-					ESPMode::ThreadSafe> InDurable)
+					ESPMode::ThreadSafe> InDurable,
+				bool bInRollbackOnVerificationFailure)
 				: FamilyId(MoveTemp(InFamilyId))
 				, OwnerLeaseId(MoveTemp(InOwnerLeaseId))
+				, bRollbackOnVerificationFailure(bInRollbackOnVerificationFailure)
 				, Store(MoveTemp(InStore))
 				, Projector(MoveTemp(InProjector))
 				, UeHook(MoveTemp(InUeHook))
@@ -774,14 +841,6 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					+ FamilyId
 					+ TEXT(":")
 					+ Plan->GetRequestId();
-				Store->PutExecution(
-					OperationId,
-					{
-						Planning.GetPlan(),
-						Preparation.ResolvedTarget,
-						Preparation.ChangeTargets,
-						Preparation.PreState,
-					});
 				Store->RemovePreparation(Plan->GetRequestId());
 
 				const TSharedRef<
@@ -792,6 +851,15 @@ namespace UE::UAI::Composition::SimpleAuthoring
 							ESPMode::ThreadSafe>(
 							MoveTemp(Bindings),
 							UeHook);
+				TSharedPtr<FVerificationRecoveryHook, ESPMode::ThreadSafe> RecoveryHook;
+				TSharedRef<IMutationHook, ESPMode::ThreadSafe> ExecutionHook = Hook;
+				if (bRollbackOnVerificationFailure)
+				{
+					RecoveryHook = MakeShared<FVerificationRecoveryHook, ESPMode::ThreadSafe>(Hook);
+					ExecutionHook = RecoveryHook.ToSharedRef();
+				}
+				Store->PutExecution(OperationId, {Planning.GetPlan(), Preparation.ResolvedTarget,
+					Preparation.ChangeTargets, Preparation.PreState, RecoveryHook});
 				const FExecutionMutationRequest Request(
 					OperationId,
 					OwnerLeaseId,
@@ -806,7 +874,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				FExecutionMutationError Error;
 				if (!Coordinator.Submit(
 					Request,
-					Hook,
+					ExecutionHook,
 					SubmittedId,
 					Error))
 				{
@@ -824,12 +892,18 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					OutError = Error;
 					return false;
 				}
+				if (RecoveryHook && OutReceipt.GetStatus() != EExecutionStatus::PersistedUnverified)
+				{
+					RecoveryHook->ReleaseVerificationContext();
+					Store->RemoveExecution(OperationId);
+				}
 				return true;
 			}
 
 		private:
 			FString FamilyId;
 			FString OwnerLeaseId;
+			bool bRollbackOnVerificationFailure = false;
 			TSharedRef<FProductionStore, ESPMode::ThreadSafe> Store;
 			TSharedRef<
 				IUeAgentSimpleAuthoringMutationBindingProjector,
@@ -877,7 +951,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					ESPMode::ThreadSafe> InReferenceOracle,
 				TSharedRef<
 					IUeAgentGenericEffectUeHook,
-					ESPMode::ThreadSafe> InUeHook)
+					ESPMode::ThreadSafe> InUeHook,
+				bool bInRollbackOnVerificationFailure)
 				: Store(MoveTemp(InStore))
 				, Durable(MoveTemp(InDurable))
 				, ExpectedStateProjector(
@@ -887,6 +962,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				, AbsenceOracle(MoveTemp(InAbsenceOracle))
 				, ReferenceOracle(MoveTemp(InReferenceOracle))
 				, UeHook(MoveTemp(InUeHook))
+				, bRollbackOnVerificationFailure(bInRollbackOnVerificationFailure)
 			{
 			}
 
@@ -914,6 +990,32 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					OutError.SubjectId = Receipt.GetOperationId();
 					return false;
 				}
+				bool bVerificationAccepted = false;
+				ON_SCOPE_EXIT
+				{
+					if (bVerificationAccepted || !bRollbackOnVerificationFailure)
+						UeHook->ReleaseVerifiedOperation(Receipt.GetOperationId());
+					else if (Receipt.DidMutationStart())
+					{
+						bool bMemoryConfirmed = false;
+						FExecutionMutationError MemoryError, DiskError;
+						const bool bMemoryRestored = Record.RecoveryHook
+							&& Record.RecoveryHook->RollbackAfterVerification(Context.GetResourceTracker(), bMemoryConfirmed, MemoryError)
+							&& bMemoryConfirmed;
+						const bool bDiskRestored = Durable->RollbackPublished(DurableReceipt->GetJournalId(), bMemoryRestored,
+							Context.GetResourceTracker(), DiskError);
+						OutError.MutationStarted = true;
+						OutError.MutationMayHaveStarted = true;
+						OutError.RollbackAttempted = true;
+						OutError.RollbackSucceeded = bMemoryRestored && bDiskRestored;
+						OutError.EffectOutcome = Verification::LexToString(bMemoryRestored && bDiskRestored ? EEffectOutcome::RolledBack : EEffectOutcome::StateUnknown);
+						OutError.bRetrySafe = false;
+						if (!MemoryError.IsEmpty()) OutError.Diagnostics.Add(MoveTemp(MemoryError));
+						if (!DiskError.IsEmpty()) OutError.Diagnostics.Add(MoveTemp(DiskError));
+					}
+					if (Record.RecoveryHook) Record.RecoveryHook->ReleaseVerificationContext();
+					Store->RemoveExecution(Receipt.GetOperationId());
+				};
 				OutError = CompareChangeTargets(Targets, Record.ChangeTargets, TEXT("simple_authoring_verification_context_missing"));
 				if (!OutError.IsEmpty()) return false;
 
@@ -977,15 +1079,19 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					Context.GetDeadline(),
 					Context.GetCancellationToken(),
 					OutOutcome,
-					Error, true);
-				Store->RemoveExecution(Receipt.GetOperationId());
-				UeHook->ReleaseVerifiedOperation(
-					Receipt.GetOperationId());
+						Error, !bRollbackOnVerificationFailure);
 				if (!bVerified)
 				{
 					OutError = Error;
 					return false;
 				}
+				if (bRollbackOnVerificationFailure && (OutOutcome.GetStatus() != EVerificationStatus::Verified
+					|| OutOutcome.GetEffectOutcome() != EEffectOutcome::Complete))
+				{
+					OutError = OutOutcome.GetDiagnostic();
+					return false;
+				}
+				bVerificationAccepted = true;
 				return true;
 			}
 
@@ -1009,6 +1115,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			TSharedRef<
 				IUeAgentGenericEffectUeHook,
 				ESPMode::ThreadSafe> UeHook;
+			bool bRollbackOnVerificationFailure = false;
 		};
 
 		class FProductionProvider final
@@ -1353,7 +1460,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					Config.MutationBindingProjector
 						.ToSharedRef(),
 					Config.UeHook.ToSharedRef(),
-					Durable);
+					Durable,
+					Config.bRollbackOnVerificationFailure);
 		const TSharedRef<
 			FProductionVerifier,
 			ESPMode::ThreadSafe> Verifier =
@@ -1368,7 +1476,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 						.ToSharedRef(),
 					Config.AbsenceOracle.ToSharedRef(),
 					Config.ReferenceOracle.ToSharedRef(),
-					Config.UeHook.ToSharedRef());
+					Config.UeHook.ToSharedRef(),
+					Config.bRollbackOnVerificationFailure);
 		OutProvider = MakeShared<
 			FProductionProvider,
 			ESPMode::ThreadSafe>(

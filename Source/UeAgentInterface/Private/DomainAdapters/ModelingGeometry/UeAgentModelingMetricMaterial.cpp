@@ -32,7 +32,7 @@ namespace UE::UAI::ModelingMetricMaterial
 		double RGB[3];
 		for (int32 Index = 0; Index < 3; ++Index)
 		{
-			if (!(*Values)[Index].IsValid() || !(*Values)[Index]->TryGetNumber(RGB[Index])
+			if (!(*Values)[Index].IsValid() || (*Values)[Index]->Type != EJson::Number || !(*Values)[Index]->TryGetNumber(RGB[Index])
 				|| !FMath::IsFinite(RGB[Index]) || RGB[Index] < 0.0 || RGB[Index] > 1.0) return false;
 		}
 		OutColor = FLinearColor(RGB[0], RGB[1], RGB[2], 1.0f);

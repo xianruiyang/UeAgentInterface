@@ -116,8 +116,9 @@ collect and release its receipt, or `close()` to cancel and drain it.
 
 `operation.plan.execute` preflights every exact step before execution. Its providers are:
 
-- `public_command`: exact current command ID plus exact binding hash; recursive
-  invocation of `operation.plan.execute` is rejected.
+- `public_command`: supply the exact command ID as `subject_ref`. The plan dispatcher
+  supplies its current binding hash from the registry. Recursive invocation of
+  `operation.plan.execute` is rejected.
 - `editor_console`: server-owned console execution with an explicit policy for commands that can
   close, travel, delete, restart, or force garbage collection.
 - `transaction_history`: `status`, `undo`, or `redo` against

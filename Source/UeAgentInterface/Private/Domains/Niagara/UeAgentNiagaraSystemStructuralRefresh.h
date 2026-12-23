@@ -7,10 +7,12 @@
 #include "CoreMinimal.h"
 
 class UNiagaraSystem;
+class UNiagaraEmitter;
 class UObject;
 
 namespace UeAgentNiagaraOps
 {
+	void RefreshLoadedEmitterInstances(UNiagaraEmitter& SavedEmitter);
 	// Release live instances before changing emitter handle storage. Kept
 	// separate from asset-editor isolation, which is also used by previews.
 	void ReleaseSystemInstancesForEmitterHandleEdit(UNiagaraSystem& System);

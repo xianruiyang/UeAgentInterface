@@ -318,7 +318,8 @@ namespace UeAgentEqsAuthoring
 	}
 
 	bool ReadGraphDocument(UEnvQuery& Query, TSharedPtr<FJsonValue>& OutValue, UE::UAI::Contract::FDiagnostic& Error,
-		TOptional<UeAgentAuthoringState::FStateSnapshot>* OutStructure)
+		TOptional<UeAgentAuthoringState::FStateSnapshot>* OutStructure,
+		TFunction<void(const UEdGraphNode&, FJsonObject&)> ProjectNode)
 	{
 		FGraphCapture Capture;
 		if (!CaptureGraph(Query, Capture, Error)) return false;
@@ -365,6 +366,7 @@ namespace UeAgentEqsAuthoring
 			}
 			else if (!CaptureNodeState(*Item.NativeNode, State, Error)) return false;
 			State->RemoveField(TEXT("pin_interface"));
+			if (ProjectNode) ProjectNode(*Item.NativeNode, *State);
 			State->SetStringField(TEXT("payload_class"), State->GetStringField(TEXT("class_path")));
 			if (const UObject* Payload = GetNodePropertyObject(*Item.NativeNode))
 			{

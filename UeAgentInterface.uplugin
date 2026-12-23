@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 4,
-  "VersionName": "0.4.0",
+  "Version": 5,
+  "VersionName": "0.5.0",
   "FriendlyName": "UeAgentInterface",
   "Description": "Unreal Editor automation through structured queries, HJSON authoring and recoverable operations with the UAI SDK and CLI.",
   "Category": "Editor",
@@ -10,6 +10,10 @@
   "CanContainContent": true,
   "IsBetaVersion": true,
   "Plugins": [
+    {
+      "Name": "SQLiteCore",
+      "Enabled": true
+    },
     {
       "Name": "ModelViewViewModel",
       "Enabled": false,
@@ -100,6 +104,10 @@
       "Enabled": true
     },
     {
+      "Name": "Interchange",
+      "Enabled": true
+    },
+    {
       "Name": "InterchangeOpenVDB",
       "Enabled": true
     },
@@ -121,6 +129,21 @@
     }
   ],
   "Modules": [
+    {
+      "Name": "UeAgentAssetAuthoring",
+      "Type": "Editor",
+      "LoadingPhase": "Default"
+    },
+    {
+      "Name": "UeAgentAssetBlueprint",
+      "Type": "Editor",
+      "LoadingPhase": "PostEngineInit"
+    },
+    {
+      "Name": "UeAgentAssetMaterial",
+      "Type": "Editor",
+      "LoadingPhase": "PostEngineInit"
+    },
     {
       "Name": "UeAgentInterfaceMVVM",
       "Type": "Editor",

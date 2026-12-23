@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 
 class UBlueprint;
+namespace UeAgentPaletteSearch { struct FSearchParams; }
 
 namespace UE::UAI::DomainAdapters::Blueprint::Node
 {
@@ -19,6 +20,8 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 		TOptional<int32> NodeOccurrence;
 		FString PinName;
 		TOptional<int32> PinOccurrence;
+		FGuid BoundNode;
+		FGuid BoundPin;
 	};
 
 	UEAGENTINTERFACE_API bool TryGetFirstEditableGraphIdentity(
@@ -29,6 +32,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 	UEAGENTINTERFACE_API bool TryQueryBlueprintNodeCandidates(
 		const FUeAgentBlueprintNodeCandidateQuery& Query,
 		FString& OutPayloadJson,
-		FUeAgentBlueprintNodeMechanicsError& OutError);
+		FUeAgentBlueprintNodeMechanicsError& OutError,
+		UeAgentPaletteSearch::FSearchParams* ResolvedContext = nullptr);
 
 }

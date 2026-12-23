@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/UeAgentSimpleAuthoringRuntimeResolvers.h"
+#include "Composition/SimpleAuthoring/UeAgentEditorProjectSettingsTarget.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -23,6 +24,9 @@
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectGlobals.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringReflectionDescriptors.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
+#include "Utilities/UeAgentPropertyValueCodec.h"
 
 namespace UE::UAI::Composition::SimpleAuthoring
 {
@@ -198,7 +202,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			return FString::Join(Entries, TEXT("\n"));
 		}
 
-		bool TrySettingsType(FProperty& Property, FString& OutTypeId)
+		bool TrySettingsType(FProperty& Property, FString& OutTypeId, const UObject* DeclarationOwner)
 		{
 			OutTypeId.Reset();
 			if (!Property.HasAnyPropertyFlags(CPF_Config)
@@ -207,7 +211,14 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			{
 				return false;
 			}
-			if (CastField<FBoolProperty>(&Property))
+			if (UeAgentAuthoringTypeDescriptors::GetPropertyEnum(&Property)
+				&& !UeAgentAuthoringTypeDescriptors::IsBitmaskProperty(&Property)
+				&& Property.ArrayDim == 1
+				&& UeAgentAuthoringReflection::IsEditableByFlags(&Property, DeclarationOwner))
+			{
+				OutTypeId = TEXT("uai.value.enum.v1");
+			}
+			else if (CastField<FBoolProperty>(&Property))
 			{
 				OutTypeId = TEXT("uai.value.boolean.v1");
 			}
@@ -241,7 +252,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					Property.ArrayDim));
 		}
 
-		FString SettingsStateRevisionInput(UObject& SettingsObject)
+		FString SettingsStateRevisionInput(UObject& SettingsObject, const UObject* DeclarationOwner)
 		{
 			TArray<FString> Fields;
 			for (TFieldIterator<FProperty> It(
@@ -252,7 +263,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			{
 				FProperty* Property = *It;
 				FString TypeId;
-				if (!Property || !TrySettingsType(*Property, TypeId))
+				if (!Property || !TrySettingsType(*Property, TypeId, DeclarationOwner))
 				{
 					continue;
 				}
@@ -327,7 +338,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			{
 				FProperty* Property = *It;
 				FString TypeId;
-				if (!Property || !TrySettingsType(*Property, TypeId))
+				if (!Property || !TrySettingsType(*Property, TypeId, Record.SettingsObject.Get()))
 				{
 					continue;
 				}
@@ -484,6 +495,28 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			}
 		}
 
+		bool TryDescribeProjectSettingsTarget(const DomainAdapters::EditorProject::FSettingsPage& Page,
+			FString& OutRef, FString& OutDurable)
+		{
+			OutRef.Reset(); OutDurable.Reset();
+			UObject* SettingsObject = Page.SettingsObject;
+			if (Page.ContainerName != FName(TEXT("Project")) || !IsValid(SettingsObject)) return false;
+			UClass* SettingsClass = SettingsObject->GetClass();
+			if (SettingsClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)
+				|| (SettingsClass->ClassWithin && !GetTransientPackage()->IsA(SettingsClass->ClassWithin))) return false;
+			bool bSupported = false;
+			for (TFieldIterator<FProperty> It(SettingsClass); It; ++It) {
+				FString TypeId;
+				if (TrySettingsType(**It, TypeId, Page.SettingsObject)) { bSupported = true; break; }
+			}
+			const FString Durable = NormalizeFullPath(SettingsObject->GetDefaultConfigFilename());
+			if (!bSupported || !IsUnderRoot(Durable, FPaths::ProjectConfigDir()) || Page.SectionId.IsEmpty()) return false;
+			OutRef = TargetRef(TEXT("project-settings"),
+				{Page.ContainerName.ToString(), Page.CategoryName.ToString(), Page.SectionName.ToString()});
+			OutDurable = Durable;
+			return !OutRef.IsEmpty();
+		}
+
 		void AddProjectSettings(
 			const TMap<FString, FUeAgentEditorProjectSimpleEffectProductionProfile>& Profiles,
 			TArray<FTargetRecord>& OutRecords)
@@ -494,28 +527,18 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			if (!Profile || !DomainAdapters::EditorProject::CollectSettingsPages(Pages, Error)) return;
 			for (const auto& Page : Pages)
 			{
+				FString Ref, Durable;
+				if (!TryDescribeProjectSettingsTarget(Page, Ref, Durable)) continue;
 				UObject* SettingsObject = Page.SettingsObject;
-				if (Page.ContainerName != FName(TEXT("Project")) || !IsValid(SettingsObject)) continue;
 				UClass* SettingsClass = SettingsObject->GetClass();
-				if (SettingsClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)
-					|| (SettingsClass->ClassWithin && !GetTransientPackage()->IsA(SettingsClass->ClassWithin))) continue;
-				bool bSupported = false;
-				for (TFieldIterator<FProperty> It(SettingsClass); It; ++It)
-				{
-					FString TypeId;
-					if (TrySettingsType(**It, TypeId)) { bSupported = true; break; }
-				}
-				const FString Durable = NormalizeFullPath(SettingsObject->GetDefaultConfigFilename());
-				if (!bSupported || !IsUnderRoot(Durable, FPaths::ProjectConfigDir())) continue;
 				FTargetRecord Record;
 				Record.Profile = *Profile;
-				Record.Ref = TargetRef(TEXT("project-settings"),
-					{Page.ContainerName.ToString(), Page.CategoryName.ToString(), Page.SectionName.ToString()});
+				Record.Ref = MoveTemp(Ref);
 				Record.DurableLocation = Durable;
 				Record.DisplayName = Page.SectionId;
 				Record.SearchText = Record.Ref + TEXT(" ") + Record.DisplayName + TEXT(" ") + SettingsClass->GetPathName();
 				Record.SettingsObject = SettingsObject;
-				Record.Revision = TargetRevision(Record, SettingsStateRevisionInput(*SettingsObject));
+				Record.Revision = TargetRevision(Record, SettingsStateRevisionInput(*SettingsObject, SettingsObject));
 				if (Record.IsValid()) OutRecords.Add(MoveTemp(Record));
 			}
 		}
@@ -815,7 +838,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			{
 				FProperty* Property = *It;
 				FString TypeId;
-				if (!Property || !TrySettingsType(*Property, TypeId))
+				if (!Property || !TrySettingsType(*Property, TypeId, Target.SettingsObject.Get()))
 				{
 					continue;
 				}
@@ -1029,7 +1052,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 						FProperty* Property = *It;
 						FString TypeId;
 						if (!Property
-							|| !TrySettingsType(*Property, TypeId))
+						|| !TrySettingsType(*Property, TypeId, Live))
 						{
 							continue;
 						}
@@ -1289,6 +1312,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				UObject* Settings = nullptr;
 				UStringTable* StringTable = nullptr;
 				TSet<FString>* LocalizationDirectories = nullptr;
+				TSharedPtr<const DomainAdapters::EditorProject::FSettingsConfigBeforeValues> SettingsBefore;
 				FString Revision = Record->Revision;
 				if (Record->Profile.ProfileId == TEXT("project_settings"))
 				{
@@ -1297,9 +1321,15 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					{
 						return false;
 					}
+					if (Role == EResolverRole::Mutation)
+					{
+						FScopeLock Lock(&Mutex);
+						if (const auto* Before = SettingsBeforeByRef.Find(Record->Ref))
+							SettingsBefore = Before->Pin();
+					}
 					Revision = TargetRevision(
 						*Record,
-						SettingsStateRevisionInput(*Settings));
+						SettingsStateRevisionInput(*Settings, Record->SettingsObject.Get()));
 				}
 				else if (Record->Profile.ProfileId == TEXT("string_table"))
 				{
@@ -1396,9 +1426,35 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					Record->ConfigSection,
 					Settings,
 					StringTable,
-					LocalizationDirectories);
+					LocalizationDirectories,
+					MoveTemp(SettingsBefore));
 				return OutTarget.IsValid()
 					|| FailMutation(OutError, OutTarget.GetValidationDiagnostic());
+			}
+
+			void BindSettingsBefore(const FString& CanonicalRef,
+				TSharedPtr<const DomainAdapters::EditorProject::FSettingsConfigBeforeValues> Before) override
+			{
+				FScopeLock Lock(&Mutex);
+				SettingsBeforeByRef.Add(CanonicalRef, Before);
+			}
+
+			const FTargetRecord* FindSettingsTargetRecord(
+				const TArray<FTargetRecord>& Targets, UObject& SettingsObject,
+				FString& OutTargetRef)
+			{
+				OutTargetRef.Reset();
+				{
+					FScopeLock Lock(&Mutex);
+					if (const FString* Found = SettingsTargetByObject.Find(&SettingsObject))
+						OutTargetRef = *Found;
+				}
+				return Targets.FindByPredicate([&](const FTargetRecord& Candidate)
+				{
+					return OutTargetRef.IsEmpty()
+						? Candidate.SettingsObject.Get() == &SettingsObject
+						: Candidate.Ref == OutTargetRef;
+				});
 			}
 
 			bool TryResolveSettingsField(
@@ -1413,32 +1469,13 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				OutCurrentRevision.Reset();
 				OutError = FExecutionMutationError();
 				FString SettingsTargetRef;
-				{
-					FScopeLock Lock(&Mutex);
-					if (const FString* Found =
-						SettingsTargetByObject.Find(&SettingsObject))
-					{
-						SettingsTargetRef = *Found;
-					}
-				}
 				TArray<FTargetRecord> Targets;
 				UE::UAI::Contract::FDiagnostic BuildError;
 				if (!TryBuildTargetRecords(Targets, BuildError))
 				{
 					return FailMutation(OutError, BuildError);
 				}
-				const FTargetRecord* Target = nullptr;
-				for (const FTargetRecord& Candidate : Targets)
-				{
-					if ((!SettingsTargetRef.IsEmpty()
-							&& Candidate.Ref == SettingsTargetRef)
-						|| (SettingsTargetRef.IsEmpty()
-							&& Candidate.SettingsObject.Get() == &SettingsObject))
-					{
-						Target = &Candidate;
-						break;
-					}
-				}
+				const FTargetRecord* Target = FindSettingsTargetRecord(Targets, SettingsObject, SettingsTargetRef);
 				if (!Target
 					|| Target->Profile.ProfileId != TEXT("project_settings"))
 				{
@@ -1517,14 +1554,11 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					return FailMutation(OutError, BuildError);
 				}
 
-				const FTargetRecord* Target = Targets.FindByPredicate(
-					[&SettingsObject](const FTargetRecord& Candidate)
-					{
-						return Candidate.Profile.ProfileId
-								== TEXT("project_settings")
-							&& Candidate.SettingsObject.Get() == &SettingsObject;
-					});
-				if (!Target)
+				// Persisted objects are detached snapshots, registered by materialize.
+				// A live catalog pointer comparison alone cannot identify them.
+				FString SettingsTargetRef;
+				const FTargetRecord* Target = FindSettingsTargetRecord(Targets, SettingsObject, SettingsTargetRef);
+				if (!Target || Target->Profile.ProfileId != TEXT("project_settings"))
 				{
 					OutError = FDiagnostic::Failure(TEXT("editor_project_settings_target_unresolved"),
 						TEXT("The settings object is not registered as a project settings target."), TEXT("simple_authoring"),
@@ -1570,6 +1604,12 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					Observation.FieldRevision = Record.Revision;
 					Observation.TypeId = Record.TypeId;
 					Observation.CanonicalValue = MoveTemp(CanonicalValue);
+					if (Record.TypeId == TEXT("uai.value.enum.v1"))
+					{
+						Observation.EncodedValue = UeAgentPropertyValueCodec::Encode(
+							Property, Address, &SettingsObject, {});
+						Observation.Descriptor = UeAgentAuthoringReflection::CaptureFieldDeclaration(Property);
+					}
 					if (Observation.IsValid())
 					{
 						OutFields.Add(MoveTemp(Observation));
@@ -1744,6 +1784,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					{
 						return nullptr;
 					}
+					if (const auto* Previous = PersistedSettingsObjects.Find(Record.Ref))
+						SettingsTargetByObject.Remove(Previous->Get());
 					PersistedSettingsObjects.Add(
 						Record.Ref,
 						TStrongObjectPtr<UObject>(Snapshot));
@@ -1760,9 +1802,23 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			TMap<FString, TUniquePtr<FConfigFile>> ConfigDocuments;
 			TMap<FString, TSet<FString>> LocalizationDirectoriesByRef;
 			TMap<FString, TStrongObjectPtr<UObject>> PersistedSettingsObjects;
+			TMap<FString, TWeakPtr<const DomainAdapters::EditorProject::FSettingsConfigBeforeValues>> SettingsBeforeByRef;
 			TMap<FString, TMap<FString, FString>> InitialSettingsValues;
 			TMap<UObject*, FString> SettingsTargetByObject;
 		};
+	}
+
+	bool TryGetProjectSettingsAuthoringTargetRef(const DomainAdapters::EditorProject::FSettingsPage& Page,
+		FString& OutRef)
+	{
+		OutRef.Reset();
+		TMap<FString, DomainAdapters::EditorProjectSimpleEffect::FUeAgentEditorProjectSimpleEffectProductionProfile> Profiles;
+		UE::UAI::Contract::FDiagnostic Error;
+		if (!TryGetProfiles(Profiles, Error)) return false;
+		const auto* Profile = Profiles.Find(TEXT("project_settings"));
+		if (!Profile || !Profile->IsValid()) return false;
+		FString Durable;
+		return TryDescribeProjectSettingsTarget(Page, OutRef, Durable);
 	}
 
 	bool FUeAgentEditorProjectSimpleAuthoringRuntimeResolvers::IsValid() const

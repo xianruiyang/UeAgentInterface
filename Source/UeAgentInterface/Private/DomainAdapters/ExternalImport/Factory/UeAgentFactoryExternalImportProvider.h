@@ -5,6 +5,8 @@
 #include "CoreMinimal.h"
 #include "Templates/SharedPointer.h"
 
+class FJsonObject;
+
 namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 {
 	enum class EFactoryExternalImportOperation : uint8
@@ -43,6 +45,8 @@ namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 		TArray<FString> ExpectedMorphTargets;
 		TArray<FString> ExpectedMaterialSlots;
 		int32 ExpectedLodCount = INDEX_NONE;
+		FString SurfaceOverlap;
+		int32 SurfaceTriangleBudget = 250000;
 		FString Fingerprint;
 
 		bool IsValid() const;
@@ -82,6 +86,7 @@ namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 		TArray<FString> MaterialSlotNames;
 		int32 LodCount = INDEX_NONE;
 		bool bReloaded = false;
+		TSharedPtr<FJsonObject> SurfaceReport;
 	};
 
 	using FFactoryExternalImportError = UE::UAI::Contract::FDiagnostic;

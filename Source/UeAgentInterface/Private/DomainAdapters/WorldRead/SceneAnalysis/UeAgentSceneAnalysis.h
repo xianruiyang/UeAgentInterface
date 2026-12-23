@@ -5,12 +5,17 @@
 
 class UWorld;
 class FJsonObject;
+class UStaticMesh;
+struct FMeshDescription;
 namespace UE::UAI::Composition::HjsonImport { class FPreparedAuthoringImport; }
 
 namespace UE::UAI::SceneAnalysis
 {
     bool IsAnalysisCommand(const FString& Command);
     void Shutdown();
+    // The candidate is a detached native LOD0 payload. No placed mesh is changed.
+    TSharedPtr<FJsonObject> InspectStaticMeshReplacement(UWorld& World, UStaticMesh& Target,
+        const FMeshDescription& Candidate, const FString& Mode, int32 TriangleBudget);
     // Capture/project on the game thread; RunPending only touches owned plain data.
     bool Query(UWorld& World, const FString& Command, const FString& RequestId,
         const TSharedPtr<FJsonObject>& Input, TSharedPtr<FJsonObject>& Output,

@@ -18,14 +18,15 @@ HJSON 的 schema、workspace、selector、operation 和 readback 语义由服务
 owner 持有。Python/CLI、skill 文档和测试不得复制这些业务决定。
 
 目录 workspace 的机器基线由公共 composition 与 SemanticWorkspaceResolver 共同维护。
-`unit_inventory` 行保留原 inline `envelope` 读取，也可通过互斥的 `envelope_ref` 指向
+HJSON 机器版式的 `unit_inventory` 行保留原 inline `envelope` 读取，也可通过互斥的 `envelope_ref` 指向
 `.uai/baselines/` 中的 HJSON；文件根以稳定 unit identity 为 key，值为完整 captured envelope。
-目录 manifest 的 inventory 可保持 inline `unit_inventory`，或通过互斥的
-`unit_inventory_files` 引用 `.uai/inventory/` 下的文件；每个文件仍包含同一 `unit_inventory`
-行数组。公共 resolver 合并后统一校验完整身份、引用与基线，跨分片重复同样拒绝。
+目录 manifest 通过 `unit_inventory_files` 列出实际机读分片，早期格式也支持内联 `unit_inventory`。现有文本布局在 `.uai/inventory/` 保存库存行，在 `.uai/baselines/` 保存捕获值。读回按记录范围核对身份、引用与基线，并检查跨分片重复。
+生成机器基线时直接读取同一语义投影的 `values`。v4 写入器可分批编码已经封存的 envelope，各行沿计划顺序交付首个错误和真实字节范围。新建 `v2` 至 `v6` 工作区使用 packed v2（UMB2），在 `.uai/records/<scope>.uair` 一次保存库存与已捕获基线。`machine_bucket_organization` 中的 `owner_path_v1` 同时标识 UMB2 存储与按公开布局的首层 item 目录分组，其余文档使用完整相对文件名。`v2` 至 `v5` 保留原有公开 schema 与完整属性身份，合法的 full 重建也采用该物理布局。行和字段记录实际字节范围。UMB2 依照桶大小和字典项数选择偏移与索引宽度，从每行元数据推导 captured 区间。可精确还原的 `content_hash`、`edit_hash` 使用 32 个原始字节。已有 `/6.3` 的原分桶仍可读写，`/6.2` 沿用 UMB1，`/6` 和 `/6.1` 沿用机器 HJSON 的 UTF-8 字节区间。公开作者文件继续使用 UTF-8 HJSON。
 embedded workspace 保留自包含的 inline 形式，不从外部解析 inventory 文件。
 导出按已有物理文档归属稳定分片；多个文档可共用机器文件，使局部属性变化只使对应分片
-失效，并控制文件数量。公开可编辑文件不变。
+失效，并控制文件数量。首次分配相同拼写的公开别名和句柄时复用命名结果，两处仍各自检查重名。
+新建 generation 目录时，publisher 将私有暂存文件写入后，在提交前核全路径集合，并按计划顺序对每个实际文件与预期字节逐一比较。发布到最终位置后独立读回文件、摘要和发布身份。已有 generation 的变更仍走其原生文件保护与恢复路径。
+读取既有工作区时，目录已不存在返回 `workspace_source_directory_missing`，目录仍在但发布 manifest 缺失返回 `semantic_workspace_manifest_missing`。文件无法读取或其状态无法确认时保留 `workspace_manifest_read_failed`。显式导出到新的空目录可从当前 UE 资产重新初始化。已删除且未导入的作者草稿需要自己的留存副本。
 首次、用户明确full/ordinary消费各自完整输入；局部`/4` committed以同代目的publication和累计actual驱动，不先恢复完整值数组或完整Model。缺可丢last-layout不改变选择算法；真正所需行/span/名称由同代publication直接交，缺必需handoff明确停，不恢复完整目录/Model或全当前UE。下文完整compiler/layout的共享策略仅服务原本明确的完整输入，不授予局部缺资料时选择它的权限。
 变化unit核实际声明、category/provenance、logical/physical/public-ref、类型与定义依赖；未变单位的已接受事实由原owner交接，不再逐值重判。inventory仍保留实际edit hash、pointer及外部content路径。
 layout只把真实放置输入当依赖：普通PropertySet payload与不参与图命名的原生字段改变不重新分配名称；TG pin求值`value`由原graph projection owner明确归内容，id/name/direction/cpp_type及结构仍按原规则。定义内容和原命名owner读取的字段变化仍重规划真实影响范围。typed比较共用原精确语义，row SHA只证明对应真实序列化内容，不能替代当前native观察或作者字节保护。
@@ -67,6 +68,8 @@ inventory解析后的只读字段由分片与当前读取共享。envelope_ref�
 来源或依赖变化仍重绑/重验，syntax proof不能代替成功语义proof。
 同request的已接受source还可向共同publisher交接纯syntax成功及完整parse charges：SourceUnit大小写精确、解析文本UTF8 hash等于当前计划bytes hash。普通文档核同一成功resolution的Parsed；已主动退休AST的inventory则核本次成功hash和完整parser计量，仅保留scope内路径/hash/charges，不重新持有AST。计量不完整或仅有聚合baseline费用时不借作纯syntax。v2/v3均在各自实际write/readback或完整guard字节证明之后消费，不传AST/model，不替代source checkpoint、最终路径/lease或原子发布；无完整证明回原parser。stage的files是逻辑遍历，v3只有Changed集合真正写读。
 原parser入口还可从 `Saved/UeAgentInterface/HjsonSyntax/v1` 恢复成功纯syntax派生材料；key绑定当前实际Text、大小写精确SourceUnit、parser/字符表示/压缩器版本。AST保留原数值lexeme、文本/键、对象与数组顺序及全部provenance，原解析charges向本次资源owner重放；语义行、lookup、baseline/compiler和当前FileID/bytes接受检查不由它代替。单blob展开32MiB、压缩磁盘总预算512MiB，只有当前一次恢复的AST交给原parser消费者，不另常驻多代AST。缺失、损坏、旧版、超限回原解析；写入在非阻塞跨进程mutex下真实重计目录、逐出并原子替换，竞争/失败仅放弃可丢弃缓存。首次生成费用仍计入当前调用；不将UObject、文件lease或成功语义token持久化。任何parser语义/provenance/成功诊断或计量变化必须更新私有版本。
+
+解析缓存、工作区文档输入摘要分组和派生行块共用一个二进制路由文件 `routes.syntax`。槽位从 `1.syntax` 起按十进制分配，仍在使用的键保留原槽位。读取时核对文件自身的种类、完整二进制键及内容校验，路由缺失时写入者可从数字文件恢复。文档分组中的 SHA-256 值按原始 32 字节保存。旧摘要文件留在原目录，和路由、新槽位一同计入原有磁盘预算，随正常驱逐释放。缓存均可从当前工作区重新生成。
 已共享的成功row通过本次workspace的只读binding view提供source、baseline及source document；
 Import/Rebase的单项查询直接消费该view，变化或重绑行优先使用本次稀疏覆盖，避免为未变行再装配三份完整映射。
 原完整映射getter与编译错误定位仍可按需物化；资源计量、真正完整compiler消费者及最终namespace fence各保其职责，普通局部意图不先物化完整值数组。
@@ -196,7 +199,7 @@ Level从本次未消费作者意图定位Actor/组件、结构成员及已知附
 
 旧workspace与当前native的表示变化只在具有完整当前property schema的状态证明中，消费既有TryCompareWorkspaceValues/PropertyValueCodec的真实类型比较；不在所有source语义值上强制cast或用容差。float32接纳按输入double有限且转换后的float有限裁决，允许`3.4028235e38`回到最大有限float；真正溢出仍返回`float_out_of_range`，不以中间double略大于精确MAX_flt拒绝自己的最短输出。相邻native值仍不同。新输出可能改变raw内容摘要，但SHA算法、顺序、原来源/事务完整性及旧工作区原字节验证不变。
 
-`workspace_format` 可选`v2|v3|v4`，新目录默认`/4`；显式v2/v3导出仍是完整格式生成职责，但本开发树局部目录导入/committed只接资料齐全的`/4`。不承诺旧目录可自动升级或继续局部编辑，缺项必须先由正式producer接通，不能换目录掩盖原请求。`/4`普通链不生成旧整模型flat SHA、完整layout或第二inventory来补资格。旧writer不能续写新store，切换沿正常Editor生命周期。`/2`原目录事务及`/3`、`/4`真实write set保护保留；完整namespace与最终并发字节/rename保护仍由原publisher负责。
+`workspace_format` 可选 `v2|v3|v4|v5|v6`，新空目录默认 `v6`，已有 `v4`、`v5`、`v6` 的目录省略格式时沿用原格式。显式 `workspace_format="v4"` 可建立供旧版使用的工作区。切换 `v5` 或 `v6` 编码时使用空目标目录。保留原目录的草稿与格式。Editor 重开后，显式 full 可从已验证基线识别未应用的 Actor／组件成员，返回 `workspace_incremental_unapplied_edits` 并保留草稿；该结果不会为以后的热增量建立已发布起点。 `/5` 的每个库存分片以 `paths.envelope_ref` 标明本桶基线，`paths.document_paths` 按文档首次出现顺序保存物理路径。行的 `document_index` 从零起，只引用本分片的表。行顺序、原生身份、真实 UTF-8 区间及摘要沿用直接发布合同。分片重写时重编码该分片所有索引。显式v2/v3导出仍是完整格式生成职责，但本开发树局部目录导入/committed 接受资料齐全的同代 `/4`、`/5` 或 `/6` 系列。不承诺旧目录可自动升级或继续局部编辑，缺项必须先由正式producer接通，不能换目录掩盖原请求。`/4`普通链不生成旧整模型flat SHA、完整layout或第二inventory来补资格。旧writer不能续写新store，切换沿正常Editor生命周期。`/2`原目录事务及`/3`、`/4`真实write set保护保留；完整namespace与最终并发字节/rename保护仍由原publisher负责。
 `/2` 在暂存内容完整读回/验证后执行target version及最终source checkpoint；checkpoint重新绑定当前逻辑文件并验证FileID/有效lease或实际bytes hash。成功后才退休该目录的可选RH读取缓存，随后旧目录移入backup、新目录原子替换，并按完整paths/hash/owner核验最终目录；失败仍走原journal/rollback。退休先令proof失效，IOCP完成前保留其异步存储，后续读取不能再使用该lease。RH缓存本来不提供checkpoint至swap的持续写排他；此旧目录发布路径不能宣传为`/3`提交点完整W∪R guard合同，也不以IOCP存储仍存活声称内容证明仍有效。
 `/2` 私有stage最多两路独立write/readback、64文件/8MiB批次；主线程按原文件顺序消费错误、parse与计量，退出前等待全部worker，不共享可写inode。final路径实际读前取得的新RH proof只在读后当前identity/pending及原文本hash规则成立时交给resolver的内容观察owner；不移交stage/旧目录proof、不授予语法或语义证明，final失败先退休新proof再走原恢复。观察表达到16384项时保留已有有效项，新路径不能准入仍实际读取，不整表清空。
 公共文件proof弱索引达到容量时只清理expired或原生lease已结束的条目，保留仍pending的索引，避免仍由当前source持有的proof失去查找入口后被publisher重复申请。若仍满，仅新路径不进入可选弱索引，实际读取与原16384操作/4MiB路径预算不变；pending只用于可选索引退休判断，不代替当前逻辑路径、FileID、type和bytes检查。同scope强guard可向当前文件观察交接已绑定句柄；观察者立即查询当前attributes/type/stat，移除的是callback内的重复ordinary查询。其它直接消费file proof的入口仍各自核ordinary、identity和lease有效性，不能因持有guard而缓存文件类型至其生命周期结束。

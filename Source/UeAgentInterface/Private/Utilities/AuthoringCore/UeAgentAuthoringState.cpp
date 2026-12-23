@@ -2,6 +2,7 @@
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
 #include "Utilities/AuthoringCore/UeAgentPropertyReadScope.h"
+#include "Utilities/AuthoringCore/UeAgentPropertyIdentityBinding.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
@@ -20,6 +21,7 @@
 #include "Misc/AutomationTest.h"
 #include "Utilities/UeAgentStructuredHjsonFormatter.h"
 #endif
+#include <atomic>
 #include <type_traits>
 #include "UObject/Class.h"
 #include "UObject/UObjectGlobals.h"
@@ -30,12 +32,22 @@ static bool SameStateDescriptorAuthoringContent(const UeAgentAuthoringTypeDescri
     const UeAgentAuthoringTypeDescriptors::FDescriptor&);
 static bool SameStateIdentityAuthoringContent(const UeAgentAuthoringIdentity::FCanonicalIdentity&,
     const UeAgentAuthoringIdentity::FCanonicalIdentity&);
+
+struct FSelectedPropertyCodecSupport {
+  static void Bind(FReadRequest& Request, uint64 Scope) {
+    Request.StaticCodecProof = {Request.SelectedRootProperty, Scope};
+  }
+  static void Clear(FReadRequest& Request) { Request.StaticCodecProof = {}; }
+  static bool Matches(const FReadRequest& Request, const FProperty* Property);
+};
+
 namespace {
 // Aggregate timing observes the existing synchronous capture, including an
 // explicitly selected complete authoring export; no per-entry log is produced.
 struct FBoundedCaptureTiming {
   int32 PropertyReads = 0;
   int32 SelectedPropertyReads = 0;
+  int32 ReusedStaticCodecProofs = 0;
   int32 FreshEncodedTransfers = 0, OrderedNormalizations = 0;
   int32 OwnedArrayCandidates = 0, EmptyOwnedArrays = 0, ReusedEmptyArrays = 0;
   int32 ReusedScalars = 0;
@@ -523,6 +535,17 @@ bool SameStableJson(const TSharedPtr<FJsonValue>& Left, const TSharedPtr<FJsonVa
       if (!A->AsString().Equals(B->AsString(), ESearchCase::CaseSensitive)) return false;
       break;
     case EJson::Number:
+      // A native finite double round-trips through the stable 17-digit key.
+      // Lossless JSON numbers still require their original decimal lexemes.
+      if (!A->PreferStringRepresentation() && !B->PreferStringRepresentation()
+          && FMath::IsFinite(A->AsNumber()) && FMath::IsFinite(B->AsNumber())) {
+        if (A->AsNumber() != B->AsNumber()) return false;
+        break;
+      }
+      if (A->PreferStringRepresentation() && B->PreferStringRepresentation()) {
+        FString X, Y;
+        if (A->TryGetString(X) && B->TryGetString(Y) && X.Equals(Y, ESearchCase::CaseSensitive)) break;
+      }
       if (NumberKey(*A) != NumberKey(*B)) return false;
       break;
     case EJson::Boolean:
@@ -1485,12 +1508,18 @@ EReadOutcome ReadPropertyStateImpl(const FReadRequest &Request,
   const double ResolvedAt = ActiveCaptureTiming ? FPlatformTime::Seconds() : 0;
   if (ActiveCaptureTiming && Request.SelectedRootProperty) ++ActiveCaptureTiming->SelectedPropertyReads;
   UeAgentAuthoringReflection::FDescriptor Reflection;
-  const auto BuildDescriptor = bAuthoringExportLiterals ? UeAgentAuthoringReflection::BuildAuthoringSharedDeclaration
-      : bAuthoringExportCapture ? UeAgentAuthoringReflection::BuildAuthoring : UeAgentAuthoringReflection::Build;
-  if (!BuildDescriptor(
-          Target.Property, Owner, Target.ValuePtr, Reflection, OutError, Request.Limits.bShowDefaultsOnly, Request.Limits.bUseInstanceEditability, Target.PropertyScope)) {
+  const auto BuildDescriptor = bAuthoringExportCapture ? UeAgentAuthoringReflection::BuildAuthoring : UeAgentAuthoringReflection::Build;
+  const bool bProvenStaticSupport = bAuthoringExportLiterals && Request.SelectedRootProperty
+      && FSelectedPropertyCodecSupport::Matches(Request, Target.Property);
+  const bool bDescribed = bAuthoringExportLiterals
+      ? UeAgentAuthoringReflection::BuildAuthoringSharedDeclaration(Target.Property, Owner, Target.ValuePtr, Reflection,
+          OutError, Request.Limits.bShowDefaultsOnly, Request.Limits.bUseInstanceEditability, Target.PropertyScope, bProvenStaticSupport)
+      : BuildDescriptor(Target.Property, Owner, Target.ValuePtr, Reflection,
+          OutError, Request.Limits.bShowDefaultsOnly, Request.Limits.bUseInstanceEditability, Target.PropertyScope);
+  if (!bDescribed) {
     return EReadOutcome::Failed;
   }
+  if (ActiveCaptureTiming && bProvenStaticSupport) ++ActiveCaptureTiming->ReusedStaticCodecProofs;
   TSharedPtr<FJsonValue> Encoded;
   const double DescribedAt = ActiveCaptureTiming ? FPlatformTime::Seconds() : 0;
   bool bReuseEmptyValue = false;
@@ -2612,6 +2641,7 @@ FReadRequestBinding::FReadRequestBinding(FReadRequest&& Request)
     : RootObject(Request.RootObject) {
   SelectedRootProperty = Request.SelectedRootProperty; SelectedRootClass = Request.SelectedRootClass;
   Request.SelectedRootProperty = nullptr; Request.SelectedRootClass = nullptr;
+  FSelectedPropertyCodecSupport::Clear(Request);
   Template = MakeShared<const FReadRequest>(MoveTemp(Request));
 }
 FReadRequestBinding::FReadRequestBinding(TSharedPtr<const FReadRequest> InTemplate,
@@ -2712,7 +2742,11 @@ struct FPropertyReadCandidates {
 };
 struct FPropertyReadCandidateState {
   UeAgentAuthoringReflection::FScopedEditDeclarations EditDeclarations;
+  // Only class metadata is shared across the synchronous property batch.
+  // Per-object values, paths and edit checks are still read by each accessor.
+  UeAgentAuthoringReflection::FScopedDescriptorMetadata DescriptorMetadata;
   FPropertyReadCandidateState* Previous = nullptr;
+  uint64 Serial = 0;
   TMap<const UClass*, TSharedPtr<const FPropertyReadCandidates>> Classes;
   TMap<const FProperty*, TOptional<bool>> Support;
   int32 FieldCount = 0;
@@ -2724,10 +2758,17 @@ struct FPropertyReadCandidateState {
   TSet<FString> UsedTemplateScopes;
 };
 static thread_local FPropertyReadCandidateState* ActivePropertyCandidates = nullptr;
+static std::atomic<uint64> NextPropertyCandidateSerial{1};
+
+bool FSelectedPropertyCodecSupport::Matches(const FReadRequest& Request, const FProperty* Property) {
+  return Request.StaticCodecProof.Property == Property && ActivePropertyCandidates
+      && Request.StaticCodecProof.Scope == ActivePropertyCandidates->Serial;
+}
 
 FScopedPropertyReadCandidates::FScopedPropertyReadCandidates()
     : State(MakeUnique<FPropertyReadCandidateState>()) {
   State->Previous = ActivePropertyCandidates;
+  State->Serial = NextPropertyCandidateSerial.fetch_add(1, std::memory_order_relaxed);
   ActivePropertyCandidates = State.Get();
 }
 FScopedPropertyReadCandidates::~FScopedPropertyReadCandidates() {
@@ -2780,19 +2821,29 @@ static TSharedPtr<const FPropertyReadCandidates> GetPropertyReadCandidates(const
   return Candidates;
 }
 
-static bool IsSupportedInPropertyReadScope(const FProperty* Property, const void* ValuePtr, FDiagnostic& Reason) {
+enum class EPropertyReadSupport : uint8 { Unsupported, Dynamic, Static };
+
+static EPropertyReadSupport GetPropertyReadSupport(const FProperty* Property, const void* ValuePtr) {
   if (auto* Scope = ActivePropertyCandidates) {
     if (const auto* Proof = Scope->Support.Find(Property)) {
-      if (Proof->IsSet()) { ++Scope->StaticHits; Reason.Reset(); return Proof->GetValue(); }
+      if (Proof->IsSet()) {
+        ++Scope->StaticHits;
+        return Proof->GetValue() ? EPropertyReadSupport::Static : EPropertyReadSupport::Unsupported;
+      }
     } else {
       bool bSupported = false;
       const bool bIndependent = UeAgentPropertyValueCodec::TryGetValueIndependentAuthoringSupport(Property, bSupported);
       Scope->Support.Add(Property, bIndependent ? TOptional<bool>(bSupported) : TOptional<bool>());
-      if (bIndependent) { ++Scope->StaticProofs; Reason.Reset(); return bSupported; }
+      if (bIndependent) {
+        ++Scope->StaticProofs;
+        return bSupported ? EPropertyReadSupport::Static : EPropertyReadSupport::Unsupported;
+      }
     }
     ++Scope->DynamicChecks;
   }
-  return UeAgentPropertyValueCodec::IsAuthoringSupported(Property, ValuePtr, Reason);
+  FDiagnostic Reason;
+  return UeAgentPropertyValueCodec::IsAuthoringSupported(Property, ValuePtr, Reason)
+      ? EPropertyReadSupport::Dynamic : EPropertyReadSupport::Unsupported;
 }
 
 template <typename TRequest>
@@ -2814,6 +2865,7 @@ static bool AppendEditableObjectPropertyReadRequestsImpl(
   }
 
   const double SelectionStarted = ActivePropertyCandidates ? FPlatformTime::Seconds() : 0;
+  const uint64 SelectionScope = ActivePropertyCandidates ? ActivePropertyCandidates->Serial : 0;
   const auto Include = [&](FProperty* Property) {
     if (!Property ||
         Options.ExcludedProperties.Contains(Property->GetFName()) ||
@@ -2823,29 +2875,26 @@ static bool AppendEditableObjectPropertyReadRequestsImpl(
          && !UeAgentAuthoringReflection::IsExistingInlineObjectProperty(
              Property, Property->ContainerPtrToValuePtr<void>(RootObject),
              RootObject))) {
-      return false;
+      return EPropertyReadSupport::Unsupported;
     }
     const void *ValuePtr = Property->ContainerPtrToValuePtr<void>(RootObject);
 	if (Options.IncludeProperty
 		&& !Options.IncludeProperty(Property, ValuePtr, RootObject)) {
-		return false;
+		return EPropertyReadSupport::Unsupported;
 	}
-    FDiagnostic SupportReason;
-    if (!IsSupportedInPropertyReadScope(Property, ValuePtr, SupportReason))
-      return false;
-    return true;
+    return GetPropertyReadSupport(Property, ValuePtr);
   };
   const UClass* SelectionClass = RootObject->GetClass();
   const auto Candidates = GetPropertyReadCandidates(SelectionClass);
-  TArray<const FPropertyReadCandidates::FField*> PropertyFields;
-    TArray<uint8> Selected;
-    Selected.Init(0, Candidates->Fields.Num());
+  TArray<int32> PropertyFields;
+  TArray<EPropertyReadSupport> Selected;
+  Selected.SetNumUninitialized(Candidates->Fields.Num());
     // Keep the original candidate/predicate order. Only collection into the final
     // name order is shared; no class-wide selection result is retained.
     for (int32 Index = 0; Index < Candidates->Fields.Num(); ++Index)
-      if (Include(Candidates->Fields[Index].Property)) Selected[Index] = 1;
+      Selected[Index] = Include(Candidates->Fields[Index].Property);
     for (int32 Index : Candidates->NameOrder)
-      if (Selected[Index]) PropertyFields.Add(&Candidates->Fields[Index]);
+    if (Selected[Index] != EPropertyReadSupport::Unsupported) PropertyFields.Add(Index);
 
   const double BindingsStarted = ActivePropertyCandidates ? FPlatformTime::Seconds() : 0;
   if (ActivePropertyCandidates) {
@@ -2886,16 +2935,25 @@ static bool AppendEditableObjectPropertyReadRequestsImpl(
     return false;
   }
   const FString CurrentRootPath = RootObject->GetPathName();
-  for (const auto* Field : PropertyFields) {
-    const FString& PropertyName = Field->Name;
+  TOptional<UeAgentAuthoringIdentity::FPropertyIdentityBinding> NativeIdentity;
+  if constexpr (std::is_same_v<TRequest, FReadRequest>) {
+    if (Options.BuildSnapshotIdentity && !CurrentRootPath.IsEmpty() && !PropertyFields.IsEmpty())
+      NativeIdentity.Emplace(UeAgentAuthoringTargetLocator::BindNativeObjectProperties(CurrentRootPath));
+  }
+  for (const int32 Index : PropertyFields) {
+    const auto& Field = Candidates->Fields[Index];
+    const FString& PropertyName = Field.Name;
     if (Reusable) if (const auto* Template = Reusable->Find(PropertyName)) {
       if (ActivePropertyCandidates) ++ActivePropertyCandidates->ReusedBindings;
-      AppendBoundRequest(OutRequests, FReadRequestBinding(*Template, RootObject, BoundLimits), Field->Property, SelectionClass);
+      AppendBoundRequest(OutRequests, FReadRequestBinding(*Template, RootObject, BoundLimits), Field.Property, SelectionClass);
       continue;
     }
     FReadRequest Request;
     if (ActivePropertyCandidates) ++ActivePropertyCandidates->NewBindings;
-    if (!UeAgentAuthoringTargetLocator::BuildPropertyIdentity(CurrentRootPath, PropertyName, CurrentRootPath, Request.TargetIdentity, OutError)) {
+    const bool bBuiltIdentity = NativeIdentity && !PropertyName.IsEmpty()
+        ? NativeIdentity->Build(PropertyName, Request.TargetIdentity, OutError)
+        : UeAgentAuthoringTargetLocator::BuildPropertyIdentity(CurrentRootPath, PropertyName, CurrentRootPath, Request.TargetIdentity, OutError);
+    if (!bBuiltIdentity) {
       if (OutError.IsEmpty()) {
         OutError = FDiagnostic::Failure(TEXT("editable_property_read_request_failed"),
             TEXT("The editable object property could not be resolved for snapshot capture."),
@@ -2914,7 +2972,11 @@ static bool AppendEditableObjectPropertyReadRequestsImpl(
         ? SelectedSemantic : NormalizeId(Options.SemanticId);
     Request.RootObject = RootObject; Request.NotificationOwner = RootObject;
     Request.RootOwnerPath = CurrentRootPath; Request.PropertyPath = PropertyName;
-    Request.SelectedRootProperty = Field->Property; Request.SelectedRootClass = SelectionClass;
+    Request.SelectedRootProperty = Field.Property; Request.SelectedRootClass = SelectionClass;
+    if constexpr (std::is_same_v<TRequest, FReadRequest>) {
+      if (SelectionScope != 0 && Selected[Index] == EPropertyReadSupport::Static)
+        FSelectedPropertyCodecSupport::Bind(Request, SelectionScope);
+    }
     // This is an already selected native field, not a second user query over
     // the canonical string just built above. Caller-supplied queries retain
     // BuildPropertyReadRequest/ValidateExact and their original diagnostics.
@@ -3107,7 +3169,10 @@ static bool CaptureSnapshotProduced(
   int32 RequestCount = KnownRequestCount >= 0 ? KnownRequestCount : 0;
   double ReadSeconds = 0, InputProductionSeconds = 0;
   const bool bExport = ValueMode == ECaptureValueMode::AuthoringExport || ValueMode == ECaptureValueMode::AuthoringExportLiterals;
-  const bool bDetailedTiming = KnownRequestCount < 0 || (KnownRequestCount >= 8 && (KnownRequestCount <= 32768 || bExport));
+  const bool bBulkExport = bExport && ActivePropertyCandidates;
+  const bool bDetailedTiming = (!bBulkExport || UE_LOG_ACTIVE(LogTemp, VeryVerbose))
+      && (KnownRequestCount < 0 || (KnownRequestCount >= 8 && (KnownRequestCount <= 32768 || bExport)));
+  const bool bMeasureReads = KnownRequestCount < 0 && (OutReadSeconds || bDetailedTiming);
   ON_SCOPE_EXIT { if (OutReadSeconds) *OutReadSeconds = ReadSeconds; if (OutRequestCount) *OutRequestCount = RequestCount; };
   TGuardValue<bool> CapturePurpose(bAuthoringExportCapture, bExport);
   TGuardValue<bool> LiteralPurpose(bAuthoringExportLiterals, ValueMode == ECaptureValueMode::AuthoringExportLiterals);
@@ -3133,8 +3198,9 @@ static bool CaptureSnapshotProduced(
     if (bDetailedTiming) {
       UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=state_snapshot_storage export_values_only=%s entry_observation_tokens=%d native_binding_records=%d observation_blocks=%d native_transfer_shells=%d"),
           bAuthoringExportLiterals ? TEXT("true") : TEXT("false"), EntryObservationTokens, StoredNativeBindings, OutResult.Snapshot.GetObservationBlocks().Num(), NativeTransferShells);
-      UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=state_value_destination immutable_encode_s=%.6f json_encode_s=%.6f clock=existing_property_interval family_prequalification_reads=0 direct_declared_shape_rechecks=0 codec_type_records_retired=%lld borrowed_resolved_identities=%d direct_bitmask_values=%d"),
-          NativeTiming.ImmutableEncodeSeconds, NativeTiming.JsonEncodeSeconds, NativeTiming.RetiredTypeRecords, NativeTiming.BorrowedResolvedIdentities, NativeTiming.DirectBitmasks);
+      UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=state_value_destination immutable_encode_s=%.6f json_encode_s=%.6f clock=existing_property_interval family_prequalification_reads=0 direct_declared_shape_rechecks=0 codec_type_records_retired=%lld borrowed_resolved_identities=%d direct_bitmask_values=%d static_descriptor_codec_reuses=%d"),
+          NativeTiming.ImmutableEncodeSeconds, NativeTiming.JsonEncodeSeconds, NativeTiming.RetiredTypeRecords, NativeTiming.BorrowedResolvedIdentities, NativeTiming.DirectBitmasks,
+          NativeTiming.ReusedStaticCodecProofs);
       TArray<FString> Kinds; NativeTiming.JsonKinds.GetKeys(Kinds); Kinds.Sort();
       for (const auto& Kind : Kinds) UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=state_json_kind kind=%s values=%d"),
           *Kind, NativeTiming.JsonKinds[Kind]);
@@ -3164,7 +3230,8 @@ static bool CaptureSnapshotProduced(
   const UeAgentAuthoringSemanticRegistry::FRegistry &Semantics =
       SemanticRegistry ? *SemanticRegistry
                        : UeAgentAuthoringSemanticRegistry::FRegistry::Get();
-  UeAgentAuthoringReflection::FScopedDescriptorMetadata MetadataScope;
+  TOptional<UeAgentAuthoringReflection::FScopedDescriptorMetadata> MetadataScope;
+  if (!bBulkExport) MetadataScope.Emplace();
   const FStateAccessorRegistry &Accessors =
       AccessorRegistry ? *AccessorRegistry : FStateAccessorRegistry::Get();
   TArray<FSnapshotBuilder::FObserved> CapturedEntries;
@@ -3182,9 +3249,9 @@ static bool CaptureSnapshotProduced(
   const auto ReadOne = [&](const FReadRequest& Request, FReadRequest* Transferred) -> bool {
     if (KnownRequestCount < 0) ++RequestCount;
     if (!bReadSucceeded) return false;
-    const double ReadStarted = KnownRequestCount < 0 ? FPlatformTime::Seconds() : 0;
+    const double ReadStarted = bMeasureReads ? FPlatformTime::Seconds() : 0;
     bool bThisReadSucceeded = false;
-    ON_SCOPE_EXIT { if (KnownRequestCount < 0) ReadSeconds += FPlatformTime::Seconds() - ReadStarted; bReadSucceeded = bThisReadSucceeded; };
+    ON_SCOPE_EXIT { if (bMeasureReads) ReadSeconds += FPlatformTime::Seconds() - ReadStarted; bReadSucceeded = bThisReadSucceeded; };
     const double RequestStarted = bDetailedTiming ? FPlatformTime::Seconds() : 0;
     const bool bExactSemanticRoute = SemanticRoute.IsSet()
         && SemanticRouteKey.Equals(Request.SemanticId, ESearchCase::CaseSensitive);
@@ -3481,9 +3548,9 @@ static bool CaptureSnapshotProduced(
     return true;
   };
   FDiagnostic ProducerError;
-  const double ProducerStarted = KnownRequestCount < 0 ? FPlatformTime::Seconds() : 0;
+  const double ProducerStarted = bMeasureReads ? FPlatformTime::Seconds() : 0;
   const bool bProduced = Producer(ReadOne, ProducerError);
-  if (KnownRequestCount < 0) InputProductionSeconds = FPlatformTime::Seconds() - ProducerStarted - ReadSeconds;
+  if (bMeasureReads) InputProductionSeconds = FPlatformTime::Seconds() - ProducerStarted - ReadSeconds;
   if (!bProduced) {
     OutResult = FCaptureResult(); OutResult.Status = TEXT("failed");
     OutResult.Diagnostic = ProducerError.IsEmpty()

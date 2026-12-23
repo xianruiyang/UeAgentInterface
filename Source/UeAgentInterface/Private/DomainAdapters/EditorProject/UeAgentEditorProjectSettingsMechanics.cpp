@@ -4,6 +4,7 @@
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
+#include "Composition/SimpleAuthoring/UeAgentEditorProjectSettingsTarget.h"
 #include "DomainAdapters/EditorProject/UeAgentSettingsDiscovery.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringSemanticCompare.h"
@@ -845,6 +846,9 @@ namespace UeAgentProjectSettingsOps
 		Root->SetStringField(TEXT("description"), Page.Section.IsValid() ? Page.Section->GetDescription().ToString() : FString());
 		Root->SetBoolField(TEXT("supported"), Page.SettingsObject != nullptr);
 		Root->SetStringField(TEXT("support_level"), GetPageSupportLevel(Page));
+		FString TargetRef;
+		if (UE::UAI::Composition::SimpleAuthoring::TryGetProjectSettingsAuthoringTargetRef(Page, TargetRef))
+			Root->SetStringField(TEXT("target_ref"), TargetRef);
 
 		TSharedPtr<FJsonObject> SectionInfo = MakeShared<FJsonObject>();
 		SectionInfo->SetStringField(TEXT("id"), Page.SectionId);
@@ -863,6 +867,7 @@ namespace UeAgentProjectSettingsOps
 		SectionInfo->SetStringField(TEXT("config_file"), Page.SettingsObject ? Page.SettingsObject->GetDefaultConfigFilename() : FString());
 		SectionInfo->SetStringField(TEXT("config_section"), GetSettingsConfigSection(Page.SettingsObject));
 		SectionInfo->SetStringField(TEXT("support_level"), GetPageSupportLevel(Page));
+		if (!TargetRef.IsEmpty()) SectionInfo->SetStringField(TEXT("target_ref"), TargetRef);
 		Root->SetObjectField(TEXT("section_info"), SectionInfo);
 
 		const FString SourceModule = GetSettingsSourceModule(Page.SettingsObject);
@@ -955,6 +960,9 @@ namespace UeAgentProjectSettingsOps
 		Obj->SetStringField(TEXT("settings_object_path"), Page.SettingsObject ? Page.SettingsObject->GetPathName() : FString());
 		Obj->SetStringField(TEXT("config_file"), Page.SettingsObject ? Page.SettingsObject->GetDefaultConfigFilename() : FString());
 		Obj->SetStringField(TEXT("config_section"), GetSettingsConfigSection(Page.SettingsObject));
+		FString TargetRef;
+		if (UE::UAI::Composition::SimpleAuthoring::TryGetProjectSettingsAuthoringTargetRef(Page, TargetRef))
+			Obj->SetStringField(TEXT("target_ref"), TargetRef);
 		const FString SourceModule = GetSettingsSourceModule(Page.SettingsObject);
 		const FString SourcePlugin = FindPluginNameForModule(SourceModule);
 		Obj->SetStringField(TEXT("source_module"), SourceModule);
@@ -1974,6 +1982,9 @@ bool UE::UAI::DomainAdapters::EditorProject::FEditorProjectQueryMechanics::Proje
 		ManifestEntry->SetStringField(TEXT("relative_file"), SectionObj->GetStringField(TEXT("relative_file")));
 		ManifestEntry->SetStringField(TEXT("output_file"), SectionObj->GetStringField(TEXT("output_file")));
 		ManifestEntry->SetStringField(TEXT("support_level"), SectionObj->GetStringField(TEXT("support_level")));
+		FString TargetRef;
+		if (SectionObj->TryGetStringField(TEXT("target_ref"), TargetRef))
+			ManifestEntry->SetStringField(TEXT("target_ref"), TargetRef);
 		ManifestSections->SetObjectField(Page.SectionId, ManifestEntry);
 		ManifestEntries.Add(MakeShared<FJsonValueObject>(ManifestEntry));
 	}

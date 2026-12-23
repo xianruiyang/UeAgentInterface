@@ -44,6 +44,28 @@ namespace UE::UAI::HjsonWorkspace
 		}
 	}
 
+	bool TryMapKeyedDefinitionReferences(const FUeAgentCanonicalValueRef& Value,
+		TFunctionRef<const FString*(const FString&)> Lookup, FUeAgentResourceTracker& Resources,
+		FUeAgentCanonicalValuePtr& Out, FUeAgentStateSemanticError& Error)
+	{
+		Out = Value;
+		if (Value->GetKind() == EUeAgentValueKind::String) {
+			const FString* Ref = Lookup(Value->GetText());
+			return !Ref || FUeAgentCanonicalValue::TryString(*Ref, Resources, Out, Error);
+		}
+		// Capture builds these contexts from nested object maps and reference leaves.
+		if (Value->GetKind() != EUeAgentValueKind::Object) return true;
+		auto Fields = Value->GetObjectItems();
+		bool bChanged = false;
+		for (auto& Field : Fields) {
+			FUeAgentCanonicalValuePtr Child;
+			if (!TryMapKeyedDefinitionReferences(Field.Value, Lookup, Resources, Child, Error)) return false;
+			bChanged |= Child.Get() != &Field.Value.Get();
+			Field.Value = Child.ToSharedRef();
+		}
+		return !bChanged || FUeAgentCanonicalValue::TryObject(Fields, Resources, Out, Error);
+	}
+
 	bool TryProjectKeyedItemOriginalIntent(const FKeyedItemProjectionContract& Contract,
 		TSharedPtr<FJsonValue>& Before, TSharedPtr<FJsonValue>& Desired,
 		TSharedPtr<FJsonValue>& Actual, TMap<FString, FString>& SourcePaths, UE::UAI::Contract::FDiagnostic& Error,
@@ -829,7 +851,7 @@ namespace UE::UAI::HjsonWorkspace
 
 		bool TryCapturedItems(const FUeAgentCanonicalValue& Value,
 			const FKeyedItemProjectionContract& Contract, const FString& SourceUnit,
-			FExactItems& OutItems, FWorkspaceError& OutError)
+			FExactItems& OutItems, FWorkspaceError& OutError, TArray<FString>* OutOrder = nullptr)
 		{
 			if (Contract.CapturedRecordIdentityField.IsEmpty())
 			{
@@ -905,6 +927,7 @@ namespace UE::UAI::HjsonWorkspace
 					? Identity->Value->GetText()
 					: Contract.VisibleKeyPrefix + FString::FromInt(++RecordIndex);
 				UsedVisibleKeys.Add(VisibleKey.ToLower());
+				if (OutOrder) OutOrder->Add(VisibleKey);
 				OutItems.Add(VisibleKey, Record);
 			}
 			return true;
@@ -1222,12 +1245,16 @@ namespace UE::UAI::HjsonWorkspace
 
 	const FKeyedItemProjectionContract& GetLevelSequenceScalarKeyProjectionContract()
 	{
-		static const FKeyedItemProjectionContract Contract{
+		static const FKeyedItemProjectionContract Contract = [] {
+			FKeyedItemProjectionContract Result{
 			TEXT("keys"),
 			{{TEXT("time"), TEXT("value_type"), TEXT("value_lexeme"), TEXT("value"), TEXT("properties")}},
 			true,
 			{}, {}, {}, {}, true, {}, false, {}, TEXT("key_ref"), false,
 			TEXT("Key"), {{TEXT("time"), {{TEXT("tick"), TEXT("rate"), TEXT("state")}}}}};
+			Result.bRetainCapturedArrayOrder = true;
+			return Result;
+		}();
 		return Contract;
 	}
 
@@ -1246,6 +1273,7 @@ namespace UE::UAI::HjsonWorkspace
 			Result.bIdentityFromMapKey = true;
 			Result.NamingPolicy = {{TEXT("name")}, TEXT("Channel")};
 			Result.CapturedRecordIdentityField = TEXT("channel_ref");
+			Result.bRetainCapturedArrayOrder = true;
 			Result.bInterpretSemanticValues = false;
 			Result.bAllowNewItems = false;
 			Result.bAllowRemoveItems = false;
@@ -1261,10 +1289,13 @@ namespace UE::UAI::HjsonWorkspace
 		static const FKeyedItemProjectionContract Contract = [] {
 			FKeyedItemProjectionContract Result;
 			Result.RootField = TEXT("sections");
-			Result.VisibleFieldPolicy = {{TEXT("range"), TEXT("channels"), TEXT("properties"), TEXT("native_channels")}};
+			Result.VisibleFieldPolicy = {{TEXT("range"), TEXT("channels"), TEXT("properties"), TEXT("native_channels"), TEXT("camera"), TEXT("camera_scope")}};
+			Result.ReferenceFields.Add(TEXT("camera"),{TEXT("bindings"),EKeyedItemReferenceShape::Single});
+			Result.ReadOnlyRootFields.Add(TEXT("camera_scope"));
 			Result.ReadOnlyRootFields.Add(TEXT("native_channels"));
 			Result.bIdentityFromMapKey = true;
 			Result.CapturedRecordIdentityField = TEXT("section_ref");
+			Result.bRetainCapturedArrayOrder = true;
 			Result.bInterpretSemanticValues = false;
 			Result.VisibleKeyPrefix = TEXT("Section");
 			Result.ObjectFieldPolicies = {
@@ -1299,9 +1330,11 @@ namespace UE::UAI::HjsonWorkspace
 			Result.bIdentityFromMapKey = true;
 			Result.NamingPolicy = {{TEXT("display_name")}, TEXT("Track")};
 			Result.CapturedRecordIdentityField = TEXT("track_ref");
+			Result.bRetainCapturedArrayOrder = true;
 			Result.bInterpretSemanticValues = false;
 			Result.ReadOnlyRootFields = {TEXT("section_definitions"), TEXT("channel_definitions"),
 				TEXT("key_definitions"), TEXT("object_property_definitions")};
+			Result.bReadOnlyRootsAreDefinitionReferences = true;
 			Result.CollectionFieldContracts.Add(TEXT("sections"), &GetLevelSequenceScalarSectionProjectionContract());
 			Result.ChildRecordDefaultSources.Add(TEXT("sections"), {{TEXT("section_kind"), TEXT("track_kind")},
 				{TEXT("channels"), TEXT("default_channels")}, {TEXT("properties"), TEXT("default_properties")},
@@ -1351,6 +1384,7 @@ namespace UE::UAI::HjsonWorkspace
 			Result.bIdentityFromMapKey = true;
 			Result.NamingPolicy = {{TEXT("display_name")}, TEXT("Binding")};
 			Result.CapturedRecordIdentityField = TEXT("binding_ref");
+			Result.bRetainCapturedArrayOrder = true;
 			Result.bInterpretSemanticValues = false;
 			Result.bAllowNewItems = false;
 			Result.bAllowRemoveItems = true;
@@ -1616,6 +1650,13 @@ namespace UE::UAI::HjsonWorkspace
 				if (Targets.Contains(Spec.TargetCollection)) continue;
 				FKeyedItemReferenceCollection Self{&Contract, &CapturedItems, &Items, bOperationRecords};
 				const auto* Collection = Spec.TargetCollection.IsEmpty() ? &Self : (Context ? Context->Find(Spec.TargetCollection) : nullptr);
+				if (!Collection)
+				{
+					bool Used=false;
+					for (const auto& Row : SourceCaptured) Used |= OwnedDefinitionField(Row.Value.Get(),Field.Key)!=nullptr;
+					for (const auto& Row : Items.GetObjectItems()) Used |= OwnedDefinitionField(Row.Value.Get(),Field.Key)!=nullptr;
+					if (!Used) continue;
+				}
 				if (!Collection || !Collection->Contract || !Collection->CapturedItems)
 					return Fail(OutError, TEXT("keyed_reference_collection_missing"), FString::Printf(TEXT("Reference field '%s' requires captured target collection '%s' and its contract."), *Field.Key, *Spec.TargetCollection), SourceUnit, Field.Key);
 				const FString IdentityField = Collection->Contract->ReferenceIdentityField.IsEmpty()
@@ -1683,13 +1724,14 @@ namespace UE::UAI::HjsonWorkspace
 					{
 						FWorkspaceError FieldError;
 						auto ResolveReference = [&](FWorkspaceError& OutError) -> bool {
-							const auto& Spec = Field.Value; const auto& Target = Targets.FindChecked(Spec.TargetCollection);
+							const auto& Spec = Field.Value;
 							const auto* Before = SourceCaptured.Find(Item.Key);
 							const auto* Original = Before ? OwnedDefinitionField(Before->Get(), Field.Key) : nullptr;
 							const auto* Value = OwnedDefinitionField(Item.Value.Get(), Field.Key);
 							bool bCaptured = bProject;
 							if (!Value && !bProject) { Value = Original; bCaptured = true; }
 							if (!Value) return true;
+							const auto& Target = Targets.FindChecked(Spec.TargetCollection);
 							auto ReadKeys = [&](const FUeAgentCanonicalValue& Input, bool bIdentity, TArray<FString>& Keys) {
 								auto Reject = [&](const FString& Reason, int32 Index = INDEX_NONE, const FString* Key = nullptr) {
 									auto Diagnostic = UE::UAI::Contract::FDiagnostic::Failure(TEXT("keyed_reference_value_invalid"),
@@ -1982,7 +2024,9 @@ namespace UE::UAI::HjsonWorkspace
 				return FailAt(OutError, TEXT("keyed_record_schema_invalid"), TEXT("The captured record schema requires a properties object containing field defaults."), SourceUnit, TEXT("/properties"), nullptr, MakeShared<FJsonValueString>(TEXT("captured properties object")), true);
 			const auto Defaults = DefaultFields ? ObjectMap(DefaultFields->Get()) : TMap<FString, FUeAgentCanonicalValueRef>();
 			FExactItems Captured;
-			if (!TryCapturedItems(CapturedItems, Contract, SourceUnit, Captured, OutError)) return false;
+			TArray<FString> CapturedOrder;
+			if (!TryCapturedItems(CapturedItems, Contract, SourceUnit, Captured, OutError,
+				Contract.bRetainCapturedArrayOrder ? &CapturedOrder : nullptr)) return false;
 			TMap<FString, FUeAgentCanonicalValueRef> CapturedNameIdentities;
 			if (Contract.bMapKeyUsesNameIdentity)
 				for (const auto& Item : Captured) CapturedNameIdentities.Add(Item.Key, Item.Value);
@@ -2102,7 +2146,7 @@ namespace UE::UAI::HjsonWorkspace
 								bool bChanged = false;
 								if (!ResolveKeyedItemsFromParent(Field.Value.Get(), Original->Get(),
 									SourceUnit, **ChildContract,
-									ChildRecordDefaults, Resources, Resolved, bChanged, OutError, ChildNestedDefaults, EKeyedItemInputKind::VisibleDesiredState, nullptr,
+									ChildRecordDefaults, Resources, Resolved, bChanged, OutError, ChildNestedDefaults, EKeyedItemInputKind::VisibleDesiredState, ReferenceContext,
 									VisibleSource && VisibleSource->Get(Item.Key) ? VisibleSource->Get(Item.Key)->Get(Field.Key) : nullptr,
 									Before ? &Before->Get() : RecordSchema))
 								{
@@ -2200,8 +2244,22 @@ namespace UE::UAI::HjsonWorkspace
 					if (!Desired.Contains(Item.Key))
 						return FailAt(OutError, TEXT("keyed_item_remove_unsupported"), FString::Printf(TEXT("Collection '%s' does not allow removing captured item '%s'."), *Contract.RootField, *Item.Key), SourceUnit, TEXT("/") + EscapeJsonPointerSegment(Item.Key), nullptr, MakeShared<FJsonValueString>(TEXT("retain this captured item")));
 			TArray<TPair<FString, FUeAgentCanonicalValueRef>> Ordered;
-			for (const auto& Item : Desired) Ordered.Add(Item);
-			Ordered.Sort([](const auto& A, const auto& B) { return A.Key.Compare(B.Key, ESearchCase::CaseSensitive) < 0; });
+			Ordered.Reserve(Desired.Num());
+			if (CapturedOrder.Num() == Desired.Num())
+			{
+				for (const FString& Key : CapturedOrder)
+				{
+					const auto* Record = Desired.Find(Key);
+					if (!Record) { Ordered.Reset(); break; }
+					Ordered.Emplace(Key, *Record);
+				}
+			}
+			if (Ordered.Num() != Desired.Num())
+			{
+				// Additions, removals and other collection policies use the original ordering.
+				for (const auto& Item : Desired) Ordered.Add(Item);
+				Ordered.Sort([](const auto& A, const auto& B) { return A.Key.Compare(B.Key, ESearchCase::CaseSensitive) < 0; });
+			}
 			FUeAgentStateSemanticError BuildError;
 			if (Contract.CapturedRecordIdentityField.IsEmpty())
 			{

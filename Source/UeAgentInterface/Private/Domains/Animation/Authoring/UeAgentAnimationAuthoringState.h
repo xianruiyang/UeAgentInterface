@@ -11,6 +11,7 @@
 class UObject;
 
 namespace UeAgentAnimationAuthoring {
+TSet<FName> GetDomainOwnedRootProperties(EAssetKind Kind);
 UEAGENTINTERFACE_API bool BuildAssetSnapshotReadRequests(
     const FProfile &Profile, UObject *Asset, const FString &CanonicalAssetPath,
     bool bExpectedAbsent,

@@ -45,7 +45,7 @@
 
 - category key 是清理后的完整 UE `Category` path，以 `|` 保留层级；无有效 Category 的属性进入 `General`。
 - Category 在每组只出现一次，组内属性以属性名为 key；`type` 表达真实值类型，`value` 是直接值。
-- 导出条目的可选 `definition` 对应所属 `definitions.hjson` 内 `definitions` 对象的 key；同文件的 `enums[definition]` 提供该定义的枚举候选。嵌套字段/元素定义若是 `collection:...` 短引用，则匹配定义条目的 `ref` 字段，不从名称或编号推算。不能用 `type` 作为定义 key。上例省略只读引用；编辑值时保留实际导出的 `type` 和 `definition`。
+- 导出属性的 `definition` 对应所属 `definitions.hjson` 的目录键。同文件的 `enums[definition]` 提供该定义的枚举候选。嵌套字段、元素和时间线上下文中的 `collection:...` 引用按完整字符串匹配目录条目的 `ref`。例如，原生类型键 `/Script/CoreUObject.FrameNumber` 可登记为 `collection:FrameNumber`。编辑时沿用实际导出的 `type`、`definition` 和 `ref`。旧工作区保留已发布绑定，时间线上下文仍接受原有定义身份。
 - `float`、`bool`、整数等基础类型不因属性约束或候选变化而编号；enum/struct 使用完整原生路径，bitmask 和 PCG selector 分别表达为 `bitmask<完整枚举路径>`、`pcg_selector<完整结构路径>`，容器递归保留元素类型。`instanced_struct` 的实际载荷类型仍由值中的 `struct_path` 表达。完整属性定义按类型、可编辑性、约束和候选等共享，定义别名仅在所属目录有效，不是跨导出的类型身份。
 - 定义去重保留候选顺序、作用域和非数值约束；数值上下限按精确数值归一，JSON 对象字段顺序不影响共享。不同候选集合不能仅因 enum 类型相同而合并。
 - 定义别名也使用公共 `X`、`X#2` 规则：例如不同约束的条目可分别引用 `definition: float` 和 `definition: "float#2"`，但两者的 `type` 都是 `float`。同一完整合同只导出一个定义，属性各自的值不会因共享定义而合并。类、枚举和结构引用按真实类型身份复用，不按引用次数编号。

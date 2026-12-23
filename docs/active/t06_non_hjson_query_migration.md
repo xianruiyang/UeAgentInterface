@@ -8,7 +8,7 @@ The inventory is:
 
 - asset state: `asset.collection`, `asset.registry_record`, `asset.relations`, `asset.sample`, `asset.validation`;
 - configuration and Editor state: `config.resolved_value`, `config.section`, `editor.dirty_resources`, `editor.open_assets`;
-- content-graph state: `content_graph.summary`, `content_graph.structure`, `content_graph.items`, `content_graph.relations`, `content_graph.properties`, `content_graph.diagnostics`, `content_graph.compound`;
+- native content-graph state and compiled diagnostics: `content_graph.compound` and `content_graph.diagnostics`;
 - Landscape state: `landscape.height.read`;
 - project state: `project.platform`, `project.settings`, `project.summary`, `project.validation`;
 - reference state: `reference.origin.resolve`;
@@ -56,7 +56,7 @@ Its single `relation_graph` state entry contains stable Asset Registry identity 
 
 The production service composes the audited Asset/Project, World, ContentGraphRead, and Landscape descriptor registries. It resolves every provider from the cached frozen process `DomainCapability` authority at execution time; it does not construct or retain a local provider registry. Real native hooks execute on the game thread with the current Editor/World context, a resource accounting tracker, and the shared response projector. They are read-only and do not save or mutate assets. Projection returns the complete selected result and is not rejected because an estimated total token count is large.
 
-Content-graph reads use one staged owner. `content_graph.structure` discovers readable graph/container names without expanding nodes, relations, properties, or diagnostics. `content_graph.items` selects current items with `items`/`item_kinds` and requests their exposed top-level keys with `fields`. Dynamic `pin_interface` is omitted by default and returned only when explicitly requested for selected nodes. `content_graph.compound` is the explicit multi-facet batch form, not the default discovery call.
+Content-graph reads use one staged owner. The `structure` section of `content_graph.compound` discovers readable graph/container names without expanding nodes, relations, properties, or diagnostics. The `items` section of `content_graph.compound` selects current items with `items`/`item_kinds` and requests their exposed top-level keys with `fields`. Dynamic `pin_interface` is omitted by default and returned only when explicitly requested for selected nodes. Use `input.section` with that section's typed `options` for a single native slice, or `input.sections` with optional `roots` for a combined read. Results are grouped under `payload.sections`. Use `asset.find` for editable draft locations.
 
 TextureGraph node titles are projected through the same native-identity ordered
 alias allocator as HJSON. Two nodes with the same title have distinct public
@@ -65,9 +65,9 @@ or `items`. Query projection does not rename native nodes or change their
 authoring identity. Genuine unresolved/ambiguous names still fail explicitly.
 
 For a known Level property, pass the current public `owners` and requested
-`fields` to `content_graph.properties`. The existing hierarchy selector resolves
+`fields` to the `properties` section of `content_graph.compound`. The existing hierarchy selector resolves
 Actor/Component owners before the native snapshot captures those fields; it does
-not first materialize every reflected value in the Level. `content_graph.items`
+not first materialize every reflected value in the Level. The `items` section of `content_graph.compound`
 uses the same native topology owner, retaining public identity and requested
 geometry without materializing unrequested ordinary property values. The
 original composition identity/order and readable alias allocator supply names
@@ -172,9 +172,8 @@ silently ignored.
 
 `world.selection` freezes the current actor selection at the public Query boundary. The world facet is required, but a selection is a collection result rather than a required non-empty context identity: no selected actors therefore returns a successful complete snapshot with zero entries. It must not fail with `execution_context_required_facet_missing` or synthesize a placeholder identity.
 
-For each single `content_graph` facet, the public success payload is the business
-projection itself with the minimal shape `{"entries":[...]}`.
-`content_graph.compound` instead returns `{"sections":{...}}`, grouping each
+The standalone `content_graph.diagnostics` query returns `{"entries":[...]}`.
+Single and multiple section reads through `content_graph.compound` return `{"sections":{...}}`, grouping each
 requested business category once. It never exposes a cursor, snapshot/revision,
 owner, selector, command envelope, or any hash/GUID-like
 machine identity. The internal typed snapshot keeps those fields for service
@@ -233,7 +232,7 @@ The final manifest projects these contracts into their ordinary domain
 namespaces. Callers import only `uai`, use `uai.connect_project()` for the local project, and use
 methods such as `client.project.summary(...)`,
 `client.asset.relations(target, {"direction":"dependencies"})`,
-`client.content_graph.items(...)`, and
+`client.content_graph.compound(target, input={"section": "items", "options": {}})`, and
 `client.landscape.height_read(...)`. `client.execute(...)`,
 `client.execute_exact(...)`, and `ueagentinterfacecmd exec` share the same generated
 catalog, Client, Protocol, and Transport. No T06-specific Python binding

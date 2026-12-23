@@ -30,6 +30,7 @@
 #include "RigEditor/IKRigController.h"
 #include "UObject/StrongObjectPtr.h"
 #include "ObjectTools.h"
+#include "UObject/GCObject.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
@@ -46,6 +47,73 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 
 	namespace
 	{
+		// The engine collapses all FGCObject edges to one transient UObject.
+		// On refusal only, sample one direct holder and the actual referenced
+		// descendant per reported target in a single visit to that bridge.
+		class FDeleteGCReferenceSamples final : public FReferenceCollector
+		{
+		public:
+			void Add(UObject* Target, const TSharedRef<FJsonObject>& Actual)
+			{
+				const TSharedRef<FJsonObject> Sample = MakeShared<FJsonObject>();
+				Sample->SetStringField(TEXT("status"), TEXT("unresolved"));
+				Actual->SetObjectField(TEXT("gc_reference_sample"), Sample);
+				Pending.Add(Target, Sample);
+			}
+
+			void Collect()
+			{
+				if (!Pending.IsEmpty() && FGCObject::GGCObjectReferencer && !IsGarbageCollecting())
+				{
+					FGCScopeGuard Guard;
+					UGCObjectReferencer::AddReferencedObjects(FGCObject::GGCObjectReferencer, *this);
+				}
+			}
+
+			bool IsIgnoringArchetypeRef() const override { return false; }
+			bool IsIgnoringTransient() const override { return false; }
+
+		private:
+			void HandleObjectReference(UObject*& Object, const UObject*, const FProperty*) override
+			{
+				if (Pending.IsEmpty() || !IsValid(Object)) return;
+				for (UObject* Outer = Object; Outer; Outer = Outer->GetOuter())
+				{
+					const TSharedRef<FJsonObject>* Sample = Pending.Find(Outer);
+					if (!Sample) continue;
+					FString Owner;
+					if (FGCObject::GGCObjectReferencer->GetReferencerName(Object, Owner, true) && !Owner.IsEmpty())
+					{
+						(*Sample)->SetStringField(TEXT("status"), TEXT("identified"));
+						(*Sample)->SetStringField(TEXT("object_path"), Object->GetPathName());
+						(*Sample)->SetStringField(TEXT("referencer_name"), Owner);
+						Pending.Remove(Outer);
+					}
+				}
+			}
+
+			TMap<UObject*, TSharedRef<FJsonObject>> Pending;
+		};
+
+		struct FNativeDeleteIdentity
+		{
+			explicit FNativeDeleteIdentity(UObject* InObject)
+				: Object(InObject), Path(InObject->GetPathName()), Ownership(InObject->GetMaskedFlags(RF_Public | RF_Standalone)),
+				  bWasAsset(InObject->IsAsset()) {}
+
+			bool Matches() const
+			{
+				const UObject* Live = Object.Get();
+				return Live && !Live->GetOutermost()->IsDirty() && Live->GetPathName() == Path
+					&& Live->GetMaskedFlags(RF_Public | RF_Standalone) == Ownership && Live->IsAsset() == bWasAsset;
+			}
+
+			TWeakObjectPtr<UObject> Object;
+			FString Path;
+			EObjectFlags Ownership;
+			bool bWasAsset;
+		};
+
 		FDiagnostic DeleteFact(const FString& Code, const FString& Reason, const FString& Target,
 			const FString& Path, TSharedPtr<FJsonValue> Actual, TSharedPtr<FJsonValue> Expected,
 			const FString& Stage = TEXT("asset_delete"))
@@ -600,7 +668,7 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 					}
 				}
 				bool bNativeDeletionStarted = false;
-				auto RollbackAndReadback = [&]()
+				auto RollbackAndReadback = [&](const bool bOriginalAlreadyVerified = false)
 				{
 					UE::UAI::Contract::FDiagnostic RecoveryError;
 					const auto ConfirmRestoredState = [&](UE::UAI::Contract::FDiagnostic& Error)
@@ -633,14 +701,14 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 						}
 						return true;
 					};
-					bool bRolledBack;
-					if (bNativeDeletionStarted)
+					bool bRolledBack = bOriginalAlreadyVerified;
+					if (!bOriginalAlreadyVerified && bNativeDeletionStarted)
 					{
 						bRolledBack = UeAgentAuthoringOperationApply::TryRestorePackageDurability(
 							DurableTargets[0].GetPackageName(), false, Session.ToSharedRef(), Backend,
 							FencingToken, Resources, RecoveryError, ConfirmRestoredState);
 					}
-					else
+					else if (!bOriginalAlreadyVerified)
 					{
 						FDurableReceipt RollbackReceipt;
 						FAssetDurableError RollbackError;
@@ -727,13 +795,14 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 				};
 				// Close only selected, preflight-clean assets before UE scans memory
 				// references. DeleteSingleObject closes too late for that scan.
+				bool bChangedNativeLifecycle = false;
 				if (auto* Editors = GEditor ? GEditor->GetEditorSubsystem<UAssetEditorSubsystem>() : nullptr)
 				{
 					for (int32 Index = 0; Index < Work.Num(); ++Index)
 					{
 						const auto& Target = Work[Index];
 						if (Target.bBlocked || !Target.Asset) continue;
-						Editors->CloseAllEditorsForAsset(Target.Asset);
+						bChangedNativeLifecycle |= Editors->CloseAllEditorsForAsset(Target.Asset) > 0;
 						const auto RemainingEditors = Editors->FindEditorsForAssetAndSubObjects(Target.Asset);
 						if (!RemainingEditors.IsEmpty())
 						{
@@ -749,11 +818,13 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 				{
 					if (!Target.bBlocked && Target.Asset)
 					{
+						bChangedNativeLifecycle |= Target.Asset->IsA<UAnimSequenceBase>();
 						ReleaseTransientAssetControllers(Target.Asset);
 						if (UIKRigDefinition* Rig = Cast<UIKRigDefinition>(Target.Asset))
 						{
 							if (UIKRigController* Controller = Cast<UIKRigController>(Rig->Controller))
 							{
+								bChangedNativeLifecycle = true;
 								ReleasedRigControllers.Add({Rig->GetPathName(), TStrongObjectPtr<UIKRigController>(Controller)});
 								Controller->GetAssetPtr() = nullptr;
 								Rig->Controller = nullptr;
@@ -766,8 +837,18 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 				bool bAllEngineStringTables = !NativeDeleteSet.IsEmpty();
 				for (const FTargetWork& Target : Work)
 				{
-					if (Target.bBlocked || !Target.Asset)
+					if (Target.bBlocked)
 					{
+						continue;
+					}
+					if (!Target.Asset)
+					{
+						// An unloaded non-table still makes this a mixed selection.
+						// Never turn it into a string-table-only force route.
+						if (bAllEngineStringTables)
+							bAllEngineStringTables = FAssetRegistryModule::GetRegistry()
+								.GetAssetByObjectPath(FSoftObjectPath(Target.ObjectPath), true)
+								.AssetClassPath == UStringTable::StaticClass()->GetClassPathName();
 						continue;
 					}
 					bHasOwnedWorldSet |= Cast<UWorld>(Target.Asset) != nullptr
@@ -775,8 +856,8 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 					bAllEngineStringTables &=
 						HasOnlyEngineStringTableRegistrationReference(Target.Asset);
 				}
-				TArray<TWeakObjectPtr<UObject>> NativeObjectsBeforeDelete;
-				for (UObject* Object : NativeDeleteSet) NativeObjectsBeforeDelete.Add(Object);
+				TArray<FNativeDeleteIdentity> NativeObjectsBeforeDelete;
+				for (UObject* Object : NativeDeleteSet) NativeObjectsBeforeDelete.Emplace(Object);
 				bNativeDeletionStarted = !NativeDeleteSet.IsEmpty();
 				const int32 DeletedCount = NativeDeleteSet.IsEmpty()
 					? 0
@@ -793,10 +874,12 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 					// Raw referencer lists include same-package/generated objects and
 					// cannot be interpreted as blockers without this filtering.
 					TArray<UObject*> LiveNativeObjects;
-					for (const TWeakObjectPtr<UObject>& Object : NativeObjectsBeforeDelete)
-						if (Object.IsValid()) LiveNativeObjects.Add(Object.Get());
+					for (const FNativeDeleteIdentity& Before : NativeObjectsBeforeDelete)
+						if (UObject* Live = Before.Object.Get()) LiveNativeObjects.Add(Live);
 					TMap<FString, FDiagnostic> ReferenceFailuresByPackage;
 					TArray<FString> BlockingObjects;
+					TArray<TSharedRef<FJsonObject>> ReferenceFacts;
+					FDeleteGCReferenceSamples GCSamples;
 					if (!LiveNativeObjects.IsEmpty())
 					{
 						FAssetDeleteModel ReferenceModel(LiveNativeObjects);
@@ -820,6 +903,10 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 							Actual->SetNumberField(TEXT("memory_reference_count"), Pending->RemainingMemoryReferences);
 							Actual->SetField(TEXT("disk_referencers"), DeleteStringArray(DiskReferencers));
 							Actual->SetField(TEXT("memory_referencers"), DeleteStringArray(MemoryReferencers));
+							if (FGCObject::GGCObjectReferencer && Pending->MemoryReferences.ExternalReferences.ContainsByPredicate(
+								[](const FReferencerInformation& Ref) { return Ref.Referencer == FGCObject::GGCObjectReferencer; }))
+								GCSamples.Add(Object, Actual);
+							ReferenceFacts.Add(Actual);
 							auto Expected = MakeShared<FJsonObject>();
 							Expected->SetNumberField(TEXT("disk_reference_count"), 0);
 							Expected->SetNumberField(TEXT("memory_reference_count"), 0);
@@ -831,6 +918,7 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 								*FString::Join(DiskReferencers, TEXT(",")), *FString::Join(MemoryReferencers, TEXT(",")));
 						}
 					}
+					GCSamples.Collect();
 					BlockingObjects.Sort();
 					const auto NativeCountFailure = DeleteFact(TEXT("asset_delete_native_delete_failed"),
 						TEXT("Native deletion reported a deleted-object count different from the requested set."),
@@ -838,7 +926,34 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 					Result.Diagnostic = NativeCountFailure;
 					for (const auto& Pair : ReferenceFailuresByPackage) Result.Diagnostic.Append(Pair.Value);
 					Result.Diagnostic.ActualEvidence = DeleteStringArray(BlockingObjects);
-					RollbackAndReadback();
+					bool bOriginalVerified = false;
+					if (DeletedCount == 0 && !bHasOwnedWorldSet && !bAllEngineStringTables && !bChangedNativeLifecycle
+						&& !ReferenceFailuresByPackage.IsEmpty())
+					{
+						auto ConfirmOriginalNativeState = [&]()
+						{
+							for (const FNativeDeleteIdentity& Before : NativeObjectsBeforeDelete)
+								if (!Before.Matches()) return false;
+							const IAssetRegistry& Registry = FAssetRegistryModule::GetRegistry();
+							for (const FTargetWork& Target : Work)
+							{
+								if (Target.bBlocked) continue;
+								UObject* const Live = FindObject<UObject>(nullptr, *Target.ObjectPath);
+								if (Live != Target.Asset || (Live && !Live->IsAsset() && !Live->HasAnyFlags(RF_Public | RF_Standalone))
+									|| !Registry.GetAssetByObjectPath(FSoftObjectPath(Target.ObjectPath), true).IsValid()
+									|| (!Target.Asset && FindPackage(nullptr, *Target.PackageName))) return false;
+							}
+							return true;
+						};
+						FAssetDurableError ProofError;
+						bOriginalVerified = TryConfirmUnchangedNativeDelete(Session.ToSharedRef(), FencingToken,
+							ConfirmOriginalNativeState, Resources, ProofError);
+						if (!bOriginalVerified && !ProofError.IsEmpty())
+							UE_LOG(LogTemp, Verbose, TEXT("Asset delete original-state check: %s"), *ProofError.Code);
+					}
+					for (const TSharedRef<FJsonObject>& Facts : ReferenceFacts)
+						Facts->SetBoolField(TEXT("original_state_verified_without_reload"), bOriginalVerified);
+					RollbackAndReadback(bOriginalVerified);
 					for (int32 Index = 0; Index < Work.Num(); ++Index)
 					{
 						if (!Work[Index].bBlocked)

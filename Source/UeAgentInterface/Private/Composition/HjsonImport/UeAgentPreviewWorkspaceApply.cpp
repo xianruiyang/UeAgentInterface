@@ -88,14 +88,9 @@ namespace UE::UAI::Composition::HjsonImport
 	bool FPreviewWorkspaceApply::Prepare(const FPreparedAuthoringImport& Import,
 		FSemanticWorkspaceChangeProjection& Projection, HjsonWorkspace::FWorkspaceError& Error)
 	{
-		Profiles.Reset();
-		Locals.Reset();
 		LocateFailure = [Workspace = Import.GetWorkspace()](HjsonWorkspace::FWorkspaceError& Failure)
 			{ Failure.LocateUnits(Workspace->GetUnitSources()); };
-		TMap<int32, TArray<TSharedPtr<FJsonValue>>> Descriptors;
-		TMap<int32, FString> Names;
-		TMap<int32, FString> Sources;
-		TArray<FString> PreviewUnits;
+		TArray<FNativePreviewEdit> Edits;
 		for (const auto& UnitId : Projection.ChangedUnitIds)
 		{
 			const auto* Unit = Import.GetWorkspace()->GetModel()->FindUnit(UnitId);
@@ -112,19 +107,39 @@ namespace UE::UAI::Composition::HjsonImport
 				SetPreviewFailure(Error, MoveTemp(Diagnostic), UnitId, TEXT("preview_prepare"), {}, {}, LocateFailure);
 				return false;
 			}
-			int32 Index = INDEX_NONE;
 			const auto& Identity = Change->GetIdentity();
-			const FString LocalGroup = Identity.GetSelector(TEXT("preview_local_group"));
+			Edits.Add({UnitId,Identity.GetSelector(TEXT("asset_path")),Identity.GetSelector(TEXT("preview_target")),
+				Identity.GetSelector(TEXT("preview_local_group")),Identity.GetSelector(TEXT("preview_profile_index")),Identity.GetSelector(TEXT("preview_profile")),*Descriptor});
+		}
+		if (!PrepareNative(Edits,Error)) return false;
+		for (const auto& Edit:Edits)
+		{
+			Projection.PropertyChangesByUnitId.Remove(Edit.Source);
+			Projection.ChangedUnitIds.Remove(Edit.Source);
+		}
+		return true;
+	}
+	bool FPreviewWorkspaceApply::PrepareNative(const TArray<FNativePreviewEdit>& Edits,HjsonWorkspace::FWorkspaceError& Error)
+	{
+		Profiles.Reset();Locals.Reset();
+		TMap<int32,TArray<TSharedPtr<FJsonValue>>> Descriptors;
+		TMap<int32,FString> Names,Sources;
+		for (const auto& Edit:Edits)
+		{
+			int32 Index=INDEX_NONE;
+			const FString& UnitId=Edit.Source;
+			const FString& LocalGroup=Edit.Group;
+			const auto* Descriptor=&Edit.Descriptor;
 			if (!LocalGroup.IsEmpty())
 			{
-				const auto State = AssetPreview::FindLocalState(Identity.GetSelector(TEXT("asset_path")), Identity.GetSelector(TEXT("preview_target")));
+				const auto State = AssetPreview::FindLocalState(Edit.Asset, Edit.Target);
 				if (!State)
 				{
 					auto Diagnostic = MissingPreviewOwner(TEXT("preview_local_owner_unavailable"),
 						TEXT("No local preview state exists for the requested asset and preview target"),
 						TEXT("preview_prepare"), TEXT("local_preview_state_present"));
-					Diagnostic.InternalContext = Identity.GetSelector(TEXT("preview_target"));
-					SetPreviewFailure(Error, MoveTemp(Diagnostic), UnitId, TEXT("preview_prepare"), Identity.GetSelector(TEXT("asset_path")), {*Descriptor}, LocateFailure);
+					Diagnostic.InternalContext = Edit.Target;
+					SetPreviewFailure(Error, MoveTemp(Diagnostic), UnitId, TEXT("preview_prepare"), Edit.Asset, {*Descriptor}, LocateFailure);
 					return false;
 				}
 				FLocalApply* Plan = Locals.FindByPredicate([&](const FLocalApply& Candidate)
@@ -142,22 +157,20 @@ namespace UE::UAI::Composition::HjsonImport
 				int32 Dot;
 				if (Field.FindChar(TEXT('.'), Dot)) Field.LeftInline(Dot);
 				Plan->Fields.Add(FName(Field));
-				PreviewUnits.Add(UnitId);
 				continue;
 			}
-			if (!LexTryParseString(Index, *Identity.GetSelector(TEXT("preview_profile_index"))) || Index < 0)
+			if (!LexTryParseString(Index, *Edit.ProfileIndex) || Index < 0)
 			{
 				auto Diagnostic = PreviewFailure(TEXT("preview_profile_identity_invalid"),
 					TEXT("The preview profile index must be a non-negative integer"), TEXT("preview_prepare"), TEXT("preview_profile_index"),
-					MakeShared<FJsonValueString>(Identity.GetSelector(TEXT("preview_profile_index"))),
+					MakeShared<FJsonValueString>(Edit.ProfileIndex),
 					MakeShared<FJsonValueString>(TEXT("non-negative integer")));
-				SetPreviewFailure(Error, MoveTemp(Diagnostic), UnitId, TEXT("preview_prepare"), Identity.GetSelector(TEXT("asset_path")), {*Descriptor}, LocateFailure);
+				SetPreviewFailure(Error, MoveTemp(Diagnostic), UnitId, TEXT("preview_prepare"), Edit.Asset, {*Descriptor}, LocateFailure);
 				return false;
 			}
-			Names.Add(Index, Identity.GetSelector(TEXT("preview_profile")));
+			Names.Add(Index, Edit.Profile);
 			Sources.FindOrAdd(Index, UnitId);
 			Descriptors.FindOrAdd(Index).Add(*Descriptor);
-			PreviewUnits.Add(UnitId);
 		}
 		auto* Settings = UAssetViewerSettings::Get();
 		for (const auto& Pair : Descriptors)
@@ -200,13 +213,6 @@ namespace UE::UAI::Composition::HjsonImport
 		for (auto& Plan : Locals)
 		{
 			if (!PrepareLocal(Plan, Error)) return false;
-		}
-		// The asset adapter receives only asset mutations. Preview uses the same
-		// parsed descriptors and native property transaction, with its own owner.
-		for (const FString& Unit : PreviewUnits)
-		{
-			Projection.PropertyChangesByUnitId.Remove(Unit);
-			Projection.ChangedUnitIds.Remove(Unit);
 		}
 		return true;
 	}

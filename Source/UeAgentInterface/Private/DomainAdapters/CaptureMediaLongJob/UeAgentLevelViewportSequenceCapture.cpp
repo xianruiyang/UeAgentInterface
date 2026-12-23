@@ -23,11 +23,11 @@
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
 #include "LevelEditorViewport.h"
+#include "Misc/App.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Serialization/JsonSerializer.h"
 
-#include <openssl/sha.h>
 
 namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 {
@@ -68,21 +68,6 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			return true;
 		}
 
-		FString PixelSha256(const TArray<FColor>& Pixels)
-		{
-			uint8 Digest[SHA256_DIGEST_LENGTH];
-			SHA256(
-				reinterpret_cast<const uint8*>(Pixels.GetData()),
-				Pixels.Num() * sizeof(FColor),
-				Digest);
-			FString Hex;
-			Hex.Reserve(SHA256_DIGEST_LENGTH * 2);
-			for (const uint8 Byte : Digest)
-			{
-				Hex += FString::Printf(TEXT("%02x"), Byte);
-			}
-			return TEXT("sha256:") + Hex;
-		}
 	}
 
 	class FLevelViewportSequenceCapture::FImpl final
@@ -182,7 +167,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		bool Tick(
 			TSharedPtr<FJsonObject>& OutData,
 			bool& bOutComplete,
-			UE::UAI::Contract::FDiagnostic& OutError)
+			UE::UAI::Contract::FDiagnostic& OutError, FEncodedPngs& Pngs)
 		{
 			OutData.Reset();
 			bOutComplete = false;
@@ -283,6 +268,15 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				OutError.TargetPath = PreviewAssetPath;
 				return false;
 			}
+			if (ColdDrawsRemaining > 0)
+			{
+				if (LastPreviewRenderFrame == GFrameCounter) return true;
+				ViewportClient->Viewport->Invalidate();
+				ViewportClient->Viewport->Draw(false);
+				LastPreviewRenderFrame = GFrameCounter;
+				--ColdDrawsRemaining;
+				return true;
+			}
 			if (bContinuousSampling && ViewportClient && ViewportClient->Viewport && LastPreviewRenderFrame != GFrameCounter)
 			{
 				// Rendering is part of native preview simulation (GPU work, scene-depth
@@ -299,12 +293,12 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				--FramesUntilSample;
 				return true;
 			}
-			if (bAssetPreview && FPlatformTime::Seconds() - StartSeconds < WarmupSeconds + (bTimelineSampling ? 0 : SheetFrames.Num() * IntervalSeconds))
+			if (bAssetPreview && FPlatformTime::Seconds() - StartSeconds < WarmupSeconds + (bTimelineSampling ? 0 : RawFrames.Num() * IntervalSeconds))
 				return true;
 			if (bTimelineSampling && !bTimelineFramePrepared)
 			{
 				TSharedPtr<FJsonObject> Status;
-				const double Time = TimelineStartSeconds + SheetFrames.Num() * TimelineStepSeconds;
+				const double Time = TimelineStartSeconds + RawFrames.Num() * TimelineStepSeconds;
 				if (bContinuousSampling)
 				{
 					if (!ContinuousCapture.Advance(PreviewContext, Time, bTimelineFramePrepared, OutError)) return false;
@@ -327,7 +321,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				if (Encoded != LastConfiguration)
 				{
 					auto Boundary = MakeShared<FJsonObject>();
-					Boundary->SetNumberField(TEXT("first_frame"), SheetFrames.Num());
+					Boundary->SetNumberField(TEXT("first_frame"), RawFrames.Num());
 					Boundary->SetNumberField(TEXT("observed_time_seconds"), SampleSeconds);
 					Boundary->SetObjectField(TEXT("configuration"), Configuration);
 					ConfigurationChanges.Add(MakeShared<FJsonValueObject>(Boundary));
@@ -352,9 +346,16 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			}
 			TArray<FColor> Resized;
 			FIntPoint ResizedSize;
-			const bool bResized = bAssetPreview
-				? FCaptureImageProcessing::ResizePixelsToSize(Pixels, Size, OutputSize, Resized, ResizedSize, OutError)
-				: FCaptureImageProcessing::ResizePixelsMaxSize(Pixels, Size, MaxSize, Resized, ResizedSize, OutError);
+			bool bResized = true;
+			if (!bAssetPreview)
+				bResized = FCaptureImageProcessing::ResizePixelsMaxSize(MoveTemp(Pixels), Size, MaxSize, Resized, ResizedSize, OutError);
+			else if (OutputSize == Size && Size.X > 0 && Size.Y > 0 && Pixels.Num() == int64(Size.X) * Size.Y)
+			{
+				Resized = MoveTemp(Pixels);
+				ResizedSize = Size;
+			}
+			else
+				bResized = FCaptureImageProcessing::ResizePixelsToSize(Pixels, Size, OutputSize, Resized, ResizedSize, OutError);
 			if (!bResized)
 			{
 				return false;
@@ -367,7 +368,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				if (CaptureInfo->TryGetBoolField(TEXT("realtime_state_restored"), bFrameRealtimeRestored))
 					bRealtimeStateRestored &= bFrameRealtimeRestored;
 			}
-			const int32 FrameIndex = SheetFrames.Num();
+			const int32 FrameIndex = RawFrames.Num();
 			if (FrameIndex == 0)
 			{
 				CommonSize = ResizedSize;
@@ -389,7 +390,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			const FString RawPath = bSingleImage ? SheetPath : FString::Printf(
 				TEXT("%s_frame_%03d.%s"), *RawBase, FrameIndex, *Format);
 			if (!FCaptureImageProcessing::WriteCompressedImage(
-					Resized, ResizedSize, Format, Quality, RawPath, OutError))
+					Resized, ResizedSize, Format, Quality, RawPath, OutError, true, &Pngs))
 			{
 				return false;
 			}
@@ -433,15 +434,20 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				Frame->SetNumberField(TEXT("requested_render_width"), RequestedRenderSize.X);
 				Frame->SetNumberField(TEXT("requested_render_height"), RequestedRenderSize.Y);
 			}
-			Frame->SetStringField(TEXT("pixel_sha256"), PixelSha256(Resized));
+			const auto* Png = Pngs.Find(FPaths::ConvertRelativePathToFull(RawPath));
+			Frame->SetStringField(TEXT("pixel_sha256"), Png && Png->bUnmodifiedAlpha ? Png->PixelHash
+				: FCaptureImageProcessing::PixelDigest(Resized.GetData(), int64(Resized.Num()) * sizeof(FColor)));
 			Frame->SetStringField(TEXT("raw_file_path"), RawPath);
 			Frame->SetNumberField(TEXT("sheet_tile_index"), FrameIndex);
 			RawFrames.Add(MakeShared<FJsonValueObject>(Frame));
-			SheetFrames.Add(MoveTemp(Resized));
+			if (!bSingleImage)
+			{
+				if (FrameIndex == 0 && !Sheet.Initialize(FrameCount, CommonSize, Parameters, OutError)) return false;
+				if (!Sheet.Append(Resized, FString::Printf(TEXT("F%d"), FrameIndex), OutError)) return false;
+			}
 			bTimelineFramePrepared = false;
-			Labels.Add(FString::Printf(TEXT("F%d"), FrameIndex));
 
-			if (SheetFrames.Num() < FrameCount)
+			if (RawFrames.Num() < FrameCount)
 			{
 				FramesUntilSample = FMath::Max(0, IntervalFrames - 1);
 				return true;
@@ -455,20 +461,11 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				SheetData->SetNumberField(TEXT("height"), CommonSize.Y);
 				SheetData->SetNumberField(TEXT("bytes"), IFileManager::Get().FileSize(*SheetPath));
 			}
-			else if (!FCaptureImageProcessing::WriteFrameSequenceSheetImage(
-					SheetFrames,
-					Labels,
-					CommonSize,
-					Parameters,
-					Format,
-					Quality,
-					SheetPath,
-					SheetData,
-					OutError))
+			else if (!Sheet.Write(Parameters, Format, Quality, SheetPath, SheetData, OutError, &Pngs))
 			{
 				return false;
 			}
-			OutputPaths.Add(SheetPath);
+			if (!bSingleImage) OutputPaths.Add(SheetPath);
 			RestoreViewport();
 			if (!bRealtimeStateRestored || !bSequenceRealtimeRestored)
 			{
@@ -496,6 +493,8 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			const TSharedRef<FJsonObject> Metadata = MakeShared<FJsonObject>();
 			Metadata->SetStringField(
 				TEXT("schema"), TEXT("uai.viewport_sequence_capture.v1"));
+			Metadata->SetStringField(TEXT("clock_instance"), FApp::GetInstanceId().ToString());
+			Metadata->SetNumberField(TEXT("sampling_start_seconds"), StartSeconds);
 			Metadata->SetStringField(TEXT("sampling_clock"), bContinuousSampling ? TEXT("native_continuous_playback") : bTimelineSampling ? TEXT("native_timeline") : bAssetPreview ? TEXT("realtime_clock") : TEXT("engine_frame"));
 			if (bSingleAssetImage && RawFrames.Num() == 1)
 			{
@@ -511,11 +510,11 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 					if (const auto* Value = CapturedFrame->Values.Find(Field)) Sample->SetField(Field, *Value);
 				Metadata->SetObjectField(TEXT("sample"), Sample);
 			}
+			if (!PreviewContext.bWidgetPreview)
+				Metadata->SetObjectField(TEXT("viewport_initialization"), RenderSize.Describe());
 			if (bAssetPreview)
 			{
 				Metadata->SetStringField(TEXT("source"), TEXT("asset_preview"));
-				if (!PreviewContext.bWidgetPreview)
-					Metadata->SetObjectField(TEXT("viewport_initialization"), RenderSize.Describe());
 				Metadata->SetStringField(TEXT("asset_path"), PreviewAsset->GetPathName());
 				Metadata->SetStringField(TEXT("target"), PreviewContext.Target);
 				Metadata->SetNumberField(TEXT("interval_seconds"), IntervalSeconds);
@@ -592,6 +591,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		FIntPoint OutputSize = FIntPoint::ZeroValue;
 		FIntPoint RequestedRenderSize = FIntPoint::ZeroValue;
 		EditorViewport::FScopedRenderSize RenderSize;
+		int32 ColdDrawsRemaining = 0;
 		EditorViewport::FScopedViewportActivity ViewportActivity;
 		EditorViewport::FRealtimeState RealtimeBefore;
 		double IntervalSeconds = 0.0;
@@ -603,8 +603,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		FString RawBase;
 		FString Format;
 		FString CommonViewMode;
-		TArray<TArray<FColor>> SheetFrames;
-		TArray<FString> Labels;
+		FFrameSheetBuilder Sheet;
 		TArray<TSharedPtr<FJsonValue>> RawFrames;
 		TArray<FString> OutputPaths;
 		TSharedPtr<FJsonObject> FirstCaptureInfo;
@@ -765,6 +764,14 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		else
 		{
 			auto* LevelViewportClient = WorldViewportMechanics::GetPreferredLevelViewportClient(&SelectionReason);
+			// Use the same scoped cold-start extent as single-frame Level capture.
+			// Never restore the host window or change a positive viewport size.
+			if (const auto Surface = WorldViewportMechanics::GetLevelSceneViewport(LevelViewportClient))
+			{
+				const auto Size = Surface->GetSizeXY();
+				if (!Impl->RenderSize.Apply(Surface, FIntPoint::ZeroValue, OutError)) return false;
+				if (Size.X <= 0 || Size.Y <= 0) Impl->ColdDrawsRemaining = 2;
+			}
 			if (LevelViewportClient && !WorldViewportMechanics::PrepareLevelViewportForCapture(LevelViewportClient, OutError)) return false;
 			Impl->ViewportClient = LevelViewportClient;
 		}
@@ -833,7 +840,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			OutData.Reset();
 			return false;
 		}
-		return Impl->Tick(OutData, bOutComplete, OutError);
+		return Impl->Tick(OutData, bOutComplete, OutError, EncodedPngs);
 	}
 
 	void FLevelViewportSequenceCapture::Cancel()

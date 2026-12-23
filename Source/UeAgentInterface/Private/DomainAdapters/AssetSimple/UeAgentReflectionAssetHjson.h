@@ -11,6 +11,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 		FString ProviderName;
 		TArray<FString> OwnedProperties;
 	};
+	const TArray<FReflectionAssetHjsonConfig>& ReflectionAssetHjsonConfigs();
 	UEAGENTINTERFACE_API TSharedRef<HjsonWorkspace::IImportInitializationDomainProvider>
 		CreateReflectionAssetHjsonProvider(FReflectionAssetHjsonConfig Config);
 }

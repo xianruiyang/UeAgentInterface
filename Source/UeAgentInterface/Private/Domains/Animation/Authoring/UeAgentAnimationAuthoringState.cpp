@@ -102,6 +102,15 @@ ReadState(const UeAgentAuthoringState::FReadRequest &Request,
                        Request.TargetIdentity.GetSelector(TEXT("asset_path"))))
       return UeAgentAuthoringState::EReadOutcome::Failed;
     OutValue.Value = MakeShared<FJsonValueObject>(Document);
+    // The sequence reader just built a detached tree from the actual data model.
+    // Transfer that observation instead of recursively cloning every track key.
+    // Notify settings use a separate reflected projection, so keep its normal
+    // snapshot isolation. Capture also retains cloning if it changes the tree.
+    if (Profile->Kind == EAssetKind::AnimSequence) {
+      const TArray<TSharedPtr<FJsonValue>>* Notifies = nullptr;
+      OutValue.bOwnsNormalizedPropertyData = Document->TryGetArrayField(TEXT("notifies"), Notifies)
+          && Notifies && Notifies->IsEmpty();
+    }
     if (Profile->Kind == EAssetKind::AnimSequence || Profile->Kind == EAssetKind::BlendSpace ||
         Profile->Kind == EAssetKind::Skeleton || Profile->Kind == EAssetKind::AnimMontage || Profile->Kind == EAssetKind::PoseAsset)
       OutValue.bEditable = true;
@@ -166,6 +175,8 @@ ProbeNativeDefault(const UeAgentAuthoringNativeDefaults::FRequest &Request,
   return UeAgentAuthoringNativeDefaults::EProbeOutcome::Resolved;
 }
 
+} // namespace
+
 TSet<FName> GetDomainOwnedRootProperties(const EAssetKind Kind) {
   switch (Kind) {
   case EAssetKind::AnimBlueprint:
@@ -200,8 +211,6 @@ TSet<FName> GetDomainOwnedRootProperties(const EAssetKind Kind) {
     return {};
   }
 }
-} // namespace
-
 bool BuildAssetSnapshotReadRequests(
     const FProfile &Profile, UObject *Asset, const FString &CanonicalAssetPath,
     const bool bExpectedAbsent,

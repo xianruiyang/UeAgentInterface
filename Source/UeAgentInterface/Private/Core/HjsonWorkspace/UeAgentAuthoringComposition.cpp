@@ -1,4 +1,6 @@
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
+#include "Core/HjsonWorkspace/UeAgentWorkspacePublication.h"
+#include "Core/HjsonWorkspace/UeAgentMachineBucket.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonValidatedHeader.h"
 #include "Core/ArtifactPublisher/UeAgentArtifactPlanBytes.h"
 #include "Core/HjsonWorkspace/UeAgentWorkspaceRefresh.h"
@@ -9,11 +11,12 @@
 #include "Core/HjsonWorkspace/UeAgentSemanticUnitComparison.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
-#include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
+#include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
 #include "Utilities/UeAgentReadableName.h"
 #include "Core/AssetPreview/UeAgentAssetPreviewState.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringContentLayout.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringExamples.h"
+#include "Core/StateSemantic/UeAgentExactStringKeys.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 #include "Core/StateSemantic/UeAgentStateSemanticEvidence.h"
 #include "Core/HjsonWorkspace/UeAgentReflectedPropertyRows.h"
@@ -30,6 +33,7 @@
 #include "Misc/AutomationTest.h"
 #endif
 #include "Async/ParallelFor.h"
+#include "Tasks/Task.h"
 #include "CoreGlobals.h"
 #include "Core/ArtifactPublisher/UeAgentArtifactPublisher.h"
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
@@ -38,6 +42,8 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "HAL/PlatformTime.h"
+#include "Hash/Blake3.h"
+#include "Misc/Crc.h"
 #include "Misc/Paths.h"
 #include "Misc/PackageName.h"
 #include "Misc/StringBuilder.h"
@@ -171,87 +177,6 @@ bool IsCompositionDependencyPathField(const FString& Key)
 				Error);
 		}
 
-		void AddSemanticEnvelope(
-			const FSemanticUnit& Unit,
-			const TSharedRef<FJsonObject>& Inventory)
-		{
-			TSharedRef<FJsonObject> Envelope = MakeShared<FJsonObject>();
-			Envelope->SetStringField(TEXT("owner_ref"), Unit.GetOwnerRef());
-			Envelope->SetStringField(
-				TEXT("semantic_type_ref"), Unit.GetSemanticTypeRef());
-			Envelope->SetStringField(TEXT("role"), Unit.GetRole());
-			Envelope->SetStringField(
-				TEXT("field_set_ref"), Unit.GetFieldSetRef());
-			if (!Unit.GetItemRefs().IsEmpty())
-			{
-				TArray<TSharedPtr<FJsonValue>> Values;
-				for (const FString& Value : Unit.GetItemRefs())
-				{
-					Values.Add(MakeShared<FJsonValueString>(Value));
-				}
-				Envelope->SetArrayField(TEXT("item_refs"), MoveTemp(Values));
-			}
-			if (!Unit.GetRelationRefs().IsEmpty())
-			{
-				TArray<TSharedPtr<FJsonValue>> Values;
-				for (const FString& Value : Unit.GetRelationRefs())
-				{
-					Values.Add(MakeShared<FJsonValueString>(Value));
-				}
-				Envelope->SetArrayField(TEXT("relation_refs"), MoveTemp(Values));
-			}
-			if (!Unit.GetOrderingRef().IsEmpty())
-			{
-				Envelope->SetStringField(
-					TEXT("ordering_ref"), Unit.GetOrderingRef());
-			}
-			if (!Unit.GetLayoutRef().IsEmpty())
-			{
-				Envelope->SetStringField(
-					TEXT("layout_ref"), Unit.GetLayoutRef());
-			}
-			if (!Unit.GetDependencyRefs().IsEmpty())
-			{
-				TArray<TSharedPtr<FJsonValue>> Values;
-				for (const FString& Value : Unit.GetDependencyRefs())
-				{
-					Values.Add(MakeShared<FJsonValueString>(Value));
-				}
-				Envelope->SetArrayField(
-					TEXT("dependency_refs"), MoveTemp(Values));
-			}
-			if (!Unit.GetProfileVisibility().IsEmpty())
-			{
-				TArray<TSharedPtr<FJsonValue>> Values;
-				for (const FString& Value : Unit.GetProfileVisibility())
-				{
-					Values.Add(MakeShared<FJsonValueString>(Value));
-				}
-				Envelope->SetArrayField(
-					TEXT("profile_visibility"), MoveTemp(Values));
-			}
-			if (!Unit.GetTargetIdentityKey().IsEmpty())
-			{
-				Envelope->SetStringField(
-					TEXT("target_identity_key"),
-					Unit.GetTargetIdentityKey());
-			}
-			if (!Unit.GetSourceProvenance().IsEmpty())
-			{
-				Envelope->SetStringField(
-					TEXT("source_provenance"),
-					Unit.GetSourceProvenance());
-			}
-			// Presentation belongs to the captured baseline too. It is deliberately
-			// outside the historical row/model hashes, but source-model export must
-			// not replace an unchanged property's category with General.
-			TArray<TSharedPtr<FJsonValue>> Categories;
-			for (const FString& Category : Unit.GetCategoryPath())
-				Categories.Add(MakeShared<FJsonValueString>(Category));
-			Envelope->SetArrayField(TEXT("category_path"), MoveTemp(Categories));
-			Inventory->SetObjectField(TEXT("envelope"), Envelope);
-		}
-
 		bool TryBuildCompactRow(
 			const FSemanticUnit& Unit,
 			TSharedPtr<FJsonObject>& OutRow, FWorkspaceError& OutError,
@@ -326,7 +251,8 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			return FString();
 		}
 
-		FString ReadableTypeFromDefinition(const FSemanticUnit& Definition)
+		thread_local int64 CompiledTypeReads = 0;
+		FString ReadableTypeFromDefinition(const FSemanticUnit& Definition, const FAuthoringModel& Model)
 		{
 				const FUeAgentCanonicalValueRef* Type =
 					Definition.FindValue(TEXT("type"));
@@ -336,11 +262,16 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					return FString();
 				}
 				// A type describes the value, not the property's edit/candidate contract.
+				if (const auto* TypeName = Model.FindCompiledReadableType(Definition))
+				{
+					++CompiledTypeReads;
+					return *TypeName;
+				}
 				return ReadablePropertyTypeName(Type->Get());
 		}
 		FString ReadablePropertyType(const FSemanticUnit& Unit, const FAuthoringModel& Model)
 		{
-			if (const FString OwnType = ReadableTypeFromDefinition(Unit); !OwnType.IsEmpty())
+			if (const FString OwnType = ReadableTypeFromDefinition(Unit, Model); !OwnType.IsEmpty())
 			{
 				return OwnType;
 			}
@@ -351,7 +282,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 				{
 					continue;
 				}
-				if (const FString DependencyType = ReadableTypeFromDefinition(*Definition);
+				if (const FString DependencyType = ReadableTypeFromDefinition(*Definition, Model);
 					!DependencyType.IsEmpty())
 				{
 					return DependencyType;
@@ -366,7 +297,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 				if (Definition) return ReadablePropertyType(*Definition, Model);
 			}
 			for (const FString& Dependency : Unit.GetDependencyRefs()) if (const auto* Definition = Model.FindUnit(Dependency))
-				if (const FString Type = ReadableTypeFromDefinition(*Definition); !Type.IsEmpty()) return Type;
+				if (const FString Type = ReadableTypeFromDefinition(*Definition, Model); !Type.IsEmpty()) return Type;
 			return ShortReadableTypeName(Unit.GetSemanticTypeRef());
 		}
 
@@ -703,14 +634,11 @@ bool IsCompositionDependencyPathField(const FString& Key)
 		    return true;
 		}
 
-		TSharedPtr<FJsonValue> DirectPropertyValue(
-			const TSharedPtr<FJsonObject>& CompactRow,
+		TSharedPtr<FJsonValue> DirectPropertyValueFromValues(
+			const TSharedPtr<FJsonObject>& Values,
 			const FSemanticUnit& Unit, const FAuthoringModel& Model, UE::UAI::Contract::FDiagnostic& OutError, bool bNativeScope = false)
 		{
-			const TSharedPtr<FJsonObject>* Values = nullptr;
-			if (!CompactRow.IsValid()
-				|| !CompactRow->TryGetObjectField(TEXT("values"), Values)
-				|| Values == nullptr || !Values->IsValid())
+			if (!Values)
 			{
 				OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("composition_property_values_missing"), TEXT("The property row has no values object."), TEXT("property_projection"));
                 return nullptr;
@@ -730,11 +658,20 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			}
 			// The unit's value slot is a semantic envelope. It is consumed exactly once;
 			// nested business maps named value/items/path are never inferred envelopes.
-			if ((*Values)->Values.Num() == 1 && (*Values)->HasField(TEXT("value")))
-				return ProjectDirectPropertyValue((*Values)->TryGetField(TEXT("value")), Model, OutError,
+			if (Values->Values.Num() == 1 && Values->HasField(TEXT("value")))
+				return ProjectDirectPropertyValue(Values->TryGetField(TEXT("value")), Model, OutError,
 					ValueDefinition, false, 0, bNativeScope, ValueType);
 			return ProjectDirectPropertyValue(
-				MakeShared<FJsonValueObject>((*Values).ToSharedRef()), Model, OutError, ValueDefinition, false, 0, bNativeScope, ValueType);
+				MakeShared<FJsonValueObject>(Values.ToSharedRef()), Model, OutError, ValueDefinition, false, 0, bNativeScope, ValueType);
+		}
+
+		TSharedPtr<FJsonValue> DirectPropertyValue(
+			const TSharedPtr<FJsonObject>& CompactRow, const FSemanticUnit& Unit, const FAuthoringModel& Model,
+			UE::UAI::Contract::FDiagnostic& OutError, bool bNativeScope = false)
+		{
+			const TSharedPtr<FJsonObject>* Values = nullptr;
+			if (CompactRow) CompactRow->TryGetObjectField(TEXT("values"), Values);
+			return DirectPropertyValueFromValues(Values ? *Values : nullptr, Unit, Model, OutError, bNativeScope);
 		}
 
 		struct FUnitDraft
@@ -1600,6 +1537,11 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			return true;
 		}
 #endif
+		FString CompositionPropertyUnitId(const FString& TargetKind, const FCompositionEntryView& Entry)
+		{
+			return StableId(TEXT("property"), TargetKind + TEXT("|") + Entry.GetSemanticId() + TEXT("|") + Entry.TargetIdentity.GetCanonicalKey());
+		}
+
 		FString CompositionEntryUnitId(bool bGraph, const FString& TargetKind, const FString& SemanticId, const FString& NativeKey)
 		{
 			return StableId(bGraph ? TEXT("structure") : TEXT("item"), TargetKind + TEXT("|") + SemanticId + TEXT("|") + NativeKey);
@@ -1727,7 +1669,8 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			const TSharedPtr<FJsonValue>& Root,
 			FUeAgentResourceTracker& Resources,
 			FUeAgentCanonicalValuePtr& OutValue,
-			FWorkspaceError& OutError)
+			FWorkspaceError& OutError, const FString& RootPath = FString(),
+			TMap<const FJsonValue*, FUeAgentCanonicalValuePtr>* SealedRows = nullptr)
 		{
 			OutValue.Reset();
 			if (!Root.IsValid())
@@ -1765,7 +1708,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			{
 				TArray<int32, TInlineAllocator<8>> Parts;
 				for (; Link != INDEX_NONE; Link = Nodes[Children[Link].Parent].ParentLink) Parts.Add(Link);
-				FString Path;
+				FString Path = RootPath;
 				for (int32 Part = Parts.Num() - 1; Part >= 0; --Part) {
 					const auto& Child = Children[Parts[Part]];
 					Path += TEXT("/");
@@ -1792,6 +1735,14 @@ bool IsCompositionDependencyPathField(const FString& Key)
 				const int32 NodeIndex = Nodes.Add({Visit.Value, nullptr, Visit.Link, Children.Num(), 0});
 				Discovered.Add(Visit.Value, NodeIndex);
 				if (Visit.Link != INDEX_NONE) Children[Visit.Link].Node = NodeIndex;
+				// The fresh unmetered author path enrolls only its immutable projected
+				// rows. Reuse the canonical result of the original successful conversion.
+				if (SealedRows && Visit.Value->Type == EJson::Object) {
+					if (const auto* Built = SealedRows->Find(Visit.Value); Built && *Built) {
+						Nodes[NodeIndex].Built = *Built;
+						continue;
+					}
+				}
 				Stack.Add({nullptr, INDEX_NONE, NodeIndex});
 				const int32 FirstChild = Children.Num();
 				if (Visit.Value->Type == EJson::Array) {
@@ -1888,6 +1839,9 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					return false;
 				}
 				Node.Built = MoveTemp(Canonical);
+				if (SealedRows && Value->Type == EJson::Object) {
+					if (auto* Retained = SealedRows->Find(Value)) *Retained = Node.Built;
+				}
 			}
 			if (Nodes.IsEmpty() || !Nodes[0].Built) {
 				OutError.SetSourceFailure(TEXT("composition_canonical_root_missing"), TEXT("Canonical conversion completed without producing its root value."));
@@ -3917,6 +3871,42 @@ bool IsCompositionDependencyPathField(const FString& Key)
 		return true;
 	}
 
+	// A complete current Level observation proved every surviving ordinary owner
+	// unchanged. Rebind each skipped property to the same compiled declaration;
+	// structure, references and all definition inputs still go through the compositor.
+	struct FObservedPropertyMembership {
+		const FAuthoringModel& Published;
+		TBitArray<> Seen;
+		int32 Count = 0;
+		TOptional<TSet<FString>> FamilySeen;
+		FObservedPropertyMembership(const FAuthoringModel& In, bool bFamily)
+			: Published(In), Seen(false, bFamily ? 0 : In.GetUnitCount()) {
+			if (bFamily) FamilySeen.Emplace();
+		}
+		bool MarkDeclaration(const FString& Id) {
+			if (FamilySeen) {
+				bool bDuplicate = false;
+				FamilySeen->Add(Id, &bDuplicate);
+				return !bDuplicate;
+			}
+			const int32 Index = Published.FindUnitIndex(Id);
+			if (!Seen.IsValidIndex(Index) || Seen[Index]) return false;
+			Seen[Index] = true;
+			return true;
+		}
+		bool Matches(const FString& TargetKind, const FCompositionEntryView& E,
+			const FString& Owner, const FString& Definition) {
+			const FString Id = CompositionPropertyUnitId(TargetKind, E);
+			const auto D = Published.FindDeclaration(Id);
+			if (!D || D->GetUnitKind() != ESemanticUnitKind::PropertySet || D->GetOwnerRef() != Owner
+				|| D->GetSemanticTypeRef() != E.GetSemanticId() || D->GetTargetIdentityKey() != E.TargetIdentity.GetCanonicalKey()
+				|| D->GetDependencyRefs().Num() != (Definition.IsEmpty() ? 0 : 1)
+				|| (!Definition.IsEmpty() && D->GetDependencyRefs()[0] != Definition)) return false;
+			if (!MarkDeclaration(Id)) return false;
+			++Count; return true;
+		}
+	};
+
 	static bool TryComposeEntryViews(
 		FCompositionInput&& Request,
 		FUeAgentResourceTracker& Resources,
@@ -3927,7 +3917,8 @@ bool IsCompositionDependencyPathField(const FString& Key)
 		const FDefinitionProjectionHints* ProjectionHints = nullptr,
 			FCompositionUnitSet* OutUnits = nullptr,
 			const FAuthoringModel* AcceptedBindings = nullptr, const FCompositionUnitLookup* KeyedBaseline = nullptr,
-			const FKeyedMemberNameLookup* KeyedNames = nullptr, bool bBuildLegacyFingerprint = true)
+			const FKeyedMemberNameLookup* KeyedNames = nullptr, bool bBuildLegacyFingerprint = true,
+		FObservedPropertyMembership* Inherited = nullptr)
 	{
 		const auto PreparationBefore = Resources.Snapshot();
 		OutModel.Reset();
@@ -3949,8 +3940,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			return false;
 		}
 
-		TArray<FCompositionEntryView> Entries =
-			MoveTemp(Request.Entries);
+		auto& Entries = Request.Entries;
 		int32 SharedTypeCount = 0, UniqueTypeCount = 0;
 		TSet<FString> PreviewSurfaces;
 		for (const auto& Entry : Entries)
@@ -4745,6 +4735,8 @@ bool IsCompositionDependencyPathField(const FString& Key)
 									{
 										auto DefinitionContract = GetLevelSequenceScalarSectionProjectionContract();
 										DefinitionContract.VisibleFieldPolicy = {{TEXT("property_definitions")}};
+										// This pass reads definitions. The section value projection resolves its binding references.
+										DefinitionContract.ReferenceFields.Reset();
 										FUeAgentCanonicalValuePtr Records;
 										if (!TryProjectKeyedItemVisibleValue(Visit.Path, CapturedSections->Value.Get(), DefinitionContract, Resources, Records, OutError)) return false;
 										const auto Sections = MakeShared<FJsonObject>();
@@ -5467,6 +5459,17 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			{
 				return false;
 			}
+			if (Inherited && Route.bProperty && Request.bDirectPropertyValues
+				&& (Entry.GetSemanticId() == TEXT("uai.semantic.level.actor.property")
+					|| Entry.GetSemanticId() == TEXT("uai.semantic.level.component.property"))) {
+				const int32* Owner = DraftIndex.Find(OwnerRef);
+				if (Owner && Drafts[*Owner].UnitKind == ESemanticUnitKind::ItemState
+					&& (Drafts[*Owner].SemanticTypeRef.EndsWith(TEXT(".actor.target")) || Drafts[*Owner].SemanticTypeRef.EndsWith(TEXT(".component.target")))
+					&& Inherited->Matches(Request.TargetKind, Entry, OwnerRef, DefinitionId)) {
+					++NextDraftOrdinal;
+					continue;
+				}
+			}
 			if (Route.bRelation)
 			{
 				const FString AggregateKey =
@@ -5544,11 +5547,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			}
 			FUnitDraft Draft;
 			++PropertyStableIds;
-			Draft.UnitId = StableId(
-				TEXT("property"),
-				Request.TargetKind + TEXT("|")
-					+ Entry.GetSemanticId() + TEXT("|")
-					+ Entry.TargetIdentity.GetCanonicalKey());
+			Draft.UnitId = CompositionPropertyUnitId(Request.TargetKind, Entry);
 			Draft.UnitKind = Route.UnitKind;
 			Draft.OwnerRef = OwnerRef;
 			Draft.SemanticTypeRef = Entry.GetSemanticId();
@@ -6212,6 +6211,598 @@ bool IsCompositionDependencyPathField(const FString& Key)
 		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=canonical_proof_admission mode=rows retained=%d proof_bytes=%lld partial=true"), PreviousCanonicalCapture->Entries.Num(), Bytes);
 	}
 
+
+	// Same-session observation evidence for the ordinary Level property writer.
+	// One bounded set of digests only; no native objects, captured values, second
+	// declaration directory or new workspace files survive this call.
+	struct FLevelObservationBlocks {
+		struct FBlock {
+			FBlake3Hash Context, Structural, PropertyValues;
+			// One scalar locator per simple owner, bound to these exact observed entries.
+			// The accepted declaration supplies ownership and every actual reference.
+			FString ItemId;
+			bool bPlainComponent = false;
+		};
+		FString Generation, SourceGeneration, Root;
+		FBlake3Hash NamingInputs;
+		TMap<FString, FBlock> Blocks;
+		bool bValidatedPublication = false;
+	};
+	static thread_local FLevelObservationBlocks LevelObservation;
+	static bool CanUseGeneratedGuides(const FString& Root, const FString& Generation);
+	static bool TrySelectPropertyPublicationInput(FAuthoringModelRef Model, const FPreparedWorkspaceExport& Settings,
+		TMap<FString, const FSemanticUnit*>& Units, bool& bPropertyInput, FWorkspaceError& Error,
+		const TSet<FString>* RewriteRows);
+
+	static void ObservationString(FBlake3& Hash, const FString& Text)
+	{
+		const int32 Length = Text.Len();
+		Hash.Update(&Length, sizeof(Length));
+		Hash.Update(*Text, uint64(Length) * sizeof(TCHAR));
+	}
+
+	// This is the same distinction used by IdenticalDefinitionJson, including
+	// an original number-string and all bits of a double. Keeping member order
+	// is conservative: a reordered declaration can miss reuse, never gain it.
+	static bool ObservationJson(FBlake3& Hash, const FJsonValue* Value, int32 Depth)
+	{
+		if (Depth > 64) return false;
+		const uint8 Kind = Value ? uint8(Value->Type) : 255;
+		Hash.Update(&Kind, sizeof(Kind));
+		if (!Value) return true;
+		switch (Value->Type) {
+		case EJson::Null: return true;
+		case EJson::Boolean: {
+			const bool V = Value->AsBool(); Hash.Update(&V, sizeof(V)); return true;
+		}
+		case EJson::String: ObservationString(Hash, Value->AsString()); return true;
+		case EJson::Number: {
+			const bool Text = Value->PreferStringRepresentation(); Hash.Update(&Text, sizeof(Text));
+			if (Text) ObservationString(Hash, Value->AsString());
+			else { const double Number = Value->AsNumber(); Hash.Update(&Number, sizeof(Number)); }
+			return true;
+		}
+		case EJson::Array: {
+			const auto& Items = Value->AsArray(); const int32 Count = Items.Num(); Hash.Update(&Count, sizeof(Count));
+			for (const auto& Item : Items) if (!ObservationJson(Hash, Item.Get(), Depth + 1)) return false;
+			return true;
+		}
+		case EJson::Object: {
+			const auto& Object = Value->AsObject(); if (!Object) return false;
+			const int32 Count = Object->Values.Num(); Hash.Update(&Count, sizeof(Count));
+			for (const auto& Field : Object->Values) {
+				ObservationString(Hash, Field.Key);
+				if (!ObservationJson(Hash, Field.Value.Get(), Depth + 1)) return false;
+			}
+			return true;
+		}
+		default: return false;
+		}
+	}
+
+	static bool IsLevelPropertyObservation(const FCompositionEntryView& Entry)
+	{
+		const auto& Id = Entry.GetSemanticId();
+		return Entry.bAvailable && Entry.bAuthoringVisible && Entry.Value &&
+			(Id.Equals(TEXT("uai.semantic.level.actor.property"), ESearchCase::CaseSensitive)
+			|| Id.Equals(TEXT("uai.semantic.level.component.property"), ESearchCase::CaseSensitive));
+	}
+
+	struct FLevelObservationPartition {
+		TMap<FString, TArray<FIntPoint>> Spans;
+		TOptional<FItemSelectorParts> Previous;
+		TArray<FIntPoint>* Current = nullptr;
+		int64 KeyBytes = 0;
+		bool bValid = true;
+		void Add(const FCompositionEntryView& Entry, int32 I) {
+			if (!bValid) return;
+			const auto Parts = DescribeItemSelectorKey(Entry);
+		    if (!Previous || !Previous->Matches(Parts)) {
+				FString Key = Parts.Build();
+				if (!Spans.Contains(Key)) {
+					KeyBytes += Key.GetAllocatedSize() + sizeof(FLevelObservationBlocks::FBlock) + sizeof(FString) + 48 + 128;
+					if (KeyBytes > 8 * 1024 * 1024) { bValid = false; Spans.Empty(); return; }
+				}
+				Current = &Spans.FindOrAdd(MoveTemp(Key)); Current->Add({I, I + 1}); Previous = Parts;
+		    } else Current->Last().Y = I + 1;
+		}
+	};
+
+	static FBlake3Hash ObservationNamingInputs(const FDefinitionProjectionHints* Hints)
+	{
+		FBlake3 Naming;
+		if (Hints) {
+			ObservationString(Naming, Hints->ContractId);
+			Naming.Update(&Hints->ContractVersion, sizeof(Hints->ContractVersion));
+			ObservationString(Naming, Hints->ProfileId);
+			const int32 Targets = Hints->TargetUnitIds.Num(); Naming.Update(&Targets, sizeof(Targets));
+			for (const auto& Target : Hints->TargetUnitIds) ObservationString(Naming, Target);
+			TArray<FString> Ids; Hints->Definitions.GenerateKeyArray(Ids); Ids.Sort();
+			for (const auto& Id : Ids) {
+				const auto& Binding = Hints->Definitions.FindChecked(Id);
+				ObservationString(Naming, Id); ObservationString(Naming, Binding.ContentKey);
+				ObservationString(Naming, Binding.DefinitionName); ObservationString(Naming, Binding.ReadableAlias); ObservationString(Naming, Binding.PublicRef);
+			}
+		}
+		return Naming.Finalize();
+	}
+
+	static bool CaptureLevelObservationBlocks(const FCompositionInput& Input, const FDefinitionProjectionHints* Hints,
+		FLevelObservationBlocks& Out, const TMap<FString, TArray<FIntPoint>>& Spans)
+	{
+		Out.NamingInputs = ObservationNamingInputs(Hints);
+		TArray<const TPair<FString,TArray<FIntPoint>>*> Owners;
+		Owners.Reserve(Spans.Num());
+		for (const auto& Group : Spans) Owners.Add(&Group);
+		TArray<FLevelObservationBlocks::FBlock> Results; Results.SetNum(Owners.Num());
+		const int32 LaneCount = Input.Entries.Num() >= 8192 ? FMath::Min(4, Owners.Num()) : 1;
+		TArray<uint8, TInlineAllocator<4>> Valid; Valid.SetNumZeroed(LaneCount);
+		auto Measure = [&](int32 Lane) -> bool {
+			TMap<const FJsonObject*, FBlake3Hash> FieldSchemas;
+			TMap<const FJsonValue*, FBlake3Hash> Metadata;
+			TMap<const FUeAgentCanonicalValue*, FBlake3Hash> Values;
+			TArray<uint8> Bytes;
+			FWorkspaceError Unused;
+			const auto AddJson = [&](FBlake3& Hash, const TSharedPtr<FJsonValue>& Json) {
+				if (!Json) { const int32 Absent = -1; Hash.Update(&Absent, sizeof(Absent)); return true; }
+				const int32 Present = 1; Hash.Update(&Present, sizeof(Present));
+				if (const auto* Known = Metadata.Find(Json.Get())) { Hash.Update(Known->GetBytes(), 32); return true; }
+				FBlake3 Hasher; if (!ObservationJson(Hasher, Json.Get(), 0)) return false;
+				const auto Key = Hasher.Finalize(); Hash.Update(Key.GetBytes(), 32);
+				if (Metadata.Num() < 16384 / LaneCount) Metadata.Add(Json.Get(), Key);
+				return true;
+			};
+			for (int32 Index = Lane; Index < Owners.Num(); Index += LaneCount) {
+				const auto& Group = *Owners[Index];
+				FBlake3 PropertyContext, Structural, Properties;
+				const FCompositionEntryView* Item = nullptr;
+				bool bPlain = true;
+				for (const auto Range : Group.Value) for (int32 I = Range.X; I < Range.Y; ++I) {
+					const auto& E = Input.Entries[I];
+					const bool bOrdinary = IsLevelPropertyObservation(E);
+					if (!bOrdinary) {
+						const auto& Semantic = E.GetSemanticId();
+						if (Semantic == TEXT("uai.semantic.level.component.target") || Semantic == TEXT("uai.semantic.level.actor.target")) {
+							if (Item || !E.bAvailable || !E.bAuthoringVisible || !E.Value) bPlain = false;
+							Item = &E;
+						} else if (Semantic != TEXT("uai.semantic.level.component") && Semantic != TEXT("uai.semantic.level.actor")) bPlain = false;
+					}
+					auto& Context = bOrdinary ? PropertyContext : Structural;
+					if (!E.CapturedEntry || !E.TargetIdentity.CapturedIdentity || !E.Type) return false;
+					ObservationString(Context, E.GetSemanticId()); ObservationString(Context, E.TargetIdentity.GetCanonicalKey());
+					const auto& Selectors = E.TargetIdentity.CapturedIdentity->Selectors;
+					const int32 SelectorCount = Selectors.Num(); Context.Update(&SelectorCount, sizeof(SelectorCount));
+					for (const auto& Pair : Selectors) {
+						ObservationString(Context, Pair.Key); ObservationString(Context, Pair.Value);
+						if (Pair.Key == TEXT("owner_item_id") && !Pair.Value.IsEmpty()) bPlain = false;
+					}
+					const uint8 Flags = uint8(E.bAvailable) | (uint8(E.bEditable) << 1) | (uint8(E.bAuthoringVisible) << 2)
+						| (uint8(E.Value.IsValid()) << 3) | (uint8(E.FieldDeclaration.IsValid()) << 4);
+					Context.Update(&Flags, sizeof(Flags)); ObservationString(Context, E.GetProvenance());
+					const int32 Categories = E.GetCategoryPath().Num(); Context.Update(&Categories, sizeof(Categories));
+					for (const auto& Part : E.GetCategoryPath()) ObservationString(Context, Part);
+					const int32 Constraints = E.GetConstraints().Num(); Context.Update(&Constraints, sizeof(Constraints));
+					for (const auto& Pair : E.GetConstraints()) { ObservationString(Context, Pair.Key); ObservationString(Context, Pair.Value); }
+					const auto& Schema = E.FieldDeclaration ? E.FieldDeclaration : E.Type;
+					if (const auto* Known = FieldSchemas.Find(Schema.Get())) Context.Update(Known->GetBytes(), 32);
+					else {
+						FJsonValueObject Declaration(Schema); FBlake3 Hasher;
+						if (!ObservationJson(Hasher, &Declaration, 0)) return false;
+						const auto Key = Hasher.Finalize(); Context.Update(Key.GetBytes(), 32);
+						if (FieldSchemas.Num() < 16384 / LaneCount) FieldSchemas.Add(Schema.Get(), Key);
+					}
+					if (!AddJson(Context, E.ValueDefinition) || !AddJson(Context, E.CandidatesHeader) || !AddJson(Context, E.Candidates)) return false;
+					if (!E.Value) continue;
+					if (bOrdinary && E.Value->GetKind() == EUeAgentValueKind::Object) {
+						TArray<FString> Dependencies;
+						for (const auto& Pair : E.Value->GetObjectItems()) CollectDirectDependencyPath(Pair.Key, *Pair.Value, Dependencies);
+						const int32 Paths = Dependencies.Num(); Context.Update(&Paths, sizeof(Paths));
+						for (const auto& Path : Dependencies) ObservationString(Context, Path);
+					} else if (bOrdinary) { const int32 Paths = 0; Context.Update(&Paths, sizeof(Paths)); }
+					auto& ValueHash = bOrdinary ? Properties : Context;
+					if (const auto* Known = Values.Find(E.Value.Get())) ValueHash.Update(Known->GetBytes(), 32);
+					else {
+						if (!FMachineBucketWriter::EncodeValue(*E.Value, E.TargetIdentity.GetCanonicalKey(), Bytes, Unused)) return false;
+						const auto Key = FBlake3::HashBuffer(Bytes.GetData(), Bytes.Num()); ValueHash.Update(Key.GetBytes(), 32);
+						if (Values.Num() < 16384 / LaneCount) Values.Add(E.Value.Get(), Key);
+					}
+				}
+				auto& Block = Results[Index];
+				Block.Context = PropertyContext.Finalize(); Block.Structural = Structural.Finalize();
+				Block.PropertyValues = Properties.Finalize();
+				if (bPlain && Item) {
+					Block.ItemId = CompositionEntryUnitId(false, Input.TargetKind, Item->GetSemanticId(), Item->TargetIdentity.GetCanonicalKey());
+					Block.bPlainComponent = Item->GetSemanticId() == TEXT("uai.semantic.level.component.target");
+				}
+			}
+			return true;
+		};
+		if (LaneCount == 1) Valid[0] = Measure(0);
+		else if (LaneCount) ParallelFor(LaneCount, [&](int32 Lane) { Valid[Lane] = Measure(Lane); });
+		if (Valid.Contains(0)) return false;
+		Out.Blocks.Reserve(Owners.Num());
+		for (int32 I = 0; I < Owners.Num(); ++I) Out.Blocks.Add(Owners[I]->Key, MoveTemp(Results[I]));
+		return true;
+	}
+
+	// An unchanged owner has the same captured selectors, schema, references and values as
+// its accepted generation. Its ordinary rows need no second identity lookup. Keep
+// the first representative of every exact definition input in native order, and
+// keep every value contributing to the global asset dependency projection.
+static void SelectRemovalComposition(const FCompositionInput& Input,
+	const TMap<FString, TArray<FIntPoint>>& Spans, const FLevelObservationBlocks& Old,
+	const FLevelObservationBlocks& Now, const FAuthoringModel& Published,
+	FCompositionInput& Selected, TSet<FString>& InheritedOwners, int32& Omitted)
+{
+	Selected.TargetKind = Input.TargetKind; Selected.ProfileId = Input.ProfileId;
+	Selected.BaseRevision = Input.BaseRevision; Selected.SourceProvenance = Input.SourceProvenance;
+	Selected.bEntriesOrdered = Input.bEntriesOrdered; Selected.bDirectPropertyValues = Input.bDirectPropertyValues;
+	TBitArray<> CanInherit(false, Input.Entries.Num());
+	for (const auto& Group : Spans) {
+		const auto* Previous = Old.Blocks.Find(Group.Key);
+		if (!Previous || Previous->Structural != Now.Blocks.FindChecked(Group.Key).Structural) continue;
+		const FCompositionEntryView* Owner = nullptr;
+		bool bPlain = true;
+		for (const auto Range : Group.Value) for (int32 I = Range.X; I < Range.Y; ++I) {
+			const auto& E = Input.Entries[I];
+			if (!E.bAuthoringVisible || !E.bAvailable || !E.Value) continue;
+			const auto& Semantic = E.GetSemanticId();
+			if (Semantic == TEXT("uai.semantic.level.actor.target") || Semantic == TEXT("uai.semantic.level.component.target")) {
+				if (Owner) bPlain = false;
+				Owner = &E;
+			} else if (Semantic != TEXT("uai.semantic.level.actor") && Semantic != TEXT("uai.semantic.level.component")
+				&& !IsLevelPropertyObservation(E)) bPlain = false;
+			if (!E.TargetIdentity.GetSelector(TEXT("owner_item_id")).IsEmpty()) bPlain = false;
+		}
+		if (!bPlain || !Owner) continue;
+		FString Id = CompositionEntryUnitId(false, Input.TargetKind, Owner->GetSemanticId(), Owner->TargetIdentity.GetCanonicalKey());
+		const auto D = Published.FindDeclaration(Id);
+		if (!D || D->GetUnitKind() != ESemanticUnitKind::ItemState || D->GetSemanticTypeRef() != Owner->GetSemanticId()
+			|| D->GetTargetIdentityKey() != Owner->TargetIdentity.GetCanonicalKey()) continue;
+		InheritedOwners.Add(MoveTemp(Id));
+		for (const auto Range : Group.Value) for (int32 I = Range.X; I < Range.Y; ++I)
+			CanInherit[I] = true;
+	}
+	TSet<TPair<const FJsonObject*, const FJsonValue*>> Schemas[2];
+	for (int32 I = 0; I < Input.Entries.Num(); ++I) {
+		const auto& E = Input.Entries[I];
+		if (CanInherit[I] && E.FieldDeclaration && IsLevelPropertyObservation(E)) {
+			auto& Observed = Schemas[int32(E.bEditable)];
+			const TPair<const FJsonObject*, const FJsonValue*> Identity(E.FieldDeclaration.Get(), E.ValueDefinition.Get());
+			bool bSeen = false;
+			Observed.Add(Identity, &bSeen);
+			if (bSeen) {
+				TArray<FString> Paths;
+				if (E.Value->GetKind() == EUeAgentValueKind::Object)
+					for (const auto& Pair : E.Value->GetObjectItems()) CollectDirectDependencyPath(Pair.Key, *Pair.Value, Paths);
+				if (Paths.IsEmpty()) { ++Omitted; continue; }
+			}
+		}
+		Selected.Entries.Add(E);
+	}
+}
+
+// Only the parent's item, child listing and ordering depend on the disappearance
+// of a plain component. Establish that boundary from the actual published
+// declarations and current native inputs before composing the complete family.
+struct FObservedComponentFamily {
+	TSet<FString> Parents, Children, Recomputed, Deleted;
+};
+
+static bool SelectObservedComponentFamily(const FCompositionInput& Input,
+	const TMap<FString, TArray<FIntPoint>>& Spans, const FLevelObservationBlocks& Before, const FLevelObservationBlocks& Now,
+	const FResolvedSemanticWorkspace& Source, const FAcceptedWorkspaceInventory& Inventory,
+	FCompositionInput& Selected, FObservedComponentFamily& Out)
+{
+	const auto& Published = Source.GetModel();
+	if (!Input.bEntriesOrdered || Published->GetTargetUnitIds().Num() != 1) return false;
+	TSet<FString> Components, Buckets, RequiredDefinitions;
+	for (const auto& Old : Before.Blocks) {
+		if (Now.Blocks.Contains(Old.Key)) continue;
+		if (!Old.Value.bPlainComponent || Old.Value.ItemId.IsEmpty()) return false;
+		const auto Component = Published->FindDeclaration(Old.Value.ItemId);
+		if (!Component || Component->GetSemanticTypeRef() != TEXT("uai.semantic.level.component.target")
+			|| Component->GetUnitKind() != ESemanticUnitKind::ItemState) return false;
+		const auto Actor = Published->FindDeclaration(Component->GetOwnerRef());
+		if (!Actor || Actor->GetSemanticTypeRef() != TEXT("uai.semantic.level.actor.target")
+			|| Actor->GetUnitKind() != ESemanticUnitKind::ItemState || Actor->GetOrderingRef().IsEmpty()
+			|| !Actor->GetItemRefs().Contains(Old.Value.ItemId)) return false;
+		Components.Add(Old.Value.ItemId); Out.Parents.Add(Actor->GetUnitId());
+		Out.Recomputed.Add(Actor->GetUnitId()); Out.Recomputed.Add(Actor->GetOrderingRef());
+		const FString Surface = StableId(TEXT("structure"), Actor->GetUnitId() + TEXT("|level_components"));
+		const auto Children = Published->FindDeclaration(Surface);
+		if (!Children || Children->GetOwnerRef() != Actor->GetUnitId() || Children->GetRole() != TEXT("level_components")
+			|| !Actor->GetItemRefs().Contains(Surface)) return false;
+		Out.Recomputed.Add(Surface);
+		if (!Inventory.VisitUnit(Old.Value.ItemId, [&](const FAcceptedWorkspaceInventoryRow& Row) {
+			Buckets.Add(Row.EnvelopePath); return !Row.EnvelopePath.IsEmpty();
+		})) return false;
+	}
+	if (Components.IsEmpty()) return false;
+	for (const FString& Bucket : Buckets) {
+		if (!Inventory.VisitBucket(Bucket, [&](const FAcceptedWorkspaceInventoryRow& Row) {
+			const auto D = Published->FindDeclaration(Row.UnitId);
+			if (!D) return false;
+			if (!Components.Contains(Row.UnitId)) {
+				if (!Components.Contains(D->GetOwnerRef())) return true;
+				if (D->GetUnitKind() != ESemanticUnitKind::PropertySet || D->GetRole() != TEXT("actor_component_properties")
+					|| (D->GetSemanticTypeRef() != TEXT("uai.semantic.level.component.property")
+						&& D->GetSemanticTypeRef() != TEXT("uai.semantic.level.component"))) return false;
+			}
+			if (Out.Deleted.Num() >= 4096) return false;
+			Out.Deleted.Add(Row.UnitId);
+			for (const auto& Id : D->GetDependencyRefs()) RequiredDefinitions.Add(Id);
+			return true;
+		}, false)) return false;
+	}
+	for (const auto& Component : Components) if (!Out.Deleted.Contains(Component)) return false;
+	for (const auto& Id : RequiredDefinitions) {
+		const auto D = Published->FindDeclaration(Id);
+		if (!D || D->GetRole() != TEXT("property_definition")) return false;
+	}
+	const auto Deleted = [&](const FString& Id) { return !Id.IsEmpty() && Out.Deleted.Contains(Id); };
+	if (!Published->VisitDeclarations([&](const FSemanticUnit::FDeclarationView& D, int32) {
+		if (Out.Deleted.Contains(D.GetUnitId()) || Out.Recomputed.Contains(D.GetUnitId())) return true;
+		// A foreign referring unit or a child stored outside the selected
+		// bucket needs the general observed composer, never an orphaned edge.
+		if (Deleted(D.GetOwnerRef()) || Deleted(D.GetOrderingRef()) || Deleted(D.GetLayoutRef()) || Deleted(D.GetFieldSetRef())
+			|| D.GetItemRefs().ContainsByPredicate(Deleted) || D.GetRelationRefs().ContainsByPredicate(Deleted)
+			|| D.GetDependencyRefs().ContainsByPredicate(Deleted)) return false;
+		if (!RequiredDefinitions.IsEmpty() && D.GetUnitKind() == ESemanticUnitKind::PropertySet)
+			for (const auto& Id : D.GetDependencyRefs()) RequiredDefinitions.Remove(Id);
+		return true;
+	}) || !RequiredDefinitions.IsEmpty()) return false;
+
+	TBitArray<> Family(false, Input.Entries.Num());
+	TSet<FString> FoundParents;
+	for (const auto& Group : Now.Blocks) {
+		const auto& Id = Group.Value.ItemId;
+		if (!Id.IsEmpty()) {
+			const auto D = Published->FindDeclaration(Id);
+			if (!D) return false;
+			if (Out.Parents.Contains(Id)) FoundParents.Add(Id);
+			else if (Out.Parents.Contains(D->GetOwnerRef())) Out.Children.Add(Id);
+			else {
+				if (Before.Blocks.FindChecked(Group.Key).Structural != Group.Value.Structural) return false;
+				continue;
+			}
+		} else if (Before.Blocks.FindChecked(Group.Key).Structural != Group.Value.Structural) return false;
+		for (const auto Range : Spans.FindChecked(Group.Key)) Family.SetRange(Range.X, Range.Y - Range.X, true);
+	}
+	if (FoundParents.Num() != Out.Parents.Num()) return false;
+	Selected.TargetKind = Input.TargetKind; Selected.ProfileId = Input.ProfileId; Selected.BaseRevision = Input.BaseRevision;
+	Selected.SourceProvenance = Input.SourceProvenance; Selected.bEntriesOrdered = true;
+	Selected.bDirectPropertyValues = Input.bDirectPropertyValues;
+	// Native dependency rows aggregate all top-level *_path values in a Level.
+	// A dependency whose final user was deleted must take the general path.
+	TArray<FString> Paths;
+	for (int32 I = 0; I < Input.Entries.Num(); ++I) {
+		const auto& E = Input.Entries[I];
+		if (Family[I]) Selected.Entries.Add(E);
+		if (E.Value && E.Value->GetKind() == EUeAgentValueKind::Object)
+			for (const auto& Field : E.Value->GetObjectItems()) CollectDirectDependencyPath(Field.Key, *Field.Value, Paths);
+	}
+	const FString DepId = StableId(TEXT("dependencies"), Published->GetTargetUnitIds()[0]);
+	if (!Published->FindDeclaration(DepId)) return Paths.IsEmpty();
+	const auto* Dependencies = Source.FindBaselineUnit(DepId);
+	if (!Dependencies || !IsCompositionAssetDependencies(*Dependencies, Published->GetTargetUnitIds()[0])) return false;
+	const auto* Stored = Dependencies->FindValue(TEXT("asset_paths"));
+	if (!Stored || (*Stored)->GetKind() != EUeAgentValueKind::Array || (*Stored)->GetArrayItems().Num() != Paths.Num()) return false;
+	Paths.Sort();
+	for (int32 I = 0; I < Paths.Num(); ++I) {
+		const auto& Value = (*Stored)->GetArrayItems()[I];
+		if (Value->GetKind() != EUeAgentValueKind::String || !Paths[I].Equals(Value->GetText(), ESearchCase::CaseSensitive)) return false;
+	}
+	return true;
+}
+
+static TOptional<bool> TryObserveLevelChanges(FCompositionInput& Input, const FDefinitionProjectionHints* Hints,
+		const TMap<FString, TArray<FIntPoint>>& Spans, FPreparedWorkspaceExport& Settings,
+		FUeAgentResourceTracker& Resources, FAuthoringModelPtr& OutModel, FWorkspaceError& Error)
+	{
+		auto Previous = MoveTemp(LevelObservation); LevelObservation = {};
+		const double Started = FPlatformTime::Seconds();
+		const FString& Root = Settings.AcceptedWorkspaceRoot;
+		const auto* Published = Settings.bInitializePublication ? nullptr : FindAcceptedWorkspacePublication(Root);
+		if ((!Settings.bInitializePublication && (!Published || !Published->MachineRecordVersion))
+			|| !CaptureLevelObservationBlocks(Input, Hints, LevelObservation, Spans)) return {};
+		LevelObservation.Generation = Settings.Publication.Generation;
+		if (!Published) {
+			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=level_observation_proof entries=%d blocks=%d source_bound=0 fresh_candidate=true total_s=%.6f"), Input.Entries.Num(), LevelObservation.Blocks.Num(), FPlatformTime::Seconds() - Started);
+			return {};
+		}
+		LevelObservation.Root = Root; LevelObservation.SourceGeneration = Published->Generation;
+		const bool bBound = Previous.bValidatedPublication && Previous.Root == Root && Previous.Generation == Published->Generation
+			&& Previous.NamingInputs == LevelObservation.NamingInputs && CanUseGeneratedGuides(Root, Published->Generation);
+		uint64 RetainedBytes = LevelObservation.Blocks.GetAllocatedSize();
+		for (const auto& Group : LevelObservation.Blocks) RetainedBytes += Group.Key.GetAllocatedSize() + Group.Value.ItemId.GetAllocatedSize();
+		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=level_observation_proof entries=%d blocks=%d source_bound=%d retained_bytes=%llu total_s=%.6f"), Input.Entries.Num(), LevelObservation.Blocks.Num(), int32(bBound), RetainedBytes, FPlatformTime::Seconds() - Started);
+		if (!bBound || Settings.ActualExportMode != TEXT("incremental")) return {};
+		const int32 RemovedOwners = Previous.Blocks.Num() - LevelObservation.Blocks.Num();
+		const auto Recompose = [&](const TCHAR* Reason) -> TOptional<bool> {
+			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=level_observation_scope path=complete reason=%s removed_owners=%d"), Reason, RemovedOwners);
+			return {};
+		};
+		if (RemovedOwners < 0 || RemovedOwners > 4) return Recompose(TEXT("owner_membership"));
+		bool bStructureChanged = false;
+		TArray<const TArray<FIntPoint>*> Changed;
+		for (const auto& Group : LevelObservation.Blocks) {
+			const auto* Before = Previous.Blocks.Find(Group.Key);
+			if (!Before || Before->Context != Group.Value.Context) return Recompose(TEXT("owner_identity_or_schema"));
+			bStructureChanged |= Before->Structural != Group.Value.Structural;
+			if (Before->PropertyValues != Group.Value.PropertyValues) Changed.Add(&Spans.FindChecked(Group.Key));
+		}
+		// Avoid doing many random baseline reads for a broad diff.
+		if (Changed.Num() > 4 || (RemovedOwners && !Changed.IsEmpty()) || (!RemovedOwners && bStructureChanged)) return Recompose(TEXT("mixed_structure_and_values"));
+		const auto Source = GetAcceptedSemanticWorkspace(Root);
+		const auto Inventory = GetAcceptedWorkspaceInventory(Root);
+		if (!Source || !Inventory || !HasAcceptedPublicationInputs(Root) || !Settings.PendingAuthorUnits.IsEmpty()
+			|| !Settings.PendingKeyedAuthorRows.IsEmpty()) return {};
+		bool bNormalize = false;
+		if (!TryVisitAcceptedPublicDocumentByteChanges(Root, [&](const FString&) { bNormalize = true; return true; }, Error)) return false;
+		if (bNormalize) return {};
+		const auto& Origin = Source->GetModel(); auto Delta = MakeShared<FCommittedWorkspaceDelta>();
+		Delta->ContractId = Origin->GetContractId(); Delta->ContractVersion = Origin->GetContractVersion();
+		Delta->ProfileId = Origin->GetProfileId(); Delta->AfterRevision = Input.BaseRevision;
+		Delta->BeforeTargets = Origin->GetTargetUnitIds(); Delta->AfterTargets = Origin->GetTargetUnitIds();
+		if (RemovedOwners) {
+			FCompositionInput Selected;
+			TSet<FString> InheritedOwners;
+			int32 Omitted = 0, Retained = 0;
+			FObservedComponentFamily Family;
+			const bool bFamily = SelectObservedComponentFamily(Input, Spans, Previous, LevelObservation,
+				*Source, *Inventory, Selected, Family);
+			FObservedPropertyMembership Membership(*Origin, bFamily);
+			if (!bFamily) {
+				Selected.Entries.Reset();
+				SelectRemovalComposition(Input, Spans, Previous, LevelObservation, *Origin, Selected, InheritedOwners, Omitted);
+			}
+			FCompositionUnitSet Current; FAuthoringModelPtr Unused;
+			FWorkspaceError SelectionError;
+			if (!TryComposeEntryViews(MoveTemp(Selected), Resources, Unused, SelectionError, nullptr, nullptr, Hints,
+				&Current, nullptr, nullptr, nullptr, false, &Membership) || !Membership.Count
+				|| Current.TargetUnitIds != Delta->BeforeTargets || Current.ContractId != Delta->ContractId || Current.ContractVersion != Delta->ContractVersion) return {};
+			const auto Add = [&](const FString& Id, const FSemanticUnit* After) {
+				const auto* Before = Source->FindBaselineUnit(Id);
+				if (!Before) return false;
+				auto& Change = Delta->Changes.AddDefaulted_GetRef(); Change.UnitId = Id; Change.Before.Emplace(*Before);
+				if (After) Change.After.Emplace(*After);
+				return true;
+			};
+			if (bFamily) {
+				int32 SurfaceCount = 0;
+				Current.Units.RemoveAll([&](const FSemanticUnit& U) {
+					if (Family.Recomputed.Contains(U.GetUnitId())) { ++SurfaceCount; return false; }
+					return !Family.Parents.Contains(U.GetOwnerRef()) && !Family.Children.Contains(U.GetOwnerRef())
+						&& !Family.Children.Contains(U.GetUnitId());
+				});
+				if (SurfaceCount != Family.Recomputed.Num()) return Recompose(TEXT("family_surface_membership"));
+			}
+			// The compositor has sealed these rows. Only prepare their original
+			// hashes in parallel; select failures and apply deltas in native order.
+			constexpr int32 HashWindow = 128;
+			TArray<TSharedPtr<FWorkspaceError>, TInlineAllocator<HashWindow>> HashFailures;
+			for (int32 UnitIndex = 0; UnitIndex < Current.Units.Num(); ++UnitIndex) {
+				const int32 LocalIndex = UnitIndex % HashWindow;
+				if (LocalIndex == 0 && Current.Units.Num() > HashWindow) {
+					const int32 Count = FMath::Min(HashWindow, Current.Units.Num() - UnitIndex);
+					HashFailures.Reset(Count); HashFailures.SetNum(Count);
+					ParallelFor(FMath::Min(4, Count), [&](int32 Lane) {
+						for (int32 I = Lane; I < Count; I += 4) {
+							FWorkspaceError Failure;
+							if (!TryPrepareSemanticUnitRowHash(Current.Units[UnitIndex + I], Failure))
+								HashFailures[I] = MakeShared<FWorkspaceError>(MoveTemp(Failure));
+						}
+					});
+				}
+				const auto& Unit = Current.Units[UnitIndex];
+				const FString& Id = Unit.GetUnitId();
+				if ((bFamily && !Origin->FindDeclaration(Id)) || !Membership.MarkDeclaration(Id))
+					return Recompose(TEXT("new_or_duplicate_declaration"));
+				if (HashFailures.IsValidIndex(LocalIndex) && HashFailures[LocalIndex]) { Error = MoveTemp(*HashFailures[LocalIndex]); return false; }
+				FString Hash; if (!TryHashSemanticUnitRow(Unit, Hash, Error)) return false;
+				bool bSame = false;
+				if (!Inventory->VisitUnit(Id, [&](const FAcceptedWorkspaceInventoryRow& Row) {
+						bSame = Unit.GetUnitKind() == Row.UnitKind && Row.ContentHashEquals(Hash);
+						return true;
+					})) return {};
+				if (!bSame) {
+					if (bFamily && !Family.Recomputed.Contains(Id)) return Recompose(TEXT("family_side_row_changed"));
+					// New definitions/aliases, actor movement or renaming require the complete allocator.
+					if (!(Unit.GetUnitKind() == ESemanticUnitKind::StructureState || Unit.GetUnitKind() == ESemanticUnitKind::OrderingState
+						|| (Unit.GetUnitKind() == ESemanticUnitKind::ItemState && Unit.GetSemanticTypeRef().EndsWith(TEXT(".actor.target"))))
+						|| !Add(Id, &Unit)) return Recompose(TEXT("changed_declaration_kind"));
+					const auto& Before = *Delta->Changes.Last().Before;
+					if (Before.GetOwnerRef() != Unit.GetOwnerRef() || Before.GetSemanticTypeRef() != Unit.GetSemanticTypeRef()
+						|| Before.GetRole() != Unit.GetRole() || Before.GetTargetIdentityKey() != Unit.GetTargetIdentityKey()
+						|| Before.GetUnitKind() != Unit.GetUnitKind()) return {};
+					if (Unit.GetUnitKind() == ESemanticUnitKind::ItemState) {
+							auto SameValues = Unit.WithValues(Before.GetValues()); FString Restored;
+							if (!TryHashSemanticUnitRow(SameValues, Restored, Error)) return false;
+							if (Restored != Hash) return Recompose(TEXT("actor_payload"));
+						}
+				}
+			}
+			TSet<FString> DeletedItems, DeletedPropertyOwners, DeletedIds, CurrentDefinitions;
+			for (const auto& Unit : Current.Units) if (Unit.GetRole() == TEXT("property_definition")) CurrentDefinitions.Add(Unit.GetUnitId());
+			if (bFamily) {
+				for (const auto& Id : Family.Deleted) if (!Add(Id, nullptr)) return {};
+				DeletedIds = MoveTemp(Family.Deleted);
+			} else {
+			if (!Origin->VisitDeclarations([&](const FSemanticUnit::FDeclarationView& D, int32 I) {
+					if (!Membership.Seen.IsValidIndex(I)) return false;
+					if (Membership.Seen[I]) return true;
+					if (Omitted && D.GetUnitKind() == ESemanticUnitKind::PropertySet
+						&& (D.GetSemanticTypeRef() == TEXT("uai.semantic.level.actor.property") || D.GetSemanticTypeRef() == TEXT("uai.semantic.level.component.property"))
+						&& InheritedOwners.Contains(D.GetOwnerRef())) {
+						const auto& Dependencies = D.GetDependencyRefs();
+						if (Dependencies.Num() > 1 || (Dependencies.Num() == 1 && !CurrentDefinitions.Contains(Dependencies[0]))
+							|| !D.GetItemRefs().IsEmpty() || !D.GetRelationRefs().IsEmpty()
+							|| !D.GetOrderingRef().IsEmpty() || !D.GetLayoutRef().IsEmpty()) return false;
+						++Retained; return true;
+					}
+					if (D.GetUnitKind() == ESemanticUnitKind::ItemState && D.GetSemanticTypeRef().EndsWith(TEXT(".component.target"))) DeletedItems.Add(D.GetUnitId());
+					else if (D.GetUnitKind() == ESemanticUnitKind::PropertySet
+						&& (D.GetSemanticTypeRef() == TEXT("uai.semantic.level.component.property") || D.GetSemanticTypeRef() == TEXT("uai.semantic.level.component"))
+						&& D.GetRole() == TEXT("actor_component_properties")) DeletedPropertyOwners.Add(D.GetOwnerRef());
+					else return false;
+					DeletedIds.Add(D.GetUnitId());
+					return Delta->Changes.Num() < 4096 && Add(D.GetUnitId(), nullptr);
+				}) || DeletedItems.Num() != RemovedOwners || Omitted != Retained) return Recompose(TEXT("deleted_declaration_membership"));
+			for (const auto& Owner : DeletedPropertyOwners) if (!DeletedItems.Contains(Owner)) return {};
+			}
+			// All other current declarations were produced from this exact native snapshot.
+			// Inherited ordinary properties have only their matched owner and definition.
+			const auto Deleted = [&](const FString& Id) { return !Id.IsEmpty() && DeletedIds.Contains(Id); };
+			for (const auto& Unit : Current.Units) {
+				if (Deleted(Unit.GetOwnerRef()) || Deleted(Unit.GetOrderingRef()) || Deleted(Unit.GetLayoutRef())
+					|| Deleted(Unit.GetFieldSetRef()) || Unit.GetItemRefs().ContainsByPredicate(Deleted)
+					|| Unit.GetRelationRefs().ContainsByPredicate(Deleted) || Unit.GetDependencyRefs().ContainsByPredicate(Deleted)) return {};
+			}
+			Delta->Changes.Sort([](const auto& A, const auto& B) { return A.UnitId < B.UnitId; });
+			if (!FAuthoringModel::TryMakeCommittedPublicationView(Origin, *Delta, OutModel, Error)) return false;
+			Settings.ObservedPropertyChanges = MoveTemp(Delta);
+			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=level_observed_component_removal retired_owners=%d native_entries=%d inherited_properties=%d skipped_unchanged=%d composed_units=%d actual_rows=%d parent_families=%d total_s=%.6f"),
+				RemovedOwners, Input.Entries.Num(), Membership.Count + Omitted, Omitted, Current.Units.Num(), Settings.ObservedPropertyChanges->Changes.Num(), bFamily ? Family.Parents.Num() : 0, FPlatformTime::Seconds() - Started);
+			return true;
+		}
+		for (const auto* Group : Changed) {
+			for (const auto Range : *Group) for (int32 I = Range.X; I < Range.Y; ++I) {
+				const auto& Entry = Input.Entries[I];
+				if (!IsLevelPropertyObservation(Entry)) continue;
+				const FString Id = CompositionPropertyUnitId(Input.TargetKind, Entry);
+				const auto Decl = Origin->FindDeclaration(Id);
+				if (!Decl || Decl->GetUnitKind() != ESemanticUnitKind::PropertySet ||
+					Decl->GetSemanticTypeRef() != Entry.GetSemanticId() || Decl->GetTargetIdentityKey() != Entry.TargetIdentity.GetCanonicalKey()) return {};
+				const auto Owner = Origin->FindDeclaration(Decl->GetOwnerRef());
+				if (!Owner || Owner->GetUnitKind() != ESemanticUnitKind::ItemState ||
+					!(Owner->GetSemanticTypeRef().EndsWith(TEXT(".actor.target")) || Owner->GetSemanticTypeRef().EndsWith(TEXT(".component.target")))) return {};
+				const auto* Before = Source->FindBaselineUnit(Id);
+				if (!Before) { if (!Origin->CheckValueReadResult(Error)) return false; return {}; }
+				TMap<FString, FUeAgentCanonicalValueRef> Values;
+				if (!TryBuildValues(Entry.Value, {}, Resources, Values, Error)) return false;
+				auto After = Before->WithValues(MoveTemp(Values)); FString CurrentHash;
+				if (!TryHashSemanticUnitRow(After, CurrentHash, Error)) return false;
+				bool bSame = false, bOrdinary = false;
+				if (!Inventory->VisitUnit(Id, [&](const FAcceptedWorkspaceInventoryRow& Row) {
+					bSame = Row.ContentHashEquals(CurrentHash);
+					bOrdinary = Row.ContentFiles.IsEmpty() && !HasAuthoringPropertyContent(Decl->GetSemanticTypeRef(), Decl->GetRole());
+					return true;
+				}) || !bOrdinary) return {};
+				if (!bSame) { auto& C = Delta->Changes.AddDefaulted_GetRef(); C.UnitId = Id; C.Before.Emplace(*Before); C.After.Emplace(MoveTemp(After)); }
+			}
+		}
+		Delta->Changes.Sort([](const auto& A, const auto& B) { return A.UnitId < B.UnitId; });
+		if (!FAuthoringModel::TryMakeCommittedPublicationView(Origin, *Delta, OutModel, Error)) return false;
+		FPreparedWorkspaceExport Request = Settings; Request.SourcePublication = *Published; Request.ActualChanges = Delta;
+		TMap<FString, const FSemanticUnit*> Properties; bool bProperty = false;
+		if (!TrySelectPropertyPublicationInput(OutModel.ToSharedRef(), Request, Properties, bProperty, Error, nullptr)) return false;
+		if (!Delta->Changes.IsEmpty() && !bProperty) { OutModel.Reset(); return {}; }
+		Settings.ObservedPropertyChanges = MoveTemp(Delta);
+		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=level_observed_property_blocks entries=%d blocks=%d changed_blocks=%d changed_rows=%d total_s=%.6f"), Input.Entries.Num(), Previous.Blocks.Num(), Changed.Num(), Settings.ObservedPropertyChanges->Changes.Num(), FPlatformTime::Seconds() - Started);
+		return true;
+	}
+
 	static bool TryComposeAuthoringModelFromCapture(
 		const FCompositionRequest& Request,
 		FUeAgentResourceTracker& Resources,
@@ -6219,7 +6810,8 @@ bool IsCompositionDependencyPathField(const FString& Key)
 		FWorkspaceError& OutError,
 		const TMap<const FJsonValue*, FObservedCanonicalValue>* ObservedValues,
 		const FDefinitionProjectionHints* ProjectionHints = nullptr, bool bBuildLegacyFingerprint = true,
-		const UeAgentAuthoringState::FStateSnapshot* BorrowedSnapshot = nullptr)
+		const UeAgentAuthoringState::FStateSnapshot* BorrowedSnapshot = nullptr, FPreparedWorkspaceExport* ExplicitDestination = nullptr,
+		const TFunctionRef<void(FString&)>* FinishRevision = nullptr)
 	{
 		const double ComposeStarted = FPlatformTime::Seconds();
 		FCompositionInput Input;
@@ -6236,6 +6828,12 @@ bool IsCompositionDependencyPathField(const FString& Key)
 		int32 ReusedCanonicalValues = 0, DirectCanonicalValues = 0, JsonValueConversions = 0;
 		int32 ProjectionValuesUnchanged = 0, ProjectionDefinitionsUnchanged = 0;
 		double JsonValueProjectionSeconds = 0, JsonValueConversionSeconds = 0;
+		const bool bObserveOwners = ExplicitDestination && BorrowedSnapshot && Request.Entries.IsEmpty() && Request.TargetKind == TEXT("ue.level.asset")
+			&& Request.ProfileId == TEXT("llm_authoring") && !Resources.CollectsUsage() && !ExplicitDestination->ActualChanges
+			&& (ExplicitDestination->ActualExportMode == TEXT("incremental") || ExplicitDestination->ActualExportMode == TEXT("full"))
+			&& !ExplicitDestination->bCommittedRequested && SourceCount <= 4 * 1024 * 1024
+			&& (ExplicitDestination->bInitializePublication ? ExplicitDestination->Publication.bSharedExampleBodies : !ExplicitDestination->AcceptedWorkspaceRoot.IsEmpty());
+		FLevelObservationPartition Owners;
 		for (int32 SourceIndex = 0; SourceIndex < SourceCount; ++SourceIndex)
 		{
 			const auto& Entry = SourceIndex < BorrowedCount ? BorrowedSnapshot->ReadAuthoringEntry(SourceIndex)
@@ -6287,8 +6885,14 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			}
 			}
 			Input.Entries.Add(MoveTemp(View));
+			if (bObserveOwners) Owners.Add(Input.Entries.Last(), SourceIndex);
 		}
 		const double ViewsFinished = FPlatformTime::Seconds();
+		if (FinishRevision) (*FinishRevision)(Input.BaseRevision);
+		if (bObserveOwners && Owners.bValid) {
+			const auto Sparse = TryObserveLevelChanges(Input, ProjectionHints, Owners.Spans, *ExplicitDestination, Resources, OutModel, OutError);
+			if (Sparse.IsSet()) return Sparse.GetValue();
+		}
 		const bool bComposed = TryComposeEntryViews(
 			MoveTemp(Input),
 			Resources,
@@ -7105,9 +7709,12 @@ bool IsCompositionDependencyPathField(const FString& Key)
 		return bCaptured;
 	}
 
+	static FCompositionSnapshotBinding HashNativeAuthoringCapture(const FString& TargetKind,
+		const UeAgentAuthoringState::FStateSnapshot& Snapshot);
+
 	bool TryBuildDirectAuthoringCapture(const FString& TargetKind, const FString& ProfileId,
 		const UeAgentAuthoringState::FStateSnapshot& Snapshot, FUeAgentResourceTracker& Resources,
-		TOptional<FCompositionSnapshotBinding>& OutBinding, FAuthoringModelPtr& OutModel, FWorkspaceError& OutError)
+		TOptional<FCompositionSnapshotBinding>& OutBinding, FAuthoringModelPtr& OutModel, FWorkspaceError& OutError, FPreparedWorkspaceExport* ExplicitDestination)
 	{
 		const double Started = FPlatformTime::Seconds();
 		OutBinding.Reset(); OutModel.Reset(); OutError.Reset();
@@ -7119,7 +7726,21 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			|| !RegisterGraphTreeTargetCompositionContracts(Error) || !RegisterOtherTargetCompositionContracts(Error)) {
 			OutError.SetFailure(MoveTemp(Error), TargetKind); return false;
 		}
-		auto Binding = BuildNativeAuthoringCaptureBinding(TargetKind, Snapshot);
+		TOptional<FCompositionSnapshotBinding> Binding;
+		UE::Tasks::TTask<void> BindingTask;
+		double HashSeconds = 0, JoinSeconds = 0;
+		const bool bOverlap = ExplicitDestination && TargetKind == TEXT("ue.level.asset") && !Resources.CollectsUsage()
+			&& Request.Entries.IsEmpty() && Snapshot.HasOrderedAuthoringEntries() && Snapshot.Num() >= 4096
+			&& !Snapshot.GetObservationMembership() && Snapshot.GetObservationBlocks().IsEmpty();
+		if (bOverlap) {
+			// Only sealed authoring entries are read on this task. Native objects,
+			// projection, budgets and publication still belong to the caller.
+			BindingTask = UE::Tasks::Launch(UE_SOURCE_LOCATION, [&] {
+				const double HashStarted = FPlatformTime::Seconds();
+				Binding.Emplace(HashNativeAuthoringCapture(TargetKind, Snapshot));
+				HashSeconds = FPlatformTime::Seconds() - HashStarted;
+			});
+		} else Binding.Emplace(BuildNativeAuthoringCaptureBinding(TargetKind, Snapshot));
 		if (!Request.Entries.IsEmpty()) {
 			// Additional preview observations are part of the same original full
 			// revision grammar, never an alternate capture or execution algorithm.
@@ -7135,17 +7756,28 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			}
 			const FString Generation = TEXT("capture:") + Sha256Text(Material).Right(24);
 			const FString Id = TEXT("authoring.capture:") + Sha256Text(TargetKind + TEXT("|") + Generation).Right(24);
-			Binding = {Id, FUeAgentStateRevision(TEXT("authoring.capture"), Generation, 0), TEXT("independent-readback:") + Id};
+			Binding.Emplace(FCompositionSnapshotBinding{Id, FUeAgentStateRevision(TEXT("authoring.capture"), Generation, 0), TEXT("independent-readback:") + Id});
 		}
-		Request.BaseRevision = Binding.Revision.GetGeneration();
+		if (!bOverlap) Request.BaseRevision = Binding->Revision.GetGeneration();
+		auto FinishHash = [&](FString& Revision) {
+			const double Waiting = FPlatformTime::Seconds();
+			BindingTask.Wait();
+			JoinSeconds = FPlatformTime::Seconds() - Waiting;
+			Revision = Binding->Revision.GetGeneration();
+		};
+		const TFunctionRef<void(FString&)> FinishRevision(FinishHash);
 		const double Bound = FPlatformTime::Seconds();
 		const auto Hints = GetCompositionDefinitionProjectionHints(TargetKind, Request.ProfileId);
 		const bool bComposed = TryComposeAuthoringModelFromCapture(Request, Resources, OutModel, OutError,
-			nullptr, Hints.Get(), false, &Snapshot);
-		if (bComposed) OutBinding.Emplace(MoveTemp(Binding));
-		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=direct_capture_model entries=%d canonical_snapshot_entries=0 native_entry_copies=0 binding_s=%.6f model_s=%.6f total_s=%.6f success=%s"),
+			nullptr, Hints.Get(), false, &Snapshot, ExplicitDestination, bOverlap ? &FinishRevision : nullptr);
+		// Projection can fail before it needs the revision. The borrowed
+		// snapshot must still outlive the task on that path.
+		if (bOverlap) BindingTask.Wait();
+		if (bComposed) OutBinding.Emplace(MoveTemp(*Binding));
+		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=direct_capture_model entries=%d canonical_snapshot_entries=0 native_entry_copies=0 binding_s=%.6f model_s=%.6f total_s=%.6f success=%s binding_overlap=%d hash_worker_s=%.6f hash_join_s=%.6f"),
 			Snapshot.Num() + Request.Entries.Num(), Bound - Started, FPlatformTime::Seconds() - Bound,
-			FPlatformTime::Seconds() - Started, bComposed ? TEXT("true") : TEXT("false"));
+			FPlatformTime::Seconds() - Started, bComposed ? TEXT("true") : TEXT("false"),
+			int32(bOverlap), HashSeconds, JoinSeconds);
 		return bComposed;
 	}
 
@@ -7412,6 +8044,42 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 			nullptr, Current.Get(), nullptr);
 	}
 
+	static FCompositionSnapshotBinding HashNativeAuthoringCapture(const FString& TargetKind,
+		const UeAgentAuthoringState::FStateSnapshot& Snapshot)
+	{
+		SHA256_CTX Context;
+		SHA256_Init(&Context);
+		const auto Append = [&](FStringView Text) {
+			int32 Length = 0;
+			while (Length < Text.Len() && Text[Length] != TCHAR(0)) ++Length;
+			const FTCHARToUTF8 Bytes(Text.GetData(), Length);
+			SHA256_Update(&Context, reinterpret_cast<const uint8*>(Bytes.Get()), Bytes.Length());
+			return Length == Text.Len();
+		};
+		Append(FStringView(TargetKind));
+		for (const auto& Entry : Snapshot.ReadAuthoringEntries()) {
+			// The former single entry FString used terminated UTF-8 conversion.
+			// Keep its first-NUL boundary across pieces, without changing the
+			// stable value grammar or truncating the following entry.
+			bool bTerminated = false;
+			const auto AppendEntry = [&](FStringView Text) {
+				if (!bTerminated) bTerminated = !Append(Text);
+			};
+			const auto Separator = [&]() {
+				if (!bTerminated) { static constexpr uint8 Byte = '|'; SHA256_Update(&Context, &Byte, 1); }
+			};
+			Separator(); AppendEntry(FStringView(Entry.SemanticId)); Separator();
+			AppendEntry(FStringView(Entry.TargetIdentity.CanonicalKey)); Separator();
+			UeAgentAuthoringState::VisitStableCanonicalValueMaterialView(Entry, AppendEntry);
+		}
+		uint8 Digest[SHA256_DIGEST_LENGTH]; SHA256_Final(Digest, &Context);
+		FString Hex;
+		for (const uint8 Byte : Digest) Hex += FString::Printf(TEXT("%02x"), Byte);
+		const FString Generation = TEXT("capture:") + Hex.Right(24);
+		const FString SnapshotId = TEXT("authoring.capture:") + Sha256Text(TargetKind + TEXT("|") + Generation).Right(24);
+		return {SnapshotId, FUeAgentStateRevision(TEXT("authoring.capture"), Generation, 0), TEXT("independent-readback:") + SnapshotId};
+	}
+
 	FCompositionSnapshotBinding BuildNativeAuthoringCaptureBinding(const FString& TargetKind,
 		const UeAgentAuthoringState::FStateSnapshot& Snapshot)
 	{
@@ -7453,37 +8121,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 			return Previous->Result;
 		}
 		Previous.Reset();
-		SHA256_CTX Context;
-		SHA256_Init(&Context);
-		const auto Append = [&](FStringView Text) {
-			int32 Length = 0;
-			while (Length < Text.Len() && Text[Length] != TCHAR(0)) ++Length;
-			const FTCHARToUTF8 Bytes(Text.GetData(), Length);
-			SHA256_Update(&Context, reinterpret_cast<const uint8*>(Bytes.Get()), Bytes.Length());
-			return Length == Text.Len();
-		};
-		Append(FStringView(TargetKind));
-		for (const auto& Entry : Snapshot.ReadAuthoringEntries()) {
-			// The former single entry FString used terminated UTF-8 conversion.
-			// Keep its first-NUL boundary across pieces, without changing the
-			// stable value grammar or truncating the following entry.
-			bool bTerminated = false;
-			const auto AppendEntry = [&](FStringView Text) {
-				if (!bTerminated) bTerminated = !Append(Text);
-			};
-			const auto Separator = [&]() {
-				if (!bTerminated) { static constexpr uint8 Byte = '|'; SHA256_Update(&Context, &Byte, 1); }
-			};
-			Separator(); AppendEntry(FStringView(Entry.SemanticId)); Separator();
-			AppendEntry(FStringView(Entry.TargetIdentity.CanonicalKey)); Separator();
-			UeAgentAuthoringState::VisitStableCanonicalValueMaterialView(Entry, AppendEntry);
-		}
-		uint8 Digest[SHA256_DIGEST_LENGTH]; SHA256_Final(Digest, &Context);
-		FString Hex;
-		for (const uint8 Byte : Digest) Hex += FString::Printf(TEXT("%02x"), Byte);
-		const FString Generation = TEXT("capture:") + Hex.Right(24);
-		const FString SnapshotId = TEXT("authoring.capture:") + Sha256Text(TargetKind + TEXT("|") + Generation).Right(24);
-		const FCompositionSnapshotBinding Result{SnapshotId, FUeAgentStateRevision(TEXT("authoring.capture"), Generation, 0), TEXT("independent-readback:") + SnapshotId};
+		const auto Result = HashNativeAuthoringCapture(TargetKind, Snapshot);
 		// Include weak control blocks that this memo may outlive and the fixed
 		// digest-derived result strings, not just the array's inline elements.
 		constexpr uint64 ProofBudget = 256ull * 1024ull;
@@ -7604,26 +8242,44 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 				return Bytes;
 			}
 		};
-		FString MachineEnvelopePath(const FString& Document, bool bScopedOwners)
+		struct FScopePathKeyFuncs : TDefaultMapHashableKeyFuncs<FString, FString, false>
 		{
-			if (!bScopedOwners)
-				return TEXT(".uai/baselines/") + Sha256Text(Document).Right(64).Left(2) + TEXT(".hjson");
+			static bool Matches(const FString& A, const FString& B) { return A.Equals(B, ESearchCase::CaseSensitive); }
+		};
+		using FScopePaths = TMap<FString, FString, FDefaultSetAllocator, FScopePathKeyFuncs>;
+
+		FString MachineEnvelopePath(const FString& Document, EMachineBucketOrganization Organization, bool bPacked = false, FScopePaths* ScopePaths = nullptr)
+		{
+			if (Organization == EMachineBucketOrganization::DocumentPrefix) {
+				const FString Prefix = Sha256Text(Document).Right(64).Left(2);
+				return bPacked ? TEXT(".uai/records/") + Prefix + TEXT(".uair") : TEXT(".uai/baselines/") + Prefix + TEXT(".hjson");
+			}
 			// The editable layout already gives every nested item a stable owner
 			// directory. Keep that owner's machine rows together, rather than
 			// scattering its documents through unrelated global hash buckets.
 			const int32 Items = Document.Find(TEXT("/items/"), ESearchCase::CaseSensitive);
 			const int32 End = Items == INDEX_NONE ? INDEX_NONE
 				: Document.Find(TEXT("/"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Items + 7);
-			const FString Scope = End == INDEX_NONE ? Document : Document.Left(End);
-			return TEXT(".uai/baselines/") + Sha256Text(Scope).Right(64) + TEXT(".hjson");
+			FString Scope = End == INDEX_NONE ? Document : Document.Left(End);
+			// Preserve the complete published spelling, including a document's extension,
+			// so a file and a sibling item directory with the same stem stay distinct.
+			if (Organization == EMachineBucketOrganization::OwnerPath)
+				return TEXT(".uai/records/") + Scope + TEXT(".uair");
+			if (ScopePaths)
+				if (const FString* Path = ScopePaths->Find(Scope)) return *Path;
+			const FString Digest = Sha256Text(Scope).Right(64);
+			FString Path = bPacked ? TEXT(".uai/records/") + Digest + TEXT(".uair") : TEXT(".uai/baselines/") + Digest + TEXT(".hjson");
+			if (ScopePaths) ScopePaths->Add(MoveTemp(Scope), Path);
+			return Path;
 		}
 		// Charge immutable canonical backing, not serialized output size. Shared
 		// nodes within a retained group are charged once. Across groups we may
 		// conservatively charge twice; no graph is retained without an owner charge.
+		template <typename SeenAllocator>
 		int64 AddCanonicalBackingCharge(const FUeAgentCanonicalValueRef& Root, const int64 Limit,
-			TSet<const FUeAgentCanonicalValue*>& Seen)
+			TSet<const FUeAgentCanonicalValue*, DefaultKeyFuncs<const FUeAgentCanonicalValue*>, SeenAllocator>& Seen)
 		{
-			TArray<const FUeAgentCanonicalValue*> Pending{&Root.Get()};
+			TArray<const FUeAgentCanonicalValue*, TInlineAllocator<4>> Pending{&Root.Get()};
 			int64 Bytes = 0;
 			while (!Pending.IsEmpty()) {
 				const auto* Value = Pending.Pop(EAllowShrinking::No);
@@ -7641,7 +8297,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 			return Bytes;
 		}
 		int64 CanonicalBackingCharge(const FUeAgentCanonicalValueRef& Root, const int64 Limit) {
-			TSet<const FUeAgentCanonicalValue*> Seen;
+			TSet<const FUeAgentCanonicalValue*, DefaultKeyFuncs<const FUeAgentCanonicalValue*>, TInlineSetAllocator<4>> Seen;
 			return AddCanonicalBackingCharge(Root, Limit, Seen);
 		}
 
@@ -7682,10 +8338,10 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 				}
 				return Bytes;
 			}
-			const ValueType* Find(const FString& Key) const {
-				const uint32 Hash = GetTypeHash(Key);
+			const ValueType* FindByHash(uint32 Hash, const FString& Key) const {
 				const auto& Bucket = Buckets[Hash >> 24]; return Bucket ? Bucket->FindByHash(Hash, Key) : nullptr;
 			}
+			const ValueType* Find(const FString& Key) const { return FindByHash(GetTypeHash(Key), Key); }
 			const ValueType& FindChecked(const FString& Key) const { const auto* Value = Find(Key); check(Value); return *Value; }
 			ValueType FindRef(const FString& Key) const { const auto* Value = Find(Key); return Value ? *Value : ValueType(); }
 			bool Contains(const FString& Key) const { return Find(Key) != nullptr; }
@@ -7721,16 +8377,17 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 			TSharedRef<const TArray<FSemanticUnit::FDeclarationView>> Declarations;
 			TSharedRef<const FCompiledAuthoringStructure> UnitIndex;
 			FWorkspacePlacementView PhysicalPaths;
-			bool bScopedBuckets;
+			EMachineBucketOrganization BucketOrganization;
+			bool bPacked;
 			TSharedRef<const TArray<TPair<FIntPoint, FIntPoint>>> Spans;
 			TExportRows<FString> RowHashes;
 			TExportRows<FUeAgentCanonicalValueRef> Inventory;
 			TArray<FExportFilePlan> Files;
 			TMap<FString, FString> BaselineFileHashes;
 			FGeneratedPublicationRows(const FAuthoringModel& Model, const FWorkspaceLayoutPlan& Layout,
-				bool bInScopedBuckets, TSharedRef<const TArray<TPair<FIntPoint, FIntPoint>>> InSpans)
+				EMachineBucketOrganization InOrganization, bool bInPacked, TSharedRef<const TArray<TPair<FIntPoint, FIntPoint>>> InSpans)
 				: Declarations(Model.GetSharedDeclarations()), UnitIndex(Model.GetSharedUnitIndex()),
-				  PhysicalPaths(Layout.GetPhysicalPlacements()), bScopedBuckets(bInScopedBuckets), Spans(MoveTemp(InSpans)) {}
+				  PhysicalPaths(Layout.GetPhysicalPlacements()), BucketOrganization(InOrganization), bPacked(bInPacked), Spans(MoveTemp(InSpans)) {}
 			const FSourceProvenance* FindSource(const FString&) const override { return nullptr; }
 			FString ReadBaselineHash(const FString& Id) const override {
 				const auto* Hash = RowHashes.Find(Id);
@@ -7763,7 +8420,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 				}
 				const auto* Physical = PhysicalPaths.Find(Id);
 				if (!Physical) return true;
-				const FString Path = MachineEnvelopePath(*Physical, bScopedBuckets);
+				const FString Path = MachineEnvelopePath(*Physical, BucketOrganization, bPacked);
 				return ReadScopedCapturedMemberNames(*this, Id, RootField, Resources, Visitor,
 					[&](FHjsonNodePtr& Out, FWorkspaceError& Failure) {
 						const auto* File = Files.FindByPredicate([&](const FExportFilePlan& Item) { return Item.GetRelativePath() == Path; });
@@ -7792,7 +8449,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 				}
 				const auto* Physical = PhysicalPaths.Find(Id);
 				if (!Physical) return true;
-				const FString Path = MachineEnvelopePath(*Physical, bScopedBuckets);
+				const FString Path = MachineEnvelopePath(*Physical, BucketOrganization, bPacked);
 				const auto* File = Files.FindByPredicate([&](const FExportFilePlan& Item) { return Item.GetRelativePath() == Path; });
 				if (File) {
 					if (!Spans->IsValidIndex(Position)) { Error.SetSourceFailure(TEXT("workspace_publication_row_span_missing"), TEXT("The sealed captured members have no formatter row span."), Id); return false; }
@@ -7832,7 +8489,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 					}
 					const auto* Physical = PhysicalPaths.Find(Id);
 					if (!Physical) return false;
-					const FString Path = MachineEnvelopePath(*Physical, bScopedBuckets);
+					const FString Path = MachineEnvelopePath(*Physical, BucketOrganization, bPacked);
 					const auto* File = Files.FindByPredicate([&](const FExportFilePlan& Item) { return Item.GetRelativePath() == Path; });
 					if (File) {
 						if (!Spans->IsValidIndex(Position)) { Error.SetSourceFailure(TEXT("workspace_publication_row_span_missing"), TEXT("The sealed captured row has no formatter row span."), Id); return false; }
@@ -7865,7 +8522,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 					}
 				}
 				const auto* Physical = PhysicalPaths.Find(Id); if (!Physical) return true;
-				const FString Path = MachineEnvelopePath(*Physical, bScopedBuckets);
+				const FString Path = MachineEnvelopePath(*Physical, BucketOrganization, bPacked);
 				auto Resources = MakeSemanticWorkspaceResourceTracker();
 				if (const auto* File = Files.FindByPredicate([&](const FExportFilePlan& Item) { return Item.GetRelativePath() == Path; })) {
 					if (!Spans->IsValidIndex(Position) || (*Spans)[Position].Value.X < 0 || (*Spans)[Position].Value.Y <= (*Spans)[Position].Value.X) {
@@ -7906,7 +8563,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 			explicit FGeneratedInventoryView(const FCompositionExportBaseline& InOwner) : Owner(InOwner) {}
 			int32 Num() const override;
 			bool PrepareDocumentMetadata(const FString& Path) const override;
-			TOptional<bool> GetScopedMachineBuckets() const override;
+			TOptional<EMachineBucketOrganization> GetMachineBucketOrganization() const override;
 			bool Visit(TFunctionRef<bool(const FAcceptedWorkspaceInventoryRow&)> Visitor) const override;
 			void VisitDocuments(TFunctionRef<void(const FString&)> Visitor) const override;
 			const FWorkspaceLayoutPlan* GetGeneratedLayout() const override;
@@ -7950,7 +8607,8 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 			TExportRows<FUeAgentCanonicalValueRef> Inventory;
 			TExportRows<FUeAgentCanonicalValueRef> ManifestInventory;
 			TSharedPtr<const FMachineBucketMembership> MachineBuckets;
-			bool bScopedMachineBuckets = false;
+			EMachineBucketOrganization BucketOrganization = EMachineBucketOrganization::DocumentPrefix;
+			uint8 MachineRecordVersion = 0;
 			TExportRows<FString> UnitPointers;
 			TExportRows<FString> UnitEditHashes;
 			TWeakPtr<const uint8> ProjectionIdentity;
@@ -8035,7 +8693,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 		};
 		int32 FGeneratedInventoryView::Num() const { return Owner.SourceLayout->GetModel()->GetUnitCount(); }
 		const FWorkspaceLayoutPlan* FGeneratedInventoryView::GetGeneratedLayout() const { return Owner.SourceLayout.Get(); }
-		TOptional<bool> FGeneratedInventoryView::GetScopedMachineBuckets() const { return Owner.bScopedMachineBuckets; }
+		TOptional<EMachineBucketOrganization> FGeneratedInventoryView::GetMachineBucketOrganization() const { return Owner.BucketOrganization; }
 		void FGeneratedInventoryView::VisitDocuments(TFunctionRef<void(const FString&)> Visitor) const {
 			for (const auto& File : Owner.SourceLayout->GetPhysicalFiles()) if (!File.Value.IsEmpty()) Visitor(File.Key);
 		}
@@ -8085,7 +8743,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 		{
 			const auto* Members = Owner.SourceLayout->GetPhysicalFiles().Find(Path);
 			if (!Members) return false;
-			const FString Envelope = MachineEnvelopePath(Path, Owner.bScopedMachineBuckets);
+			const FString Envelope = MachineEnvelopePath(Path, Owner.BucketOrganization, Owner.MachineRecordVersion != 0);
 			const auto* Range = Owner.SourceInventoryRanges.FindByPredicate([&](const auto& Item) { return Item.Envelope == Envelope; });
 			if (!Range) return false;
 			const auto& Model = Owner.SourceLayout->GetModel();
@@ -8108,7 +8766,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 			const auto& Model = Owner.SourceLayout->GetModel(); const int32 Index = Model->FindUnitIndex(Id);
 			const auto* Document = Owner.SourceLayout->GetPhysicalPlacements().Find(Id);
 			if (Index == INDEX_NONE || !Document) return false;
-			const FString Envelope = MachineEnvelopePath(*Document, Owner.bScopedMachineBuckets);
+			const FString Envelope = MachineEnvelopePath(*Document, Owner.BucketOrganization, Owner.MachineRecordVersion != 0);
 			const auto* Range = Owner.SourceInventoryRanges.FindByPredicate([&](const auto& Item) { return Item.Envelope == Envelope; });
 			if (!Range) return false;
 			const int32 Ordinal = Range->Indices->Find(Index);
@@ -8151,7 +8809,7 @@ static bool BindScopedUnitOrdering(TArray<FSemanticUnit>& Units, FUeAgentResourc
 		}
 		FString FGeneratedInventoryView::GetInventoryPath(const FString& Document) const
 		{
-			return MachineEnvelopePath(Document, Owner.bScopedMachineBuckets).Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+			return MachineInventoryPath(MachineEnvelopePath(Document, Owner.BucketOrganization, Owner.MachineRecordVersion != 0));
 		}
 		TSharedPtr<const FDefinitionProjectionHints> FGeneratedInventoryView::GetProjectionHints() const { return Owner.DefinitionProjectionHints; }
 		thread_local TSharedPtr<const FCompositionExportBaseline> PreviousCompositionExport;
@@ -8369,9 +9027,18 @@ static bool TryCollectScopedGuideDefinitions(const FAuthoringModel& Model, const
 
 	}
 
-	FString GetPublishedMachineEnvelopePath(const FString& Document, bool bScopedOwners)
+	FString GetPublishedMachineEnvelopePath(const FString& Document, EMachineBucketOrganization Organization, bool bPacked)
 	{
-		return MachineEnvelopePath(Document, bScopedOwners);
+		return MachineEnvelopePath(Document, Organization, bPacked);
+	}
+	TOptional<EMachineBucketOrganization> FindPublishedMachineBucketOrganization(const FString& Document, const FString& Envelope)
+	{
+		const bool bPacked = IsMachineBucketPath(Envelope);
+		for (const auto Organization : {EMachineBucketOrganization::OwnerPath, EMachineBucketOrganization::OwnerHash, EMachineBucketOrganization::DocumentPrefix}) {
+			if (Organization == EMachineBucketOrganization::OwnerPath && !bPacked) continue;
+			if (Envelope.Equals(MachineEnvelopePath(Document, Organization, bPacked), ESearchCase::CaseSensitive)) return Organization;
+		}
+		return {};
 	}
 
 	static TSharedPtr<const FDefinitionProjectionHints> GetCompositionDefinitionProjectionHints(
@@ -8405,14 +9072,15 @@ static bool TryCollectScopedGuideDefinitions(const FAuthoringModel& Model, const
 			Error.SetFailure(MoveTemp(Diagnostic), ManifestPath); return false;
 		}
 		const auto Manifest = Json->AsObject().ToSharedRef();
-		Manifest->SetStringField(TEXT("workspace_schema"), GetDirectWorkspaceSchemaId());
+		Manifest->SetStringField(TEXT("workspace_schema"), GetDirectWorkspaceSchemaId(Settings.Publication.bSharedInventoryPaths, Settings.Publication.PropertyWorldPath.IsSet(), Settings.Publication.bSharedExampleBodies, Settings.Publication.MachineRecordVersion));
+		if (Settings.Publication.PropertyWorldPath.IsSet()) Manifest->SetStringField(TEXT("property_world_path"), Settings.Publication.PropertyWorldPath.GetValue());
 		Manifest->SetStringField(TEXT("publication_generation"), Settings.Publication.Generation);
 		Manifest->SetStringField(TEXT("publication_state"), TEXT("committed"));
 		Manifest->RemoveField(TEXT("semantic_fingerprint"));
 		if (const auto Inventory = GetAcceptedWorkspaceInventory(Root)) {
 			Manifest->SetField(TEXT("published_unit_count"), MakeShared<FJsonValueNumberString>(FString::FromInt(Inventory->Num())));
-			if (const auto Scoped = Inventory->GetScopedMachineBuckets(); Scoped.IsSet())
-				Manifest->SetStringField(TEXT("machine_bucket_organization"), Scoped.GetValue() ? TEXT("owner_scope_v1") : TEXT("document_prefix_v1"));
+			if (const auto Organization = Inventory->GetMachineBucketOrganization(); Organization.IsSet())
+				Manifest->SetStringField(TEXT("machine_bucket_organization"), GetMachineBucketOrganizationName(Organization.GetValue()));
 			if (Inventory->HasContentFileDirectory()) {
 				TSet<FString> UniqueExpanded;
 				Inventory->VisitExpandedDocuments([&](const FString& Path) { UniqueExpanded.Add(Path); });
@@ -8502,12 +9170,12 @@ static bool TryCollectScopedGuideDefinitions(const FAuthoringModel& Model, const
 	}
 
 	static bool TryBuildPublishedPropertyRow(const FSemanticUnit& Unit, const FAuthoringModel& Model,
-		const FReadablePropertyAddress& Address, const TSharedPtr<FJsonObject>& Compact, TSharedRef<FJsonObject> Visible, FWorkspaceError& Error)
+		const FReadablePropertyAddress& Address, const TSharedPtr<FJsonObject>& Values, TSharedRef<FJsonObject> Visible, FWorkspaceError& Error)
 	{
 		Visible->SetStringField(TEXT("type"), Address.Type);
 		if (!Address.Definition.IsEmpty()) Visible->SetStringField(TEXT("definition"), Address.Definition);
 		Contract::FDiagnostic Failure;
-		auto Value = DirectPropertyValue(Compact, Unit, Model, Failure);
+		auto Value = DirectPropertyValueFromValues(Values, Unit, Model, Failure);
 		if (!Value) { Error.SetFailure(Failure.IsEmpty() ? Contract::FDiagnostic::Failure(TEXT("composition_property_value_invalid"),
 			TEXT("The property could not be projected.")) : Failure, Unit.GetUnitId()); return false; }
 		Visible->SetField(TEXT("value"), MoveTemp(Value)); return true;
@@ -8531,67 +9199,351 @@ static bool TryCollectScopedGuideDefinitions(const FAuthoringModel& Model, const
 
 	bool TrySerializePublishedInventoryWithEnvelopeSpans(const TArray<FUeAgentCanonicalValueRef>& Rows,
 		const TArray<FIntPoint>& EnvelopeSpans, FUeAgentResourceTracker& Resources, TArray<uint8>& OutBytes,
-		TArray<FIntPoint>& OutSpans, FWorkspaceError& Error, const FString& Path)
+		TArray<FIntPoint>& OutSpans, FWorkspaceError& Error, const FString& Path, const FString* SharedEnvelopePath,
+		const FUeAgentCanonicalValuePtr& GeneratedEnvelopeRef)
 	{
 		if (Rows.Num() != EnvelopeSpans.Num()) return FailWorkspaceDataflowHandoff(Error, TEXT("publication.inventory_ranges"),
 			TEXT("one actual baseline range per metadata row"), Path, TEXT("row/range count differs"),
 			TEXT("same-write baseline formatter output"), TEXT("original machine writer"));
-		TArray<TArray<uint8>> Encoded; Encoded.Reserve(Rows.Num());
+		TArray<TArray<uint8>> Encoded; Encoded.SetNum(Rows.Num());
 		TArray<FUeAgentStructuredHjsonObjectFragment> Fragments; Fragments.Reserve(Rows.Num());
-		FUeAgentStateSemanticError Failure;
-		for (int32 Index = 0; Index < Rows.Num(); ++Index) {
+		using FEntries = FUeAgentStructuredHjsonObjectView::FEntries;
+		const FString SpanKey = TEXT("envelope_span");
+		TMap<FString, int32, FDefaultSetAllocator, TExactStringMapKeyFuncs<int32>> PathIndices;
+		TArray<FUeAgentCanonicalValueRef> DocumentPaths, DocumentIndices;
+		const auto Prepare = [&](int32 Index, FEntries& Fields) {
 			const auto Span = EnvelopeSpans[Index];
 			if (Span.X < 0 || Span.Y <= Span.X) return FailWorkspaceDataflowHandoff(Error, TEXT("publication.inventory_ranges"),
 				FString::FromInt(Index), Path, TEXT("actual baseline range missing"), TEXT("valid original byte begin/end"), TEXT("original machine writer"));
-			FUeAgentCanonicalValuePtr Begin, End, Range, Changed;
+			FUeAgentCanonicalValuePtr Begin, End, Range;
+			FUeAgentStateSemanticError Failure;
 			if (!FUeAgentCanonicalValue::TryInteger(FString::FromInt(Span.X), Resources, Begin, Failure)
 				|| !FUeAgentCanonicalValue::TryInteger(FString::FromInt(Span.Y), Resources, End, Failure)
 				|| !FUeAgentCanonicalValue::TryArray({Begin.ToSharedRef(), End.ToSharedRef()}, Resources, Range, Failure)) {
 				Error.SetFailure(MoveTemp(Failure), Path); return false;
-				}
-			auto Fields = Rows[Index]->GetObjectItems();
-			Fields.RemoveAll([](const auto& Field) { return Field.Key == TEXT("envelope_span"); });
-			Fields.Emplace(TEXT("envelope_span"), Range.ToSharedRef());
-			if (!FUeAgentCanonicalValue::TryObject(MoveTemp(Fields), Resources, Changed, Failure)) { Error.SetFailure(MoveTemp(Failure), Path); return false; }
-			auto& Bytes = Encoded.AddDefaulted_GetRef();
-			if (!TrySerializeSemanticHjsonObject(*Changed, Bytes, Error, Path)) return false;
-			Fragments.Add({FString(), MakeArrayView(Bytes.GetData(), Bytes.Num() - 1), 0});
 			}
+			// Sealed metadata already has exact-case canonical order. Insert only the
+			// actual new range. Keep the original object validation and resource charges.
+			const auto& Source = Rows[Index]->GetObjectItems();
+			Fields.Reserve(Source.Num() + 1);
+			bool bInserted = false;
+			bool bHasDocument = false, bHasEnvelope = false;
+			for (const auto& Field : Source) {
+				if (Field.Key == SpanKey) continue;
+				if (GeneratedEnvelopeRef && Field.Key == TEXT("envelope")) {
+					// This complete row owns the envelope just written to this bucket.
+					// Its path and measured byte span replace the value in the metadata projection.
+					bHasEnvelope = true;
+					if (SharedEnvelopePath && !GeneratedEnvelopeRef->GetText().Equals(*SharedEnvelopePath, ESearchCase::CaseSensitive))
+						return FailWorkspaceDataflowHandoff(Error, TEXT("publication.inventory_paths"), GeneratedEnvelopeRef->GetText(), Path,
+							TEXT("row baseline differs from its bucket"), *SharedEnvelopePath, TEXT("generated inventory"));
+					if (!SharedEnvelopePath) Fields.Emplace(TEXT("envelope_ref"), GeneratedEnvelopeRef.ToSharedRef());
+					continue;
+				}
+				if (SharedEnvelopePath && Field.Key == TEXT("document_path")) {
+					bHasDocument = true;
+					const FString& Document = Field.Value->GetText();
+					const int32* Existing = PathIndices.Find(Document);
+					const int32 Ordinal = Existing ? *Existing : DocumentPaths.Num();
+					if (!Existing) {
+						FUeAgentCanonicalValuePtr OrdinalValue;
+						if (!FUeAgentCanonicalValue::TryInteger(FString::FromInt(Ordinal), Resources, OrdinalValue, Failure)) {
+							Error.SetFailure(MoveTemp(Failure), Path); return false;
+						}
+						PathIndices.Add(Document, Ordinal);
+						DocumentPaths.Add(Field.Value);
+						DocumentIndices.Add(OrdinalValue.ToSharedRef());
+					}
+					Fields.Emplace(TEXT("document_index"), DocumentIndices[Ordinal]);
+					continue;
+				}
+				if (SharedEnvelopePath && Field.Key == TEXT("envelope_ref")) {
+					bHasEnvelope = true;
+					if (!Field.Value->GetText().Equals(*SharedEnvelopePath, ESearchCase::CaseSensitive))
+						return FailWorkspaceDataflowHandoff(Error, TEXT("publication.inventory_paths"), Field.Value->GetText(), Path,
+							TEXT("row baseline differs from its bucket"), *SharedEnvelopePath, TEXT("accepted inventory"));
+					continue;
+				}
+				if (!bInserted && SpanKey.Compare(Field.Key, ESearchCase::CaseSensitive) < 0) {
+					Fields.Emplace(SpanKey, Range.ToSharedRef());
+					bInserted = true;
+				}
+				Fields.Add(Field);
+			}
+			if ((SharedEnvelopePath && !bHasDocument) || ((SharedEnvelopePath || GeneratedEnvelopeRef) && !bHasEnvelope))
+				return FailWorkspaceDataflowHandoff(Error, TEXT("publication.inventory_paths"), FString::FromInt(Index), Path,
+					TEXT("row lacks its physical document or baseline"), TEXT("complete accepted machine row"), TEXT("inventory projection"));
+			if (!bInserted) Fields.Emplace(SpanKey, Range.ToSharedRef());
+			if (!FUeAgentCanonicalValue::TryValidateObjectMembers(Fields, Resources, Failure)) {
+				Error.SetFailure(MoveTemp(Failure), Path); return false;
+			}
+			return true;
+		};
+		struct FPreparedRow {
+			FEntries Fields;
+			TUniquePtr<FWorkspaceError> WriteError;
+		};
+		// Tracked callers must stop charging at the exact failing row. The normal
+		// publisher uses an unmetered canonical tracker and can prepare a bounded batch.
+		const int32 BatchSize = Resources.CollectsUsage() ? 1 : 64;
+		TArray<FPreparedRow> Batch;
+		for (int32 First = 0; First < Rows.Num();) {
+			const int32 Count = FMath::Min(BatchSize, Rows.Num() - First);
+			Batch.SetNum(Count);
+			int32 Prepared = 0;
+			while (Prepared < Count && Prepare(First + Prepared, Batch[Prepared].Fields)) ++Prepared;
+			// Only the immutable member arrays and independently owned byte buffers go
+			// to workers. Borrowed roots never enter the canonical fragment-retention cache.
+			const int32 Lanes = FMath::Min(4, FMath::DivideAndRoundUp(Prepared, 8));
+			if (Lanes > 0) ParallelFor(Lanes, [&](int32 Lane) {
+				for (int32 I = Lane; I < Prepared; I += Lanes) {
+					FUeAgentStructuredHjsonObjectView View;
+					View.Entries = &Batch[I].Fields;
+					FWorkspaceError WriteError;
+					if (!TrySerializeSemanticHjsonObject(View, Encoded[First + I], WriteError, Path))
+						Batch[I].WriteError = MakeUnique<FWorkspaceError>(MoveTemp(WriteError));
+				}
+			});
+			for (int32 I = 0; I < Prepared; ++I) {
+				if (Batch[I].WriteError) { Error = MoveTemp(*Batch[I].WriteError); return false; }
+				const auto& Bytes = Encoded[First + I];
+				Fragments.Add({FString(), MakeArrayView(Bytes.GetData(), Bytes.Num() - 1), 0});
+			}
+			if (Prepared != Count) return false;
+			First += Count;
+			Batch.Reset();
+		}
+		if (!Rows.IsEmpty()) Error.Reset();
 		Contract::FDiagnostic WriteFailure;
-		if (!FUeAgentStructuredHjsonFormatter::TryWriteObjectFragments(Fragments, TEXT("unit_inventory"), OutBytes, WriteFailure, &OutSpans)) {
+		// These private array elements are complete formatter-owned HJSON objects.
+		// Store each as written and record its real span, without adding four
+		// redundant spaces to every line. Legacy indented rows still parse.
+		if (!FUeAgentStructuredHjsonFormatter::TryWriteObjectFragments(Fragments, TEXT("unit_inventory"), OutBytes, WriteFailure, &OutSpans, false)) {
 			Error.SetFailure(MoveTemp(WriteFailure), Path); return false;
 			}
+		if (SharedEnvelopePath) {
+			FUeAgentStateSemanticError Failure;
+			FUeAgentCanonicalValuePtr Documents, Envelope, Table;
+			if (!FUeAgentCanonicalValue::TryArray(MoveTemp(DocumentPaths), Resources, Documents, Failure)
+				|| !FUeAgentCanonicalValue::TryString(*SharedEnvelopePath, Resources, Envelope, Failure)
+				|| !FUeAgentCanonicalValue::TryObject({{TEXT("document_paths"), Documents.ToSharedRef()},
+					{TEXT("envelope_ref"), Envelope.ToSharedRef()}}, Resources, Table, Failure)) {
+				Error.SetFailure(MoveTemp(Failure), Path); return false;
+			}
+			TArray<uint8> TableBytes;
+			if (!TrySerializeSemanticHjsonObject(*Table, TableBytes, Error, Path)) return false;
+			// The table follows the existing array: row ordinals and their actual byte offsets do not move.
+			static constexpr ANSICHAR Prefix[] = "  paths: ";
+			if (int64(OutBytes.Num()) + TableBytes.Num() + UE_ARRAY_COUNT(Prefix) - 1 > MAX_int32) {
+				Error.SetSourceFailure(TEXT("hjson_fragment_output_too_large"), TEXT("The inventory and its path table exceed the writer byte container."), Path);
+				return false;
+			}
+			OutBytes.SetNum(OutBytes.Num() - 2, EAllowShrinking::No);
+			OutBytes.Append(reinterpret_cast<const uint8*>(Prefix), UE_ARRAY_COUNT(Prefix) - 1);
+			OutBytes.Append(TableBytes);
+			OutBytes.Add('}'); OutBytes.Add('\n');
+		}
 		return true;
 	}
 
-	static bool TryBuildPublishedMachineRow(const FSemanticUnit& Unit, const FAuthoringModel& Model,
-		const FString& PublicRef, const FString& LogicalPath, const FString& DocumentPath, const FString& UnitPointer,
-		const TArray<FString>& ContentFiles, const FString& ContentHash, const FString& EditHash,
-		FUeAgentResourceTracker& Resources, FUeAgentCanonicalValuePtr& OutComplete, FWorkspaceError& Error)
+	// Only legacy writers and admitted projection caches own a separate metadata object.
+	static bool TryBuildMachineMetadata(const FUeAgentCanonicalValue& Complete,
+		const FUeAgentCanonicalValueRef& EnvelopeRef, FUeAgentResourceTracker& Resources,
+		FUeAgentCanonicalValuePtr& Out, FWorkspaceError& Error)
 	{
-		const auto Json = MakeShared<FJsonObject>();
-		Json->SetStringField(TEXT("unit_id"), Unit.GetUnitId()); Json->SetStringField(TEXT("public_ref"), PublicRef);
-		Json->SetStringField(TEXT("unit_kind"), LexToString(Unit.GetUnitKind())); Json->SetStringField(TEXT("logical_path"), LogicalPath);
-		Json->SetStringField(TEXT("document_path"), DocumentPath); Json->SetStringField(TEXT("unit_pointer"), UnitPointer);
-		Json->SetStringField(TEXT("content_hash"), ContentHash); Json->SetStringField(TEXT("edit_hash"), EditHash);
-		if (!ContentFiles.IsEmpty()) Json->SetArrayField(TEXT("content_files"), StringArray(ContentFiles));
-		AddSemanticEnvelope(Unit, Json);
-		TSharedPtr<FJsonObject> Compact; const TSharedPtr<FJsonObject>* Values = nullptr;
-		if (!TryBuildCompactRow(Unit, Compact, Error, nullptr, DocumentPath) || !Compact
-			|| !Compact->TryGetObjectField(TEXT("values"), Values) || !Values || !Values->IsValid()) {
-			if (!Error.HasErrors()) Error.SetSourceFailure(TEXT("composition_unit_envelope_failed"),
-				TEXT("The semantic row has no captured values."), Unit.GetUnitId()); return false;
-		}
-		const auto Envelope = Json->GetObjectField(TEXT("envelope"));
-		Envelope->SetObjectField(TEXT("captured_values"), Values->ToSharedRef());
-		if (Unit.GetUnitKind() == ESemanticUnitKind::PropertySet) {
-			Envelope->SetStringField(TEXT("captured_type"), ReadablePropertyType(Unit, Model));
-			Envelope->SetStringField(TEXT("captured_definition"), ReadablePropertyDefinition(Unit, Model));
-		}
-		return TryCanonicalizeJson(MakeShared<FJsonValueObject>(Json), Resources, OutComplete, Error);
+		auto Fields = Complete.GetObjectItems();
+		Fields.RemoveAll([](const auto& Field) { return Field.Key == TEXT("envelope"); });
+		Fields.Emplace(TEXT("envelope_ref"), EnvelopeRef);
+		FUeAgentStateSemanticError Failure;
+		if (FUeAgentCanonicalValue::TryObject(MoveTemp(Fields), Resources, Out, Failure)) return true;
+		Error.SetFailure(MoveTemp(Failure));
+		return false;
 	}
 
-	static TConstArrayView<uint8> PublishedMachineSpanView(const TArray<uint8>& Bytes, const FAcceptedWorkspaceByteSpan& Span, int32 Depth)
+	// Change the physical envelope only. Logical model values, declaration identities
+	// and edit hashes retain their full representation on both sides of publication.
+	static bool TryWritePublishedEnvelope(const FUeAgentCanonicalValue& Envelope, const FWorkspacePublication* Publication,
+		TArray<uint8>& Bytes, FWorkspaceError& Error, const FString& Path, bool bBorrowUnchanged = false)
+	{
+		if (Envelope.GetKind() != EUeAgentValueKind::Object) return TrySerializeSemanticHjsonObject(Envelope, Bytes, Error, Path);
+		const auto& Entries = Envelope.GetObjectItems();
+		if (Publication && Publication->PropertyWorldPath.IsSet()) {
+			const FString *Key = nullptr, *Type = nullptr, *Field = nullptr;
+			for (const auto& Entry : Entries) {
+				if (Entry.Value->GetKind() != EUeAgentValueKind::String) continue;
+				if (Entry.Key == TEXT("target_identity_key")) Key = &Entry.Value->GetText();
+				else if (Entry.Key == TEXT("semantic_type_ref")) Type = &Entry.Value->GetText();
+				else if (Entry.Key == TEXT("field_set_ref")) Field = &Entry.Value->GetText();
+			}
+			FString Parts;
+			if (Key && Type && Field && TryEncodeLevelPropertyKey(*Key, *Type, *Field, Publication->PropertyWorldPath.GetValue(), Parts)) {
+				static const FString PartsName(TEXT("target_key_parts"));
+				TArray<FUeAgentStructuredHjsonObjectFieldView, TInlineAllocator<24>> Fields;
+				for (const auto& Entry : Entries) {
+					if (Entry.Key == TEXT("target_identity_key")) Fields.Emplace(PartsName, Parts);
+					else Fields.Emplace(Entry.Key, Entry.Value.Get());
+				}
+				FUeAgentStructuredHjsonObjectView View; View.Fields = Fields;
+				return TrySerializeSemanticHjsonObject(View, Bytes, Error, Path);
+			}
+		}
+		if (!bBorrowUnchanged) return TrySerializeSemanticHjsonObject(Envelope, Bytes, Error, Path);
+		FUeAgentStructuredHjsonObjectView View; View.Entries = &Entries;
+		return TrySerializeSemanticHjsonObject(View, Bytes, Error, Path);
+	}
+
+	// Publication metadata is a fixed native schema. Build its canonical fields directly,
+// in the same order as the canonical JSON walk. Captured nontrivial values still
+// use their semantic projection (notably exact decimal, temporal and spatial leaves).
+struct FPublishedMachineObject
+{
+	FUeAgentResourceTracker& Resources;
+	FWorkspaceError& Error;
+	const TCHAR* Path;
+	FMachineBucketWriter* Writer;
+	TArray<TPair<FString, FUeAgentCanonicalValueRef>> Fields;
+
+	bool String(const TCHAR* Name, const FString& Text)
+	{
+		if (Writer) return Writer->StringField(Name, Text, Error);
+		FUeAgentCanonicalValuePtr Value;
+		FUeAgentStateSemanticError Failure;
+		if (!FUeAgentCanonicalValue::TryString(Text, Resources, Value, Failure)) {
+			Error.SetFailure(MoveTemp(Failure), FString(), FString(Path) + TEXT("/") + Name);
+			return false;
+		}
+		Fields.Emplace(Name, Value.ToSharedRef());
+		return true;
+	}
+
+	bool Strings(const TCHAR* Name, const TArray<FString>& Texts)
+	{
+		if (Writer) return Writer->StringsField(Name, Texts, Error);
+		TArray<FUeAgentCanonicalValueRef> Items;
+		Items.Reserve(Texts.Num());
+		FUeAgentCanonicalValuePtr Value;
+		FUeAgentStateSemanticError Failure;
+		for (const FString& Text : Texts) {
+			if (!FUeAgentCanonicalValue::TryString(Text, Resources, Value, Failure)) {
+				Error.SetFailure(MoveTemp(Failure), FString(), FString(Path) + TEXT("/") + Name + TEXT("/") + FString::FromInt(Items.Num()));
+				return false;
+			}
+			Items.Add(Value.ToSharedRef());
+		}
+		if (!FUeAgentCanonicalValue::TryArray(Items, Resources, Value, Failure)) {
+			Error.SetFailure(MoveTemp(Failure), FString(), FString(Path) + TEXT("/") + Name);
+			return false;
+		}
+		Fields.Emplace(Name, Value.ToSharedRef());
+		return true;
+	}
+
+	bool Finish(FUeAgentCanonicalValuePtr& Out)
+	{
+		FUeAgentStateSemanticError Failure;
+		if (FUeAgentCanonicalValue::TryObject(MoveTemp(Fields), Resources, Out, Failure)) return true;
+		Error.SetFailure(MoveTemp(Failure), FString(), Path);
+		return false;
+	}
+};
+
+static bool TryPreparePublishedMachineValues(const FSemanticUnit& Unit, const FString& DocumentPath,
+	FUeAgentResourceTracker& Resources, TSharedPtr<FJsonObject>& CapturedValues,
+	FUeAgentCanonicalValuePtr& Captured, FWorkspaceError& Error)
+{
+	// A single, already validated scalar has exactly the same material on both
+	// sides of the JSON bridge. Charged calls retain the original per-node charges.
+	if (!CapturedValues && !Resources.CollectsUsage() && Unit.IsValid() && Unit.GetValueCount() == 1) {
+		Unit.VisitValues([&](const FString& Key, const FUeAgentCanonicalValueRef& Value) {
+			switch (Value->GetKind()) {
+			case EUeAgentValueKind::Null:
+			case EUeAgentValueKind::Boolean:
+			case EUeAgentValueKind::String:
+			case EUeAgentValueKind::Integer: {
+				FUeAgentStateSemanticError Failure;
+				if (!FUeAgentCanonicalValue::TryObject({{Key, Value}}, Resources, Captured, Failure))
+					Error.SetFailure(MoveTemp(Failure), FString(), TEXT("/envelope/captured_values"));
+				break;
+			}
+			default: break;
+			}
+			return true;
+		});
+		if (Error.HasErrors()) return false;
+	}
+	if (!Captured && !CapturedValues && !TryBuildSemanticModelUnitValues(Unit, CapturedValues, Error, DocumentPath)) {
+		if (!Error.HasErrors()) Error.SetSourceFailure(TEXT("composition_unit_envelope_failed"),
+			TEXT("The semantic row has no captured values."), Unit.GetUnitId());
+		return false;
+	}
+	return true;
+}
+
+struct FFrozenPublishedMachineRow
+{
+	FString Definition, Type;
+	FUeAgentCanonicalValuePtr Captured;
+	TUniquePtr<FWorkspaceError> CapturedError;
+};
+
+static bool TryBuildPublishedMachineRow(const FSemanticUnit& Unit, const FAuthoringModel& Model,
+	const FString& PublicRef, const FString& LogicalPath, const FString& DocumentPath, const FString& UnitPointer,
+	const TArray<FString>& ContentFiles, const FString& ContentHash, const FString& EditHash,
+	FUeAgentResourceTracker& Resources, FUeAgentCanonicalValuePtr& OutComplete, FWorkspaceError& Error,
+	TSharedPtr<FJsonObject> CapturedValues = nullptr, FMachineBucketWriter* Writer = nullptr,
+	const FFrozenPublishedMachineRow* Frozen = nullptr)
+{
+	FUeAgentCanonicalValuePtr Captured;
+	if (Frozen) Captured = Frozen->Captured;
+	else if (!TryPreparePublishedMachineValues(Unit, DocumentPath, Resources, CapturedValues, Captured, Error)) return false;
+	FPublishedMachineObject Row{Resources, Error, TEXT(""), Writer}, Envelope{Resources, Error, TEXT("/envelope"), Writer};
+	if (Writer) {
+		if (!Writer->BeginFields(false, Error)) return false;
+	} else {
+		Row.Fields.Reserve(10);
+		Envelope.Fields.Reserve(15);
+	}
+	auto WriteRemainingMetadata = [&] {
+		return Row.String(TEXT("logical_path"), LogicalPath) && Row.String(TEXT("public_ref"), PublicRef)
+			&& Row.String(TEXT("unit_id"), Unit.GetUnitId()) && Row.String(TEXT("unit_kind"), LexToString(Unit.GetUnitKind()))
+			&& Row.String(TEXT("unit_pointer"), UnitPointer);
+	};
+	if ((!ContentFiles.IsEmpty() && !Row.Strings(TEXT("content_files"), ContentFiles))
+		|| !Row.String(TEXT("content_hash"), ContentHash) || !Row.String(TEXT("document_path"), DocumentPath)
+		|| !Row.String(TEXT("edit_hash"), EditHash)) return false;
+	if (Writer && (!WriteRemainingMetadata() || !Writer->BeginFields(true, Error))) return false;
+	if (Unit.GetUnitKind() == ESemanticUnitKind::PropertySet
+	&& (!Envelope.String(TEXT("captured_definition"), Frozen ? Frozen->Definition : ReadablePropertyDefinition(Unit, Model))
+		|| !Envelope.String(TEXT("captured_type"), Frozen ? Frozen->Type : ReadablePropertyType(Unit, Model)))) return false;
+// The late captured-value diagnostic follows the original metadata writes.
+if (Frozen && Frozen->CapturedError) { Error = *Frozen->CapturedError; return false; }
+if (!Frozen && !Captured && !TryCanonicalizeJson(MakeShared<FJsonValueObject>(CapturedValues), Resources, Captured, Error,
+		TEXT("/envelope/captured_values"))) return false;
+	if (Writer) {
+		if (!Writer->ValueField(TEXT("captured_values"), *Captured, Error)) return false;
+	} else Envelope.Fields.Emplace(TEXT("captured_values"), Captured.ToSharedRef());
+	if (!Envelope.Strings(TEXT("category_path"), Unit.GetCategoryPath())
+		|| (!Unit.GetDependencyRefs().IsEmpty() && !Envelope.Strings(TEXT("dependency_refs"), Unit.GetDependencyRefs()))
+		|| !Envelope.String(TEXT("field_set_ref"), Unit.GetFieldSetRef())
+		|| (!Unit.GetItemRefs().IsEmpty() && !Envelope.Strings(TEXT("item_refs"), Unit.GetItemRefs()))
+		|| (!Unit.GetLayoutRef().IsEmpty() && !Envelope.String(TEXT("layout_ref"), Unit.GetLayoutRef()))
+		|| (!Unit.GetOrderingRef().IsEmpty() && !Envelope.String(TEXT("ordering_ref"), Unit.GetOrderingRef()))
+		|| !Envelope.String(TEXT("owner_ref"), Unit.GetOwnerRef())
+		|| (!Unit.GetProfileVisibility().IsEmpty() && !Envelope.Strings(TEXT("profile_visibility"), Unit.GetProfileVisibility()))
+		|| (!Unit.GetRelationRefs().IsEmpty() && !Envelope.Strings(TEXT("relation_refs"), Unit.GetRelationRefs()))
+		|| !Envelope.String(TEXT("role"), Unit.GetRole())
+		|| !Envelope.String(TEXT("semantic_type_ref"), Unit.GetSemanticTypeRef())
+		|| (!Unit.GetSourceProvenance().IsEmpty() && !Envelope.String(TEXT("source_provenance"), Unit.GetSourceProvenance()))) return false;
+	if (Writer) return Unit.GetTargetIdentityKey().IsEmpty()
+		|| Writer->TargetIdentityField(Unit.GetTargetIdentityKey(), Unit.GetSemanticTypeRef(), Unit.GetFieldSetRef(), Error);
+	if (!Unit.GetTargetIdentityKey().IsEmpty() && !Envelope.String(TEXT("target_identity_key"), Unit.GetTargetIdentityKey())) return false;
+	FUeAgentCanonicalValuePtr CanonicalEnvelope;
+	if (!Envelope.Finish(CanonicalEnvelope)) return false;
+	Row.Fields.Emplace(TEXT("envelope"), CanonicalEnvelope.ToSharedRef());
+	return WriteRemainingMetadata() && Row.Finish(OutComplete);
+}
+
+static TConstArrayView<uint8> PublishedMachineSpanView(const TArray<uint8>& Bytes, const FAcceptedWorkspaceByteSpan& Span, int32 Depth)
 	{
 		if (!Span.IsValid() || Span.End > Bytes.Num() || Span.Begin < Depth * 2
 			|| Bytes[Span.Begin] != '{' || Bytes[Span.End - 1] != '}') return {};
@@ -8711,10 +9663,10 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			const auto& Unit = *Pair.Value;
 			if (!Inventory->VisitUnit(Pair.Key, [&](const FAcceptedWorkspaceInventoryRow& Location) {
 				FRow Row; Row.Id = Pair.Key; Row.Document = Location.DocumentPath; Row.Pointer = Location.UnitPointer; Row.Envelope = Location.EnvelopePath;
-				TSharedPtr<FJsonObject> Compact; const auto Visible = MakeShared<FJsonObject>();
+				TSharedPtr<FJsonObject> Values; const auto Visible = MakeShared<FJsonObject>();
 				const auto Address = DescribeReadableProperty(Unit, *Model);
-				if (!TryBuildCompactRow(Unit, Compact, Error, nullptr, Row.Document)
-					|| !TryBuildPublishedPropertyRow(Unit, *Model, Address, Compact, Visible, Error)
+				if (!TryBuildSemanticModelUnitValues(Unit, Values, Error, Row.Document)
+					|| !TryBuildPublishedPropertyRow(Unit, *Model, Address, Values, Visible, Error)
 					|| !TryCanonicalizeJson(MakeShared<FJsonValueObject>(Visible), Resources, Row.Visible, Error)) return false;
 				TArray<uint8> VisibleBytes; FString ContentHash;
 				if (!TrySerializeSemanticHjsonObject(*Row.Visible, VisibleBytes, Error, Row.Document)
@@ -8724,7 +9676,9 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				FUeAgentCanonicalValuePtr Complete;
 				if (Row.bMachineChanged) {
 					if (!TryBuildPublishedMachineRow(Unit, *Model, Location.PublicRef, Location.LogicalPath, Location.DocumentPath,
-						Location.UnitPointer, Location.ContentFiles, ContentHash, EditHash, Resources, Complete, Error)) return false;
+						Location.UnitPointer, Location.ContentFiles, ContentHash, EditHash, Resources, Complete, Error, Values)) return false;
+					if (Settings.Publication.MachineRecordVersion) Row.Thin = Complete;
+					else {
 					auto Fields = Complete->GetObjectItems();
 					const auto* Captured = Fields.FindByPredicate([](const auto& Field) { return Field.Key == TEXT("envelope"); });
 					if (!Captured) return false;
@@ -8734,7 +9688,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					if (!FUeAgentCanonicalValue::TryString(Row.Envelope, Resources, Reference, Failure)) { Error.SetFailure(MoveTemp(Failure)); return false; }
 					Fields.Emplace(TEXT("envelope_ref"), Reference.ToSharedRef());
 					if (!FUeAgentCanonicalValue::TryObject(MoveTemp(Fields), Resources, Row.Thin, Failure)) { Error.SetFailure(MoveTemp(Failure)); return false; }
-				if (!TrySerializeSemanticHjsonObject(*Row.Captured, Row.CapturedBytes, Error, Row.Envelope)) return false;
+				if (!TryWritePublishedEnvelope(*Row.Captured, &Settings.Publication, Row.CapturedBytes, Error, Row.Envelope)) return false;
+					}
 					RowIndices.Add(Row.Id, Rows.Num());
 				}
 				// The machine baseline is actual A. The author row may already be
@@ -8792,9 +9747,28 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		}
 		int32 PreservedRows = 0;
 		for (const auto& Bucket : Buckets) {
-			const FString Shard = Bucket.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+			const FString Shard = MachineInventoryPath(Bucket);
 			TArray<uint8> OldCaptured; FString CapturedHash, InventoryHash;
 			if (!TryReadAcceptedSemanticSourceBytes(Root, Bucket, OldCaptured, CapturedHash, Error)) return false;
+			if (Settings.Publication.MachineRecordVersion) {
+				FMachineBucketView Old;
+				if (!Old.Open(OldCaptured, Bucket, Error, true, Settings.Publication.MachineRecordVersion)) return false;
+				FMachineBucketWriter Writer(Bucket, Settings.Publication.PropertyWorldPath, Settings.Publication.MachineRecordVersion);
+				auto Ids = MakeShared<FExportFilePlan::FFragmentIdentities>();
+				if (!Inventory->VisitBucket(Bucket, [&](const FAcceptedWorkspaceInventoryRow& Location) {
+					if (!Location.SharedUnitIdentity) return FailWorkspaceDataflowHandoff(Error, TEXT("publication.machine_identity"),
+						Location.UnitId, Bucket, TEXT("missing immutable row identity"), TEXT("same-row identity"), TEXT("original row formatter"));
+					Ids->Add(Location.SharedUnitIdentity.ToSharedRef());
+					if (const int32* Changed = RowIndices.Find(Location.UnitId)) return Writer.AddCompleteRow(*Rows[*Changed].Thin, Error);
+					++PreservedRows;
+					return Writer.CopyRow(Old, Old.Section(Location.InventoryOrdinal, false), Old.Section(Location.InventoryOrdinal, true), Error);
+				})) return false;
+				TArray<uint8> Bytes; TArray<FIntPoint> Meta, Captures;
+				if (!Writer.Finish(Bytes, Meta, Captures, Error)) return false;
+				const FString Hash = Sha256(Bytes);
+				Files.Emplace(Bucket, MoveTemp(Bytes), Hash, MoveTemp(Meta), Ids);
+				Retained.Remove(Bucket); continue;
+			}
 			TArray<FUeAgentStructuredHjsonObjectFragment> Captured;
 			TArray<FUeAgentCanonicalValueRef> Metadata;
 			auto Identities = MakeShared<FExportFilePlan::FFragmentIdentities>();
@@ -8820,7 +9794,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			})) return false;
 			TArray<uint8> CapturedBytes, ThinBytes; TArray<FIntPoint> CapturedSpans, ThinSpans; Contract::FDiagnostic Failure;
 			if (!FUeAgentStructuredHjsonFormatter::TryWriteObjectFragments(Captured, FString(), CapturedBytes, Failure, &CapturedSpans)) { Error.SetFailure(MoveTemp(Failure), Bucket); return false; }
-			if (!TrySerializePublishedInventoryWithEnvelopeSpans(Metadata, CapturedSpans, Resources, ThinBytes, ThinSpans, Error, Shard)) return false;
+			if (!TrySerializePublishedInventoryWithEnvelopeSpans(Metadata, CapturedSpans, Resources, ThinBytes, ThinSpans, Error, Shard, Settings.Publication.bSharedInventoryPaths ? &Bucket : nullptr)) return false;
 			CapturedHash = Sha256(CapturedBytes); InventoryHash = Sha256(ThinBytes);
 			Files.Emplace(Bucket, MoveTemp(CapturedBytes), CapturedHash, MoveTemp(CapturedSpans), Identities);
 			Files.Emplace(Shard, MoveTemp(ThinBytes), InventoryHash, MoveTemp(ThinSpans), Identities);
@@ -8880,6 +9854,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		TSharedPtr<FJsonObject> PreviousExampleIndex;
 		TSet<FString> ReplacedDocuments;
 		TMap<FString, FUeAgentCanonicalValueRef> PreviousGuides, ProducedGuides;
+		TSet<FString> FinalGuidePaths;
 		TMap<FString, TArray<FString>> ReplacedPointers;
 		const TMap<FString, FString>* PublishedFileHashes = nullptr;
 		TSet<FString> ReplacedContentPaths;
@@ -8897,6 +9872,204 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		return TryParseGeneratedHjsonSpan(Bytes, Origin, Resources, Parsed, Error)
 			&& TryProjectHjsonCanonicalValue(*Parsed->GetRoot(), Resources, Value, Error, false);
 	}
+
+	static void RememberGeneratedGuides(const FString& Generation, TConstArrayView<FExportFilePlan> Guides);
+
+	namespace {
+	class FPackedPropertyEditMemo final
+	{
+	public:
+		struct FEntry {
+			TArray<TCHAR> Key;
+			FString Digest;
+			// Set only for a successfully rendered context-free scalar row. The
+			// packed category API takes mutable JSON refs, but only borrows this row.
+			TSharedPtr<FJsonValue> VisibleValue;
+			const FString* CapturedField = nullptr;
+			const TArray<FString>* ProjectionDependencies = nullptr;
+		};
+		struct FScalarInput {
+			const FString* Field = nullptr;
+			const FUeAgentCanonicalValue* Value = nullptr;
+			EJson Kind = EJson::None;
+		};
+
+		FORCENOINLINE FPackedPropertyEditMemo();
+		FORCENOINLINE ~FPackedPropertyEditMemo();
+		FORCENOINLINE const FEntry* FindVisibleRow(const FSemanticUnit& Unit, const FAuthoringModel& Model,
+			TOptional<FReadablePropertyAddress>& Address, FScalarInput& Input);
+		FORCENOINLINE bool TryRecordEditHash(const FSemanticUnit& Unit, const FString& UnitId, const FString& Path,
+			const TSharedRef<FJsonObject>& Row, const FJsonValue* Value, const FEntry* ReusableRow,
+			bool bDirectVisible, const FScalarInput& Input, TExportRows<FString>& UnitEditHashes, FWorkspaceError& Error);
+		// Keys borrow the immutable JSON wrappers held in these same <=128 entries.
+		TMap<const FJsonValue*, FUeAgentCanonicalValuePtr> SealedRows;
+		int32 ReusedDigests = 0, ReusedRows = 0;
+
+	private:
+		static constexpr int32 MaxEntries = 128, MaxTextUnits = 192;
+		TMap<uint32, FEntry> Digests;
+		TArray<TCHAR, TInlineAllocator<MaxTextUnits + 6>> Key;
+		FString TypeText, DefinitionText, ValueText;
+
+		bool TryEncodeKey(FStringView Type, bool bHasDefinition, FStringView Definition,
+			EJson Kind, bool bBooleanValue, FStringView StringValue);
+		bool TryMakeProjectedKey(const FJsonObject& Row, const FJsonValue& Value);
+		static bool ReadKeyText(const FJsonValue* Field, FString& Text);
+		void RetainVisibleRow(FEntry& Entry, const FSemanticUnit& Unit, const FScalarInput& Input,
+			const TSharedRef<FJsonObject>& Row, const FJsonValue& Value);
+		uint32 Hash() const { return FCrc::MemCrc32(Key.GetData(), Key.Num() * int32(sizeof(TCHAR))); }
+		bool Matches(const FEntry* Entry) const {
+			return Entry && Entry->Key.Num() == Key.Num()
+				&& FMemory::Memcmp(Entry->Key.GetData(), Key.GetData(), Key.Num() * sizeof(TCHAR)) == 0;
+		}
+	};
+
+	// Keep the bounded memo and its container work out of the large export plan.
+	FPackedPropertyEditMemo::FPackedPropertyEditMemo() = default;
+	FPackedPropertyEditMemo::~FPackedPropertyEditMemo() = default;
+
+	bool FPackedPropertyEditMemo::TryEncodeKey(FStringView Type, bool bHasDefinition, FStringView Definition,
+		EJson Kind, bool bBooleanValue, FStringView StringValue)
+	{
+		if (int64(Type.Len()) + Definition.Len() + StringValue.Len() > MaxTextUnits) return false;
+		// Length prefixes retain every original TCHAR, including embedded NULs.
+		Key.Reset();
+		Key.Add(static_cast<TCHAR>(Kind));
+		Key.Add(bHasDefinition ? 1 : 0);
+		Key.Add(bBooleanValue ? 1 : 0);
+		const auto AppendText = [&](FStringView Text) {
+			Key.Add(static_cast<TCHAR>(Text.Len()));
+			if (!Text.IsEmpty()) Key.Append(Text.GetData(), Text.Len());
+		};
+		AppendText(Type);
+		if (bHasDefinition) AppendText(Definition);
+		if (Kind == EJson::String) AppendText(StringValue);
+		return true;
+	}
+
+	bool FPackedPropertyEditMemo::ReadKeyText(const FJsonValue* Field, FString& Text)
+	{
+		constexpr SIZE_T MaxStorage = sizeof(FJsonValueString) + (MaxTextUnits + 1) * sizeof(TCHAR);
+		if (!Field || Field->Type != EJson::String || Field->GetMemoryFootprint() > MaxStorage || !Field->TryGetString(Text)) return false;
+		if (Text.Len() <= MaxTextUnits) return true;
+		Text.Empty();
+		return false;
+	}
+
+	bool FPackedPropertyEditMemo::TryMakeProjectedKey(const FJsonObject& Row, const FJsonValue& Value)
+	{
+		if (Row.Values.Num() < 2 || Row.Values.Num() > 3) return false;
+		const FJsonValue* Type = nullptr;
+		const FJsonValue* Definition = nullptr;
+		bool bHasDefinition = false, bHasValueField = false;
+		for (const auto& Field : Row.Values) {
+			if (Field.Key.Equals(TEXT("type"), ESearchCase::CaseSensitive)) Type = Field.Value.Get();
+			else if (Field.Key.Equals(TEXT("definition"), ESearchCase::CaseSensitive)) {
+				bHasDefinition = true;
+				Definition = Field.Value.Get();
+			} else if (Field.Key.Equals(TEXT("value"), ESearchCase::CaseSensitive) && Field.Value.Get() == &Value)
+				bHasValueField = true;
+			else return false;
+		}
+		if (!bHasValueField || !ReadKeyText(Type, TypeText) || (bHasDefinition && !ReadKeyText(Definition, DefinitionText))) return false;
+		const bool bStringValue = Value.Type == EJson::String;
+		if (bStringValue && !ReadKeyText(&Value, ValueText)) return false;
+		return TryEncodeKey(TypeText, bHasDefinition, bHasDefinition ? FStringView(DefinitionText) : FStringView(),
+			Value.Type, Value.Type == EJson::Boolean && Value.AsBool(), bStringValue ? FStringView(ValueText) : FStringView());
+	}
+
+	const FPackedPropertyEditMemo::FEntry* FPackedPropertyEditMemo::FindVisibleRow(
+		const FSemanticUnit& Unit, const FAuthoringModel& Model, TOptional<FReadablePropertyAddress>& Address, FScalarInput& Input)
+	{
+		if (!Unit.IsValid() || Unit.GetValueCount() != 1) return nullptr;
+		const bool bInlineProperty = Unit.HasInlinePropertyValue();
+		FScalarInput CandidateInput;
+		Unit.VisitValues([&](const FString& Field, const FUeAgentCanonicalValueRef& Value) {
+			// The native inline producer retains its literal/selected/value key.
+			if (bInlineProperty || Field.Equals(TEXT("value"), ESearchCase::CaseSensitive)) {
+				CandidateInput.Field = &Field;
+				CandidateInput.Value = &Value.Get();
+			}
+			return true;
+		});
+		if (!CandidateInput.Value) return nullptr;
+
+		const auto& Scalar = *CandidateInput.Value;
+		switch (Scalar.GetKind()) {
+		case EUeAgentValueKind::Null: CandidateInput.Kind = EJson::Null; break;
+		case EUeAgentValueKind::Boolean: CandidateInput.Kind = EJson::Boolean; break;
+		case EUeAgentValueKind::String: CandidateInput.Kind = EJson::String; break;
+		default: return nullptr;
+		}
+		const EJson Kind = CandidateInput.Kind;
+		Address.Emplace(DescribeReadableProperty(Unit, Model));
+		if (!TryEncodeKey(Address->Type, !Address->Definition.IsEmpty(), Address->Definition,
+			Kind, Kind == EJson::Boolean && Scalar.GetBoolean(), Kind == EJson::String ? FStringView(Scalar.GetText()) : FStringView()))
+			return nullptr;
+		Input = CandidateInput;
+		const auto* Candidate = Digests.Find(Hash());
+		const auto& Dependencies = Unit.GetDependencyRefs();
+		// Previous rendering proved this actual single-field input projects to
+		// the same scalar. Keep the field and definition context in that proof.
+		if (Matches(Candidate) && Candidate->CapturedField
+			&& (Candidate->CapturedField == Input.Field || Candidate->CapturedField->Equals(*Input.Field, ESearchCase::CaseSensitive))
+			&& (Candidate->ProjectionDependencies == &Dependencies || ExportDataIdentical(*Candidate->ProjectionDependencies, Dependencies)))
+			return Candidate;
+		return nullptr;
+	}
+
+	void FPackedPropertyEditMemo::RetainVisibleRow(FEntry& Entry, const FSemanticUnit& Unit, const FScalarInput& Input,
+		const TSharedRef<FJsonObject>& Row, const FJsonValue& Value)
+	{
+		// The original projector and projected key supplied Value and ValueText.
+		// Learn the row only when the rendered leaf is exactly the captured leaf.
+		if (!Input.Value || Input.Kind != Value.Type) return;
+		if (Input.Kind == EJson::Boolean && Input.Value->GetBoolean() != Value.AsBool()) return;
+		if (Input.Kind == EJson::String) {
+			const FString& Captured = Input.Value->GetText();
+			if (Captured.Len() != ValueText.Len()
+				|| FMemory::Memcmp(*Captured, *ValueText, Captured.Len() * sizeof(TCHAR)) != 0) return;
+		}
+		Entry.VisibleValue = MakeShared<FJsonValueObject>(Row);
+		SealedRows.Add(Entry.VisibleValue.Get());
+		Entry.CapturedField = Input.Field;
+		Entry.ProjectionDependencies = &Unit.GetDependencyRefs();
+	}
+
+	bool FPackedPropertyEditMemo::TryRecordEditHash(const FSemanticUnit& Unit, const FString& UnitId, const FString& Path,
+		const TSharedRef<FJsonObject>& Row, const FJsonValue* Value, const FEntry* ReusableRow,
+		bool bDirectVisible, const FScalarInput& Input, TExportRows<FString>& UnitEditHashes, FWorkspaceError& Error)
+	{
+		if (ReusableRow) {
+			UnitEditHashes.Add(UnitId, ReusableRow->Digest);
+			++ReusedRows;
+			++ReusedDigests;
+			return true;
+		}
+		const bool bHasKey = bDirectVisible && TryMakeProjectedKey(Row.Get(), *Value);
+		const uint32 KeyHash = bHasKey ? Hash() : 0;
+		auto* Cached = bHasKey ? Digests.Find(KeyHash) : nullptr;
+		if (Matches(Cached)) {
+			Error.Reset();
+			if (!Cached->VisibleValue) RetainVisibleRow(*Cached, Unit, Input, Row, *Value);
+			UnitEditHashes.Add(UnitId, Cached->Digest);
+			++ReusedDigests;
+			return true;
+		}
+		TArray<uint8> VisibleBytes;
+		if (!TrySerializeSemanticHjsonObject(Row, VisibleBytes, Error, Path)) return false;
+		FString Digest = Sha256(VisibleBytes);
+		if (bHasKey && !Cached && Digests.Num() < MaxEntries) {
+			FEntry Entry;
+			Entry.Key.Append(Key.GetData(), Key.Num());
+			Entry.Digest = Digest;
+			RetainVisibleRow(Entry, Unit, Input, Row, *Value);
+			Digests.Add(KeyHash, MoveTemp(Entry));
+		}
+		UnitEditHashes.Add(UnitId, MoveTemp(Digest));
+		return true;
+	}
+	} // namespace
 
 	static bool TryBuildCompositionExportPlanInternal(
 		FAuthoringModelRef Model,
@@ -8967,6 +10140,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		}
 
 		const double LayoutFinished = FPlatformTime::Seconds();
+		const int64 TypesAtLayout = CompiledTypeReads;
 		// Direct publication compares this complete current input with the actual
 		// accepted publication below. The optional previous formatter memo is not
 		// another authority for that comparison, nor an input to K-row output.
@@ -9013,10 +10187,6 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		const auto ContentKeyBaseline = bReusableBaseline ? Baseline : nullptr;
 		TMap<FString, FUnitContentProof> UnitContentKeys;
 		if (!ContentKeyBaseline && !bDirectPublication) UnitContentKeys.Reserve(Model->GetUnitCount());
-		const auto FindCurrentContentKey = [&](const FString& Id) -> const FUnitContentProof* {
-			if (const auto* Current = UnitContentKeys.Find(Id)) return Current;
-			return ContentKeyBaseline ? ContentKeyBaseline->UnitContentKeys.Find(Id) : nullptr;
-		};
 		int32 ReusedUnitContentProofs = 0;
 		TMap<FString, FString> ItemValueInvariantKeys;
 		TSet<FString> RecomputedInvariantUnits;
@@ -9152,6 +10322,13 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			else { PlanBlockBytes += Charge; UnitProofBlocks.Add(MoveTemp(Next)); }
 		}
 		const auto& PlannedInventory = Layout->GetMachineManifest().UnitInventory;
+		const auto ReadPlannedHash = [&](int32 Index, const FString& Id, FString& Hash) {
+			if (!PlannedInventory.IsValidIndex(Index)) return false;
+			auto Row = PlannedInventory[Index];
+			if (!Row.UnitId.Equals(Id, ESearchCase::CaseSensitive)) return false;
+			Hash = MoveTemp(Row.ContentHash);
+			return true;
+		};
 		int32 ReusedPlannedHashes = 0, RebuiltContentHashes = 0;
 		auto AppendProof = [](FString& Key, const FString& Value)
 		{
@@ -9213,9 +10390,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			// Layout emits inventory in this model's order. Verify the current
 			// identity at the actual consumer; do not build another complete
 			// long-key map merely to find the few unshared units' hashes.
-			if (PlannedInventory.IsValidIndex(UnitIndex)
-				&& PlannedInventory[UnitIndex].UnitId.Equals(Unit.GetUnitId(), ESearchCase::CaseSensitive)) {
-				Key = PlannedInventory[UnitIndex].ContentHash; ++ReusedPlannedHashes;
+			if (ReadPlannedHash(UnitIndex, Unit.GetUnitId(), Key)) {
+				++ReusedPlannedHashes;
 			} else {
 				++RebuiltContentHashes;
 				if (!TryHashSemanticUnitRow(Unit, Key, OutError)) return false;
@@ -9295,7 +10471,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		TSet<FString> AcceptedSchemaRoots;
 		int64 RetainedSchemaRootChars = 0;
 		int32 ReusedSchemaClosures = 0, ReusedDefinitionReads = 0;
-		auto TryPropertyDocumentSchemaKey = [&](const FWorkspaceFileMembers& Members, FString& OutKey, const TSet<FString>* UnprovenAcceptedUnits = nullptr)
+		auto TryPropertyDocumentSchemaKey = [&](const FWorkspaceFileMembers& Members, const TMap<FString, FUnitContentProof>& CurrentKeys,
+			FString& OutKey, const TSet<FString>* UnprovenAcceptedUnits = nullptr)
 		{
 			TArray<FString> Pending;
 			TSet<FString> Visited;
@@ -9353,7 +10530,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			FString Material;
 			for (const FString& Id : Ids) {
 				AppendProof(Material, Id);
-				const auto* Content = FindCurrentContentKey(Id);
+				const auto* Content = CurrentKeys.Find(Id);
+				if (!Content && ContentKeyBaseline) Content = ContentKeyBaseline->UnitContentKeys.Find(Id);
 				if (!Content) return false;
 				AppendProof(Material, Content->Key);
 			}
@@ -9377,6 +10555,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		const TCHAR* DiskRejectedField = TEXT("none");
 		const TCHAR* DiskRecoveryReason = TEXT("warm_candidate");
 		TSet<FString> AcceptedProvenFiles;
+		const uint8 MachineRecordVersion = ExportSettings ? ExportSettings->Publication.MachineRecordVersion : 0;
+		const bool bCompactRecords = MachineRecordVersion != 0;
 		struct FAcceptedMachineRowSpans {
 			FAcceptedWorkspaceByteSpan Inventory, Envelope;
 			bool bCandidate = false;
@@ -9427,11 +10607,12 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			DiskRecoveryReason = TEXT("accepted_scope_or_binding");
 			const auto Source = GetAcceptedSemanticWorkspace(AcceptedRoot);
 			const auto Inventory = GetAcceptedWorkspaceInventory(AcceptedRoot);
-			bool bAcceptedScopedBuckets = false;
-			if (Inventory) Inventory->Visit([&](const FAcceptedWorkspaceInventoryRow& Row) {
-				bAcceptedScopedBuckets = Row.EnvelopePath.Equals(MachineEnvelopePath(Row.DocumentPath, true), ESearchCase::CaseSensitive);
-				return false; // Inspect one actual row; every row is checked below.
+			auto ObservedOrganization = Inventory ? Inventory->GetMachineBucketOrganization() : TOptional<EMachineBucketOrganization>();
+			if (Inventory && !ObservedOrganization.IsSet()) Inventory->Visit([&](const FAcceptedWorkspaceInventoryRow& Row) {
+				ObservedOrganization = FindPublishedMachineBucketOrganization(Row.DocumentPath, Row.EnvelopePath);
+				return false; // Older inventories omit the header. Every row is checked below.
 			});
+			const auto AcceptedOrganization = ObservedOrganization.Get(EMachineBucketOrganization::DocumentPrefix);
 			const auto Hints = GetAcceptedDefinitionProjectionHints(TargetKind);
 			const bool bPublicationInputs = HasAcceptedPublicationInputs(AcceptedRoot);
 			const FAuthoringModel* AcceptedScope = Source ? &Source->GetModel().Get() : nullptr;
@@ -9497,7 +10678,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					if (File.Value.IsEmpty()) continue;
 					auto& Group = DiskDocuments.Add(File.Key);
 					Group.Path = &File.Key; Group.Members = &File.Value;
-					Group.EnvelopePath = MachineEnvelopePath(File.Key, bAcceptedScopedBuckets);
+					Group.EnvelopePath = MachineEnvelopePath(File.Key, AcceptedOrganization, bCompactRecords);
 					const int32* Slot = DiskBucketSlots.Find(Group.EnvelopePath);
 					if (Slot) Group.BucketIndex = *Slot;
 					else {
@@ -9588,10 +10769,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					// declarations and values. Publication-only input can prove an
 					// unchanged row this way without constructing an old value model.
 					FString CurrentRowHash;
-					if (PlannedInventory.IsValidIndex(UnitIndex)
-						&& PlannedInventory[UnitIndex].UnitId.Equals(Unit->GetUnitId(), ESearchCase::CaseSensitive))
-						CurrentRowHash = PlannedInventory[UnitIndex].ContentHash;
-					else if (!TryHashSemanticUnitRow(*Unit, CurrentRowHash, OutError)) return Reject(TEXT("row_content_proof_error"));
+					if (!ReadPlannedHash(UnitIndex, Unit->GetUnitId(), CurrentRowHash)
+						&& !TryHashSemanticUnitRow(*Unit, CurrentRowHash, OutError)) return Reject(TEXT("row_content_proof_error"));
 					const bool bUnchangedContent = Row.ContentHashEquals(CurrentRowHash);
 					if (bUnchangedContent) ++DiskOriginalRowHashReuses;
 					if (bUnchangedContent) {
@@ -9702,7 +10881,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					const auto GeneratedCanonical = bPacked && !Document ? FindAcceptedSemanticSourceCanonical(AcceptedRoot, File.Key) : nullptr;
 					FString ProvenSchema;
 					if (Unit->GetUnitKind() == ESemanticUnitKind::PropertySet
-						&& !TryPropertyDocumentSchemaKey(File.Value, ProvenSchema, &DiskChangedUnits)) continue;
+						&& !TryPropertyDocumentSchemaKey(File.Value, UnitContentKeys, ProvenSchema, &DiskChangedUnits)) continue;
 					// Definition templates have additional readers. Preserve their
 					// existing whole-projection requirement; ordinary properties and
 					// standalone documents consume the per-group intersection proof.
@@ -9742,8 +10921,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					bool bChanged = DiskChangedBuckets.Contains(Bucket.Key);
 					for (int32 Index : Bucket.Value) if (DiskChangedUnits.Contains(ModelUnits[Index].GetUnitId())) { bChanged = true; break; }
 					if (bChanged) continue;
-					const FString InventoryPath = Bucket.Key.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
-					if (ReadPublished(Bucket.Key) && ReadPublished(InventoryPath)) RecoveredDiskRows += Bucket.Value.Num();
+					const FString InventoryPath = MachineInventoryPath(Bucket.Key);
+					if (ReadPublished(Bucket.Key) && (bCompactRecords || ReadPublished(InventoryPath))) RecoveredDiskRows += Bucket.Value.Num();
 					if (OutError.HasErrors()) return false;
 				}
 				Recovered->ContractId = Model->GetContractId(); Recovered->ContractVersion = Model->GetContractVersion();
@@ -9760,7 +10939,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				for (const auto& Id : DiskChangedUnits)
 					if (auto* Key = Recovered->UnitContentKeys.Find(Id)) Key->Key.Reset();
 				Recovered->MachineBuckets = MoveTemp(Membership);
-				Recovered->bScopedMachineBuckets = bAcceptedScopedBuckets;
+				Recovered->BucketOrganization = AcceptedOrganization;
+				Recovered->MachineRecordVersion = MachineRecordVersion;
 				if (Baseline && Baseline->ContractId == Recovered->ContractId && Baseline->ContractVersion == Recovered->ContractVersion
 					&& Baseline->ProfileId == Recovered->ProfileId && Baseline->TargetUnitIds == Recovered->TargetUnitIds)
 					Recovered->ExamplePublication = Baseline->ExamplePublication;
@@ -9839,7 +11019,16 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		int32 ReusedDocuments = 0;
 		int32 ReusedInventoryRows = 0;
 		TArray<FExportFilePlan> Files;
-		FAuthoringExampleCatalog Examples;
+		const auto ReadExampleBytes = [&](const FString& Path, const FString& Digest, TArray<uint8>& Bytes) {
+			// A missing or edited reading aid cannot prove a name binding. Its
+			// current replacement still goes through the ordinary publisher.
+			FWorkspaceError Optional;
+			return TryReadPublishedWorkspaceBytes(ProjectionBindingRoot, Path, Digest, Bytes, Optional);
+		};
+		const FPublishedExampleFiles PublishedExamples{
+			OutputScope ? OutputScope->PublishedFileHashes : PublishedFileHashes, ReadExampleBytes};
+		const auto* ExampleSource = !ProjectionBindingRoot.IsEmpty() && PublishedExamples.FileHashes ? &PublishedExamples : nullptr;
+		FAuthoringExampleCatalog Examples(ExportSettings && ExportSettings->Publication.bSharedExampleBodies, ExampleSource);
 		RegisterDomainAuthoringExampleRules(Examples);
 		TExportRows<FUeAgentCanonicalValueRef> InventoryByUnit;
 		TExportRows<FString> UnitPointers;
@@ -9917,6 +11106,13 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			for (const auto& FilePath : Content.Value) ContentPaths.Add(FilePath.ToLower());
 		}
 		TMap<FString, FString> ContentDirectories;
+		int32 DirectVisiblePropertyRows = 0;
+		const bool bReuseVisiblePropertyRows = bDirectPublication && ExportSettings->bInitializePublication
+			&& ExportSettings->ActualExportMode == TEXT("full") && !OutputScope && !AcceptedSource && !bReusableBaseline
+			&& !Resources.CollectsUsage() && !UeAgentAuthoringEncodedTypes::FScope::IsActive();
+		// On a new compiled publication only a retained packed property document can consume its schema proof.
+		const bool bDeferPackedSchemaProof = bReuseVisiblePropertyRows && Model->IsCompiled();
+		FPackedPropertyEditMemo PropertyMemo;
 		bool bContentDirectoriesBuilt = false;
 		auto OrganizeContent = [&](const FString& UnitId, const FString& DocumentPath,
 			FUeAgentCanonicalValuePtr& Row) -> bool
@@ -9940,7 +11136,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					const FString Stem = Base + TEXT("/") + RelativeStem;
 					FString Path = AllocateReadableName(Stem, [&](const FString& Candidate) {
 						const FString File = Candidate + TEXT(".hjson");
-						if (ContentPaths.Contains(File.ToLower())) return true;
+						if (Layout->GetPhysicalFiles().Contains(File) || ContentPaths.Contains(File.ToLower())) return true;
 						if (OutputScope && OutputScope->PublishedFileHashes) for (const auto& Existing : *OutputScope->PublishedFileHashes)
 							if (Existing.Key.Equals(File, ESearchCase::IgnoreCase) && !OutputScope->ReplacedContentPaths.Contains(Existing.Key)) return true;
 						return false;
@@ -10065,10 +11261,10 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				}
 			}
 			FString DocumentSchemaKey;
-			const bool bKnownDocumentSchema = bPackedPropertyContainer
+			const bool bKnownDocumentSchema = bPackedPropertyContainer && !bDeferPackedSchemaProof
 				&& ((bProvenUnchangedFile && OldDocumentSchemaKey)
 					? (DocumentSchemaKey = *OldDocumentSchemaKey, true)
-					: TryPropertyDocumentSchemaKey(PhysicalFile.Value, DocumentSchemaKey));
+					: TryPropertyDocumentSchemaKey(PhysicalFile.Value, UnitContentKeys, DocumentSchemaKey));
 			if (bKnownDocumentSchema) PropertyDocumentSchemaKeys.Add(PhysicalFile.Key, DocumentSchemaKey);
 			const bool bReusableDocumentSchema = bKnownDocumentSchema && OldDocumentSchemaKey
 				&& ExportDataIdentical(DocumentSchemaKey, *OldDocumentSchemaKey);
@@ -10186,6 +11382,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					}
 					Fields.Emplace(Contract.RootField, VisibleItems.ToSharedRef());
 				}
+				FUeAgentStateSemanticError StateError;
 				Unit->VisitValues([&](const FString& Key, const FUeAgentCanonicalValueRef& Value) {
 					if (ProjectedRoots.Contains(Key)) return true;
 					for (const auto& Contract : GetKeyedItemProjectionContracts())
@@ -10193,13 +11390,21 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 							&& (Contract.IsReadOnlyRootField(Key) || Contract.IsEditableRootField(Key)
 								|| (!Contract.RecordSchemaField.IsEmpty() && Key.Equals(Contract.RecordSchemaField, ESearchCase::CaseSensitive))))
 						{
-								Fields.Emplace(Key, Value);
+							FUeAgentCanonicalValuePtr PublicValue = Value;
+							if (Contract.bReadOnlyRootsAreDefinitionReferences && Contract.IsReadOnlyRootField(Key)
+								&& !TryMapKeyedDefinitionReferences(Value, [&](const FString& Id) -> const FString* {
+									return Id.StartsWith(TEXT("property_definition:"), ESearchCase::CaseSensitive)
+										? Layout->GetMachineManifest().PublicRefMapping.FindReference(Id) : nullptr;
+								}, Resources, PublicValue, StateError)) {
+								OutError.SetFailure(StateError, UnitId); return false;
+							}
+							Fields.Emplace(Key, PublicValue.ToSharedRef());
 							break;
 						}
 					return true;
 				});
+				if (OutError.HasErrors()) return false;
 				FUeAgentCanonicalValuePtr VisibleRow;
-				FUeAgentStateSemanticError StateError;
 				if (!FUeAgentCanonicalValue::TryObject(Fields, Resources, VisibleRow, StateError))
 				{
 					OutError.SetFailure(StateError, UnitId); return false;
@@ -10356,26 +11561,28 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 						OutError.SetSourceFailure(TEXT("composition_unit_missing"), TEXT("A unit assigned to this exported document is absent from the authoring model."), UnitId);
 						return false;
 					}
+					const bool bHasContent = bPackedPropertyContainer && HasAuthoringPropertyContent(Unit->GetSemanticTypeRef(), Unit->GetRole());
+					TOptional<FReadablePropertyAddress> Address;
+					FPackedPropertyEditMemo::FScalarInput ScalarInput;
+					const auto* ReusableRow = bPackedPropertyContainer && bReuseVisiblePropertyRows && !bHasContent
+						? PropertyMemo.FindVisibleRow(*Unit, *Model, Address, ScalarInput) : nullptr;
+					// Packed property documents consume only the values. Definitions still need
+					// their compact row and its public reference projection.
 					TSharedPtr<FJsonObject> CompactRow;
-					if (!TryBuildCompactRow(*Unit, CompactRow, OutError,
-						bPackedDefinitionContainer ? &Layout->GetMachineManifest().PublicRefMapping : nullptr, PhysicalFile.Key)
-						|| !CompactRow.IsValid())
-					{
+					if (bPackedPropertyContainer) {
+						if (ReusableRow) OutError.Reset();
+						else if (!TryBuildSemanticModelUnitValues(*Unit, CompactRow, OutError, PhysicalFile.Key)) return false;
+					} else if (!TryBuildCompactRow(*Unit, CompactRow, OutError, &Layout->GetMachineManifest().PublicRefMapping, PhysicalFile.Key)) {
 						return false;
 					}
-					// This carrier is not an output document. Its typed projection
-					// below and the final file's original formatter validate the actual
-					// emitted fields; do not render and discard the intermediate row.
 					FString RowKey;
-					TSharedRef<FJsonObject> VisibleRow = MakeShared<FJsonObject>();
+					TSharedRef<FJsonObject> VisibleRow = ReusableRow ? ReusableRow->VisibleValue->AsObject().ToSharedRef() : MakeShared<FJsonObject>();
 					if (bPackedPropertyContainer)
 					{
-						const auto Address = DescribeReadableProperty(*Unit, *Model);
-						RowKey = Address.Key;
-						const FString CategoryKey = Address.Category;
-						CategoryRows.FindOrAdd(
-							CategoryKey,
-							MakeShared<FJsonObject>());
+						if (!Address.IsSet()) Address.Emplace(DescribeReadableProperty(*Unit, *Model));
+						RowKey = Address->Key;
+						const FString& CategoryKey = Address->Category;
+						if (!CategoryRows.Contains(CategoryKey)) CategoryRows.Add(CategoryKey, MakeShared<FJsonObject>());
 						if (RowKey.IsEmpty() || PropertyRowKeys.Contains(RowKey))
 						{
 							UE_LOG(LogTemp, Warning, TEXT("UAI property composition conflict: file=%s property=%s category=%s semantic=%s owner=%s target=%s"),
@@ -10385,7 +11592,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 							return false;
 						}
 						PropertyRowKeys.Add(RowKey);
-						if (!TryBuildPublishedPropertyRow(*Unit, *Model, Address, CompactRow, VisibleRow, OutError)) return false;
+						if (!ReusableRow && !TryBuildPublishedPropertyRow(*Unit, *Model, Address.GetValue(), CompactRow, VisibleRow, OutError)) return false;
 					}
 					else
 					{
@@ -10463,29 +11670,33 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 							}
 						}
 					}
-					TArray<uint8> VisibleBytes;
-					if (!TrySerializeSemanticHjsonObject(VisibleRow, VisibleBytes, OutError, PhysicalFile.Key))
-					{
-						
-						return false;
-					}
-					UnitEditHashes.Add(UnitId, Sha256(VisibleBytes));
+					const auto Value = bPackedPropertyContainer && !ReusableRow ? VisibleRow->TryGetField(TEXT("value")) : nullptr;
+					const bool bPlainLeaf = Value && (Value->Type == EJson::Null || Value->Type == EJson::Boolean || Value->Type == EJson::String);
+					const bool bDirectVisible = ReusableRow || (!Resources.CollectsUsage() && !bHasContent && bPlainLeaf);
+					if (!PropertyMemo.TryRecordEditHash(*Unit, UnitId, PhysicalFile.Key, VisibleRow, Value.Get(), ReusableRow,
+						bDirectVisible, ScalarInput, UnitEditHashes, OutError)) return false;
 					if (bPackedPropertyContainer)
 					{
-						FUeAgentCanonicalValuePtr Content;
-						if (!TryCanonicalizeJson(MakeShared<FJsonValueObject>(VisibleRow), Resources, Content, OutError)
-							|| !OrganizeContent(UnitId, PhysicalFile.Key, Content)) return false;
-						TSharedPtr<FJsonValue> Json;
-						UE::UAI::Contract::FDiagnostic Error;
-						if (!CanonicalJson::TryToJsonValue(*Content, Json, Error))
-						{ OutError.SetFailure(Error, UnitId); return false; }
-						VisibleRow->Values = Json->AsObject()->Values;
-					}
-					if (bPackedPropertyContainer)
-					{
-						CategoryRows.FindChecked(
-							ReadablePropertyCategory(Unit->GetCategoryPath()))
-							->SetObjectField(RowKey, VisibleRow);
+						// This row has only string type/definition and its projected value.
+						// Simple JSON leaves round-trip unchanged, and the content owner has
+						// no external documents for this property. The enclosing file still
+						// runs its normal formatter and validation.
+						if (bDirectVisible) {
+							++DirectVisiblePropertyRows;
+						} else {
+							FUeAgentCanonicalValuePtr Content;
+							if (!TryCanonicalizeJson(MakeShared<FJsonValueObject>(VisibleRow), Resources, Content, OutError)
+								|| (bHasContent && !OrganizeContent(UnitId, PhysicalFile.Key, Content))) return false;
+							TSharedPtr<FJsonValue> Json;
+							UE::UAI::Contract::FDiagnostic Failure;
+							if (!CanonicalJson::TryToJsonValue(*Content, Json, Failure)) {
+								OutError.SetFailure(Failure, UnitId); return false;
+							}
+							VisibleRow->Values = Json->AsObject()->Values;
+						}
+						auto& Category = CategoryRows.FindChecked(Address->Category);
+						if (ReusableRow) Category->SetField(RowKey, ReusableRow->VisibleValue);
+						else Category->SetObjectField(RowKey, VisibleRow);
 					}
 					else
 					{
@@ -10495,8 +11706,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 						UnitId,
 						bPackedPropertyContainer
 							? TEXT("/categories/")
-								+ EscapeJsonPointerSegment(
-									ReadablePropertyCategory(Unit->GetCategoryPath()))
+								+ EscapeJsonPointerSegment(Address->Category)
 								+ TEXT("/") + EscapeJsonPointerSegment(RowKey)
 							: TEXT("/definitions/")
 								+ EscapeJsonPointerSegment(RowKey));
@@ -10574,9 +11784,49 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				}
 			}
 		}
-		for (const FString* PackedPathPtr : PackedDocumentOrder)
+		const bool bBatchPackedWrites = bDirectPublication && ExportSettings->bInitializePublication
+			&& ExportSettings->ActualExportMode == TEXT("full") && !OutputScope
+			&& !AcceptedSource && !bReusableBaseline && !Resources.CollectsUsage();
+		struct FPackedDocumentWrite {
+			TArray<uint8> Bytes;
+			FString Hash;
+			TUniquePtr<FWorkspaceError> Error;
+		};
+		const auto WritePackedDocument = [](const FString& Path, const TSharedRef<FJsonObject>& Root,
+			FPackedDocumentWrite& Written, FWorkspaceError& Error) {
+			if (!TrySerializeSemanticHjsonObject(Root, Written.Bytes, Error, Path)) return false;
+			Written.Hash = Sha256(Written.Bytes);
+			return true;
+		};
+		constexpr int32 PackedBatchSize = 64;
+		TArray<FPackedDocumentWrite, TInlineAllocator<PackedBatchSize>> PackedWrites;
+		int32 PackedBatchFirst = INDEX_NONE, BatchedPackedWrites = 0;
+		double PackedWriteTaskSeconds = 0;
+		const auto& PackedRoots = PackedDocuments;
+		const auto PreparePackedWrites = [&](int32 First) {
+			PackedBatchFirst = First;
+			PackedWrites.Reset();
+			PackedWrites.SetNum(FMath::Min(PackedBatchSize, PackedDocumentOrder.Num() - First));
+			const int32 Lanes = FMath::Min(4, FMath::DivideAndRoundUp(PackedWrites.Num(), 8));
+			const double Started = FPlatformTime::Seconds();
+			// Only stable roots and independent output buffers enter the workers.
+			// The original document loop consumes results after its guide work.
+			ParallelFor(Lanes, [&](int32 Lane) {
+				for (int32 I = Lane; I < PackedWrites.Num(); I += Lanes) {
+					const FString& Path = *PackedDocumentOrder[First + I];
+					if (const auto* Root = PackedRoots.Find(Path)) {
+						auto& Written = PackedWrites[I];
+						FWorkspaceError Failure;
+						if (!WritePackedDocument(Path, *Root, Written, Failure))
+							Written.Error = MakeUnique<FWorkspaceError>(MoveTemp(Failure));
+					}
+				}
+			});
+			PackedWriteTaskSeconds += FPlatformTime::Seconds() - Started;
+		};
+		for (int32 PackedIndex = 0; PackedIndex < PackedDocumentOrder.Num(); ++PackedIndex)
 		{
-			const FString& PackedPath = *PackedPathPtr;
+			const FString& PackedPath = *PackedDocumentOrder[PackedIndex];
 			const auto* PackedJson = PackedDocuments.Find(PackedPath);
 			if (!PackedJson) {
 				// Complete unchanged property groups use their canonical recipe
@@ -10598,7 +11848,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				FUeAgentCanonicalValuePtr ExampleDocument;
 				const auto* PreviousExample = ReusedPackedDocuments.Contains(Packed.Key) ? Baseline->PackedExamples.Find(Packed.Key) : nullptr;
 				if (PreviousExample) ExampleDocument = *PreviousExample;
-				else if (!TryCanonicalizeJson(MakeShared<FJsonValueObject>(Packed.Value), Resources, ExampleDocument, OutError)) return false;
+				else if (!TryCanonicalizeJson(MakeShared<FJsonValueObject>(Packed.Value), Resources, ExampleDocument, OutError,
+					FString(), bReuseVisiblePropertyRows ? &PropertyMemo.SealedRows : nullptr)) return false;
 				PackedExamples.Add(Packed.Key, ExampleDocument.ToSharedRef());
 				Examples.AddDocument(Packed.Key, ExampleDocument.ToSharedRef());
 			}
@@ -10614,16 +11865,23 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				if (OutputScope->PublishedFileHashes && OutputScope->PublishedFileHashes->Contains(Packed.Key))
 					continue; // The canonical K rows go directly into the old document.
 			}
-			TArray<uint8> FileBytes;
-			if (!TrySerializeSemanticHjsonObject(Packed.Value, FileBytes, OutError, Packed.Key))
-			{
-				
+			FPackedDocumentWrite Serial;
+			auto* Written = &Serial;
+			if (bBatchPackedWrites) {
+				if (!PackedWrites.IsValidIndex(PackedIndex - PackedBatchFirst)) PreparePackedWrites(PackedIndex);
+				Written = &PackedWrites[PackedIndex - PackedBatchFirst];
+				OutError.Reset();
+				if (Written->Error) { OutError = MoveTemp(*Written->Error); return false; }
+				++BatchedPackedWrites;
+			} else if (!WritePackedDocument(Packed.Key, Packed.Value, Serial, OutError)) {
 				return false;
 			}
-			const FString FileHash = Sha256(FileBytes);
-			Files.Emplace(Packed.Key, MoveTemp(FileBytes), FileHash);
+			Files.Emplace(Packed.Key, MoveTemp(Written->Bytes), MoveTemp(Written->Hash));
 		}
 		const double DocumentsFinished = FPlatformTime::Seconds();
+		const int64 TypesAfterDocuments = CompiledTypeReads;
+		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=packed_property_projection unchanged_scalar_rows=%d edit_hash_reuses=%d visible_row_reuses=%d packed_write_jobs=%d packed_write_task_wall_s=%.6f"),
+			DirectVisiblePropertyRows, PropertyMemo.ReusedDigests, PropertyMemo.ReusedRows, BatchedPackedWrites, PackedWriteTaskSeconds);
 		if (OutputScope) {
 			// The original formatter has produced the actual K rows and their
 			// canonical documents. Do not build a partial full-workspace header,
@@ -10648,17 +11906,22 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			}
 			// A newly added row can share a destination with untouched published rows.
 			// Read that guide once the formatter has determined both old and new addresses.
-			if (OutputScope->PreviousExampleIndex) for (const auto& Path : OutputScope->ReplacedDocuments) {
-				const FString GuidePath = TEXT("examples/files/") + Path;
-				const auto* PublishedHash = OutputScope->PublishedFileHashes->Find(GuidePath);
-				if (!PublishedHash) continue;
-				FUeAgentCanonicalValuePtr Guide;
-				if (!TryReadPublishedCanonicalDocument(ProjectionBindingRoot, GuidePath, *PublishedHash, Resources, Guide, OutError)) return false;
-				OutputScope->PreviousGuides.Add(Path, Guide.ToSharedRef());
+			const TSharedPtr<FJsonObject>* OldMappings = nullptr;
+			if (OutputScope->PreviousExampleIndex && OutputScope->PreviousExampleIndex->TryGetObjectField(TEXT("files"), OldMappings)) {
+				TMap<FString, FUeAgentCanonicalValuePtr> LoadedBodies;
+				for (const auto& Path : OutputScope->ReplacedDocuments) {
+					FString GuidePath;
+					if (!(*OldMappings)->TryGetStringField(Path, GuidePath)) continue;
+					const FString* PublishedHash = OutputScope->PublishedFileHashes->Find(GuidePath);
+					if (!PublishedHash) { OutError.SetSourceFailure(TEXT("workspace_captured_file_unavailable"), TEXT("The published guide index points to an unavailable body."), GuidePath); return false; }
+					auto& Guide = LoadedBodies.FindOrAdd(GuidePath);
+					if (!Guide && !TryReadPublishedCanonicalDocument(ProjectionBindingRoot, GuidePath, *PublishedHash, Resources, Guide, OutError)) return false;
+					OutputScope->PreviousGuides.Add(Path, Guide.ToSharedRef());
+				}
 			}
 			if (OutputScope->bPublishGuides && !Examples.Publish(Files, OutError, [](const TArray<uint8>& Bytes) { return Sha256(Bytes); },
 				nullptr, nullptr, nullptr, OutputScope->PreviousExampleIndex, &OutputScope->ReplacedDocuments,
-				&OutputScope->PreviousGuides, &OutputScope->ReplacedPointers, &OutputScope->ProducedGuides)) return false;
+				&OutputScope->PreviousGuides, &OutputScope->ReplacedPointers, &OutputScope->ProducedGuides, &OutputScope->FinalGuidePaths)) return false;
 			OutputScope->Layout = MoveTemp(Layout); OutputScope->Files = MoveTemp(Files);
 			return true;
 		}
@@ -10693,21 +11956,39 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		// A legacy workspace keeps its organization during ordinary edits. A
 		// requested full export can reorganize private files once, without
 		// changing the schema, author files or semantic fingerprint.
-		const bool bScopedMachineBuckets = !bReusableBaseline || Baseline->bScopedMachineBuckets
-			|| (ExportSettings && ExportSettings->ActualExportMode == TEXT("full"));
+		auto BucketOrganization = bReusableBaseline ? Baseline->BucketOrganization : EMachineBucketOrganization::OwnerHash;
+		if (ExportSettings && ExportSettings->Publication.BucketOrganization.IsSet())
+			BucketOrganization = ExportSettings->Publication.BucketOrganization.GetValue();
+		if (BucketOrganization == EMachineBucketOrganization::DocumentPrefix && ExportSettings && ExportSettings->ActualExportMode == TEXT("full"))
+			BucketOrganization = EMachineBucketOrganization::OwnerHash;
 		const bool bSameMachineOrganization = bReusableBaseline
-			&& Baseline->bScopedMachineBuckets == bScopedMachineBuckets;
+			&& Baseline->BucketOrganization == BucketOrganization && Baseline->MachineRecordVersion == MachineRecordVersion;
 		const bool bSameBucketMembership = bSameMachineOrganization && Baseline->MachineBuckets && bSameModelOrder
 			&& (bIdenticalLayout || ExportMapsIdentical(Baseline->Projection->PhysicalPlacements, Layout->GetPhysicalPlacements()));
+		const auto& Placement = Layout->GetPhysicalPlacements().GetStorage().Get();
+		const bool bSharedPlacementColumns = &Placement == &Layout->GetLogicalPlacements().GetStorage().Get()
+			&& &Placement == &Layout->GetMachineManifest().PublicRefMapping.GetStorage().Get();
+		const auto LocatePlacement = [&Placement](int32 Index, const FString& Id) -> const FWorkspacePlacementStorage::FLocation& {
+			if (Placement.Locations.IsValidIndex(Index)) {
+				const auto& Slot = Placement.Locations[Index];
+				if (Slot.Document && Slot.Document->Rows.IsValidIndex(Slot.Index)
+					&& Slot.Document->Rows[Slot.Index].UnitId->Equals(Id, ESearchCase::CaseSensitive)) return Slot;
+			}
+			const auto* Slot = Placement.Find(Id);
+			check(Slot);
+			return *Slot;
+		};
 		TSharedPtr<const FMachineBucketMembership> MachineBuckets;
 		if (bSameBucketMembership) MachineBuckets = Baseline->MachineBuckets;
 		else {
 			auto Membership = MakeShared<FMachineBucketMembership>();
+			FScopePaths ScopePaths;
 			for (int32 Index = 0; Index < ModelUnits.Num(); ++Index) {
-				const FString& Document = Layout->GetPhysicalPlacements().FindChecked(ModelUnits[Index].GetUnitId());
+				const auto& Slot = LocatePlacement(Index, ModelUnits[Index].GetUnitId());
+				const FString& Document = Slot.Document->PhysicalAt(Slot.Index);
 				FString* Path = Membership->DocumentBuckets.Find(Document);
 				if (!Path) Path = &Membership->DocumentBuckets.Add(Layout->GetPhysicalFiles().FindChecked(Document).GetDocument()->PhysicalPath,
-					MachineEnvelopePath(Document, bScopedMachineBuckets));
+					MachineEnvelopePath(Document, BucketOrganization, bCompactRecords, &ScopePaths));
 				Membership->UnitIndices.FindOrAdd(*Path).Add(Index);
 			}
 			MachineBuckets = MoveTemp(Membership);
@@ -10724,7 +12005,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				const FString* Bucket = bSameMachineOrganization ? MachineBuckets->DocumentBuckets.Find(Path) : nullptr;
 				if (!Bucket) {
 					Bucket = OldDocumentBuckets.Find(Path);
-					if (!Bucket) Bucket = &OldDocumentBuckets.Add(Path, MachineEnvelopePath(Path, Baseline->bScopedMachineBuckets));
+					if (!Bucket) Bucket = &OldDocumentBuckets.Add(Path, MachineEnvelopePath(Path, Baseline->BucketOrganization, Baseline->MachineRecordVersion != 0));
 				}
 				const int32 Position = OldPositions.FindOrAdd(*Bucket)++;
 				const auto* Current = MachineBuckets->UnitIndices.Find(*Bucket);
@@ -10773,7 +12054,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					AffectedBuckets.Add(Group.Key); break;
 				}
 				if (AffectedBuckets.Contains(Group.Key) || !BaselineFiles.Contains(Group.Key)
-					|| !BaselineFiles.Contains(Group.Key.Replace(TEXT("/baselines/"), TEXT("/inventory/")))) continue;
+					|| !BaselineFiles.Contains(MachineInventoryPath(Group.Key))) continue;
 				for (const int32 Index : Group.Value) FileProvenInventoryIndices[Index] = true;
 				FileProvenInventoryRows += Group.Value.Num();
 			}
@@ -10794,37 +12075,194 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		};
 		TArray<int32> ChangedInventoryIndices;
 		int32 RepairedInventoryHashes = 0;
-		auto BuildInventoryRow = [&](int32 UnitIndex) -> bool {
-			const auto& Declaration = ModelUnits[UnitIndex];
-			if (InventoryByUnit.Contains(Declaration.GetUnitId())) return true;
-			const auto* Value = Model->FindUnit(Declaration.GetUnitId());
-			if (!Value) { Model->CheckValueReadResult(OutError); return false; }
-			const FSemanticUnit& Unit = *Value;
+		const bool bProjectGeneratedMetadata = bDirectPublication && !bReusableBaseline && !AcceptedSource && !Resources.CollectsUsage();
+		const bool bDirectFreshRecords = bCompactRecords && bProjectGeneratedMetadata && InventoryByUnit.Num() == 0;
+		struct FInventoryRowInput {
+			TOptional<FSemanticUnit> Unit;
+			const FString* PublicRef = nullptr;
+			const FString* LogicalPath = nullptr;
+			const FString* DocumentPath = nullptr;
+			const FString* UnitPointer = nullptr;
+			const FString* EditHash = nullptr;
+			const TArray<FString>* ContentFiles = nullptr;
 			FString RowHash;
-			if (PlannedInventory.IsValidIndex(UnitIndex)
-				&& PlannedInventory[UnitIndex].UnitId.Equals(Unit.GetUnitId(), ESearchCase::CaseSensitive))
-				RowHash = PlannedInventory[UnitIndex].ContentHash;
-			else if (!TryHashSemanticUnitRow(Unit, RowHash, OutError,
-				Layout->GetPhysicalPlacements().FindChecked(Unit.GetUnitId()))) return false;
-			const FString* UnitPointer = UnitPointers.Find(Unit.GetUnitId());
-			const FString* UnitEditHash = UnitEditHashes.Find(Unit.GetUnitId());
-			if (!UnitPointer || !UnitEditHash)
+		};
+		const TArray<FString> EmptyMachineContent;
+		const auto ReadInventoryRow = [&](int32 UnitIndex, FInventoryRowInput& Input, FWorkspaceError& Error) {
+			const auto& Declaration = ModelUnits[UnitIndex];
+			const auto* Value = Model->FindUnit(Declaration.GetUnitId());
+			if (!Value) { Model->CheckValueReadResult(Error); return false; }
+			const FSemanticUnit& Unit = *Value;
+			const FString& Id = Unit.GetUnitId();
+			const auto& Slot = LocatePlacement(UnitIndex, Id);
+			Input.DocumentPath = &Slot.Document->PhysicalAt(Slot.Index);
+			if (!ReadPlannedHash(UnitIndex, Id, Input.RowHash)
+				&& !TryHashSemanticUnitRow(Unit, Input.RowHash, Error, *Input.DocumentPath)) return false;
+			const uint32 KeyHash = GetTypeHash(Id);
+			Input.UnitPointer = UnitPointers.FindByHash(KeyHash, Id);
+			Input.EditHash = UnitEditHashes.FindByHash(KeyHash, Id);
+			if (!Input.UnitPointer || !Input.EditHash)
 			{
-				OutError.SetSourceFailure(TEXT("composition_unit_document_missing"), !UnitPointer ? TEXT("The exported unit has no document location.") : TEXT("The exported unit has no content fingerprint."),
-					Layout->GetPhysicalPlacements().FindChecked(Unit.GetUnitId()));
+				Error.SetSourceFailure(TEXT("composition_unit_document_missing"), !Input.UnitPointer
+					? TEXT("The exported unit has no document location.") : TEXT("The exported unit has no content fingerprint."), *Input.DocumentPath);
 				return false;
 			}
-			FUeAgentCanonicalValuePtr CanonicalInventory;
-			const auto* ContentFiles = UnitContentFiles.Find(Unit.GetUnitId()); const TArray<FString> EmptyContent;
-			if (!TryBuildPublishedMachineRow(Unit, *Model, Layout->GetMachineManifest().PublicRefMapping.FindChecked(Unit.GetUnitId()),
-				Layout->GetLogicalPlacements().FindChecked(Unit.GetUnitId()), Layout->GetPhysicalPlacements().FindChecked(Unit.GetUnitId()),
-				*UnitPointer, ContentFiles ? *ContentFiles : EmptyContent, RowHash, *UnitEditHash, Resources, CanonicalInventory, OutError)) return false;
-			InventoryByUnit.Add(Unit.GetUnitId(), CanonicalInventory.ToSharedRef());
-			if (NeedsInventoryHashRepair(Unit.GetUnitId())) ++RepairedInventoryHashes;
-			ChangedInventoryIndices.Add(UnitIndex);
+			Input.Unit.Emplace(Unit);
+			const auto& Row = Slot.Document->Rows[Slot.Index];
+			Input.PublicRef = bSharedPlacementColumns ? &Row.PublicRef : &Layout->GetMachineManifest().PublicRefMapping.FindChecked(Id);
+			Input.LogicalPath = bSharedPlacementColumns ? &Row.LogicalPath : &Layout->GetLogicalPlacements().FindChecked(Id);
+			Input.ContentFiles = UnitContentFiles.FindByHash(KeyHash, Id);
 			return true;
 		};
-		for (int32 UnitIndex = 0; UnitIndex < ModelUnits.Num(); ++UnitIndex)
+		const auto EmitInventoryRow = [&](const FInventoryRowInput& Input, FUeAgentResourceTracker& RowResources,
+			FUeAgentCanonicalValuePtr& CanonicalInventory, FWorkspaceError& Error, FMachineBucketWriter* Writer,
+			const FFrozenPublishedMachineRow* Frozen = nullptr) {
+			return TryBuildPublishedMachineRow(Input.Unit.GetValue(), *Model, *Input.PublicRef, *Input.LogicalPath,
+				*Input.DocumentPath, *Input.UnitPointer, Input.ContentFiles ? *Input.ContentFiles : EmptyMachineContent,
+				Input.RowHash, *Input.EditHash, RowResources, CanonicalInventory, Error, nullptr, Writer, Frozen);
+		};
+		const auto TrackInventoryRow = [&](int32 UnitIndex) {
+			if (NeedsInventoryHashRepair(ModelUnits[UnitIndex].GetUnitId())) ++RepairedInventoryHashes;
+			ChangedInventoryIndices.Add(UnitIndex);
+		};
+		auto BuildInventoryRow = [&](int32 UnitIndex, FMachineBucketWriter* Writer = nullptr, bool bTrackChange = true) {
+			const FString& Id = ModelUnits[UnitIndex].GetUnitId();
+			if (InventoryByUnit.Contains(Id)) return true;
+			FInventoryRowInput Input;
+			if (!ReadInventoryRow(UnitIndex, Input, OutError)) return false;
+			FUeAgentCanonicalValuePtr CanonicalInventory;
+			if (!EmitInventoryRow(Input, Resources, CanonicalInventory, OutError, Writer)) return false;
+			if (!Writer) InventoryByUnit.Add(Id, CanonicalInventory.ToSharedRef());
+			if (bTrackChange) TrackInventoryRow(UnitIndex);
+			return true;
+		};
+		// Visit the immutable declarations in their normal failure order. Seal each
+		// bucket after its last member; its dictionary has no later reader.
+		struct FInFlightRecord {
+			TUniquePtr<FMachineBucketWriter> Writer;
+			TOptional<FExportFilePlan> File;
+		};
+		TMap<const FMachineUnitIndices*, FInFlightRecord> FreshRecords;
+		int32 FreshRecordWindows = 0, ParallelRecordWindows = 0;
+		double FreshRecordEncodeSeconds = 0;
+		if (bDirectFreshRecords) {
+			constexpr int32 MaxWindowRows = 64, MaxLanes = 4;
+			constexpr int64 MaxWindowBytes = 512 * 1024;
+			struct FPendingRecordRow {
+				FInventoryRowInput Input;
+				FFrozenPublishedMachineRow Frozen;
+				const FString* Path = nullptr;
+				const FMachineUnitIndices* Members = nullptr;
+				FMachineBucketWriter* Writer = nullptr;
+				int32 UnitIndex = INDEX_NONE;
+			};
+			TArray<FPendingRecordRow, TInlineAllocator<MaxWindowRows>> Window;
+			TMap<FMachineBucketWriter*, int32> WriterLanes;
+			int64 WindowBytes = 0;
+			const auto FlushRecordWindow = [&]() {
+				if (Window.IsEmpty()) return true;
+				TArray<int32, TInlineAllocator<MaxWindowRows>> LaneRows[MaxLanes];
+				WriterLanes.Reset();
+				for (int32 Row = 0; Row < Window.Num(); ++Row) {
+					FMachineBucketWriter* Writer = Window[Row].Writer;
+					const int32* PreviousLane = WriterLanes.Find(Writer);
+					const int32 Lane = PreviousLane ? *PreviousLane : WriterLanes.Num() % MaxLanes;
+					if (!PreviousLane) WriterLanes.Add(Writer, Lane);
+					LaneRows[Lane].Add(Row);
+				}
+				const int32 Lanes = FMath::Min(MaxLanes, WriterLanes.Num());
+				FWorkspaceError LaneErrors[MaxLanes];
+				int32 FailedRows[MaxLanes] = {INDEX_NONE, INDEX_NONE, INDEX_NONE, INDEX_NONE};
+				const auto EmitLane = [&](int32 Lane) {
+					FUeAgentResourceTracker Unmetered(false);
+					for (int32 Row : LaneRows[Lane]) {
+						const auto& Job = Window[Row];
+						FUeAgentCanonicalValuePtr Unused;
+						if (!EmitInventoryRow(Job.Input, Unmetered, Unused, LaneErrors[Lane], Job.Writer, &Job.Frozen)) {
+							FailedRows[Lane] = Row;
+							return;
+						}
+					}
+				};
+				const double Started = FPlatformTime::Seconds();
+				if (Lanes > 1) {
+					ParallelFor(Lanes, EmitLane);
+					++ParallelRecordWindows;
+				} else EmitLane(0);
+				FreshRecordEncodeSeconds += FPlatformTime::Seconds() - Started;
+				++FreshRecordWindows;
+				int32 FirstFailure = INDEX_NONE;
+				for (int32 Lane = 0; Lane < Lanes; ++Lane) {
+					if (FailedRows[Lane] != INDEX_NONE
+						&& (FirstFailure == INDEX_NONE || FailedRows[Lane] < FailedRows[FirstFailure])) FirstFailure = Lane;
+				}
+				if (FirstFailure != INDEX_NONE) {
+					OutError = MoveTemp(LaneErrors[FirstFailure]);
+					return false;
+				}
+				const auto& Last = Window.Last();
+				const auto& Members = *Last.Members;
+				if (Members[Members.Num()-1] == Last.UnitIndex) {
+					auto& Record = FreshRecords.FindChecked(Last.Members);
+					TArray<uint8> Bytes;
+					TArray<FIntPoint> Rows, Capture;
+					if (!Record.Writer->Finish(Bytes, Rows, Capture, OutError)) return false;
+					Record.Writer.Reset();
+					auto Ids = MakeShared<FExportFilePlan::FFragmentIdentities>();
+					Ids->Reserve(Members.Num());
+					for (int32 Ordinal = 0; Ordinal < Members.Num(); ++Ordinal) {
+						const int32 Index = Members[Ordinal];
+						GeneratedMachineSpans[Index] = {Rows[Ordinal], Capture[Ordinal]};
+						Ids->Add(ModelUnits[Index].GetSharedUnitId());
+					}
+					const FString Hash = Sha256(Bytes);
+					Record.File.Emplace(*Last.Path, MoveTemp(Bytes), Hash, MoveTemp(Rows), Ids);
+				}
+				Window.Reset();
+				WindowBytes = 0;
+				return true;
+			};
+			for (int32 UnitIndex = 0; UnitIndex < ModelUnits.Num(); ++UnitIndex) {
+				FPendingRecordRow Job;
+				TSharedPtr<FJsonObject> CapturedValues;
+				FWorkspaceError PreparationError;
+				if (!ReadInventoryRow(UnitIndex, Job.Input, PreparationError)
+					|| !TryPreparePublishedMachineValues(Job.Input.Unit.GetValue(), *Job.Input.DocumentPath,
+						Resources, CapturedValues, Job.Frozen.Captured, PreparationError)) {
+					if (!FlushRecordWindow()) return false;
+					OutError = MoveTemp(PreparationError);
+					return false;
+				}
+				const auto& Unit = Job.Input.Unit.GetValue();
+				if (Unit.GetUnitKind() == ESemanticUnitKind::PropertySet) {
+					Job.Frozen.Definition = ReadablePropertyDefinition(Unit, *Model);
+					Job.Frozen.Type = ReadablePropertyType(Unit, *Model);
+				}
+				if (!Job.Frozen.Captured
+					&& !TryCanonicalizeJson(MakeShared<FJsonValueObject>(CapturedValues), Resources, Job.Frozen.Captured,
+						PreparationError, TEXT("/envelope/captured_values"))) {
+					Job.Frozen.CapturedError = MakeUnique<FWorkspaceError>(MoveTemp(PreparationError));
+				}
+				CapturedValues.Reset();
+				const int64 Charge = Job.Frozen.Captured ? CanonicalBackingCharge(Job.Frozen.Captured.ToSharedRef(), MaxWindowBytes)
+					+ Job.Frozen.Definition.GetAllocatedSize() + Job.Frozen.Type.GetAllocatedSize() + Job.Input.RowHash.GetAllocatedSize()
+					: MaxWindowBytes + 1;
+				if (WindowBytes + Charge > MaxWindowBytes && !FlushRecordWindow()) return false;
+				Job.Path = &MachineBuckets->DocumentBuckets.FindChecked(*Job.Input.DocumentPath);
+				Job.Members = &MachineBuckets->UnitIndices.FindChecked(*Job.Path);
+				Job.UnitIndex = UnitIndex;
+				auto& Record = FreshRecords.FindOrAdd(Job.Members);
+				if (!Record.Writer) Record.Writer = MakeUnique<FMachineBucketWriter>(*Job.Path, ExportSettings->Publication.PropertyWorldPath, MachineRecordVersion);
+				Job.Writer = Record.Writer.Get();
+				// Closing a bucket ends the window at its original Finish ordinal.
+				const bool bCloses = (*Job.Members)[Job.Members->Num()-1] == UnitIndex;
+				Window.Add(MoveTemp(Job));
+				WindowBytes += Charge;
+				if ((bCloses || Window.Num() == MaxWindowRows || WindowBytes >= MaxWindowBytes) && !FlushRecordWindow()) return false;
+			}
+			if (!FlushRecordWindow()) return false;
+		}
+		else for (int32 UnitIndex = 0; UnitIndex < ModelUnits.Num(); ++UnitIndex)
 		{
 			const bool bRepairHash = NeedsInventoryHashRepair(ModelUnits[UnitIndex].GetUnitId());
 			if (bRepairHash) InventoryByUnit.Remove(ModelUnits[UnitIndex].GetUnitId());
@@ -10882,13 +12320,14 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			{
 				const FString* Current = Layout->GetPhysicalPlacements().Find(PreviousPlacement.Key);
 				if (!Current || !ExportDataIdentical(*Current, PreviousPlacement.Value))
-					ChangedBaselineGroups.Add(MachineEnvelopePath(PreviousPlacement.Value, Baseline->bScopedMachineBuckets));
+					ChangedBaselineGroups.Add(MachineEnvelopePath(PreviousPlacement.Value, Baseline->BucketOrganization, Baseline->MachineRecordVersion != 0));
 			}
 		}
 		int32 ReusedBaselineFiles = 0, ReusedInventoryFiles = 0, GroupedInventoryRows = 0;
 		int32 SplicedMachineRows = 0, SplicedMachineGroups = 0;
+	int32 BatchedEnvelopeRows = 0;
 		int64 SplicedMachineBytes = 0;
-		double MachineFragmentReadSeconds = 0, MachineFragmentWriteSeconds = 0;
+		double MachineFragmentReadSeconds = 0, MachineFragmentWriteSeconds = 0, InventoryMetadataWriteSeconds = 0;
 		TArray<TSharedPtr<const TArray<uint8>>> AcceptedMachineByteBacking;
 		auto ReadAcceptedMachineFile = [&](const FString& Path, TArray<uint8>& Bytes) -> const TArray<uint8>* {
 			const double Started = FPlatformTime::Seconds();
@@ -10910,15 +12349,21 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		TArray<FString> InventoryPaths;
 		for (const auto& Group : MachineBuckets->UnitIndices)
 		{
-			const FString InventoryPath = Group.Key.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+			const FString InventoryPath = MachineInventoryPath(Group.Key);
 			InventoryPaths.Add(InventoryPath);
+			if (bDirectFreshRecords) {
+				Files.Add(MoveTemp(FreshRecords.FindChecked(&Group.Value).File.GetValue()));
+				GroupedInventoryRows += Group.Value.Num();
+				++SplicedMachineGroups;
+				continue;
+			}
 			const bool bReuseGroup = bReusableMachineRows && !ChangedBaselineGroups.Contains(Group.Key)
 				&& FindPublishedFile(Group.Key) && FindPublishedFile(InventoryPath);
 			if (OutError.HasErrors()) return false;
 			if (bReuseGroup)
 			{
 				Files.Add(*BaselineFiles.FindChecked(Group.Key));
-				Files.Add(*BaselineFiles.FindChecked(InventoryPath));
+				if (!bCompactRecords) Files.Add(*BaselineFiles.FindChecked(InventoryPath));
 				for (int32 Index : Group.Value) InheritMachineSpans(Index);
 				++ReusedBaselineFiles; ++ReusedInventoryFiles;
 				continue;
@@ -10933,6 +12378,35 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			const auto* AcceptedRowBytes = AcceptedEnvelopeBytes && !bDirectPublication ? ReadAcceptedMachineFile(InventoryPath, PreviousRows) : nullptr;
 			bHasFragments = AcceptedEnvelopeBytes && (bDirectPublication || AcceptedRowBytes);
 			if (OutError.HasErrors()) return false;
+			if (bCompactRecords) {
+				const double Started = FPlatformTime::Seconds();
+				ON_SCOPE_EXIT { MachineFragmentWriteSeconds += FPlatformTime::Seconds() - Started; };
+				FMachineBucketView Previous;
+				if (bHasFragments && !Previous.Open(*AcceptedEnvelopeBytes, Group.Key, OutError, true, MachineRecordVersion)) return false;
+				FMachineBucketWriter Writer(Group.Key, ExportSettings->Publication.PropertyWorldPath, MachineRecordVersion);
+				auto Identities = MakeShared<FExportFilePlan::FFragmentIdentities>();
+				for (int32 Index : Group.Value) {
+					const auto& Decl = ModelUnits[Index];
+					const FString& Id = Decl.GetUnitId();
+					Identities->Add(Decl.GetSharedUnitId()); ++GroupedInventoryRows;
+					if (bHasFragments && AcceptedMachineRows.IsValidIndex(Index) && AcceptedMachineRows[Index].bCandidate && IsIdenticalUnit(Id)) {
+						const auto& Old = AcceptedMachineRows[Index];
+						if (!Old.Inventory.IsValid() || !Old.Envelope.IsValid() || Old.Envelope.End > AcceptedEnvelopeBytes->Num()
+							|| !Writer.CopyRow(Previous, {int32(Old.Inventory.Begin), int32(Old.Inventory.End)}, {int32(Old.Envelope.Begin), int32(Old.Envelope.End)}, OutError)) {
+							if (!OutError.HasErrors()) OutError.SetSourceFailure(TEXT("workspace_publication_row_span_missing"), TEXT("Invalid accepted compact machine record range."), Id);
+							return false;
+						}
+						++SplicedMachineRows; ++ReusedInventoryRows; continue;
+					}
+					if (!BuildInventoryRow(Index) || !Writer.AddCompleteRow(*InventoryByUnit.FindChecked(Id), OutError)) return false;
+				}
+				TArray<uint8> Bytes; TArray<FIntPoint> Rows, Captured;
+				if (!Writer.Finish(Bytes, Rows, Captured, OutError)) return false;
+				for (int32 I = 0; I < Group.Value.Num(); ++I) GeneratedMachineSpans[Group.Value[I]] = {Rows[I], Captured[I]};
+				const FString Hash = Sha256(Bytes);
+				Files.Emplace(Group.Key, MoveTemp(Bytes), Hash, MoveTemp(Rows), Identities);
+				++SplicedMachineGroups; continue;
+			}
 			if (bHasFragments && bDirectPublication) {
 				const auto Metadata = GetAcceptedWorkspaceInventory(AcceptedRoot);
 				if (!Metadata || !Metadata->VisitBucket(Group.Key, [&](const FAcceptedWorkspaceInventoryRow& Row) {
@@ -10952,7 +12426,39 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				auto Identities = MakeShared<FExportFilePlan::FFragmentIdentities>();
 				TArray<TArray<uint8>> Generated;
 				Envelopes.Reserve(Group.Value.Num()); Rows.Reserve(Group.Value.Num());
-				for (int32 Index : Group.Value) {
+				struct FPendingEnvelope {
+					const FUeAgentCanonicalValue* Value;
+					int32 FragmentIndex;
+					int32 BufferIndex;
+					TUniquePtr<FWorkspaceError> Error;
+				};
+				TArray<FPendingEnvelope, TInlineAllocator<64>> Pending;
+				const bool bBatchEnvelopes = bDirectPublication && !Resources.CollectsUsage() && Group.Value.Num() >= 16;
+				const auto FlushEnvelopes = [&]() {
+					if (Pending.IsEmpty()) return true;
+					const int32 Lanes = FMath::Min(4, FMath::DivideAndRoundUp(Pending.Num(), 8));
+					ParallelFor(Lanes, [&](int32 Lane) {
+						for (int32 I = Lane; I < Pending.Num(); I += Lanes) {
+							auto& Job = Pending[I];
+							FWorkspaceError Failure;
+							// A standalone envelope owns immutable fields. A borrowed root uses the
+							// same formatter without retaining per-worker document fragments.
+							if (!TryWritePublishedEnvelope(*Job.Value, &ExportSettings->Publication, Generated[Job.BufferIndex], Failure, Group.Key, true))
+								Job.Error = MakeUnique<FWorkspaceError>(MoveTemp(Failure));
+						}
+					});
+					// Preserve publication order and the original first failing row.
+					for (auto& Job : Pending) {
+						if (Job.Error) { OutError = MoveTemp(*Job.Error); return false; }
+						const auto& Bytes = Generated[Job.BufferIndex];
+						Envelopes[Job.FragmentIndex].Utf8 = MakeArrayView(Bytes.GetData(), Bytes.Num() - 1);
+					}
+					BatchedEnvelopeRows += Pending.Num();
+					Pending.Reset();
+					return true;
+				};
+				FUeAgentCanonicalValuePtr SharedEnvelopeRef;
+				const auto PrepareRow = [&](int32 Index) -> bool {
 					++GroupedInventoryRows;
 					const FString& Id = ModelUnits[Index].GetUnitId();
 					Identities->Add(ModelUnits[Index].GetSharedUnitId());
@@ -10971,30 +12477,43 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 							} else Rows.Add({FString(), RowView, 2});
 						++SplicedMachineRows; ++ReusedInventoryRows;
 						SplicedMachineBytes += EnvelopeView.Num() + RowView.Num();
-						continue;
+						return true;
 					}
 					if (!BuildInventoryRow(Index)) return false;
 					const auto& Complete = InventoryByUnit.FindChecked(Id);
 					const auto* Envelope = Complete->GetObjectItems().FindByPredicate([](const auto& Field) { return Field.Key == TEXT("envelope"); });
 					if (!Envelope) { OutError.SetSourceFailure(TEXT("composition_unit_envelope_failed"), TEXT("A captured baseline envelope is missing."), Id); return false; }
-					auto Fields = Complete->GetObjectItems();
-					Fields.RemoveAll([](const auto& Field) { return Field.Key == TEXT("envelope"); });
-					FUeAgentCanonicalValuePtr Reference, Thin;
+					FUeAgentCanonicalValuePtr Thin;
 					FUeAgentStateSemanticError Error;
-					if (!FUeAgentCanonicalValue::TryString(Group.Key, Resources, Reference, Error)) { OutError.SetFailure(Error); return false; }
-					Fields.Emplace(TEXT("envelope_ref"), Reference.ToSharedRef());
-					if (!FUeAgentCanonicalValue::TryObject(MoveTemp(Fields), Resources, Thin, Error)) { OutError.SetFailure(Error); return false; }
-					ManifestInventoryByUnit.Add(Id, Thin.ToSharedRef());
-					auto& EnvelopeBytes = Generated.AddDefaulted_GetRef();
-					if (!TrySerializeSemanticHjsonObject(*Envelope->Value, EnvelopeBytes, OutError, Group.Key)) return false;
-					Envelopes.Add({Id, MakeArrayView(EnvelopeBytes.GetData(), EnvelopeBytes.Num() - 1), 0});
-					if (bDirectPublication) MetadataRows.Add(Thin.ToSharedRef());
+					if ((!SharedEnvelopeRef || Resources.CollectsUsage())
+						&& !FUeAgentCanonicalValue::TryString(Group.Key, Resources, SharedEnvelopeRef, Error)) { OutError.SetFailure(Error); return false; }
+					if (!bProjectGeneratedMetadata) {
+						if (!TryBuildMachineMetadata(*Complete, SharedEnvelopeRef.ToSharedRef(), Resources, Thin, OutError)) return false;
+						ManifestInventoryByUnit.Add(Id, Thin.ToSharedRef());
+					}
+					if (bBatchEnvelopes && Envelope->Value->GetKind() == EUeAgentValueKind::Object) {
+						const int32 BufferIndex = Generated.AddDefaulted();
+						Pending.Add({&Envelope->Value.Get(), Envelopes.Num(), BufferIndex, nullptr});
+						Envelopes.Add({Id, {}, 0});
+					} else {
+						auto& EnvelopeBytes = Generated.AddDefaulted_GetRef();
+						if (!TryWritePublishedEnvelope(*Envelope->Value, ExportSettings ? &ExportSettings->Publication : nullptr, EnvelopeBytes, OutError, Group.Key)) return false;
+						Envelopes.Add({Id, MakeArrayView(EnvelopeBytes.GetData(), EnvelopeBytes.Num() - 1), 0});
+					}
+					if (bDirectPublication) MetadataRows.Add(bProjectGeneratedMetadata ? Complete : Thin.ToSharedRef());
 					else {
 						auto& RowBytes = Generated.AddDefaulted_GetRef();
 						if (!TrySerializeSemanticHjsonObject(*Thin, RowBytes, OutError, InventoryPath)) return false;
 						Rows.Add({FString(), MakeArrayView(RowBytes.GetData(), RowBytes.Num() - 1), 0});
 						}
+					return true;
+				};
+				for (int32 Index : Group.Value) {
+					const bool bPrepared = PrepareRow(Index);
+					if ((!bPrepared || Pending.Num() == 64) && !FlushEnvelopes()) return false;
+					if (!bPrepared) return false;
 				}
+				if (!FlushEnvelopes()) return false;
 				bool bBlockShape = true;
 				for (const auto* Parts : {&Envelopes, &Rows}) for (const auto& Part : *Parts)
 					if (!std::memchr(Part.Utf8.GetData(), '\n', Part.Utf8.Num())) bBlockShape = false;
@@ -11011,7 +12530,10 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 						OutError.SetFailure(Error, Group.Key); return false;
 					}
 					if (bDirectPublication) {
-						if (!TrySerializePublishedInventoryWithEnvelopeSpans(MetadataRows, EnvelopeSpans, Resources, RowBytes, RowSpans, OutError, InventoryPath)) return false;
+						const double MetadataStarted = FPlatformTime::Seconds();
+						if (!TrySerializePublishedInventoryWithEnvelopeSpans(MetadataRows, EnvelopeSpans, Resources, RowBytes, RowSpans, OutError, InventoryPath, ExportSettings->Publication.bSharedInventoryPaths ? &Group.Key : nullptr,
+						bProjectGeneratedMetadata ? SharedEnvelopeRef : nullptr)) return false;
+						InventoryMetadataWriteSeconds += FPlatformTime::Seconds() - MetadataStarted;
 						} else if (!FUeAgentStructuredHjsonFormatter::TryWriteObjectFragments(Rows, TEXT("unit_inventory"), RowBytes, Error, &RowSpans)) {
 						OutError.SetFailure(Error, Group.Key); return false;
 						}
@@ -11028,22 +12550,23 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		const double InventoryGroupsFinished = FPlatformTime::Seconds();
 		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=baseline_documents files=%d reused_files=%d"),
 			MachineBuckets->UnitIndices.Num(), ReusedBaselineFiles);
-		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=machine_row_fragments groups=%d reused_rows=%d reused_bytes=%lld generated_rows=%d read_s=%.6f write_s=%.6f proof=accepted_current_row_and_published_bytes"),
-			SplicedMachineGroups, SplicedMachineRows, SplicedMachineBytes, ChangedInventoryIndices.Num(), MachineFragmentReadSeconds, MachineFragmentWriteSeconds);
+	UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=machine_row_fragments groups=%d reused_rows=%d reused_bytes=%lld generated_rows=%d read_s=%.6f write_s=%.6f inventory_metadata_s=%.6f batched_envelope_rows=%d proof=accepted_current_row_and_published_bytes"),
+		SplicedMachineGroups, SplicedMachineRows, SplicedMachineBytes, bDirectFreshRecords ? ModelUnits.Num() : ChangedInventoryIndices.Num(), MachineFragmentReadSeconds, MachineFragmentWriteSeconds, InventoryMetadataWriteSeconds, BatchedEnvelopeRows);
 		const double BaselinesFinished = FPlatformTime::Seconds();
 		// The inventory is machine-owned just like the complete baselines. Keep
 		// its stable buckets separate from the changing revision header so the
 		// publisher/resolver can validate actual unchanged files with the same
 		// parser proof, rather than reparsing every row for three changed values.
 		InventoryPaths.Sort();
-		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=inventory_documents files=%d reused_files=%d membership_s=%.6f rows_s=%.6f grouping_s=%.6f baseline_write_s=%.6f inventory_write_s=%.6f"),
+		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=inventory_documents files=%d reused_files=%d membership_s=%.6f rows_s=%.6f grouping_s=%.6f baseline_write_s=%.6f inventory_write_s=%.6f fresh_windows=%d parallel_windows=%d fresh_encode_wall_s=%.6f"),
 			InventoryPaths.Num(), ReusedInventoryFiles, InventoryMembershipFinished - DocumentsFinished, InventoryRowsFinished - InventoryMembershipFinished,
 			InventoryGroupsFinished - InventoryRowsFinished, BaselinesFinished - InventoryGroupsFinished,
-			FPlatformTime::Seconds() - BaselinesFinished);
-		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=machine_bucket_reuse membership_reused=%s document_proven_rows=%d file_proven_rows=%d grouped_rows=%d membership_bytes=%lld"),
-			bSameBucketMembership ? TEXT("true") : TEXT("false"), DocumentProvenInventoryRows, FileProvenInventoryRows, GroupedInventoryRows, MachineBuckets->Charge());
-		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=machine_output_organization scoped_owners=%s legacy_migration=%s groups=%d documents=%d"),
-			bScopedMachineBuckets ? TEXT("true") : TEXT("false"), bReusableBaseline && !bSameMachineOrganization ? TEXT("true") : TEXT("false"),
+			FPlatformTime::Seconds() - BaselinesFinished, FreshRecordWindows, ParallelRecordWindows, FreshRecordEncodeSeconds);
+		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=machine_bucket_reuse membership_reused=%s document_proven_rows=%d file_proven_rows=%d grouped_rows=%d membership_bytes=%lld author_type_reuses=%lld inventory_type_reuses=%lld"),
+			bSameBucketMembership ? TEXT("true") : TEXT("false"), DocumentProvenInventoryRows, FileProvenInventoryRows, GroupedInventoryRows, MachineBuckets->Charge(),
+			TypesAfterDocuments - TypesAtLayout, CompiledTypeReads - TypesAfterDocuments);
+		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=machine_output_organization organization=%s legacy_migration=%s groups=%d documents=%d"),
+			GetMachineBucketOrganizationName(BucketOrganization), bReusableBaseline && !bSameMachineOrganization ? TEXT("true") : TEXT("false"),
 			MachineBuckets->UnitIndices.Num(), MachineBuckets->DocumentBuckets.Num());
 
 		const double InventoryFinished = FPlatformTime::Seconds();
@@ -11132,10 +12655,18 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		}
 
 		const double ExamplesStarted = FPlatformTime::Seconds();
+		const int32 FirstGuide = Files.Num();
 		TSharedPtr<const FAuthoringExamplePublicationProof> ExamplePublication;
+		const bool bReuseExampleFiles = bReusableBaseline && !ProjectionBindingRoot.IsEmpty();
 		if (!Examples.Publish(Files, OutError, [](const TArray<uint8>& Bytes) { return Sha256(Bytes); },
-			bReusableBaseline ? Baseline->ExamplePublication : nullptr, &ExamplePublication,
-			bReusableBaseline ? &BaselineFiles : nullptr)) return false;
+			bReuseExampleFiles ? Baseline->ExamplePublication : nullptr, &ExamplePublication,
+			bReuseExampleFiles ? &BaselineFiles : nullptr)) return false;
+		if (ExportSettings && ExportSettings->Publication.bDirectDataflow && TargetKind == TEXT("ue.level.asset")) {
+			RememberGeneratedGuides(ExportSettings->Publication.Generation, MakeArrayView(Files).Slice(FirstGuide, Files.Num() - FirstGuide));
+			if (ExportSettings->bInitializePublication && ExportSettings->Publication.MachineRecordVersion
+				&& LevelObservation.Generation == ExportSettings->Publication.Generation && !LevelObservation.Blocks.IsEmpty())
+				LevelObservation.NamingInputs = ObservationNamingInputs(&Layout->GetDefinitionProjectionHints());
+		}
 		const double ExamplesFinished = FPlatformTime::Seconds();
 
 		const FUeAgentStateRevision& Revision =
@@ -11143,10 +12674,11 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		TSharedRef<FJsonObject> Manifest = MakeShared<FJsonObject>();
 		Manifest->SetStringField(
 			TEXT("workspace_schema"),
-			ExportSettings && ExportSettings->Publication.bDirectDataflow ? GetDirectWorkspaceSchemaId()
+			ExportSettings && ExportSettings->Publication.bDirectDataflow ? GetDirectWorkspaceSchemaId(ExportSettings->Publication.bSharedInventoryPaths, ExportSettings->Publication.PropertyWorldPath.IsSet(), ExportSettings->Publication.bSharedExampleBodies, ExportSettings->Publication.MachineRecordVersion)
 				: ExportSettings && ExportSettings->Publication.bGenerationPublication
 					? GetGenerationWorkspaceSchemaId() : GetSemanticWorkspaceSchemaId());
 		if (ExportSettings && ExportSettings->Publication.bGenerationPublication) {
+			if (ExportSettings->Publication.PropertyWorldPath.IsSet()) Manifest->SetStringField(TEXT("property_world_path"), ExportSettings->Publication.PropertyWorldPath.GetValue());
 			Manifest->SetStringField(TEXT("publication_generation"), ExportSettings->Publication.Generation);
 			Manifest->SetStringField(TEXT("publication_state"), TEXT("committed"));
 		}
@@ -11191,7 +12723,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		Manifest->SetArrayField(TEXT("unit_inventory_files"), StringArray(InventoryPaths));
 		// The actual writer, not optional retention of its complete layout,
 		// owns these facts for the newly committed publication generation.
-		Manifest->SetStringField(TEXT("machine_bucket_organization"), bScopedMachineBuckets ? TEXT("owner_scope_v1") : TEXT("document_prefix_v1"));
+		Manifest->SetStringField(TEXT("machine_bucket_organization"), GetMachineBucketOrganizationName(BucketOrganization));
 		Manifest->SetField(TEXT("published_unit_count"), MakeShared<FJsonValueNumberString>(FString::FromInt(Model->GetUnitCount())));
 		TSet<FString> ExpandedAuthorDocuments;
 		for (const auto& Content : UnitContentFiles) if (!Content.Value.IsEmpty())
@@ -11233,7 +12765,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			});
 		// The explicit old-record upgrade may change inventory bytes and hashes.
 		// Bind its real ranges before accounting or sealing this same plan.
-		if (!PrepareCompleteWorkspacePublicationDirectory(ProjectionBindingRoot, Model.Get(), *Layout, bScopedMachineBuckets, OutError)
+		if (!PrepareCompleteWorkspacePublicationDirectory(ProjectionBindingRoot, Model.Get(), *Layout, BucketOrganization, OutError)
 			|| !PrepareExplicitWorkspaceFileVersionInputs(ProjectionBindingRoot, Files, Resources, OutError,
 				bDirectPublication, &Model.Get(), &GeneratedMachineSpans)) return false;
 
@@ -11293,7 +12825,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			auto Next = MakeShared<FCompositionExportBaseline>();
 			Next->ProducedPlan = OutPlan;
 			if (ExportSettings) Next->Publication = ExportSettings->Publication;
-			Next->bScopedMachineBuckets = bScopedMachineBuckets;
+			Next->BucketOrganization = BucketOrganization;
+			Next->MachineRecordVersion = MachineRecordVersion;
 			Next->ContractId = Model->GetContractId();
 			Next->ContractVersion = Model->GetContractVersion();
 			Next->ProfileId = Model->GetProfileId();
@@ -11333,7 +12866,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			// all-row syntax graph or copied membership array is required.
 			int64 SourceInventoryBytes = 0;
 			for (const FString& Path : InventoryPaths) {
-				const FString Envelope = Path.Replace(TEXT("/inventory/"), TEXT("/baselines/"));
+				const FString Envelope = MachineBaselinePath(Path);
 				const auto Indices = MachineBuckets->UnitIndices.FindChecked(Envelope).GetSharedIndices();
 				Next->SourceInventoryRanges.Add({Envelope, Indices});
 				SourceInventoryBytes += sizeof(FCompositionExportBaseline::FSourceInventoryRange)
@@ -11346,7 +12879,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			for (int32 Priority = 0; Priority < 3; ++Priority) for (const FExportFilePlan& File : OutPlan->GetFiles()) {
 				const FString& Path = File.GetRelativePath();
 				const int32 FilePriority = !Path.StartsWith(TEXT(".uai/"), ESearchCase::CaseSensitive) ? 0
-					: Path.StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive) ? 1 : 2;
+					: (Path.StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive) || IsMachineBucketPath(Path)) ? 1 : 2;
 				if (FilePriority != Priority || Path == ManifestPath || File.GetCanonicalUtf8().Num() > 512ll * 1024 * 1024 - RetainedFileBytes) continue;
 				RetainedFileBytes += File.GetCanonicalUtf8().Num(); Next->Files.Add(File);
 			}
@@ -11373,6 +12906,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			// public-document group, before admitting its optional packed graph.
 			// A rejected index group cannot leave a packed proof whose consumer
 			// assumes these rows exist. Inventory graphs remain independent.
+			TArray<FString> RetireIndexPaths;
 			for (const auto& Group : Layout->GetPhysicalFiles()) {
 				const auto* BeforeMembers = bReusableBaseline ? Baseline->Projection->PhysicalFiles.Find(Group.Key) : nullptr;
 				const int64* OldCharge = bInheritedRowContainers && !ChangedPhysicalPaths.Contains(Group.Key)
@@ -11392,7 +12926,8 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					RetainedProjectionBytes += Charge; Next->DocumentIndexCharges.Add(Group.Key, Charge);
 				} else {
 					++RejectedIndexGroups;
-					for (const FString& Id : Group.Value) { UnitPointers.Remove(Id); UnitEditHashes.Remove(Id); }
+					if (bDirectFreshRecords) RetireIndexPaths.Add(Group.Key);
+					else for (const FString& Id : Group.Value) { UnitPointers.Remove(Id); UnitEditHashes.Remove(Id); }
 				}
 			}
 			// Unchanged machine files can bypass row graphs entirely. Prefer the
@@ -11428,6 +12963,11 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 				if (Charge > ProjectionBudget - RetainedProjectionBytes) { ++RejectedPackedGroups; continue; }
 				RetainedProjectionBytes += Charge; Next->PackedExamples.Add(Pair.Key, Pair.Value);
 				Next->PackedGroupCharges.Add(Pair.Key, Charge);
+				if (bDeferPackedSchemaProof) {
+					FString SchemaKey;
+					if (TryPropertyDocumentSchemaKey(Layout->GetPhysicalFiles().FindChecked(Pair.Key), Next->UnitContentKeys, SchemaKey))
+						Next->PropertyDocumentSchemaKeys.Add(Pair.Key, MoveTemp(SchemaKey));
+				}
 			}
 			// Published file bytes are complete independently of this optional
 			// per-unit row cache. Prefer a complete group's shared charge, but a
@@ -11436,18 +12976,38 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			for (const auto& Group : MachineBuckets->UnitIndices) {
 				const int64* PreviousCharge = bReusableBaseline && bSameBucketMembership && !ChangedBaselineGroups.Contains(Group.Key)
 					? Baseline->MachineGroupCharges.Find(Group.Key) : nullptr;
+				FUeAgentCanonicalValuePtr CacheEnvelopeRef;
+				const auto FindMetadata = [&](const FString& Id, const FUeAgentCanonicalValueRef& Complete,
+					const FUeAgentCanonicalValueRef*& Thin) {
+					if (Thin || !bProjectGeneratedMetadata) return true;
+					FUeAgentStateSemanticError Failure;
+					if (!CacheEnvelopeRef && !FUeAgentCanonicalValue::TryString(Group.Key, Resources, CacheEnvelopeRef, Failure)) {
+						OutError.SetFailure(MoveTemp(Failure)); return false;
+					}
+					FUeAgentCanonicalValuePtr Metadata;
+					if (!TryBuildMachineMetadata(*Complete, CacheEnvelopeRef.ToSharedRef(), Resources, Metadata, OutError)) return false;
+					ManifestInventoryByUnit.Add(Id, Metadata.ToSharedRef());
+					Thin = ManifestInventoryByUnit.Find(Id);
+					return true;
+				};
 				int64 Charge = PreviousCharge ? *PreviousCharge : Group.Key.GetAllocatedSize() + 128;
-				if (!PreviousCharge) {
+				const int64 Remaining = ProjectionBudget - RetainedProjectionBytes;
+				if (!PreviousCharge && Charge <= Remaining) {
 					TSet<const FUeAgentCanonicalValue*> Seen;
 					for (const int32 Index : Group.Value) {
 						const FString& Id = ModelUnits[Index].GetUnitId();
+						Charge += Id.GetAllocatedSize() * 2 + 256;
+						if (bDirectFreshRecords && Charge > Remaining) break;
+						if (bDirectFreshRecords && !BuildInventoryRow(Index, nullptr, false)) { OutPlan.Reset(); return false; }
 						const auto* Complete = InventoryByUnit.Find(Id);
 						const auto* Thin = ManifestInventoryByUnit.Find(Id);
-						if (!Complete || !Thin) { ++IncompleteMachineGroups; Charge = ProjectionBudget + 1; break; }
-						Charge += Id.GetAllocatedSize() * 2 + 256
-							+ AddCanonicalBackingCharge(*Complete, ProjectionBudget, Seen)
-							+ AddCanonicalBackingCharge(*Thin, ProjectionBudget, Seen);
-						if (Charge > ProjectionBudget) break;
+						if (!Complete || (!Thin && !bProjectGeneratedMetadata)) { ++IncompleteMachineGroups; Charge = ProjectionBudget + 1; break; }
+						if (Charge > Remaining) break;
+						Charge += AddCanonicalBackingCharge(*Complete, Remaining - Charge, Seen);
+						if (Charge > Remaining) break;
+						if (!FindMetadata(Id, *Complete, Thin)) { OutPlan.Reset(); return false; }
+						Charge += AddCanonicalBackingCharge(*Thin, Remaining - Charge, Seen);
+						if (Charge > Remaining) break;
 					}
 				}
 				if (Charge <= ProjectionBudget - RetainedProjectionBytes) {
@@ -11457,16 +13017,21 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					int32 RetainedRows = 0;
 					for (const int32 Index : Group.Value) {
 						const FString& Id = ModelUnits[Index].GetUnitId();
+						int64 RowCharge = Id.GetAllocatedSize() * 2 + 256;
+						const int64 RowBudget = ProjectionBudget - RetainedProjectionBytes;
+						if (bDirectFreshRecords && RowCharge <= RowBudget && !BuildInventoryRow(Index, nullptr, false)) { OutPlan.Reset(); return false; }
 						const auto* Complete = InventoryByUnit.Find(Id);
 						const auto* Thin = ManifestInventoryByUnit.Find(Id);
-						if (Complete && Thin) {
+						if (Complete && (Thin || bProjectGeneratedMetadata) && RowCharge <= RowBudget) {
 							// Charge each admitted pair independently. Shared nodes across
 							// pairs may be overcounted, never retained without a charge.
 							TSet<const FUeAgentCanonicalValue*> Seen;
-							const int64 RowCharge = Id.GetAllocatedSize() * 2 + 256
-								+ AddCanonicalBackingCharge(*Complete, ProjectionBudget, Seen)
-								+ AddCanonicalBackingCharge(*Thin, ProjectionBudget, Seen);
-							if (RowCharge <= ProjectionBudget - RetainedProjectionBytes) {
+							RowCharge += AddCanonicalBackingCharge(*Complete, RowBudget - RowCharge, Seen);
+							if (RowCharge <= RowBudget) {
+								if (!FindMetadata(Id, *Complete, Thin)) { OutPlan.Reset(); return false; }
+								RowCharge += AddCanonicalBackingCharge(*Thin, RowBudget - RowCharge, Seen);
+							}
+							if (RowCharge <= RowBudget) {
 								RetainedProjectionBytes += RowCharge; ++RetainedRows; continue;
 							}
 						}
@@ -11474,6 +13039,9 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 					}
 					if (RetainedRows) { ++PartialMachineGroups; PartialMachineRows += RetainedRows; }
 				}
+			}
+			for (const FString& Path : RetireIndexPaths) for (const FString& Id : Layout->GetPhysicalFiles().FindChecked(Path)) {
+				UnitPointers.Remove(Id); UnitEditHashes.Remove(Id);
 			}
 			if (RejectedMachineGroups) { InventoryByUnit.CompactRetiredBuckets(); ManifestInventoryByUnit.CompactRetiredBuckets(); }
 			if (RejectedIndexGroups) { UnitPointers.CompactRetiredBuckets(); UnitEditHashes.CompactRetiredBuckets(); }
@@ -11496,12 +13064,12 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 			Next->UnitContentFiles = MoveTemp(UnitContentFiles);
 			if (bRetainPublicationDirectory) {
 				Next->GeneratedMachineSpans = MakeShared<const TArray<TPair<FIntPoint, FIntPoint>>>(MoveTemp(GeneratedMachineSpans));
-				auto PublishedRows = MakeShared<FGeneratedPublicationRows>(*Model, *Layout, bScopedMachineBuckets, Next->GeneratedMachineSpans);
+				auto PublishedRows = MakeShared<FGeneratedPublicationRows>(*Model, *Layout, BucketOrganization, bCompactRecords, Next->GeneratedMachineSpans);
 				PublishedRows->Inventory = Next->Inventory;
 				PublishedRows->Files = Next->Files;
 				PublishedRows->RowHashes = MoveTemp(PublicationRowHashes);
 				for (const auto& File : OutPlan->GetFiles())
-					if (File.GetRelativePath().StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive))
+					if (File.GetRelativePath().StartsWith(TEXT(".uai/baselines/"), ESearchCase::CaseSensitive) || IsMachineBucketPath(File.GetRelativePath()))
 						PublishedRows->BaselineFileHashes.Add(File.GetRelativePath(), File.GetContentHash());
 				const auto Directory = FAuthoringModel::MakePublicationDirectory(*Model, PublishedRows);
 				Next->SourceLayout = Layout->WithPublicationDirectory(Directory);
@@ -11924,8 +13492,10 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 			Scope.PreviousExampleIndex = Json->AsObject();
 			// External content belongs to one formatted row and is replaced as a whole.
 			// Retire its old guide mapping and recipes with that row's physical files.
+			const TSharedPtr<FJsonObject>* Mappings = nullptr;
+			Scope.PreviousExampleIndex->TryGetObjectField(TEXT("files"), Mappings);
 			for (const auto& Path : Scope.ReplacedContentPaths) {
-				if (!PublishedFiles.Contains(TEXT("examples/files/") + Path)) continue;
+				if (!Mappings || !(*Mappings)->HasField(Path)) continue;
 				Scope.ReplacedDocuments.Add(Path);
 				Scope.ReplacedPointers.FindOrAdd(Path).AddUnique(TEXT("/"));
 			}
@@ -11985,11 +13555,19 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 			auto* Document = GetDocument(Old.Value.Document);
 			if (!Document || !RemoveAt(*Document, Old.Value.Pointer, Old.Value.Document)) return false;
 		}
+		// Keep the formatter's row order within each final bucket. These pointers
+		// borrow this synchronous scope; no rows are added after formatting.
+		using FMachineRow = TPair<FString, FUeAgentCanonicalValueRef>;
+		TMap<FString, TArray<const FMachineRow*>> MachineRowsByBucket;
+		TMap<FString, int32> MachineRowCountsByDocument;
 		for (const auto& Row : Scope.MachineRows) {
 			const FString& Path = Layout.GetPhysicalPlacements().FindChecked(Row.Key);
 			const FString& Pointer = Scope.Pointers.FindChecked(Row.Key);
+			++MachineRowCountsByDocument.FindOrAdd(Path);
 			Scope.ReplacedDocuments.Add(Path); RemovedFiles.Remove(Path);
-			Buckets.Add(MachineEnvelopePath(Path, Inventory->GetScopedMachineBuckets().Get(false)));
+			const FString Bucket = MachineEnvelopePath(Path, Inventory->GetMachineBucketOrganization().Get(EMachineBucketOrganization::DocumentPrefix), Settings.Publication.MachineRecordVersion != 0);
+			Buckets.Add(Bucket);
+			MachineRowsByBucket.FindOrAdd(Bucket).Add(&Row);
 			const auto* Produced = Scope.Documents.Find(Path);
 			if (!Produced) { Error.SetSourceFailure(TEXT("composition_unit_document_missing"), TEXT("The formatter did not produce the changed row's public document."), Row.Key); return false; }
 			const auto Visible = AtPointer(*Produced, Pointer);
@@ -12042,13 +13620,16 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 			for (const auto& Content : Scope.ContentFiles) bStillUsed |= Content.Value.Contains(Path);
 			if (!bStillUsed) RemovedFiles.Add(Path);
 		}
+		TSet<FString> CheckedDocumentMembership;
 		for (const auto& Old : Before) {
-			if (!Documents.Contains(Old.Value.Document) || RemovedFiles.Contains(Old.Value.Document)) continue;
+			if (!Documents.Contains(Old.Value.Document) || RemovedFiles.Contains(Old.Value.Document)
+				|| CheckedDocumentMembership.Contains(Old.Value.Document)) continue;
+			CheckedDocumentMembership.Add(Old.Value.Document);
 			int32 Remaining = 0;
 			if (!Inventory->VisitDocument(Old.Value.Document, [&](const FAcceptedWorkspaceInventoryRow& Row) {
 				if (!ChangedIds.Contains(Row.UnitId) && !Scope.MachineRows.Contains(Row.UnitId)) ++Remaining; return true;
 			})) return false;
-			for (const auto& Row : Scope.MachineRows) if (Layout.GetPhysicalPlacements().FindChecked(Row.Key) == Old.Value.Document) ++Remaining;
+			Remaining += MachineRowCountsByDocument.FindRef(Old.Value.Document);
 			if (!Remaining) RemovedFiles.Add(Old.Value.Document);
 		}
 		// Shared recipe retirement is a real negative-reference consumer, not a
@@ -12068,17 +13649,19 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 		int32 UnchangedGuideReads = 0;
 		if (Scope.PreviousExampleIndex) {
 			const TSharedPtr<FJsonObject>* GuideFiles = nullptr;
+			TSet<FString> CheckedBodies;
 			if (Scope.PreviousExampleIndex->TryGetObjectField(TEXT("files"), GuideFiles)) for (const auto& File : (*GuideFiles)->Values) {
-				if (RetiredRecipeCandidates.IsEmpty()) break;
-				if (Scope.ReplacedDocuments.Contains(File.Key)) continue;
-				const FString Path = File.Value->AsString(); if (!PublishedFiles.Contains(Path)) continue;
+				const FString Path = File.Value->AsString();
+				if (Scope.ReplacedDocuments.Contains(File.Key) && !Scope.FinalGuidePaths.Contains(Path))
+					RemovedFiles.Add(Path);
+				if (RetiredRecipeCandidates.IsEmpty() || Scope.ReplacedDocuments.Contains(File.Key) || CheckedBodies.Contains(Path)) continue;
+				if (!PublishedFiles.Contains(Path)) { Error.SetSourceFailure(TEXT("workspace_captured_file_unavailable"), TEXT("A retained guide has no published body."), Path); return false; }
+				CheckedBodies.Add(Path);
 				FUeAgentCanonicalValuePtr Guide; if (!ReadCanonical(Path, Guide)) return false;
 				++UnchangedGuideReads; VisitRecipeRefs(Guide.ToSharedRef(), false);
 			}
 		}
 		for (const auto& Path : RetiredRecipeCandidates) if (PublishedFiles.Contains(Path)) RemovedFiles.Add(Path);
-		for (const auto& Path : Scope.ReplacedDocuments)
-			if (!Scope.ProducedGuides.Contains(Path)) RemovedFiles.Add(TEXT("examples/files/") + Path);
 		TArray<FExportFilePlan> Files;
 		const auto AddCanonical = [&](const FString& Path, const FUeAgentCanonicalValueRef& Value) {
 			TArray<uint8> Bytes; if (!TrySerializeSemanticHjsonObject(*Value, Bytes, Error, Path)) return false;
@@ -12097,10 +13680,55 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 		TSet<FString> RemovedShards, AddedShards;
 		int32 PreservedRows = 0;
 		for (const auto& Bucket : Buckets) {
-			const FString Shard = Bucket.Replace(TEXT("/baselines/"), TEXT("/inventory/"));
+			const FString Shard = MachineInventoryPath(Bucket);
 			TArray<uint8> OldCaptured;
 			const bool bExisting = PublishedFiles.Contains(Bucket);
 			if (bExisting && !TryReadPublishedWorkspaceBytes(Root, Bucket, PublishedFiles.FindChecked(Bucket), OldCaptured, Error)) return false;
+			if (Settings.Publication.MachineRecordVersion) {
+				FMachineBucketView Old;
+				if (bExisting && !Old.Open(OldCaptured, Bucket, Error, true, Settings.Publication.MachineRecordVersion)) return false;
+				FMachineBucketWriter Writer(Bucket, Settings.Publication.PropertyWorldPath, Settings.Publication.MachineRecordVersion);
+				// The complete formatter emits the current model's stable UnitId order.
+				// A changed row keeps its place; new and surviving rows share that order.
+				struct FRecordMember {
+					TSharedRef<const FString, ESPMode::ThreadSafe> Identity;
+					int32 PublishedOrdinal;
+					const FMachineRow* Replacement;
+				};
+				TArray<FRecordMember> Members;
+				if (bExisting && !Inventory->VisitBucket(Bucket, [&](const FAcceptedWorkspaceInventoryRow& Row) {
+					if (ChangedIds.Contains(Row.UnitId) || Scope.MachineRows.Contains(Row.UnitId)) return true;
+					if (!Row.SharedUnitIdentity) return FailWorkspaceDataflowHandoff(Error, TEXT("publication.machine_identity"),
+						Row.UnitId, Bucket, TEXT("missing immutable row identity"), TEXT("same-row identity"), TEXT("original row formatter"));
+					Members.Add({Row.SharedUnitIdentity.ToSharedRef(), Row.InventoryOrdinal, nullptr});
+					return true;
+				})) return false;
+				if (const auto* NewRows = MachineRowsByBucket.Find(Bucket)) for (const FMachineRow* NewRow : *NewRows) {
+					const int32 Index = Layout.GetModel()->FindUnitIndex(NewRow->Key);
+					if (Index == INDEX_NONE) return FailWorkspaceDataflowHandoff(Error, TEXT("publication.machine_identity"),
+						NewRow->Key, Bucket, TEXT("missing formatter declaration"), TEXT("same-row identity"), TEXT("scoped formatter"));
+					Members.Add({Layout.GetModel()->GetDeclarations()[Index].GetSharedUnitId(), INDEX_NONE, NewRow});
+				}
+				if (Members.IsEmpty()) { RemovedFiles.Add(Bucket); RemovedShards.Add(Bucket); continue; }
+				Members.Sort([](const FRecordMember& A, const FRecordMember& B) { return *A.Identity < *B.Identity; });
+				auto Ids = MakeShared<FExportFilePlan::FFragmentIdentities>();
+				Ids->Reserve(Members.Num());
+				for (const auto& Member : Members) {
+					Ids->Add(Member.Identity);
+					if (Member.Replacement) {
+						if (!Writer.AddCompleteRow(*Member.Replacement->Value, Error)) return false;
+					} else {
+						const int32 Ordinal = Member.PublishedOrdinal;
+						if (!Writer.CopyRow(Old, Old.Section(Ordinal, false), Old.Section(Ordinal, true), Error)) return false;
+						++PreservedRows;
+					}
+				}
+				TArray<uint8> Bytes; TArray<FIntPoint> Meta, Captures;
+				if (!Writer.Finish(Bytes, Meta, Captures, Error)) return false;
+				const FString Hash = Sha256(Bytes);
+				Files.Emplace(Bucket, MoveTemp(Bytes), Hash, MoveTemp(Meta), Ids);
+				AddedShards.Add(Bucket); continue;
+			}
 			TArray<FUeAgentStructuredHjsonObjectFragment> Captured;
 			TArray<FUeAgentCanonicalValueRef> Metadata;
 			TArray<TSharedRef<TArray<uint8>>> OwnedFragments;
@@ -12120,14 +13748,12 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 				if (!TryBuildPublishedInventoryMetadata(Row, Resources, Thin, Error)) return false;
 				Captured.Add({Row.UnitId, A, 1}); Metadata.Add(Thin.ToSharedRef()); ++PreservedRows; return true;
 			})) return false;
-			for (const auto& Row : Scope.MachineRows) {
-				const FString& Path = Layout.GetPhysicalPlacements().FindChecked(Row.Key);
-				if (MachineEnvelopePath(Path, Inventory->GetScopedMachineBuckets().Get(false)) != Bucket) continue;
-				const int32 DeclarationIndex = Layout.GetModel()->FindUnitIndex(Row.Key);
+			if (const auto* Rows = MachineRowsByBucket.Find(Bucket)) for (const FMachineRow* Row : *Rows) {
+				const int32 DeclarationIndex = Layout.GetModel()->FindUnitIndex(Row->Key);
 				if (DeclarationIndex == INDEX_NONE) return FailWorkspaceDataflowHandoff(Error, TEXT("publication.machine_identity"),
-					Row.Key, Bucket, TEXT("missing formatter declaration"), TEXT("same-row identity"), TEXT("scoped formatter"));
+					Row->Key, Bucket, TEXT("missing formatter declaration"), TEXT("same-row identity"), TEXT("scoped formatter"));
 				Identities->Add(Layout.GetModel()->GetDeclarations()[DeclarationIndex].GetSharedUnitId());
-				auto Fields = Row.Value->GetObjectItems();
+				auto Fields = Row->Value->GetObjectItems();
 				const auto* Envelope = Fields.FindByPredicate([](const auto& Field) { return Field.Key == TEXT("envelope"); });
 				if (!Envelope) return false; const auto CapturedValue = Envelope->Value;
 				Fields.RemoveAll([](const auto& Field) { return Field.Key == TEXT("envelope"); });
@@ -12137,13 +13763,13 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 				if (!FUeAgentCanonicalValue::TryObject(MoveTemp(Fields), Resources, ThinValue, Failure)) { Error.SetFailure(MoveTemp(Failure), Shard); return false; }
 				Metadata.Add(ThinValue.ToSharedRef());
 				auto Bytes = MakeShared<TArray<uint8>>();
-				if (!TrySerializeSemanticHjsonObject(*CapturedValue, *Bytes, Error, Bucket)) return false;
-				Captured.Add({Row.Key, MakeArrayView(Bytes->GetData(), Bytes->Num() - 1), 0}); OwnedFragments.Add(Bytes);
+				if (!TryWritePublishedEnvelope(*CapturedValue, &Settings.Publication, *Bytes, Error, Bucket)) return false;
+				Captured.Add({Row->Key, MakeArrayView(Bytes->GetData(), Bytes->Num() - 1), 0}); OwnedFragments.Add(Bytes);
 			}
 			if (Captured.IsEmpty()) { RemovedFiles.Add(Bucket); RemovedFiles.Add(Shard); RemovedShards.Add(Shard); continue; }
 			TArray<uint8> A, B; TArray<FIntPoint> CapturedSpans, ThinSpans; Contract::FDiagnostic Failure;
 			if (!FUeAgentStructuredHjsonFormatter::TryWriteObjectFragments(Captured, FString(), A, Failure, &CapturedSpans)) { Error.SetFailure(MoveTemp(Failure), Bucket); return false; }
-			if (!TrySerializePublishedInventoryWithEnvelopeSpans(Metadata, CapturedSpans, Resources, B, ThinSpans, Error, Shard)) return false;
+			if (!TrySerializePublishedInventoryWithEnvelopeSpans(Metadata, CapturedSpans, Resources, B, ThinSpans, Error, Shard, Settings.Publication.bSharedInventoryPaths ? &Bucket : nullptr)) return false;
 			const FString HashA = Sha256(A), HashB = Sha256(B);
 			Files.Emplace(Bucket, MoveTemp(A), HashA, MoveTemp(CapturedSpans), Identities);
 			Files.Emplace(Shard, MoveTemp(B), HashB, MoveTemp(ThinSpans), Identities); AddedShards.Add(Shard);
@@ -12163,7 +13789,7 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 		FExportWorkspacePlanPtr Header;
 		if (!TryBuildCommittedPublicationHeaderImpl(Binding, TargetKind, Settings, Resources, Header, Error, &UpdateManifestRef, &PublishedFiles)) return false;
 		TMap<FString, FString> Retained = Header->GetRetainedFileHashes();
-		for (const auto& Path : RemovedFiles) { Retained.Remove(Path); Retained.Remove(TEXT("examples/files/") + Path); }
+		for (const auto& Path : RemovedFiles) Retained.Remove(Path);
 		for (const auto& File : Header->GetFiles()) Files.Add(File);
 		TSet<FWorkspacePlacementStorage::FKey> ContentPaths;
 		for (const auto& Content : Scope.ContentFiles)
@@ -12193,13 +13819,71 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 		return Model->CheckValueReadResult(Error);
 	}
 
+	// Keep only the last complete guide output from this live generator. File
+	// copies share the formatter's original byte allocation. The accepted
+	// generation and its complete path/hash set must still match at use time.
+	struct FObservedGuideFiles {
+		FString Generation;
+		TArray<FExportFilePlan> Files;
+		void Remember(const FString& ProducedGeneration, TConstArrayView<FExportFilePlan> Produced) {
+			Files.Reset(); Generation.Reset();
+			int64 Bytes = 0;
+			for (const auto& File : Produced) {
+				Bytes += File.GetCanonicalUtf8().Num() + File.GetRelativePath().GetAllocatedSize() + sizeof(FExportFilePlan) + 128;
+				if (Bytes > 32ll * 1024 * 1024) { Files.Empty(); return; }
+				Files.Add(File);
+			}
+			if (!Files.IsEmpty()) Generation = ProducedGeneration;
+		}
+		bool Matches(const FString& AcceptedGeneration, const TMap<FString, FString>* Hashes) const {
+			if (Generation.IsEmpty() || Generation != AcceptedGeneration || !Hashes) return false;
+			for (const auto& File : Files) {
+				const FString* Hash = Hashes->Find(File.GetRelativePath());
+				if (!Hash || !Hash->Equals(File.GetContentHash(), ESearchCase::CaseSensitive)) return false;
+			}
+			int32 Count = 0;
+			for (const auto& Pair : *Hashes) Count += Pair.Key.StartsWith(TEXT("examples/"), ESearchCase::CaseSensitive);
+			return Count == Files.Num();
+		}
+	};
+	static thread_local FObservedGuideFiles LastGeneratedGuides;
+	static void RememberGeneratedGuides(const FString& Generation, TConstArrayView<FExportFilePlan> Guides)
+	{
+		LastGeneratedGuides.Remember(Generation, Guides);
+	}
+
+	static bool CanUseGeneratedGuides(const FString& Root, const FString& Generation)
+	{
+		return LastGeneratedGuides.Matches(Generation, GetAcceptedPublishedFileHashes(Root));
+	}
+
+	static void ApplyObservedGuideFiles(const TArray<FExportFilePlan>& Guides, FExportWorkspacePlanPtr& Plan, const FString& Root)
+	{
+		TArray<FExportFilePlan> Files; TMap<FString, FString> Retained = Plan->GetRetainedFileHashes();
+		for (const auto& File : Plan->GetFiles()) if (!File.GetRelativePath().StartsWith(TEXT("examples/"), ESearchCase::CaseSensitive)) Files.Add(File);
+		for (auto It = Retained.CreateIterator(); It; ++It) if (It.Key().StartsWith(TEXT("examples/"), ESearchCase::CaseSensitive)) It.RemoveCurrent();
+		FString Material = Plan->GetPlanFingerprint();
+		for (const auto& Guide : Guides) {
+			// This formal caller supplied Sha256 to the original byte producer.
+			// Carry that exact immutable result, rather than hashing it again in
+			// generic preflight. Generic Publish/Hash callbacks retain validation.
+			ArtifactPublisher::RememberVerifiedPlanBytes(Guide);
+			Material += TEXT("|") + Guide.GetRelativePath() + TEXT("|") + Guide.GetContentHash();
+			if (HasAcceptedSemanticSourceByteObservation(Root, Guide.GetRelativePath(), Guide.GetContentHash()))
+				Retained.Add(Guide.GetRelativePath(), Guide.GetContentHash());
+			else Files.Add(Guide);
+		}
+		Plan = MakeShared<FExportWorkspacePlan>(Plan->GetWorkspaceKind(), Plan->GetEntryFile(), Plan->GetSnapshotId(), Plan->GetSnapshotRevision(),
+			Plan->GetSnapshotEvidenceId(), MoveTemp(Files), Sha256Text(Material), Plan->GetObservedTokens(), MoveTemp(Retained), Plan->GetPendingAuthorDocuments());
+	}
+
 	// Full export promises the current guide generator too. Unchanged semantic
 	// rows do not prove its code-generated recipe bodies. Feed that same catalog
 	// current declarations and the final K/retained documents, without rebuilding
 	// an N layout, machine rows or property value documents for this consumer.
-static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root, const FString& TargetKind,
+static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root, const FString& TargetKind, bool bSharedExampleBodies,
 		const TMap<FString, TPair<FString, FString>>& Locations, const TArray<uint8>& Membership,
-		FUeAgentResourceTracker& Resources, FExportWorkspacePlanPtr& Plan, FWorkspaceError& Error)
+		FUeAgentResourceTracker& Resources, FExportWorkspacePlanPtr& Plan, FWorkspaceError& Error, const FString& Generation)
 	{
 		const double Started = FPlatformTime::Seconds();
 		const auto Inventory = GetAcceptedWorkspaceInventory(Root);
@@ -12265,7 +13949,7 @@ static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root
 				TEXT("absent from final write/retained set"), TEXT("actual public document"), TEXT("publication body writer"));
 			return TryReadPublishedWorkspaceBytes(Root, Path, *Hash, Bytes, Error) && Parse(Bytes);
 		};
-		FAuthoringExampleCatalog Examples; RegisterDomainAuthoringExampleRules(Examples);
+		FAuthoringExampleCatalog Examples(bSharedExampleBodies); RegisterDomainAuthoringExampleRules(Examples);
 		TSet<FString> ContentDocuments;
 		TFunction<bool(const FUeAgentCanonicalValueRef&)> AddContent;
 		AddContent = [&](const FUeAgentCanonicalValueRef& Value) {
@@ -12320,19 +14004,8 @@ static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root
 		}
 		TArray<FExportFilePlan> Guides;
 		if (!Examples.Publish(Guides, Error, [](const TArray<uint8>& Bytes) { return Sha256(Bytes); })) return false;
-		TArray<FExportFilePlan> Files; TMap<FString, FString> Retained = Plan->GetRetainedFileHashes();
-		for (const auto& File : Plan->GetFiles()) if (!File.GetRelativePath().StartsWith(TEXT("examples/"), ESearchCase::CaseSensitive)) Files.Add(File);
-		for (auto It = Retained.CreateIterator(); It; ++It) if (It.Key().StartsWith(TEXT("examples/"), ESearchCase::CaseSensitive)) It.RemoveCurrent();
-		FString Material = Plan->GetPlanFingerprint();
-		for (auto& Guide : Guides) {
-			// This formal caller supplied Sha256 to the original byte producer.
-			// Carry that exact immutable result, rather than hashing it again in
-			// generic preflight. Generic Publish/Hash callbacks retain validation.
-			ArtifactPublisher::RememberVerifiedPlanBytes(Guide);
-			Material += TEXT("|") + Guide.GetRelativePath() + TEXT("|") + Guide.GetContentHash(); Files.Add(MoveTemp(Guide));
-		}
-		Plan = MakeShared<FExportWorkspacePlan>(Plan->GetWorkspaceKind(), Plan->GetEntryFile(), Plan->GetSnapshotId(), Plan->GetSnapshotRevision(),
-			Plan->GetSnapshotEvidenceId(), MoveTemp(Files), Sha256Text(Material), Plan->GetObservedTokens(), MoveTemp(Retained), Plan->GetPendingAuthorDocuments());
+		ApplyObservedGuideFiles(Guides, Plan, Root);
+		if (TargetKind == TEXT("ue.level.asset")) RememberGeneratedGuides(Generation, Guides);
 		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=complete_observation_guides property_instructions=%d metadata_documents=%d parsed_files=%d parsed_bytes=%lld total_s=%.6f complete_layout=false property_value_documents=false pointer_handoffs=%d fresh_pointers=%d"),
 			PropertyRows, MetadataDocuments, MetadataFiles, MetadataBytes, FPlatformTime::Seconds() - Started, PointerHandoffs, FreshPointers);
 		return Model->CheckValueReadResult(Error);
@@ -12363,6 +14036,51 @@ static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root
 			return FailWorkspaceDataflowHandoff(Error, TEXT("composition.observed_publication"),
 				TEXT("current contract/profile/targets"), Root, TEXT("scope mismatch"),
 				TEXT("same accepted target publication"), TEXT("complete observation binding"));
+		if (Settings.ObservedPropertyChanges) {
+			const auto& Delta = *Settings.ObservedPropertyChanges;
+			if (LevelObservation.Root != Root || LevelObservation.SourceGeneration != Publication->Generation
+				|| LevelObservation.Generation != Settings.Publication.Generation || !CanUseGeneratedGuides(Root, Publication->Generation))
+				return FailWorkspaceDataflowHandoff(Error, TEXT("composition.observed_property_source"), TEXT("generation"), Root,
+					TEXT("changed after observation"), TEXT("same accepted publisher and guide inputs"), TEXT("explicit incremental"));
+			if (!PrepareObservedWorkspacePublicationOrigin(Root, TargetKind, *Model, Delta, Error)) return false;
+			FPreparedWorkspaceExport Output = Settings; Output.SourcePublication = *Publication; Output.ActualChanges = Settings.ObservedPropertyChanges;
+			const bool bRemovedComponent = Delta.Changes.ContainsByPredicate([](const FCommittedUnitChange& C) { return !C.After.IsSet(); });
+			if (bRemovedComponent) {
+				if (!TryBuildScopedCommittedPublication(Model, Binding, MoveTemp(Telemetry), Resources, OutPlan, Error, TargetKind, Output, PendingLocations)) return false;
+				// The scoped catalog owns its new files and all retirements. Inherit only
+				// actual matching members of the preceding complete catalog. Unknown
+				// placement in the full generator's sequence leaves no shortcut next time.
+				TMap<FString, const FExportFilePlan*> Produced;
+				for (const auto& File : OutPlan->GetFiles()) if (File.GetRelativePath().StartsWith(TEXT("examples/"), ESearchCase::CaseSensitive))
+					Produced.Add(File.GetRelativePath(), &File);
+				TArray<FExportFilePlan> Next;
+				for (const auto& File : LastGeneratedGuides.Files) {
+					const auto& Path = File.GetRelativePath();
+					if (const auto* Replacement = Produced.Find(Path)) { Next.Add(**Replacement); Produced.Remove(Path); }
+					else if (const auto* Retained = OutPlan->GetRetainedFileHashes().Find(Path)) {
+						if (!ExportDataIdentical(File.GetContentHash(), *Retained)) { Next.Reset(); break; }
+						Next.Add(File);
+					}
+				}
+				if (!Produced.IsEmpty()) Next.Reset();
+				RememberGeneratedGuides(Settings.Publication.Generation, Next);
+				LevelObservation.bValidatedPublication = !LastGeneratedGuides.Files.IsEmpty();
+				PreviousCompositionExport.Reset(); RetireGeneratedSemanticWorkspace(Root);
+				return Model->CheckValueReadResult(Error);
+			}
+			if (Delta.Changes.IsEmpty()) {
+				if (!TryBuildCommittedPublicationHeader(Binding, TargetKind, Output, Resources, OutPlan, Error)) return false;
+			} else {
+				TMap<FString, const FSemanticUnit*> Properties;
+				for (const auto& Change : Delta.Changes) Properties.Add(Change.UnitId, &Change.After.GetValue());
+				if (!TryBuildChangedPropertyPublication(Model, Binding, TargetKind, Output, Properties, Resources, OutPlan, Error, PendingLocations)) return false;
+			}
+			if (!PrepareChangedWorkspacePublicationDirectory(Root, Delta, nullptr, Error)) return false;
+			ApplyObservedGuideFiles(LastGeneratedGuides.Files, OutPlan, Root); LastGeneratedGuides.Generation = Settings.Publication.Generation;
+			LevelObservation.bValidatedPublication = true;
+			PreviousCompositionExport.Reset(); RetireGeneratedSemanticWorkspace(Root);
+			return Model->CheckValueReadResult(Error);
+		}
 		const auto& Units = Model->GetUnits();
 		auto Difference = MakeShared<FCommittedWorkspaceDelta>();
 		Difference->ContractId = Model->GetContractId(); Difference->ContractVersion = Model->GetContractVersion();
@@ -12601,7 +14319,38 @@ static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root
 		}
 		if (bBuilt && Difference->Changes.IsEmpty() && RewriteRows.IsEmpty())
 			bBuilt = PrepareChangedWorkspacePublicationDirectory(Root, *Difference, nullptr, Error);
-		if (bBuilt) bBuilt = TryBuildObservedGuides(Model, Root, TargetKind, *Locations, Flags, Resources, OutPlan, Error);
+		bool bSameGuideInputs = bBuilt && Settings.ActualExportMode == TEXT("incremental") && !Resources.CollectsUsage()
+			&& ChangedNames.IsEmpty() && ChangedPathOwners.IsEmpty() && ChangedRelationOwners.IsEmpty()
+			&& RewriteRows.IsEmpty() && FullRebuildDocuments.IsEmpty()
+			&& LastGeneratedGuides.Matches(Publication->Generation, GetAcceptedPublishedFileHashes(Root));
+		for (const auto& Change : Difference->Changes) {
+			if (!bSameGuideInputs) break;
+			if (!Change.Before || !Change.After || Change.Before->GetUnitKind() != ESemanticUnitKind::PropertySet
+				|| Change.After->GetUnitKind() != ESemanticUnitKind::PropertySet
+				|| HasAuthoringPropertyContent(Change.Before->GetSemanticTypeRef(), Change.Before->GetRole())
+				|| HasAuthoringPropertyContent(Change.After->GetSemanticTypeRef(), Change.After->GetRole())) {
+				bSameGuideInputs = false; break;
+			}
+			const auto Before = DescribePropertyGuide(*Change.Before, *Origin);
+			const auto After = DescribePropertyGuide(*Change.After, *Model);
+			const auto* Actual = Locations->Find(Change.UnitId);
+			bSameGuideInputs = Actual && ExportDataIdentical(Before.Pointer, After.Pointer)
+				&& ExportDataIdentical(Before.TypeName, After.TypeName) && ExportDataIdentical(Before.Definition, After.Definition)
+				&& ExportDataIdentical(Before.Category, After.Category) && ExportDataIdentical(Before.Name, After.Name)
+				&& Inventory->VisitUnit(Change.UnitId, [&](const FAcceptedWorkspaceInventoryRow& Row) {
+					return Row.ContentFiles.IsEmpty() && ExportDataIdentical(Row.DocumentPath, Actual->Key)
+						&& ExportDataIdentical(Row.UnitPointer, Actual->Value) && ExportDataIdentical(After.Pointer, Actual->Value);
+				});
+		}
+		if (bSameGuideInputs) {
+			ApplyObservedGuideFiles(LastGeneratedGuides.Files, OutPlan, Root);
+			LastGeneratedGuides.Generation = Settings.Publication.Generation;
+			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=complete_observation_guides reused_current_files=%d checked_changes=%d generator=current canonical_bytes=original"), LastGeneratedGuides.Files.Num(), Difference->Changes.Num());
+		} else if (bBuilt) {
+			bBuilt = TryBuildObservedGuides(Model, Root, TargetKind, Settings.Publication.bSharedExampleBodies, *Locations, Flags, Resources, OutPlan, Error, Settings.Publication.Generation);
+		}
+		if (bBuilt && LevelObservation.Generation == Settings.Publication.Generation && LevelObservation.Root == Root)
+			LevelObservation.bValidatedPublication = !Flags.ContainsByPredicate([](uint8 Flag) { return (Flag & 8) != 0; });
 		PreviousCompositionExport.Reset(); RetireGeneratedSemanticWorkspace(Root);
 		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=complete_observation_publication units=%d accepted_rows=%d unchanged_rows=%d output_rows=%d before_value_reads=%d row_hash_requests=%d newly_hashed_rows=%d row_writer_utf8_digest_s=%.6f property_pointer_checks=%d physical_rewrite_rows=%d observed_document_hashes=%d normalized_documents=%d comparison_s=%.6f selected_writer_s=%.6f complete_business_layout=false complete_machine_plan=false native_commit_synthesized=false success=%s inline_value_rows=%d expanded_inline_maps_at_row_consumer=%d"),
 			Units.Num(), Compared, Matched, Difference->Changes.Num(), BeforeReads, HashRequests, NewHashes, HashSeconds,
@@ -12848,6 +14597,26 @@ static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root
 		FPreparedWorkspaceExport* PreparedExport, FWorkspaceError& Error)
 	{
 		if (!PreparedExport) return true;
+		if ((PreparedExport->bInitializePublication && PreparedExport->Publication.bSharedExampleBodies)
+			|| (!PreparedExport->Publication.PropertyWorldPath.IsSet()
+				&& (PreparedExport->bInitializePublication || PreparedExport->ActualExportMode == TEXT("full")))) {
+			PreparedExport->Publication.MachineRecordVersion = 2;
+			PreparedExport->Publication.BucketOrganization = EMachineBucketOrganization::OwnerPath;
+		}
+		if (PreparedExport->bInitializePublication && PreparedExport->Publication.PropertyWorldPath.IsSet()
+			&& TargetKind == TEXT("ue.level.asset")) {
+			// Select from this captured model. Existing generations retain the published
+			// dictionary even if the world's contents or ordering change on refresh.
+			for (const auto& Declaration : Model.GetDeclarations()) {
+				if (Declaration.GetUnitKind() != ESemanticUnitKind::PropertySet) continue;
+				FString Parts, World;
+				if (TryEncodeLevelPropertyKey(Declaration.GetTargetIdentityKey(), Declaration.GetSemanticTypeRef(),
+					Declaration.GetFieldSetRef(), FString(), Parts, &World)) {
+					PreparedExport->Publication.PropertyWorldPath = MoveTemp(World);
+					break;
+				}
+			}
+		}
 		if (PreparedExport->SourcePublisherOwnerId.IsEmpty()) {
 			const FString Root = PreparedExport->AcceptedWorkspaceRoot.IsEmpty()
 				? GetAcceptedSemanticWorkspaceRoot() : PreparedExport->AcceptedWorkspaceRoot;
@@ -12943,7 +14712,7 @@ static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root
 						const auto& Entry = Inventory[I];
 						const auto& Spans = Rows->GeneratedMachineSpans->IsValidIndex(I) ? (*Rows->GeneratedMachineSpans)[I] : MissingSpans;
 						const FString& Path = Layout->GetPhysicalPlacements().FindChecked(Unit.GetUnitId());
-					const FString Envelope = MachineEnvelopePath(Path, Rows->bScopedMachineBuckets);
+					const FString Envelope = MachineEnvelopePath(Path, Rows->BucketOrganization, Rows->MachineRecordVersion != 0);
 						const auto* Content = Rows->UnitContentFiles.Find(Unit.GetUnitId());
 						const TArray<FString> EmptyContent;
 						Emit({Unit.GetUnitId(), Unit.GetUnitKind(), Layout->GetMachineManifest().PublicRefMapping.FindChecked(Unit.GetUnitId()),
@@ -12990,6 +14759,12 @@ static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root
 		OutResult.ProfileId = ProfileId;
 		OutResult.ExpectedRevision = Model->GetBaseRevision();
 		OutResult.WorkspaceRoot = Receipt.GetFinalPath();
+		if (PreparedExport && PreparedExport->bInitializePublication && PreparedExport->Publication.MachineRecordVersion
+			&& TargetKind == TEXT("ue.level.asset") && LevelObservation.Generation == PreparedExport->Publication.Generation
+			&& LastGeneratedGuides.Generation == LevelObservation.Generation && !LevelObservation.Blocks.IsEmpty()) {
+			LevelObservation.Root = Receipt.GetFinalPath();
+			LevelObservation.bValidatedPublication = true;
+		}
 		OutResult.EntryFile = Receipt.GetEntryFile();
 		const bool bResultFileDetails = !PreparedExport || PreparedExport->bIncludeResultFileDetails;
 		if (bResultFileDetails) for (const FExportFilePlan& File : Plan->GetFiles())

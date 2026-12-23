@@ -7,6 +7,9 @@
 #include "Misc/ScopeExit.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "UObject/Class.h"
+#include "UObject/UObjectGlobals.h"
+#include "Utilities/UeAgentPropertyValueCodec.h"
 
 namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 {
@@ -907,6 +910,29 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 						TEXT("The settings value JSON kind does not match its declared field type."), ItemPath + TEXT("/value"),
 						PayloadKind(PropertyValue), MakeShared<FJsonValueString>(TypeId == TEXT("uai.value.boolean.v1")
 							? TEXT("boolean") : TypeId == TEXT("uai.value.string.v1") ? TEXT("string") : TEXT("number"))));
+				if (Presence == TEXT("set") && TypeId == TEXT("uai.value.enum.v1"))
+				{
+					TSharedPtr<FJsonValue> Captured;
+					if (!CanonicalJson::TryToJsonValue(*FieldEntry->GetValue(), Captured, OutError)) return false;
+					const TSharedPtr<FJsonObject>* Descriptor = nullptr;
+					const TSharedPtr<FJsonObject>* Type = nullptr;
+					FString EnumPath;
+					const bool bContext = Captured.IsValid() && Captured->Type == EJson::Object
+						&& Captured->AsObject()->TryGetObjectField(TEXT("descriptor"), Descriptor)
+						&& (*Descriptor)->TryGetObjectField(TEXT("type"), Type)
+						&& (*Type)->TryGetStringField(TEXT("enum_path"), EnumPath);
+					const UEnum* Enum = bContext ? FindObject<UEnum>(nullptr, *EnumPath) : nullptr;
+					TSharedPtr<FJsonValue> Normalized;
+					if (!UeAgentPropertyValueCodec::NormalizeEnumAuthoringValue(Enum, PropertyValue, Normalized, OutError))
+					{
+						OutError.PropertyPath = ItemPath + TEXT("/value") + OutError.PropertyPath;
+						OutError.Source.JsonPath = OutError.PropertyPath.StartsWith(TEXT("/"))
+							? OutError.PropertyPath : TEXT("/") + OutError.PropertyPath;
+						OutError.SourceKind = Enum ? TEXT("command_input") : TEXT("native_result");
+						OutError.CandidateName = FieldRef;
+						return false;
+					}
+				}
 			}
 			return true;
 		}

@@ -19,6 +19,7 @@ namespace UE::UAI::Tests::StrictV2::T38
 			TEXT("mesh.collision.simple.generate"),
 			TEXT("mesh.primitive.box.create"),
 			TEXT("mesh.primitive.cylinder.create"),
+			TEXT("mesh.primitive.hemisphere.create"),
 			TEXT("mesh.primitive.plane.create"),
 			TEXT("mesh.primitive.ramp.create"),
 			TEXT("mesh.primitive.ramp_corner.create"),

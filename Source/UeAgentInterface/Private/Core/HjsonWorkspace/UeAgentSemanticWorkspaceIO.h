@@ -147,6 +147,13 @@ namespace UE::UAI::HjsonWorkspace
 				return true;
 			});
 		}
+		/** Resolve only this consumer's requested identities. Directory readers
+		 * can share their selected-row visit without building a global index. */
+		virtual bool VisitPublishedTargetIdentities(const TArray<FString>& Targets,
+			TFunctionRef<void(const FSemanticUnit::FDeclarationView&)> Visitor) const {
+			for (const FString& Target : Targets) if (!VisitPublishedTargetIdentity(Target, Visitor)) return false;
+			return true;
+		}
 	};
 
 	/** Exact accepted inventory hashes. Implementations retain compact values,

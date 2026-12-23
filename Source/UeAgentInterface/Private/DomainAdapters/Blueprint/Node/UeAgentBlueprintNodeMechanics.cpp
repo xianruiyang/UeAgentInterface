@@ -430,7 +430,8 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 	bool TryQueryBlueprintNodeCandidates(
 		const FUeAgentBlueprintNodeCandidateQuery& Query,
 		FString& OutPayloadJson,
-		FUeAgentBlueprintNodeMechanicsError& OutError)
+		FUeAgentBlueprintNodeMechanicsError& OutError,
+		UeAgentPaletteSearch::FSearchParams* ResolvedContext)
 	{
 		OutPayloadJson.Reset();
 		OutError = {};
@@ -522,10 +523,14 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 			if (!TryBuildGraphAuthoringAliasProjection(AliasInputs, Aliases, AliasError))
 				return ForwardDiagnostic(OutError, AliasError.GetDiagnostic(), GraphName);
 			TArray<UEdGraphNode*> MatchingNodes;
-			if (!Query.NodeOccurrence.IsSet())
+			if (Query.BoundNode.IsValid())
+			{
+				for (UEdGraphNode* Node : Graph->Nodes) if (Node && Node->NodeGuid==Query.BoundNode) MatchingNodes.Add(Node);
+			}
+			else if (!Query.NodeOccurrence.IsSet())
 				if (const FString* Id = Aliases.SourceIdByAlias.Find(Query.NodeName))
 					if (UEdGraphNode* Node = NodesByKey.FindRef(*Id)) MatchingNodes.Add(Node);
-			if (MatchingNodes.IsEmpty())
+			if (MatchingNodes.IsEmpty() && !Query.BoundNode.IsValid())
 			for (UEdGraphNode* Node : Graph->Nodes)
 			{
 				if (Node && UeAgentBlueprintAuthoring::NodeSemanticName(*Node).Equals(
@@ -555,9 +560,13 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 			UE::UAI::Contract::FDiagnostic PinAliasError;
 			if (!UeAgentBlueprintAuthoring::BuildPinAliasLookup(*ContextNode, PinAliases, PinAliasError))
 				return ForwardDiagnostic(OutError, PinAliasError, Query.PinName);
-			if (!Query.PinOccurrence.IsSet())
+			if (Query.BoundPin.IsValid())
+			{
+				if (auto* Pin=ContextNode->FindPinById(Query.BoundPin)) MatchingPins.Add(Pin);
+			}
+			else if (!Query.PinOccurrence.IsSet())
 				if (UEdGraphPin* Pin = PinAliases.FindRef(Query.PinName)) MatchingPins.Add(Pin);
-			if (MatchingPins.IsEmpty())
+			if (MatchingPins.IsEmpty() && !Query.BoundPin.IsValid())
 			for (UEdGraphPin* Pin : ContextNode->Pins)
 			{
 				if (Pin && Pin->PinName.ToString().Equals(
@@ -610,6 +619,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 			CandidateContext->SetStringField(TEXT("pin"), PinAlias);
 		}
 		SearchParams.bContextSensitive = true;
+		if (ResolvedContext) *ResolvedContext=SearchParams;
 		SearchParams.bIncludeNameContext = true;
 		UeAgentPaletteSearch::FSearchResult SearchResult;
 		UE::UAI::Contract::FDiagnostic SearchError;
@@ -637,31 +647,34 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 		}
 		UE::UAI::Contract::FDiagnostic ProjectionError;
 		TArray<int32> MatchedIndices;
-		auto ReadableNameMatchesQuery = [&Query](const FString& Name)
+		auto Compact = [](const FString& Value)
 		{
-			auto Compact = [](const FString& Value)
+			FString Result;
+			for (const TCHAR Character : Value.ToLower())
 			{
-				FString Result;
-				for (const TCHAR Character : Value.ToLower())
+				if (FChar::IsAlnum(Character))
 				{
-					if (FChar::IsAlnum(Character))
-					{
-						Result.AppendChar(Character);
-					}
+					Result.AppendChar(Character);
 				}
-				return Result;
-			};
+			}
+			return Result;
+		};
+		const FString CompactQuery = Compact(Query.Query);
+		TArray<FString> QueryWords;
+		Query.Query.ParseIntoArrayWS(QueryWords);
+		for (FString& Word : QueryWords)
+		{
+			Word = Compact(Word);
+		}
+		auto ReadableNameMatchesQuery = [&Compact, &CompactQuery, &QueryWords](const FString& Name)
+		{
 			const FString CompactName = Compact(Name);
-			const FString CompactQuery = Compact(Query.Query);
 			if (!CompactQuery.IsEmpty() && CompactName.Contains(CompactQuery))
 			{
 				return true;
 			}
-			TArray<FString> QueryWords;
-			Query.Query.ParseIntoArrayWS(QueryWords);
-			for (const FString& QueryWord : QueryWords)
+			for (const FString& CompactWord : QueryWords)
 			{
-				const FString CompactWord = Compact(QueryWord);
 				if (!CompactWord.IsEmpty() && !CompactName.Contains(CompactWord))
 				{
 					return false;

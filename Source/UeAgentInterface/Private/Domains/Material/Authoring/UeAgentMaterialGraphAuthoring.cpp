@@ -1674,7 +1674,9 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
     (*ExpressionObject)
         ->TryGetStringField(TEXT("material_function_path"),
                             ResolveRequest.MaterialFunctionPath);
-    ResolveRequest.ContextAssetPath = ContextAssetPath;
+    // The destination is still absent for creation. Enumerate native actions on the same
+    // resident owner whose graph and pins are being validated.
+    ResolveRequest.ContextAssetPath = ValidationOwner.GetPathName();
     ResolveRequest.ContextGraphName = ContextGraphName;
     FExpressionResolveResult ResolveResult;
     if (!ResolveExpression(ResolveRequest, ResolveResult, OutError)) {

@@ -40,6 +40,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 	{
 		using namespace UeAgentAuthoringOperationApply;
 		using namespace Composition::GraphCompound;
+		class FNeverCancelled final : public Contract::IUeAgentCancellationSignal { public: bool IsCancelled() const override { return false; } };
 		const FString ProviderId = TEXT("texture_graph.semantic.apply");
 		const FString InputId = TEXT("uai.apply_input.texture_graph.semantic");
 		const FString WorkspaceId = TEXT("uai.apply_workspace.texture_graph.semantic");
@@ -435,11 +436,11 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				TSharedRef<Contract::IUeAgentCancellationSignal> InCancellation,
 				UTextureGraph* InActual, UTextureGraph* InProposed,
 				DomainAdapters::AudioMediaGraph::FAudioMediaGraphTextureGraphNodeBindings InProposedBindings,
-				FSettingIntents InProposedIntents, TSharedPtr<FInitialization> InInitialization = nullptr)
+				FSettingIntents InProposedIntents, TSharedPtr<FInitialization> InInitialization, FDraftCheck InDraftCheck)
 				: Request(MoveTemp(InRequest)), Plan(MoveTemp(InPlan)), Cancellation(MoveTemp(InCancellation)),
 				  Actual(InActual), Proposed(InProposed), ActualBindings(Request.NodeBindings),
 				  ProposedBindings(MoveTemp(InProposedBindings)), Initialization(MoveTemp(InInitialization)),
-				  ProposedIntents(MoveTemp(InProposedIntents)) {}
+				  ProposedIntents(MoveTemp(InProposedIntents)), VerifyDraft(MoveTemp(InDraftCheck)) {}
 			~FGraphState() override { Release(Proposed); Release(Before); }
 			FString GetTargetKey() const override { return Request.TargetRef; }
 			UeAgentApplyInputContract::EOperation GetResolvedOperation() const override
@@ -482,6 +483,10 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 							MakeShared<FJsonValueString>(Created->GetClass()->GetPathName()), MakeShared<FJsonValueString>(UTextureGraph::StaticClass()->GetPathName()));
 						return Fail(Failure, MoveTemp(CreateError));
 					}
+				}
+				else if (VerifyDraft)
+				{
+					if (!Actual || !VerifyDraft(*Actual, Error)) return Fail(Failure, Error);
 				}
 				else if (!TryValidateTextureGraphSemanticComposite(Request, Plan.ToSharedRef(), Cancellation, Error))
 					return Fail(Failure, Error);
@@ -610,6 +615,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 			TSharedPtr<FInitialization> Initialization;
 			FSettingPlans SettingPlans;
 			FSettingIntents ProposedIntents, ActualIntents;
+			FDraftCheck VerifyDraft;
 		};
 
 		class FGraphProvider final : public IApplyProvider
@@ -617,8 +623,8 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 		public:
 			FGraphProvider(FTextureGraphSemanticCompositeRequest InRequest,
 				PlanningPreflight::FPlanningPreflightPlanPtr InPlan,
-				TSharedRef<Contract::IUeAgentCancellationSignal> InCancellation, TSharedPtr<FInitialization> InInitialization = nullptr)
-				: Request(MoveTemp(InRequest)), Plan(MoveTemp(InPlan)), Cancellation(MoveTemp(InCancellation)), Initialization(MoveTemp(InInitialization)) {}
+				TSharedRef<Contract::IUeAgentCancellationSignal> InCancellation, TSharedPtr<FInitialization> InInitialization, FDraftCheck InDraftCheck)
+				: Request(MoveTemp(InRequest)), Plan(MoveTemp(InPlan)), Cancellation(MoveTemp(InCancellation)), Initialization(MoveTemp(InInitialization)), VerifyDraft(MoveTemp(InDraftCheck)) {}
 			FString GetProviderId() const override { return ProviderId; }
 			bool PrepareOperation(const FPrepareRequest& Input, TUniquePtr<IPreparedOperationState>& OutState,
 				FOperationFailure& Failure) const override
@@ -642,7 +648,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				if (Initialization)
 				{
 					UE::UAI::Contract::FDiagnostic PresenceError;
-					if (!Initialization->Plan.IsValid()) return Fail(Failure, TextureApplyFact(Request.TargetRef,
+					if (!Initialization->Plan.IsValid() && !VerifyDraft) return Fail(Failure, TextureApplyFact(Request.TargetRef,
 						TEXT("texture_graph_initialization_fence_failed"), TEXT("TextureGraph initialization has no prepared plan."),
 						TEXT("/initialization_plan"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)));
 					if (!Missing(Request.TargetRef, PresenceError)) return Fail(Failure, MoveTemp(PresenceError));
@@ -686,7 +692,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				if (!PrepareSettings(*Proposed, Request, ProposedBindings, ProposedPlans, Failure) || !ApplySettings(ProposedPlans, ProposedIntents, Failure))
 				{ Release(Proposed); return false; }
 				OutState = MakeUnique<FGraphState>(Request, Plan, Cancellation, Actual, Proposed.Get(),
-					MoveTemp(ProposedBindings), MoveTemp(ProposedIntents), Initialization);
+					MoveTemp(ProposedBindings), MoveTemp(ProposedIntents), Initialization, VerifyDraft);
 				Proposed.Reset();
 				return true;
 			}
@@ -695,6 +701,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 			PlanningPreflight::FPlanningPreflightPlanPtr Plan;
 			TSharedRef<Contract::IUeAgentCancellationSignal> Cancellation;
 			TSharedPtr<FInitialization> Initialization;
+			FDraftCheck VerifyDraft;
 		};
 		UeAgentApplyInputContract::FContract MakeInputContract()
 		{
@@ -787,7 +794,8 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 	static bool ExecuteComposite(const FTextureGraphSemanticCompositeRequest& Request,
 		const PlanningPreflight::FPlanningPreflightPlanPtr& Plan, const TSharedPtr<FInitialization>& Initialization,
 		const TSharedRef<Contract::IUeAgentCancellationSignal>& Cancellation,
-		const FBackendOptions& Options, FApplyWorkspaceResult& OutResult, UE::UAI::Contract::FDiagnostic& Error)
+		const FBackendOptions& Options, FApplyWorkspaceResult& OutResult, UE::UAI::Contract::FDiagnostic& Error,
+		FDraftCheck VerifyDraft = {})
 	{
 		const auto WorkspaceContract = MakeWorkspaceContract();
 		UeAgentApplyInputContract::ERegistrationResult Registered;
@@ -795,12 +803,14 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 		FProviderRegistry Providers;
 		if (!RegisterState(Error)
 			|| !UeAgentApplyInputContract::FRegistry::Get().RegisterContract(MakeInputContract(), Registered, Error)
-			|| !Providers.RegisterProvider(MakeShared<FGraphProvider>(Request, Plan, Cancellation, Initialization), ProviderRegistered, Error))
+			|| !Providers.RegisterProvider(MakeShared<FGraphProvider>(Request, Plan, Cancellation, Initialization, MoveTemp(VerifyDraft)), ProviderRegistered, Error))
 			return false;
 		const auto Target = MakeShared<FJsonObject>();
 		Target->SetStringField(TEXT("asset_path"), Request.TargetRef);
 		const auto Extension = MakeShared<FJsonObject>();
-		Extension->SetStringField(TEXT("plan_fingerprint"), Initialization ? Initialization->Plan->GetPlanFingerprint() : Plan->GetFingerprint());
+		const FString RequestId = Initialization ? Initialization->RequestId : Plan ? Plan->GetRequestId() : FGuid::NewGuid().ToString();
+		Extension->SetStringField(TEXT("plan_fingerprint"), Initialization && Initialization->Plan ? Initialization->Plan->GetPlanFingerprint() :
+			Plan ? Plan->GetFingerprint() : RequestId);
 		const auto Document = MakeShared<FJsonObject>();
 		Document->SetStringField(TEXT("operation"), Initialization ? TEXT("create") : TEXT("update"));
 		Document->SetObjectField(TEXT("target"), Target);
@@ -811,7 +821,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 		{ Error = Load.Diagnostic; return false; }
 		UeAgentAuthoringAssetWorkspaceApply::FFailure Failure;
 		const bool bApplied = UeAgentAuthoringAssetWorkspaceApply::Execute(WorkspaceContract,
-			Load.Workspace, Providers, Initialization ? Initialization->RequestId : Plan->GetRequestId(), true, Options, OutResult, Failure);
+			Load.Workspace, Providers, RequestId, true, Options, OutResult, Failure);
 		if (!bApplied)
 		{
 			auto Diagnostic = Failure.Diagnostic;
@@ -821,6 +831,20 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 			Error = MoveTemp(Diagnostic);
 		}
 		return bApplied;
+	}
+	bool ApplyDraftComposite(const FTextureGraphSemanticCompositeRequest& Request, FDraftCheck VerifyDraft,
+		const AssetDataSimpleEffect::FUeAgentAssetDataSimpleEffectFactoryBinding* Factory, const FBackendOptions& Options,
+		FApplyWorkspaceResult& OutResult, Contract::FDiagnostic& Error)
+	{
+		if (!VerifyDraft) return false;
+		TSharedPtr<FInitialization> Create;
+		if (Factory)
+		{
+			Create = MakeShared<FInitialization>();
+			Create->Factory = *Factory;
+			Create->RequestId = FGuid::NewGuid().ToString();
+		}
+		return ExecuteComposite(Request, nullptr, Create, MakeShared<FNeverCancelled>(), Options, OutResult, Error, MoveTemp(VerifyDraft));
 	}
 	bool ApplySemanticComposite(const FTextureGraphSemanticCompositeRequest& Request,
 		const PlanningPreflight::FPlanningPreflightPlanRef& Plan,
@@ -1051,7 +1075,6 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 			{FInitializationNode(Target, EInitializationNodeRole::RootTarget, Factory.GetConcreteClass()->GetPathName(), TEXT("uai.init.texture_graph.root/1"))}, {}, {Target}, AuthorizationId);
 		if (!TryPlanHjsonImportInitialization(Planning, MakeShared<FPreflight>(Target, AuthorizationId), *Resources, Initialization->Plan, WorkspaceError))
 		{ Error = WorkspaceError.GetDiagnostic(); return false; }
-		class FNeverCancelled final : public Contract::IUeAgentCancellationSignal { public: bool IsCancelled() const override { return false; } };
 		return ExecuteComposite(Composite, nullptr, Initialization, MakeShared<FNeverCancelled>(), Options, OutResult, Error);
 	}
 

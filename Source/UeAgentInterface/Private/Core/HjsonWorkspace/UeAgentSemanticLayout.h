@@ -295,13 +295,17 @@ namespace UE::UAI::HjsonWorkspace
 		const TArray<FString>& GetTargetUnitIds() const;
 		const FSemanticUnit* FindUnit(const FString& UnitId) const;
 		TArray<const FSemanticUnit*> FindUnitsForTargetIdentity(const FString& TargetIdentity) const;
+		/** Declaration-only candidates for this request; preserves all matches. */
+		TMap<FString, TArray<FString>> FindUnitIdsForTargetIdentities(const TArray<FString>& TargetIdentities) const;
 		TArray<const FSemanticUnit*> FindUnitsForSemanticType(const FString& SemanticType) const;
 		const FString* FindReadablePropertyDefinitionName(const FString& UnitId) const;
+		const FString* FindCompiledReadableType(const FSemanticUnit& Definition) const;
 		const TMap<FString, FDefinitionProjectionBinding>& GetPreferredDefinitionBindings() const;
 		const FString& GetSemanticFingerprint() const;
 		const TSet<FString>& GetSemanticTypePrefixes() const;
 		TSharedRef<const FCompiledAuthoringReuseProof> CreateCompilationReuseProof() const;
 		bool IsCompiled() const { return bCompiled; }
+		bool HasOwnedCompiledUnits() const { return bCompiled && !PublicationValues && !SourceRows && RebasedValues.IsEmpty() && !Units.IsEmpty(); }
 		/** Indexed, admitted source rows for value-only imports. This is not a
 		 * compiled graph, export fingerprint or compilation reuse proof. */
 		static FAuthoringModelRef MakePropertySourceView(FString ContractId, int32 ContractVersion,
@@ -369,7 +373,13 @@ namespace UE::UAI::HjsonWorkspace
 		TArray<FString> TargetUnitIds;
 		mutable TSharedRef<const FCompiledAuthoringStructure> Structure;
 		mutable bool bPublicationIndexMaterialized = false;
-		TMap<FString, FString> ReadablePropertyDefinitionNames;
+		struct FReadableDefinition
+		{
+			FString Name;
+			FString Type;
+			int32 CompiledSlot = INDEX_NONE;
+		};
+		TMap<FString, FReadableDefinition> ReadablePropertyDefinitionNames;
 		TMap<FString, FDefinitionProjectionBinding> PreferredDefinitionBindings;
 		mutable TMap<FString, TSharedPtr<const FDefinitionProjectionBinding>> PublishedDefinitionBindings;
 		mutable TSharedPtr<const FDefinitionProjectionHints> PublishedDefinitionHints;
@@ -690,6 +700,10 @@ namespace UE::UAI::HjsonWorkspace
 		const FSemanticUnit& Unit, TSharedPtr<FJsonObject>& OutRow,
 		FWorkspaceError& OutError, const FWorkspacePlacementView& PublicRefs,
 		const FString& SourceFile = FString());
+
+	/** The unaliased values object, with the same leaf projection and diagnostics as an editable row. */
+	bool TryBuildSemanticModelUnitValues(const FSemanticUnit& Unit, TSharedPtr<FJsonObject>& OutValues,
+		FWorkspaceError& OutError, const FString& SourceFile);
 
 	UEAGENTINTERFACE_API bool TrySerializeSemanticModelUnitRow(
 		const FSemanticUnit& Unit,

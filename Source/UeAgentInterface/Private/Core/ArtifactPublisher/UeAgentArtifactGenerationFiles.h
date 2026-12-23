@@ -25,6 +25,7 @@ namespace UE::UAI::ArtifactPublisher
         bool Open(const FString& Path, bool bDeleteAccess, bool bDirectory, FArtifactPublishError& Error);
         bool Rename(const FString& Destination, FArtifactPublishError& Error);
         bool Read(TArray<uint8>& Bytes, FArtifactPublishError& Error) const;
+        bool ReadBlocks(TFunctionRef<void(TConstArrayView<uint8>)> Consume) const;
         bool Remove(FArtifactPublishError& Error);
         /** Only valid while the caller retains this file and its current directory
          * chain guards. Rename rebinds to its verified destination; the old path,
@@ -56,5 +57,6 @@ namespace UE::UAI::ArtifactPublisher
     bool WriteGenerationFile(const FString& Path, const TArray<uint8>& Bytes, FArtifactPublishError& Error);
     bool GuardGenerationDirectories(const FString& Root, const TArray<FString>& RelativePaths,
         TArray<TUniquePtr<FGenerationFileGuard>>& Guards, FArtifactPublishError& Error);
-    bool RemoveGenerationPrivateDirectory(const FString& Path, FArtifactPublishError& Error);
+    bool RemoveGenerationPrivateDirectory(const FString& Path, FArtifactPublishError& Error,
+        const TFunction<FGenerationFileGuard*(const FString&)>& FindMovedFile = {});
 }

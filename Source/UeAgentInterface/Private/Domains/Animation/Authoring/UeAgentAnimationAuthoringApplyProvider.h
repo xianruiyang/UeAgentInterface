@@ -17,6 +17,7 @@ class IApplyProvider;
 class IDurablePackageStager;
 }
 
+namespace UeAgentAuthoringAssetWorkspaceApply { class FGroup; }
 namespace UeAgentAnimationAuthoring {
 struct UEAGENTINTERFACE_API FAssetApplyRequest {
   EAssetKind Kind = EAssetKind::AnimBlueprint;
@@ -32,6 +33,7 @@ struct UEAGENTINTERFACE_API FAssetApplyRequest {
   bool bSave = false;
   TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure &)>
       FinalReadback;
+  UeAgentAuthoringAssetWorkspaceApply::FGroup* Group = nullptr;
 };
 
 struct UEAGENTINTERFACE_API FAssetApplyResult {
@@ -73,6 +75,7 @@ MakeApplyProvider();
 UEAGENTINTERFACE_API bool ApplyAsset(const FAssetApplyRequest &Request,
                                     FAssetApplyResult &OutResult,
                                     const FString &RequestId = FString());
+UEAGENTINTERFACE_API bool InspectAssetDraft(const FAssetApplyRequest& Request, FWorkspaceInspectResult& OutResult);
 UEAGENTINTERFACE_API bool ApplyAssetWorkspace(const FProfile &Profile,
                                               const FString &WorkspaceRoot,
                                               const FString &ExpectedAssetPath,

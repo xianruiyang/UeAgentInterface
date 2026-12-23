@@ -281,14 +281,15 @@ namespace UE::UAI::Authoring::Timeline::ScalarChannel
 		return Definition;
 	}
 	template <typename Channel>
-	TSharedPtr<FJsonValue> CaptureValue(const Channel& ChannelContext, const TKeyValue<Channel>& Value)
+TSharedPtr<FJsonValue> CaptureValue(const Channel& ChannelContext, const TKeyValue<Channel>& Value,
+	const TSharedPtr<FJsonObject>& ChannelDefinition = nullptr)
 	{
 		if constexpr (std::is_same_v<Channel, FMovieSceneObjectPathChannel>)
 			return UeAgentPropertyValueCodec::EncodeReferencePath(Value.GetSoftPtr().ToSoftObjectPath().ToString());
 		else
 		{
 			const auto Result = MakeShared<FJsonValueString>(ValueLexeme(ChannelContext, TValueAccess<TKeyValue<Channel>>::Get(Value)));
-			const auto Definition = CaptureValueDefinition(ChannelContext);
+		const auto Definition = ChannelDefinition ? ChannelDefinition : CaptureValueDefinition(ChannelContext);
 			UeAgentAuthoringTypeDescriptors::FDescriptor Type;
 			Definition->GetObjectField(TEXT("type"))->TryGetStringField(TEXT("kind"), Type.Kind);
 			UeAgentAuthoringEncodedTypes::FScope::Record(Result, Type, Definition);

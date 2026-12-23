@@ -49,15 +49,22 @@ namespace UeAgentLevelAuthoring
 				[](const FWorldPartitionActorDescInstance*) { return true; }, Params, OutLoadedActors);
 		}
 	}
-	FLevelPartitionReadScope::FLevelPartitionReadScope(UWorld& World)
+FLevelPartitionReadScope::FLevelPartitionReadScope(UWorld& World,const TArray<FGuid>* SelectedActors)
 	{
-		RetainWorldPartitionActorsForAuthoring(World, LoadedActors);
+	if (!SelectedActors) { RetainWorldPartitionActorsForAuthoring(World,LoadedActors); return; }
+	UWorldPartition* Partition=World.GetWorldPartition();
+	if (!Partition || SelectedActors->IsEmpty()) return;
+	FWorldPartitionHelpers::FForEachActorWithLoadingParams Params;
+	Params.bKeepReferences=true;
+	Params.ActorGuids=*SelectedActors;
+	FWorldPartitionHelpers::ForEachActorWithLoading(Partition,
+		[](const FWorldPartitionActorDescInstance*) { return true; },Params,LoadedActors);
 	}
 	namespace
 	{
 		bool CompleteLevelCanonicalCapture(FLevelAuthoringCapture& Capture,
 			UE::UAI::Contract::FDiagnostic& Error, const FString& ProfileId,
-			bool bBuildLegacyFingerprint);
+			bool bBuildLegacyFingerprint, UE::UAI::HjsonWorkspace::FPreparedWorkspaceExport* ExplicitDestination = nullptr);
 		struct FLevelCaptureReuse
 		{
 			TWeakObjectPtr<UWorld> World;
@@ -75,6 +82,7 @@ namespace UeAgentLevelAuthoring
 			TMap<const UClass*, TMap<FString, FProperty*>> ObservedFields;
 			bool bSceneEditing = false;
 			bool bActive = false;
+			bool bCollectableValuesReleased = false;
 			bool bAwaitingPersistentReload = false;
 		};
 		thread_local TUniquePtr<FLevelCaptureReuse> PendingCaptureReuse;
@@ -101,7 +109,7 @@ namespace UeAgentLevelAuthoring
 			AppendSchemaToken(Key, Property->GetPathName());
 			AppendSchemaToken(Key, Property->GetCPPType());
 			AppendSchemaToken(Key, FString::Printf(TEXT("%llu:%d:%d"),
-				static_cast<uint64>(Property->GetPropertyFlags()), Property->ArrayDim, Property->ElementSize));
+				static_cast<uint64>(Property->GetPropertyFlags()), Property->ArrayDim, Property->GetElementSize()));
 			AppendSchemaToken(Key, Property->GetDisplayNameText().ToString());
 			AppendSchemaToken(Key, Property->GetToolTipText().ToString());
 			if (const auto* Metadata = Property->GetMetaDataMap()) {
@@ -264,7 +272,7 @@ namespace UeAgentLevelAuthoring
 
 		void ReleaseCollectableNativeValues(TUniquePtr<FLevelCaptureReuse>& Cache)
 		{
-			if (!Cache) return;
+			if (!Cache || Cache->bCollectableValuesReleased) return;
 			TMap<const FProperty*, bool> Comparable;
 			int32 Retained = 0;
 			Cache->Snapshot.ReleaseNativeValuesIf([&](const UeAgentAuthoringState::FStateEntry& Entry,
@@ -283,6 +291,9 @@ namespace UeAgentLevelAuthoring
 				if (*Safe) ++Retained;
 				return !*Safe;
 			});
+			// Only detached values rooted in native Engine classes remain in this
+			// snapshot. Repeated editor GC cannot add an object-bearing binding.
+			Cache->bCollectableValuesReleased = true;
 			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=level_capture_gc entries=%d retained_detached_values=%d native_classes=%d"),
 				Cache->Snapshot.Num(), Retained, Cache->NativeClasses.Num());
 		}
@@ -434,8 +445,8 @@ namespace UeAgentLevelAuthoring
 				}
 				if (!PreviousBinding.NativeValue) { ++ForcedNativeValue; MarkProbe(Index); continue; }
 				for (int32 Element = 0; Element < Property->ArrayDim; ++Element)
-					if (!Property->Identical(static_cast<const uint8*>(PreviousBinding.NativeValue->GetValuePtr()) + Element * Property->ElementSize,
-						static_cast<const uint8*>(Current) + Element * Property->ElementSize)) { ChangedOwners.Add(Owner); break; }
+					if (!Property->Identical(static_cast<const uint8*>(PreviousBinding.NativeValue->GetValuePtr()) + Element * Property->GetElementSize(),
+						static_cast<const uint8*>(Current) + Element * Property->GetElementSize())) { ChangedOwners.Add(Owner); break; }
 			}
 			const double Compared = FPlatformTime::Seconds();
 			const auto ComparedCpu = UE::UAI::Timing::SampleThreadCpu();
@@ -536,6 +547,7 @@ namespace UeAgentLevelAuthoring
 					Baseline->ObservedRoots.Add(Pair.Key->GetPathName(), const_cast<UObject*>(Pair.Key));
 				Baseline->ObservedFields = MoveTemp(CurrentFields);
 				Baseline->Snapshot = OutCapture.Snapshot;
+				Baseline->bCollectableValuesReleased = false;
 				OutObservation = MoveTemp(Baseline);
 			}
 			const double Completed = FPlatformTime::Seconds();
@@ -598,37 +610,55 @@ namespace UeAgentLevelAuthoring
 				return false;
 			}
 
-			TArray<AActor*> Actors;
+			// Keep the first matching scope entry even when both identifiers match.
+			TMap<FGuid, int32> ByGuid;
+			TMultiMap<FString, int32> ByManagedId;
+			if (Scope)
+			{
+				ByGuid.Reserve(Scope->Num());
+				for (int32 Index = Scope->Num() - 1; Index >= 0; --Index)
+				{
+					const auto& Item = (*Scope)[Index];
+					if (Item.ActorGuid.IsValid()) ByGuid.Add(Item.ActorGuid, Index);
+					else if (!Item.ManagedId.IsEmpty()) ByManagedId.Add(Item.ManagedId, Index);
+				}
+			}
+			struct FScopedActor
+			{
+				AActor* Actor;
+				const FLevelActorCaptureScope* Selection;
+			};
+			TArray<FScopedActor> Actors;
 			for (TActorIterator<AActor> It(&World, AActor::StaticClass(), EActorIteratorFlags::SkipPendingKill); It; ++It)
 			{
 				AActor* Actor = *It;
-				if (Actor && (!Scope || Scope->ContainsByPredicate([&](const auto& Item) {
-					return Item.ActorGuid.IsValid() ? Item.ActorGuid == Actor->GetActorGuid()
-						: !Item.ManagedId.IsEmpty() && Item.ManagedId.Equals(GetManagedActorId(*Actor), ESearchCase::CaseSensitive);
-				}))
-					&& EvaluateActorAuthorability(
-						World,
-						*Actor).bAuthorable)
+				if (!Actor) continue;
+				const FLevelActorCaptureScope* Selection = nullptr;
+				if (Scope)
 				{
-					Actors.Add(Actor);
+					const int32* Match = ByGuid.Find(Actor->GetActorGuid());
+					int32 Index = Match ? *Match : Scope->Num();
+					if (!ByManagedId.IsEmpty() && Index > 0)
+					{
+						const FString Id = GetManagedActorId(*Actor);
+						for (auto Entry = ByManagedId.CreateConstKeyIterator(Id); Entry; ++Entry)
+							if (Entry.Value() < Index && (*Scope)[Entry.Value()].ManagedId.Equals(Id, ESearchCase::CaseSensitive))
+								Index = Entry.Value();
+					}
+					if (Index == Scope->Num()) continue;
+					Selection = &(*Scope)[Index];
 				}
+				if (EvaluateActorAuthorability(World, *Actor).bAuthorable) Actors.Add({Actor, Selection});
 			}
-			Actors.Sort(
-				[](const AActor& Left, const AActor& Right)
-				{
-					return Left.GetActorGuid().ToString(
-							EGuidFormats::DigitsWithHyphensLower)
-						< Right.GetActorGuid().ToString(
-							EGuidFormats::DigitsWithHyphensLower);
-				});
+			Actors.Sort([](const FScopedActor& Left, const FScopedActor& Right) {
+				return Left.Actor->GetActorGuid() < Right.Actor->GetActorGuid();
+			});
 			for (auto& Request : WorldRequests) TargetRequests.Emplace(MoveTemp(Request));
 			ConsumeGroup(TargetRequests); TargetRequests.Reset(); WorldRequests.Empty();
-			for (AActor* Actor : Actors)
+			for (const FScopedActor& Selected : Actors)
 			{
-				const auto* ActorScope = Scope ? Scope->FindByPredicate([&](const auto& Item) {
-					return Item.ActorGuid.IsValid() ? Item.ActorGuid == Actor->GetActorGuid()
-						: !Item.ManagedId.IsEmpty() && Item.ManagedId.Equals(GetManagedActorId(*Actor), ESearchCase::CaseSensitive);
-				}) : nullptr;
+				AActor* Actor = Selected.Actor;
+				const auto* ActorScope = Selected.Selection;
 				if (!BuildActorExportScopedReadRequests(
 					*Actor,
 					TargetRequests,
@@ -887,7 +917,7 @@ namespace UeAgentLevelAuthoring
 		const bool bDirectOutput = PreparedExport && PreparedExport->Publication.bDirectDataflow && CaptureProfile == OutResult.ProfileId;
 		if (!CaptureLevelNativeState(World, Capture, OutError, CaptureProfile, nullptr, nullptr, bDirectOutput)
 			|| !CompleteLevelCanonicalCapture(Capture, OutError, CaptureProfile,
-				!PreparedExport || !PreparedExport->Publication.bDirectDataflow))
+				!PreparedExport || !PreparedExport->Publication.bDirectDataflow, PreparedExport))
 		{
 			SetFailure(OutResult, OutError);
 			return false;
@@ -1065,7 +1095,7 @@ namespace UeAgentLevelAuthoring
 	namespace {
 	bool CompleteLevelCanonicalCapture(FLevelAuthoringCapture& OutCapture,
 		UE::UAI::Contract::FDiagnostic& OutError, const FString& ProfileId,
-		bool bBuildLegacyFingerprint)
+		bool bBuildLegacyFingerprint, UE::UAI::HjsonWorkspace::FPreparedWorkspaceExport* ExplicitDestination)
 	{
 		UE::UAI::HjsonWorkspace::FWorkspaceError WorkspaceError;
 		UE::UAI::ContextResource::FUeAgentResourceTracker Resources =
@@ -1073,7 +1103,7 @@ namespace UeAgentLevelAuthoring
 		if (!bBuildLegacyFingerprint) {
 			OutCapture.CanonicalSnapshot.Reset();
 			return UE::UAI::HjsonWorkspace::TryBuildDirectAuthoringCapture(TEXT("ue.level.asset"), ProfileId,
-				OutCapture.Snapshot, Resources, OutCapture.DirectBinding, OutCapture.Model, WorkspaceError)
+				OutCapture.Snapshot, Resources, OutCapture.DirectBinding, OutCapture.Model, WorkspaceError, ExplicitDestination)
 				? OutCapture.IsValid() : (OutError = WorkspaceError.GetDiagnostic(), false);
 		}
 		OutCapture.DirectBinding.Reset();

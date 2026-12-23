@@ -12,6 +12,10 @@ class FJsonValue;
 
 namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 {
+	// The only optional measurement projection used by the public image receipt.
+	TSharedPtr<FJsonValue> ProjectCaptureTemporalMeasurement(const TSharedPtr<FJsonObject>& NativeResult);
+	TSharedPtr<FJsonValue> ProjectCaptureDepthMeasurement(const TSharedPtr<FJsonObject>& NativeResult);
+
 	class UEAGENTINTERFACE_API
 	FUeAgentCaptureMediaImagePolicyDescriptor final
 	{
@@ -70,6 +74,8 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		FString RequestedFinalPath;
 		FString Format;
 		TArray<FString> AdditionalProducedPaths;
+		// Optional operation-owned JSON evidence; not an image or model receipt body.
+		FString DiagnosticProducedPath;
 		TSharedPtr<FJsonObject> CaptureReceipt;
 
 		bool IsValid() const;

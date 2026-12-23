@@ -14,6 +14,7 @@
 #include "MetasoundFrontendDocument.h"
 #include "MetasoundEditorGraphSchema.h"
 #include "MetasoundSource.h"
+#include "Metasound.h"
 #include "Sound/SoundCue.h"
 #include "Sound/SoundNode.h"
 #include "SoundCuePalette.h"
@@ -221,7 +222,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 		bool IsSupportedTarget(const UObject& Target)
 		{
 			return Target.GetClass() == USoundCue::StaticClass()
-				|| Target.GetClass() == UMetaSoundSource::StaticClass();
+				|| Target.IsA<UMetaSoundSource>() || Target.IsA<UMetaSoundPatch>();
 		}
 
 		FString CandidateRevision(
@@ -446,7 +447,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 		}
 	}
 
-	static ContentDiscovery::FNameSelectionEntry AudioSelectionEntry(const FAudioGraphCandidate& Candidate)
+	ContentDiscovery::FNameSelectionEntry AudioSelectionEntry(const FAudioGraphCandidate& Candidate)
 	{
 		ContentDiscovery::FNameSelectionEntry Entry;
 		Entry.Name = Candidate.Name;
@@ -478,7 +479,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 		if (!IsSupportedTarget(Target))
 		{
 			return ForwardDiagnostic(OutError, TargetTypeFailure(TEXT("audio_graph_candidate_target_type_unsupported"), Target,
-				TEXT("Audio graph candidates require a SoundCue or MetaSoundSource target."), {TEXT("SoundCue"), TEXT("MetaSoundSource")}));
+				TEXT("Audio graph candidates require a Sound Cue, MetaSound Source or MetaSound Patch."), {TEXT("SoundCue"), TEXT("MetaSoundSource"), TEXT("MetaSoundPatch")}));
 		}
 		struct FPreparedQueryCatalog
 		{
@@ -675,10 +676,10 @@ namespace UE::UAI::QueryOwners::AudioGraph
 		{
 			return ForwardDiagnostic(OutError, GameThreadFailure(Target), Target.GetPathName());
 		}
-		if (Target.GetClass() != UMetaSoundSource::StaticClass())
+		if (!Target.IsA<UMetaSoundSource>() && !Target.IsA<UMetaSoundPatch>())
 		{
 			return ForwardDiagnostic(OutError, TargetTypeFailure(TEXT("audio_graph_candidate_compact_selector_unsupported"), Target,
-				TEXT("Readable MetaSound candidate selection requires a MetaSoundSource target."), {TEXT("MetaSoundSource")}));
+				TEXT("Select a MetaSound Source or MetaSound Patch for a MetaSound node."), {TEXT("MetaSoundSource"), TEXT("MetaSoundPatch")}));
 		}
 		struct FPreparedResolveCatalog
 		{

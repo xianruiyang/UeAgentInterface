@@ -15,6 +15,8 @@
 #include "Misc/CoreDelegates.h"
 #include "Containers/Ticker.h"
 #include "Async/TaskGraphInterfaces.h"
+#include "Async/Async.h"
+#include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageRetention.h"
 #include "HAL/PlatformTime.h"
 #include "Logging/LogMacros.h"
 
@@ -34,6 +36,8 @@ namespace UE::UAI::OperationOwners::LongRunning
 			TSharedPtr<Contract::IUeAgentOperationApplicationPort> Port;
 			TSharedPtr<FUeAgentLongRunningSessionRuntime> Runtime;
 			FTSTicker::FDelegateHandle PollTicker;
+			TFuture<void> IdleMaintenance;
+			double NextMaintenance = 0;
 			FDelegateHandle PreExitHandle;
 			bool bPreExitDrained = false;
 			FString ServerSessionId = TEXT("server-session:")
@@ -105,21 +109,6 @@ namespace UE::UAI::OperationOwners::LongRunning
 				OutError = MoveTemp(Error);
 				return false;
 			}
-			Host.PollTicker = FTSTicker::GetCoreTicker().AddTicker(
-				FTickerDelegate::CreateLambda([](float)
-				{
-					FProductionHost& CurrentHost = ProductionHost();
-					TSharedPtr<FUeAgentLongRunningSessionRuntime> Runtime;
-					{
-						FScopeLock Lock(&CurrentHost.Mutex);
-						Runtime = CurrentHost.Runtime;
-					}
-					if (Runtime) Runtime->Pump();
-					return true;
-				}), 0.1f);
-			if (!Host.PreExitHandle.IsValid())
-				Host.PreExitHandle = FCoreDelegates::OnEnginePreExit.AddLambda(
-					[]() { DrainProductionLongRunningLifecycle(); });
 			return true;
 		}
 
@@ -309,6 +298,7 @@ namespace UE::UAI::OperationOwners::LongRunning
 			FCoreDelegates::OnEnginePreExit.Remove(Host.PreExitHandle);
 			Host.PreExitHandle.Reset();
 		}
+		if (Host.IdleMaintenance.IsValid()) Host.IdleMaintenance.Wait();
 		if (!Runtime)
 		{
 			UE::UAI::AssetPreview::DetachAssetEditorTracking();
@@ -345,6 +335,29 @@ namespace UE::UAI::OperationOwners::LongRunning
 	{
 		FProductionHost& Host = ProductionHost();
 		FScopeLock Lock(&Host.Mutex);
+	Host.bPreExitDrained = false;
+	if (!Host.PollTicker.IsValid())
+	{
+		Host.PollTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float)
+		{
+			FProductionHost& Current = ProductionHost();
+			FScopeLock Guard(&Current.Mutex);
+			const double Now = FPlatformTime::Seconds();
+			const bool bDue = Now >= Current.NextMaintenance && (!Current.IdleMaintenance.IsValid() || Current.IdleMaintenance.IsReady());
+			auto Collect = [] { DomainAdapters::CaptureMediaLongJob::FCaptureImageRetention::Production().CollectDue(FDateTime::UtcNow()); };
+			if (Current.Runtime)
+			{
+				if (bDue && Current.Runtime->Pump(Collect)) Current.NextMaintenance = Now + 5.0;
+				else if (!bDue) Current.Runtime->Pump();
+			}
+			else if (bDue)
+			{
+				Current.IdleMaintenance = Async(EAsyncExecution::ThreadPool, Collect);
+				Current.NextMaintenance = Now + 5.0;
+			}
+			return true;
+		}), 0.1f);
+	}
 		if (!Host.PreExitHandle.IsValid())
 			Host.PreExitHandle = FCoreDelegates::OnEnginePreExit.AddLambda(
 				[]() { DrainProductionLongRunningLifecycle(); });
@@ -359,5 +372,6 @@ namespace UE::UAI::OperationOwners::LongRunning
 		FScopeLock Lock(&Host.Mutex);
 		Host.Runtime.Reset();
 		Host.Port.Reset();
+	DomainAdapters::CaptureMediaLongJob::FCaptureImageRetention::Production().Close();
 	}
 }

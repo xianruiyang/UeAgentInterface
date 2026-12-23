@@ -207,13 +207,27 @@ namespace UeAgentAuthoringSemanticCompare
 			return true;
 		}
 
-		FDeclaredValue CollectionItemType(const FDeclaredValue& Parent, int32 Index, const TCHAR* Field);
+		FDeclaredValue CollectionItemType(const FDeclaredValue& Parent, int32 Index, const TCHAR* Field,
+			int32* UnrefinedPrefix = nullptr);
+
+		// Comparison reads descriptors without mutating them. Copy a field table only
+		// when independent sources actually contribute different descriptors.
+		TSharedPtr<FJsonObject> OverlayDeclaredFields(const TSharedPtr<FJsonObject>& Base, const TSharedPtr<FJsonObject>& Extra)
+		{
+			if (!Base || Base->Values.IsEmpty()) return Extra ? Extra : MakeShared<FJsonObject>();
+			if (!Extra || Extra->Values.IsEmpty() || Base == Extra) return Base;
+			auto Merged = MakeShared<FJsonObject>();
+			Merged->Values = Base->Values;
+			for (const auto& Field : Extra->Values) Merged->SetField(Field.Key, Field.Value);
+			return Merged;
+		}
 
 		// ValueDefinition is the existing field/container contract. Undeclared members
 		// remain exact JSON; neither field names nor numeric-looking values imply a type.
 		void CollectDeclaredTypes(const TSharedPtr<FJsonObject>& Type,
 			const TSharedPtr<FJsonObject>& Definition, const TSharedPtr<FJsonValue>& Value,
-			const FString& Path, TMap<FString, FDeclaredValue>& Out, bool bStoredValues = false)
+			const FString& Path, TMap<FString, FDeclaredValue>& Out, bool bStoredValues = false,
+			bool bRootOnly = false, TSet<FString>* DeferredCollections = nullptr)
 		{
 			if (!Type || !Value) return;
 			if (const auto CapturedType = ObjectField(Definition, TEXT("type")))
@@ -222,19 +236,24 @@ namespace UeAgentAuthoringSemanticCompare
 				const auto Nested = ObjectField(Definition, TEXT("value_definition"));
 				Body->Values = Nested ? Nested->Values : Definition->Values;
 				Body->RemoveField(TEXT("type"));
-				CollectDeclaredTypes(CapturedType, Body, Value, Path, Out, bStoredValues);
+				CollectDeclaredTypes(CapturedType, Body, Value, Path, Out, bStoredValues, bRootOnly, DeferredCollections);
 				return;
 			}
 			FString Kind;
 			Type->TryGetStringField(TEXT("kind"), Kind);
 			auto& Captured = Out.FindOrAdd(Path);
-			auto CompleteType = MakeShared<FJsonObject>();
-			if (Captured.Type && Captured.Type->GetStringField(TEXT("kind")) == Kind) CompleteType->Values = Captured.Type->Values;
-			for (const auto& Field : Type->Values) CompleteType->SetField(Field.Key, Field.Value);
-			auto CompleteDefinition = MakeShared<FJsonObject>();
-			if (Captured.Definition) CompleteDefinition->Values = Captured.Definition->Values;
-			if (Definition) for (const auto& Field : Definition->Values) CompleteDefinition->SetField(Field.Key, Field.Value);
-			Captured = {CompleteType, CompleteDefinition, bStoredValues};
+			const bool bSameKind = Captured.Type && Captured.Type->GetStringField(TEXT("kind")) == Kind;
+			Captured = {OverlayDeclaredFields(bSameKind ? Captured.Type : nullptr, Type),
+				OverlayDeclaredFields(Captured.Definition, Definition), bStoredValues};
+			if (bRootOnly) return;
+			if (DeferredCollections && !Path.IsEmpty()
+				&& (Kind == TEXT("array") || Kind == TEXT("fixed_array") || ObjectKeyType(&Captured)))
+			{
+				// The collection comparator resolves its own child descriptors. Keep
+				// this boundary so merged/older schemas can still request generic descent.
+				DeferredCollections->Add(Path);
+				return;
+			}
 			if (const auto Fields = ObjectField(Definition, TEXT("fields")); Fields && Value->Type == EJson::Object
 				&& Kind != TEXT("set") && Kind != TEXT("map"))
 			{
@@ -253,7 +272,7 @@ namespace UeAgentAuthoringSemanticCompare
 					FString Key = Field.Key;
 					const auto Member = FindObjectMember(Values, Key, &FieldDeclaration, &Key);
 					CollectDeclaredTypes(ObjectField(Descriptor, TEXT("type")), ObjectField(Descriptor, TEXT("value_definition")),
-						Member, ChildPointer(FieldsPath, Key), Out, bStoredValues);
+						Member, ChildPointer(FieldsPath, Key), Out, bStoredValues, false, DeferredCollections);
 				}
 			}
 			// Set elements and map keys are identities; tolerance must not merge distinct keys.
@@ -267,12 +286,12 @@ namespace UeAgentAuthoringSemanticCompare
 				{
 					const auto Item = CollectionItemType({Type, Definition, bStoredValues}, Index, TEXT("items"));
 					CollectDeclaredTypes(Item.Type, Item.Definition, Items->AsArray()[Index],
-						ChildPointer(ItemsPath, LexToString(Index)), Out, bStoredValues);
+						ChildPointer(ItemsPath, LexToString(Index)), Out, bStoredValues, false, DeferredCollections);
 				}
 			}
 			if (Kind == TEXT("optional") && Value->Type == EJson::Object)
 				CollectDeclaredTypes(ObjectField(Type, TEXT("inner_type")), ObjectField(ObjectField(Definition, TEXT("fields")), TEXT("value")),
-					Value->AsObject()->TryGetField(TEXT("value")), ChildPointer(Path, TEXT("value")), Out, bStoredValues);
+					Value->AsObject()->TryGetField(TEXT("value")), ChildPointer(Path, TEXT("value")), Out, bStoredValues, false, DeferredCollections);
 		}
 
 		TSharedPtr<FJsonValue> ProjectOmittedNativeValues(const TSharedPtr<FJsonValue>& Value,
@@ -302,17 +321,18 @@ namespace UeAgentAuthoringSemanticCompare
 			const auto Items = Definition->TryGetField(TEXT("items"));
 			if (Value->Type == EJson::Array && Items && Items->Type == EJson::Array)
 			{
-				auto Result = Value->AsArray();
-				bool bChanged = false;
-				for (int32 Index = 0; Index < Result.Num() && Items->AsArray().IsValidIndex(Index); ++Index)
+				const auto& Original = Value->AsArray();
+				TArray<TSharedPtr<FJsonValue>> Result;
+				for (int32 Index = 0; Index < Original.Num() && Items->AsArray().IsValidIndex(Index); ++Index)
 				{
 					const auto Descriptor = Items->AsArray()[Index];
 					if (!Descriptor || Descriptor->Type != EJson::Object) continue;
-					const auto Effective = ProjectOmittedNativeValues(Result[Index], ObjectField(Descriptor->AsObject(), TEXT("value_definition")));
-					bChanged |= Effective != Result[Index];
+					const auto Effective = ProjectOmittedNativeValues(Original[Index], ObjectField(Descriptor->AsObject(), TEXT("value_definition")));
+					if (Effective == Original[Index]) continue;
+					if (Result.IsEmpty()) Result = Original;
 					Result[Index] = Effective;
 				}
-				if (bChanged) return MakeShared<FJsonValueArray>(MoveTemp(Result));
+				if (!Result.IsEmpty()) return MakeShared<FJsonValueArray>(MoveTemp(Result));
 			}
 			return Value;
 		}
@@ -323,7 +343,8 @@ namespace UeAgentAuthoringSemanticCompare
 		FValueComparison CompareTypedJson(const FDeclaredValue& LeftType, const TSharedPtr<FJsonValue>& Left,
 			const FDeclaredValue& RightType, const TSharedPtr<FJsonValue>& Right);
 
-		FDeclaredValue CollectionItemType(const FDeclaredValue& Parent, int32 Index, const TCHAR* Field)
+		FDeclaredValue CollectionItemType(const FDeclaredValue& Parent, int32 Index, const TCHAR* Field,
+			int32* UnrefinedPrefix)
 		{
 			FDeclaredValue Result;
 			const FString Kind = Parent.Type->GetStringField(TEXT("kind"));
@@ -348,6 +369,14 @@ namespace UeAgentAuthoringSemanticCompare
 			// capture may refine it, but absence of an item must not erase its type.
 			Result.Definition = ObjectField(ItemsDefinition, TEXT("element_definition"));
 			const TSharedPtr<FJsonValue> Items = ItemsDefinition ? ItemsDefinition->TryGetField(TEXT("items")) : nullptr;
+			if (UnrefinedPrefix && Items && Items->Type == EJson::Array)
+			{
+				// Only object entries below can override the common declaration.
+				const auto& Overrides = Items->AsArray();
+				const int32 N = FMath::Min(*UnrefinedPrefix, Overrides.Num());
+				for (int32 I = 0; I < N; ++I)
+					if (Overrides[I] && Overrides[I]->Type == EJson::Object) { *UnrefinedPrefix = I; break; }
+			}
 			if (Items && Items->Type == EJson::Array && Items->AsArray().IsValidIndex(Index))
 			{
 				const auto Item = Items->AsArray()[Index];
@@ -471,9 +500,53 @@ namespace UeAgentAuthoringSemanticCompare
 			const auto ExtraDifference = CompareJsonValues(Extras(A), Extras(B));
 			if (!ExtraDifference.bEquivalent) return ExtraDifference;
 			if (bOrdered) {
-				for (int32 Index = 0; Index < FMath::Min(L.Num(), R.Num()); ++Index) {
-					const auto Compared = CompareTypedJson(CollectionItemType(AType, Index, TEXT("items")), L[Index],
-						CollectionItemType(BType, Index, TEXT("items")), R[Index]);
+				// Fixed schemas need one native binding for an entire run. Any
+				// custom semantics, item refinement or discrepancy keeps the
+				// ordinary comparison (including its precise first error path).
+				int32 Start = 0;
+				const int32 Count = FMath::Min(L.Num(), R.Num());
+				if (Count > 1)
+				{
+					int32 Prefix = Count;
+					const auto LT = CollectionItemType(AType, INDEX_NONE, TEXT("items"), &Prefix);
+					const auto RT = CollectionItemType(BType, INDEX_NONE, TEXT("items"), &Prefix);
+					FString ItemKind;
+					TSharedPtr<FJsonObject> Merged;
+					if (Prefix > 1 && LT.Type && RT.Type && !LT.Definition && !RT.Definition
+						&& LT.Type->TryGetStringField(TEXT("kind"), ItemKind)
+						&& (ItemKind == TEXT("vector3") || ItemKind == TEXT("quat"))
+						&& MergeDeclaredType(LT.Type, RT.Type, Merged))
+					{
+						Start = UeAgentPropertyValueCodec::EqualMathPrefix(Merged,
+							MakeArrayView(L.GetData(), Prefix), MakeArrayView(R.GetData(), Prefix),
+							LT.bStoredValues || RT.bStoredValues);
+					}
+				}
+				const FJsonObject* PreviousLeft = nullptr;
+				const FJsonObject* PreviousRight = nullptr;
+				TSharedPtr<FJsonObject> CommonType;
+				for (int32 Index = Start; Index < Count; ++Index) {
+					const auto LT = CollectionItemType(AType, Index, TEXT("items"));
+					const auto RT = CollectionItemType(BType, Index, TEXT("items"));
+					if (LT.Type && RT.Type && !LT.Definition && !RT.Definition && L[Index] && R[Index])
+					{
+						if (PreviousLeft != LT.Type.Get() || PreviousRight != RT.Type.Get())
+						{
+							PreviousLeft = LT.Type.Get();
+							PreviousRight = RT.Type.Get();
+							FString ElementKind;
+							if (!MergeDeclaredType(LT.Type, RT.Type, CommonType) ||
+								!CommonType->TryGetStringField(TEXT("kind"), ElementKind) ||
+								(ElementKind != TEXT("vector3") && ElementKind != TEXT("quat"))) CommonType.Reset();
+						}
+						if (CommonType)
+						{
+							const auto Direct = UeAgentPropertyValueCodec::CompareCanonicalValues(
+								CommonType, nullptr, L[Index], R[Index], LT.bStoredValues || RT.bStoredValues);
+							if (Direct.IsSet() && Direct->bEquivalent) continue;
+						}
+					}
+					const auto Compared = CompareTypedJson(LT, L[Index], RT, R[Index]);
 					if (!Compared.bEquivalent) return Compared.WithPrefix(ItemPath(A, Index));
 				}
 				if (L.Num() != R.Num()) {
@@ -536,29 +609,54 @@ namespace UeAgentAuthoringSemanticCompare
 			return FValueComparison();
 		}
 
+		void CollectComparisonTypes(const FDeclaredValue& Declaration, const TSharedPtr<FJsonValue>& Value,
+			bool bRootOnly, TMap<FString, FDeclaredValue>& Types, TSet<FString>* DeferredCollections = nullptr)
+		{
+			Types.Reset();
+			CollectDeclaredTypes(Declaration.Type, Declaration.Definition, Value, FString(), Types, Declaration.bStoredValues, bRootOnly, DeferredCollections);
+			if (Declaration.AdditionalDefinition)
+				CollectDeclaredTypes(Declaration.Type, Declaration.AdditionalDefinition, Value, FString(), Types, Declaration.bStoredValues, bRootOnly, DeferredCollections);
+			if (!bRootOnly)
+			{
+				// Curve hints provide only a kind for otherwise undeclared channel fields.
+				TMap<FString, FString> CurveTypes;
+				UeAgentCurveJson::CollectNativeCurveComparisonTypes(Value, FString(), CurveTypes, DeferredCollections);
+				for (const auto& Entry : CurveTypes)
+				{
+					if (Types.Contains(Entry.Key)) continue;
+					auto Type = MakeShared<FJsonObject>();
+					Type->SetStringField(TEXT("kind"), Entry.Value);
+					Types.Add(Entry.Key, {Type, nullptr, Declaration.bStoredValues});
+				}
+			}
+		}
+
 		FValueComparison CompareTypedJson(const FDeclaredValue& LeftType, const TSharedPtr<FJsonValue>& Left,
 			const FDeclaredValue& RightType, const TSharedPtr<FJsonValue>& Right)
 		{
+			// Immutable observations may share a subtree. Never infer type
+			// equivalence from the value alone, even for identical pointers.
+			if (Left && Left == Right && LeftType.bStoredValues == RightType.bStoredValues &&
+				LeftType.Type && LeftType.Definition && RightType.Type && RightType.Definition &&
+				(LeftType.Type == RightType.Type || FJsonValue::CompareEqual(FJsonValueObject(LeftType.Type), FJsonValueObject(RightType.Type))) &&
+				(LeftType.Definition == RightType.Definition || FJsonValue::CompareEqual(FJsonValueObject(LeftType.Definition), FJsonValueObject(RightType.Definition))))
+				return FValueComparison();
 			TMap<FString, FDeclaredValue> LeftTypes, RightTypes;
-			TMap<FString, FString> CurveTypes;
-			UeAgentCurveJson::CollectNativeCurveComparisonTypes(Left, FString(), CurveTypes);
-			for (const auto& Entry : CurveTypes) {
-				auto Type = MakeShared<FJsonObject>(); Type->SetStringField(TEXT("kind"), Entry.Value);
-				LeftTypes.Add(Entry.Key, {Type, nullptr, LeftType.bStoredValues});
-			}
-			CurveTypes.Reset();
-			UeAgentCurveJson::CollectNativeCurveComparisonTypes(Right, FString(), CurveTypes);
-			for (const auto& Entry : CurveTypes) {
-				auto Type = MakeShared<FJsonObject>(); Type->SetStringField(TEXT("kind"), Entry.Value);
-				RightTypes.Add(Entry.Key, {Type, nullptr, RightType.bStoredValues});
-			}
-			CollectDeclaredTypes(LeftType.Type, LeftType.Definition, Left, FString(), LeftTypes, LeftType.bStoredValues);
-			CollectDeclaredTypes(RightType.Type, RightType.Definition, Right, FString(), RightTypes, RightType.bStoredValues);
-			if (LeftType.AdditionalDefinition) CollectDeclaredTypes(LeftType.Type, LeftType.AdditionalDefinition, Left, FString(), LeftTypes, LeftType.bStoredValues);
-			if (RightType.AdditionalDefinition) CollectDeclaredTypes(RightType.Type, RightType.AdditionalDefinition, Right, FString(), RightTypes, RightType.bStoredValues);
+			CollectComparisonTypes(LeftType, Left, true, LeftTypes);
+			CollectComparisonTypes(RightType, Right, true, RightTypes);
+			bool bDescendantsIndexed = false;
+			TSet<FString> DeferredCollections;
 			const UE::UAI::StateSemantic::CanonicalJson::FDeclaredValueComparison Compare =
 				[&](const auto& A, const auto& B, const FString& Path) -> TOptional<FValueComparison>
 				{
+					// Typed codecs and collections consume the entire node. Only the
+					// generic JSON walker needs descendant policies in this scope.
+					if (!Path.IsEmpty() && !bDescendantsIndexed)
+					{
+						CollectComparisonTypes(LeftType, Left, false, LeftTypes, &DeferredCollections);
+						CollectComparisonTypes(RightType, Right, false, RightTypes, &DeferredCollections);
+						bDescendantsIndexed = true;
+					}
 					const auto* LT = LeftTypes.Find(Path); const auto* RT = RightTypes.Find(Path);
 					if (!LT && !RT) return {};
 					if (!LT) LT = RT;
@@ -567,12 +665,19 @@ namespace UeAgentAuthoringSemanticCompare
 					if (!MergeDeclaredType(LT->Type, RT->Type, Type))
 						return CompareJsonValues(MakeShared<FJsonValueObject>(LT->Type), MakeShared<FJsonValueObject>(RT->Type)).WithPrefix(TEXT("/type"));
 					auto LA = *LT, RB = *RT; LA.Type = RB.Type = Type;
-					const auto Definition = MakeShared<FJsonObject>();
-					if (LT->Definition) Definition->Values = LT->Definition->Values;
-					if (RT->Definition) for (const auto& Field : RT->Definition->Values) Definition->SetField(Field.Key, Field.Value);
+					const auto Definition = OverlayDeclaredFields(LT->Definition, RT->Definition);
 					if (const auto Typed = UeAgentPropertyValueCodec::CompareCanonicalValues(Type, Definition, A, B,
 						LT->bStoredValues || RT->bStoredValues); Typed.IsSet()) return Typed;
-					return CompareCollection(LA, A, RB, B);
+					const auto Collection = CompareCollection(LA, A, RB, B);
+					if (!Collection.IsSet() && DeferredCollections.Contains(Path))
+					{
+						// A later declaration changed this boundary's representation.
+						// Restore the complete policies before the JSON walker visits its children.
+						CollectComparisonTypes(LeftType, Left, false, LeftTypes);
+						CollectComparisonTypes(RightType, Right, false, RightTypes);
+						DeferredCollections.Reset();
+					}
+					return Collection;
 				};
 			return CompareJsonValues(Left, Right, FString(), &Compare);
 		}
@@ -1371,8 +1476,8 @@ namespace UeAgentAuthoringSemanticCompare
 		const FComparatorRegistry* ComparatorRegistry)
 	{
 		OutReport = FComparisonReport();
-		const TArray<UeAgentAuthoringState::FStateEntry> LeftEntries = Left.CopyEntries();
-		const TArray<UeAgentAuthoringState::FStateEntry> RightEntries = Right.CopyEntries();
+		const auto LeftEntries = Left.ReadEntries();
+		const auto RightEntries = Right.ReadEntries();
 		int32 LeftIndex = 0;
 		int32 RightIndex = 0;
 		while (LeftIndex < LeftEntries.Num() || RightIndex < RightEntries.Num())

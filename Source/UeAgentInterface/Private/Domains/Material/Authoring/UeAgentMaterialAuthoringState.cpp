@@ -11,6 +11,9 @@
 #include "Dom/JsonValue.h"
 #include "Factories/MaterialFactoryNew.h"
 #include "Factories/MaterialFunctionFactoryNew.h"
+#include "Factories/MaterialFunctionMaterialLayerFactory.h"
+#include "Factories/MaterialFunctionMaterialLayerBlendFactory.h"
+#include "Factories/MaterialInstanceConstantFactoryNew.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpression.h"
 #include "Materials/MaterialExpressionComment.h"
@@ -21,6 +24,7 @@
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/PackageName.h"
+#include "UeAgentDraftBindings.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringIdentity.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringNativeDefaults.h"
 
@@ -852,7 +856,7 @@ namespace UeAgentMaterialAuthoring
 		UObject* Outer,
 		const FName Name,
 		const EObjectFlags Flags,
-		UE::UAI::Contract::FDiagnostic& OutError)
+	UE::UAI::Contract::FDiagnostic& OutError,const FString& CreationKind,const FString& ParentPath)
 	{
 		OutError.Reset();
 		if (!Outer)
@@ -875,15 +879,35 @@ namespace UeAgentMaterialAuthoring
 		}
 		if (AssetKind == TEXT("material_function"))
 		{
-			UMaterialFunctionFactoryNew* Factory = NewObject<UMaterialFunctionFactoryNew>();
+		UFactory* Factory=nullptr;
+		if (CreationKind==TEXT("material_layer")) Factory=NewObject<UMaterialFunctionMaterialLayerFactory>();
+		else if (CreationKind==TEXT("material_layer_blend")) Factory=NewObject<UMaterialFunctionMaterialLayerBlendFactory>();
+		else Factory=NewObject<UMaterialFunctionFactoryNew>();
 			UObject* Result = Factory->FactoryCreateNew(
-				UMaterialFunction::StaticClass(), Outer, Name, Flags, nullptr, GWarn);
+			Factory->GetSupportedClass(), Outer, Name, Flags, nullptr, GWarn);
 			if (!Result) OutError = StateFailure(TEXT("material_function_factory_create_failed"),
 				FString::Printf(TEXT("UE's material function factory could not create '%s'."), *Name.ToString()),
 				TEXT("asset_created"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
 			if (!Result) OutError.InternalContext = Outer->GetPathName();
 			return Result;
 		}
+	if (AssetKind==TEXT("material_instance") && !ParentPath.IsEmpty())
+	{
+		FString Path;UE::UAI::AssetEdit::FIssue ParentIssue;
+		if (!UE::UAI::AssetEdit::FDraftBindings::Resolve(ParentPath,false,true,Path,ParentIssue))
+		{OutError=UE::UAI::Contract::FDiagnostic::Failure(ParentIssue.Code,ParentIssue.Message);return nullptr;}
+		if (!Path.Contains(TEXT("."))) Path+=TEXT(".")+FPackageName::GetShortName(Path);
+		auto* Parent=LoadObject<UMaterialInterface>(nullptr,*Path);
+		if (!Parent)
+		{
+			OutError=StateFailure(TEXT("invalid_material_parent"),TEXT("Select a loadable parent material interface."),
+				TEXT("parent"),MakeShared<FJsonValueString>(ParentPath),MakeShared<FJsonValueString>(TEXT("MaterialInterface")));
+			return nullptr;
+		}
+		auto* Factory=NewObject<UMaterialInstanceConstantFactoryNew>();
+		Factory->InitialParent=Parent;
+		return Factory->FactoryCreateNew(UMaterialInstanceConstant::StaticClass(),Outer,Name,Flags,nullptr,GWarn);
+	}
 		OutError = StateFailure(TEXT("material_factory_kind_invalid"), TEXT("Material factory requires material or material_function asset kind."),
 			TEXT("asset_kind"), MakeShared<FJsonValueString>(AssetKind), MakeShared<FJsonValueString>(TEXT("material or material_function")));
 		OutError.InternalContext = Outer->GetPathName();

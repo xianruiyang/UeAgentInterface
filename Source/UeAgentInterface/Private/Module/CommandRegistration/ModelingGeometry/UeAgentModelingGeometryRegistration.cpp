@@ -220,7 +220,7 @@ namespace UE::UAI::Module::CommandRegistration::ModelingGeometry
 			Result.Purpose.Summary = TEXT("Execute one exact action in the real Unreal Modeling Mode session.");
 			Result.Purpose.Target = TEXT("One explicit Modeling Mode session, tool, selection, actor, or mesh asset identity.");
 			Result.Purpose.Preconditions = {TEXT("Resolve the exact target, world context, action and expected revision before mutation.")};
-			Result.Purpose.ParameterGuidance = TEXT("Use the generated naming SDK method and its public parameters; fields not owned by the selected action are rejected.");
+			Result.Purpose.ParameterGuidance = TEXT("Use the fields owned by the selected action. For editable profile lofts and ordered volume booleans use create_solid with a new target label and input.recipe. read_solid, edit_solid and bake_solid take its returned actor_ref. See the Modeling Geometry contract for stable segment/step edits and collision usage.");
 			Result.Purpose.ResultGuidance = TEXT("Inspect terminal_status and the independent observation for the selected action.");
 			Result.Purpose.FailureGuidance = TEXT("Input failures are not_started; state_unknown is non-replayable.");
 			Result.Purpose.SideEffectGuidance = TEXT("Tool actions affect authoring memory; save_mesh_asset and declared commits require persisted readback.");

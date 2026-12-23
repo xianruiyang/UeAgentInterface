@@ -4,6 +4,7 @@
 
 #include "Utilities/AuthoringWorkspaceApply/UeAgentAuthoringDurableTransaction.h"
 
+#include "UeAgentDraftBindings.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Serialization/JsonReader.h"
@@ -594,14 +595,21 @@ namespace UeAgentAuthoringWorkspaceTransaction
 					&& OutResult.MutationAttempts > 0))
 			{
 				FOperationFailure RestoreFailure;
-				bool bMemoryOk = Durable.IsPrepared()
-					&& Backend.PrepareCheckpointRestore(RestoreFailure)
-					&& Durable.PublishMemoryCheckpoint(OutResult.Durability, RestoreFailure)
-					&& Backend.ReloadCheckpoint(RestoreFailure);
-				if (!bMemoryOk) AppendRollbackFailure(OutResult, RestoreFailure);
+				const bool bCanReload = Durable.IsPrepared() && Backend.PrepareCheckpointRestore(RestoreFailure);
+				const bool bCheckpointPublished = bCanReload && Durable.PublishMemoryCheckpoint(OutResult.Durability, RestoreFailure);
+				bool bMemoryOk = bCheckpointPublished && Backend.ReloadCheckpoint(RestoreFailure);
 				FOperationFailure DiskFailure;
 				const bool bDiskOk = Durable.RestoreDiskArtifacts(OutResult.Durability, DiskFailure);
 				if (!bDiskOk) AppendRollbackFailure(OutResult, DiskFailure);
+				// A write lock can prevent checkpoint publication while the original
+				// clean package is still present and readable. Verify that exact disk
+				// before-image and the restored native observations before confirming.
+				if (bCanReload && !bCheckpointPublished && bDiskOk && Backend.CanReloadDiskBeforeImage())
+				{
+					RestoreFailure = FOperationFailure();
+					bMemoryOk = Backend.ReloadCheckpoint(RestoreFailure);
+				}
+				if (!bMemoryOk) AppendRollbackFailure(OutResult, RestoreFailure);
 				RestoreFailure = FOperationFailure();
 				bMemoryOk = bMemoryOk && Backend.VerifyRestoredState(RestoreFailure);
 				if (!bMemoryOk && !RestoreFailure.Diagnostic.Code.IsEmpty())
@@ -617,6 +625,8 @@ namespace UeAgentAuthoringWorkspaceTransaction
 				const bool bConfirmed = Durable.FinalizeRestore(
 					bInventoryOk && bMemoryOk && bDiskOk, OutResult.Durability, FinalFailure);
 				if (!bConfirmed) AppendRollbackFailure(OutResult, FinalFailure);
+			OutResult.bDiskRestored = bInventoryOk && bDiskOk;
+			OutResult.bMemoryRestored = bMemoryOk;
 				OutResult.bRollbackSucceeded = bInventoryOk && bMemoryOk && bDiskOk && bConfirmed;
 				OutResult.RollbackAttempts = OutResult.MutationAttempts;
 				if (OutResult.bRollbackSucceeded)
@@ -682,6 +692,8 @@ namespace UeAgentAuthoringWorkspaceTransaction
 					AppendRollbackFailure(OutResult, DurableRollbackFailure);
 				}
 			}
+		OutResult.bDiskRestored = bInventoryOk && (bDurableRollbackOk || OutResult.Durability.bRestoreSucceeded);
+		OutResult.bMemoryRestored = bMemoryRollbackOk;
 			OutResult.bRollbackSucceeded = bInventoryOk && bMemoryRollbackOk && bDurableRollbackOk;
 			if (!OutResult.bRollbackSucceeded)
 			{
@@ -690,6 +702,9 @@ namespace UeAgentAuthoringWorkspaceTransaction
 			}
 		};
 
+		auto* const Pending=UE::UAI::AssetEdit::FDeferredDraftApply::Current();
+		if (Pending) Pending->Progress(TEXT("capture_rollback"));
+		const double CaptureStart=FPlatformTime::Seconds();
 		for (FPreparedUnit& Unit : Prepared.Units)
 		{
 			if (Unit.Mutation.IsValid() && Unit.Mutation->IsNoOp()) continue;
@@ -702,6 +717,9 @@ namespace UeAgentAuthoringWorkspaceTransaction
 				return false;
 			}
 		}
+		const double CheckpointStart=FPlatformTime::Seconds();
+		if (Pending) Pending->Progress(TEXT("checkpoint"));
+		OutResult.CaptureMs=1000.*(CheckpointStart-CaptureStart);
 
 		// A native edit can need an identity-preserving rollback even when the
 		// caller leaves the result unsaved. Reuse the same before-image journal.
@@ -751,6 +769,9 @@ namespace UeAgentAuthoringWorkspaceTransaction
 			bMemoryCheckpointReady = true;
 		}
 
+		const double MutationStart=FPlatformTime::Seconds();
+		if (Pending) Pending->Progress(TEXT("apply_and_verify"));
+		OutResult.CheckpointMs=1000.*(MutationStart-CheckpointStart);
 		for (int32 PreparedIndex = 0; PreparedIndex < Prepared.Units.Num(); ++PreparedIndex)
 		{
 			FPreparedUnit& Unit = Prepared.Units[PreparedIndex];
@@ -806,6 +827,9 @@ namespace UeAgentAuthoringWorkspaceTransaction
 			UeAgentAuthoringDiagnostics::ReportConsistencyWarning(Failure.Diagnostic);
 		}
 
+		const double SaveStart = FPlatformTime::Seconds();
+		if (Pending && bRunSave) Pending->Progress(TEXT("persist_packages"));
+		OutResult.MutationMs=1000.*(SaveStart-MutationStart);
 		if (bRunSave)
 		{
 			if (bUseDurableSave)
@@ -840,6 +864,9 @@ namespace UeAgentAuthoringWorkspaceTransaction
 			}
 		}
 
+		const double ReadbackStart = FPlatformTime::Seconds();
+		if (Pending) Pending->Progress(TEXT("native_readback"));
+		OutResult.SaveMs = bRunSave ? 1000. * (ReadbackStart - SaveStart) : 0.;
 		ReadbackEvidence.bSaveCompleted = bRunSave;
 		Failure = FOperationFailure();
 		bool bFinalReadbackCompleted = false;
@@ -848,6 +875,9 @@ namespace UeAgentAuthoringWorkspaceTransaction
 				ActiveFinalReadbackEvidence, &ReadbackEvidence);
 			bFinalReadbackCompleted = Backend.FinalizeVerification(Failure);
 		}
+		const double FinishStart=FPlatformTime::Seconds();
+		if (Pending) Pending->Progress(TEXT("seal_commit"));
+		OutResult.ReadbackMs=1000.*(FinishStart-ReadbackStart);
 		if (!bFinalReadbackCompleted)
 		{
 			CompleteDiagnostic(Failure, TEXT("workspace_final_readback_failed"), TEXT("workspace_final_readback"), nullptr);
@@ -901,6 +931,7 @@ namespace UeAgentAuthoringWorkspaceTransaction
 				return false;
 			}
 		}
+		OutResult.FinishMs=1000.*(FPlatformTime::Seconds()-FinishStart);
 		OutResult.Status = TEXT("applied");
 		OutResult.Phase = TEXT("complete");
 

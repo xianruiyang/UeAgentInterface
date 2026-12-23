@@ -8,6 +8,10 @@
 
 namespace UE::UAI::Composition::HjsonImport
 {
+	/** Project selected field values to native descriptors. The domain's transaction prepares the owner. */
+	UEAGENTINTERFACE_API bool ProjectObjectFieldEdit(const UObject& Owner,const FString& Field,const FString& Category,
+		const TSharedPtr<FJsonValue>& Value,const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,
+		TArray<TSharedPtr<FJsonValue>>& Changes,UE::UAI::Contract::FDiagnostic& Error);
 	/** Native owners supply qualification policy; the public property pipeline owns representation and decoding. */
 	UEAGENTINTERFACE_API bool CaptureReflectedObjectRecord(const UObject& Object,
 		const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,

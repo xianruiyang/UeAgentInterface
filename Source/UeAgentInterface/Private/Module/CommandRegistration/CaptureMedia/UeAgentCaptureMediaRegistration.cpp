@@ -3,9 +3,11 @@
 #include "CommandHandlers/CaptureMedia/UeAgentCaptureMediaCommandHandlers.h"
 #include "Composition/LongRunningSession/UeAgentLongRunningSessionActivation.h"
 #include "Core/Contract/UeAgentContractJson.h"
+#include "Core/Contract/UeAgentCommandJson.h"
 #include "Core/DomainCapability/UeAgentDomainCapability.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaImagePolicy.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentAssetFolderThumbnailCapture.h"
+#include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageRetention.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "OperationOwners/CaptureMedia/UeAgentCaptureMediaOwner.h"
@@ -234,6 +236,70 @@ namespace UE::UAI::Module::CommandRegistration::CaptureMedia
 			return true;
 		}
 
+		const FString RetentionCommand = TEXT("capture.image.retention");
+
+		FUeAgentCommandDeclaration RetentionDeclaration()
+		{
+			FUeAgentCommandDeclaration Out;
+			Out.CommandId = RetentionCommand;
+			Out.PythonNamespace = TEXT("capture");
+			Out.PythonFunction = TEXT("image_retention");
+			Out.ContractVersion = 1;
+			Out.PublicOwner = Owner;
+			Out.Availability = EUeAgentCommandAvailability::Enabled;
+			Out.SideEffect = EUeAgentCommandSideEffect::ExternalState;
+			Out.StateLayers = {TEXT("owned_capture_resources")};
+			Out.InputFields = {
+				{TEXT("action"), TEXT("string"), true, false, TEXT("preview or commit.")},
+				{TEXT("before_utc"), TEXT("string"), true, false, TEXT("Exclusive UTC cutoff, e.g. 2026-01-01T00:00:00Z.")},
+				{TEXT("expected_images"), TEXT("integer"), false, false, TEXT("Commit confirmation from selected_images.")},
+				{TEXT("expected_image_bytes"), TEXT("integer"), false, false, TEXT("Commit confirmation from image_bytes.")}
+			};
+			Out.ResultFields = {
+				{TEXT("status"), TEXT("string"), true, false, TEXT("previewing, planned, removing or finished.")},
+				{TEXT("selected_images"), TEXT("integer"), true, false, TEXT("Verified historical image count.")},
+				{TEXT("image_bytes"), TEXT("integer"), true, false, TEXT("Verified historical image bytes.")}
+			};
+			Out.Errors = {{TEXT("capture_retention_rejected"), TEXT("The selector, confirmation or capture store is unavailable.")}};
+			Out.Purpose.Summary = TEXT("Preview and permanently remove a confirmed historical batch of owned capture images.");
+			Out.Purpose.Target = TEXT("Unregistered GUID-named PNGs and their original owner records directly inside the capture artifact directory.");
+			Out.Purpose.Preconditions = {TEXT("Use one connected caller and a UTC cutoff at least one day old.")};
+			Out.Purpose.ParameterGuidance = TEXT("Repeat preview to planned. Review counts and bytes. Repeat commit with the same cutoff and the exact approved totals.");
+			Out.Purpose.ResultGuidance = TEXT("Finished reports actual image and marker removals, bytes, and skipped members.");
+			Out.Purpose.SideEffectGuidance = TEXT("Preview reads file identities and content. Commit permanently removes qualifying files using their reverified handles.");
+			Out.Purpose.FailureGuidance = TEXT("Keep changed or unverifiable files. A new editor session requires a new preview and confirmation.");
+			Out.Purpose.MinimumExample = TEXT("client.capture.image_retention(action='preview', before_utc='2026-01-01T00:00:00Z')");
+			Out.Purpose.Keywords = {TEXT("capture"), TEXT("retention"), TEXT("cleanup")};
+			Out.Purpose.Synonyms = {TEXT("historical screenshot cleanup")};
+			Out.Purpose.RelatedFlows = {TEXT("capture.image.execute")};
+			return Out;
+		}
+
+		class FRetentionHandler final : public IUeAgentExactCommandHandler
+		{
+		public:
+			const FString& GetCommandId() const override { return RetentionCommand; }
+			const FString& GetPublicOwner() const override { return Owner; }
+			FUeAgentCommandResult Submit(const FUeAgentCommandRequest& Request, const Contract::FUeAgentCallerContext& Caller,
+				const TSharedRef<Contract::IUeAgentCancellationSignal>& Cancellation) override
+			{
+				Contract::FDiagnostic Diagnostic;
+				TSharedPtr<FJsonObject> Params;
+				FString Problem, Payload;
+				const auto Result = MakeShared<FJsonObject>();
+				if (!Caller.IsValid() || !Caller.GetAuthorityScopes().Contains(TEXT("uai:operate"))
+					|| !IsInGameThread() || Cancellation->IsCancelled())
+					Problem = TEXT("Capture retention requires operation authority and an active editor request.");
+				else if (CommandContract::Json::TryParseObject(Request.GetParamsJson(), Params, Diagnostic)
+					&& DomainAdapters::CaptureMediaLongJob::FCaptureImageRetention::Production()
+						.MaintainLegacyBatch(Caller.GetCallerId(), *Params, *Result, Problem)
+					&& CommandContract::Json::TryCanonicalize(Result, Payload, Diagnostic))
+					return FUeAgentCommandResult::Success(Request, MoveTemp(Payload));
+				if (!Problem.IsEmpty()) Diagnostic = Contract::FDiagnostic::Failure(TEXT("capture_retention_rejected"), Problem);
+				return FUeAgentCommandResult::Failure(Request, TEXT("{}"), MoveTemp(Diagnostic));
+			}
+		};
+
 		class FContribution final : public IUeAgentActiveCommandContribution
 		{
 		public:
@@ -252,7 +318,9 @@ namespace UE::UAI::Module::CommandRegistration::CaptureMedia
 			bool CreateHandlers(TSharedRef<const FUeAgentImmutableCommandRegistry> Registry,
 				TArray<TSharedRef<IUeAgentExactCommandHandler>>& Out, UE::UAI::Contract::FDiagnostic& OutError) const override
 			{
-				return CommandHandlers::CaptureMedia::TryCreateHandlers(Out, OutError);
+				if (!CommandHandlers::CaptureMedia::TryCreateHandlers(Out, OutError)) return false;
+				Out.Add(MakeShared<FRetentionHandler>());
+				return true;
 			}
 		private:
 			TArray<FUeAgentCommandDeclaration> Declarations;
@@ -328,6 +396,7 @@ namespace UE::UAI::Module::CommandRegistration::CaptureMedia
 			if (!TryDeclaration(Route, *Legacy, Declaration, OutError)) return false;
 			Declarations.Add(MoveTemp(Declaration));
 		}
+		Declarations.Add(RetentionDeclaration());
 		Out = MakeShared<FContribution>(MoveTemp(Declarations));
 		return true;
 	}

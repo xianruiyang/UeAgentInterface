@@ -58,6 +58,10 @@ namespace UE::UAI::Composition::HjsonImport
 	UEAGENTINTERFACE_API void AttachSemanticPropertySource(
 		const FResolvedSemanticWorkspaceRef& Workspace, const FString& TargetKey, FJsonObject& Descriptor,
 		const FString& TargetPath = FString());
+	/** Same source/ambiguity rules using this request's declaration candidates. */
+	UEAGENTINTERFACE_API void AttachSemanticPropertySourceFromUnits(
+		const FResolvedSemanticWorkspaceRef& Workspace, const TArray<FString>& UnitIds, FJsonObject& Descriptor,
+		const FString& TargetPath = FString(), const FString& BoundUnitId = FString());
 
 	/** Verify the original, pre-domain field delta against a fresh native capture.
 	 * Unedited native side effects are context, not an expected before-state replay. */
@@ -214,4 +218,16 @@ namespace UE::UAI::Composition::HjsonImport
 		FPreparedAuthoringImportPtr& OutPrepared,
 		FSemanticWorkspaceImportError& OutError,
 		const FScopedCurrentCoverage* Coverage = nullptr);
+
+	UEAGENTINTERFACE_API bool TryPrepareSemanticWorkspaceImport(
+		const HjsonWorkspace::FWorkspaceSource& Source,
+		HjsonWorkspace::ESemanticWorkspaceMode ExpectedMode,
+		const FAuthoringModelRef& CurrentModel,
+		const FUeAgentCanonicalSnapshotRef& CurrentSnapshot,
+		Contract::FUeAgentDescriptorIdentity DescriptorIdentity,
+		FString RequestId, FString IdempotencyKey, const FUeAgentCallerContext& CallerContext,
+		bool bDryRun, const FString& ExpectedSelectionFingerprint, const FString& ExpectedClosureFingerprint,
+		FUeAgentResourceTracker& Resources, FPreparedAuthoringImportPtr& OutPrepared,
+		FSemanticWorkspaceImportError& OutError, const FScopedCurrentCoverage* Coverage,
+		TArray<HjsonWorkspace::FDocumentValueSourceBinding>* OutDocumentSourceBindings);
 }

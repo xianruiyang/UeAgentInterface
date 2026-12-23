@@ -23,8 +23,8 @@ route, or second spatial/origin implementation in the SDK.
 public identities. Persisted Actor and Component transforms belong to the World
 HJSON owner:
 
-- read a World with `content_graph.structure` or select exact Actor/Component
-  paths with `content_graph.items`;
+- read a World with the `structure` section of `content_graph.compound` or select exact Actor/Component
+  paths with the `items` section of `content_graph.compound`;
 - export the Level through `client.content_graph.export_workspace(...)`, edit the
   selected transform's declared HJSON fields and apply with `workspace.import_changes()`;
 - use the readable StaticMesh or `ADynamicMeshActor` target for specialized

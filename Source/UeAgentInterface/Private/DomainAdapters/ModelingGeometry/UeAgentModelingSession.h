@@ -33,6 +33,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry
 		static bool SelectViaScreen(const FModelingSessionRequest& Request, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError);
 		static bool SelectViaWorldRay(const FModelingSessionRequest& Request, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError);
 		static bool SaveMeshAsset(const FModelingSessionRequest& Request, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError);
+		static bool CreateStaticMeshAsset(const FModelingSessionRequest& Request, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError);
 
 		static bool StartTool(const FModelingSessionRequest& Request, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError);
 		static bool ObserveTool(const FModelingSessionRequest& Request, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError);

@@ -13,6 +13,7 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 	bool BuildDataTablePresenceReadRequests(const FString& AssetPath,
 		TArray<UeAgentAuthoringState::FReadRequest>& OutRequests, UE::UAI::Contract::FDiagnostic& OutError);
 	bool BuildDataTableRowSchema(const UDataTable& Table, TSharedPtr<FJsonObject>& OutSchema, UE::UAI::Contract::FDiagnostic& OutError);
+	bool CaptureDataTableRows(const UDataTable& Table,const FString& LogicalPath,const TSharedRef<FJsonObject>& Value,UE::UAI::Contract::FDiagnostic& OutError);
 	UEAGENTINTERFACE_API bool RegisterDataTableAuthoringState(UE::UAI::Contract::FDiagnostic& OutError);
 	bool BuildDataTableDomainReadRequests(
 		const UDataTable& Table, const FString& CanonicalAssetPath,

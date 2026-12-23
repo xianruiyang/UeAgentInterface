@@ -10,6 +10,7 @@
 #include "Utilities/AuthoringCore/UeAgentAuthoringAssetIdentity.h"
 
 #include "AssetToolsModule.h"
+#include "Core/HjsonWorkspace/UeAgentDraftServices.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Engine/World.h"
@@ -621,13 +622,12 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			Record.DiscoveryScopes = {
 				StableClassName(Factory->GetClass()),
 				StableClassModuleName(Factory->GetClass())};
-			const FString CandidateHash = RuntimePrivate::Sha256(
-				Record.FactoryClassPath + TEXT("\n") + Record.ClassPath);
-			Record.PublicRef = TEXT("factory_")
-				+ CandidateHash.Mid(7, 16);
+			Record.PublicRef = RuntimePrivate::NativeFactoryRefPrefix
+				+ RuntimePrivate::EncodeUriSegment(Record.FactoryClassPath) + TEXT("/")
+				+ RuntimePrivate::EncodeUriSegment(Record.ClassPath);
 			Record.BindingId =
 				TEXT("uai.asset_data.factory_binding:generic_default_create:")
-				+ CandidateHash.Mid(7);
+				+ RuntimePrivate::Sha256(Record.FactoryClassPath + TEXT("\n") + Record.ClassPath).Mid(7);
 			const bool bSupportedSlice = GenericNativeFactoryClasses().Contains(Record.FactoryClassPath);
 			Record.bGenericReady = bSupportedSlice && CanCreateNativeFactoryObject(Factory);
 			if (Record.IsValid())
@@ -737,7 +737,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 						return false;
 					}
 					for (UFactory* Factory
-						: AssetToolsModule->Get().GetNewAssetFactories())
+						: UE::UAI::HjsonWorkspace::FScopedDraftFactories::Enumerate(AssetToolsModule->Get()))
 					{
 						AddNativeFactoryCandidate(
 							Profile,
@@ -818,9 +818,13 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					{
 						const int32 NameOrder = Left.StableName.Compare(
 							Right.StableName, ESearchCase::CaseSensitive);
-						return NameOrder == 0
-							? Left.PublicRef < Right.PublicRef
-							: NameOrder < 0;
+					if (NameOrder != 0) return NameOrder < 0;
+					// Frozen operations still use the same catalog generation. The
+					// former native refs sorted before constructors and in digest order.
+					const bool bLeftNative = Left.Factory.IsValid();
+					const bool bRightNative = Right.Factory.IsValid();
+					if (bLeftNative != bRightNative) return bLeftNative;
+					return bLeftNative ? Left.BindingId < Right.BindingId : Left.PublicRef < Right.PublicRef;
 					}
 					return Left.ClassPath < Right.ClassPath;
 				});

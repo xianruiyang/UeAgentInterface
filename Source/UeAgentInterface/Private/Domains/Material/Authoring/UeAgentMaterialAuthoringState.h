@@ -23,7 +23,7 @@ namespace UeAgentMaterialAuthoring
 		UObject* Outer,
 		FName Name,
 		EObjectFlags Flags,
-		UE::UAI::Contract::FDiagnostic& OutError);
+		UE::UAI::Contract::FDiagnostic& OutError,const FString& CreationKind=FString(),const FString& ParentPath=FString());
 	UEAGENTINTERFACE_API bool BuildAssetSnapshotReadRequest(
 		UObject* Asset,
 		const FString& CanonicalAssetPath,

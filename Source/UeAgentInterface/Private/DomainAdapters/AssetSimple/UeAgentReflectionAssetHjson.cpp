@@ -12,6 +12,54 @@
 
 namespace UE::UAI::DomainAdapters::AssetSimple
 {
+	const TArray<FReflectionAssetHjsonConfig>& ReflectionAssetHjsonConfigs()
+	{
+		static const TArray<FReflectionAssetHjsonConfig> Configs={
+			{TEXT("pcg_data_asset"), TEXT("/Script/PCG.PCGDataAsset"), TEXT("pcg-data-asset"), {}},
+			{TEXT("mesh_deformer_collection"), TEXT("/Script/Engine.MeshDeformerCollection"), TEXT("mesh-deformer-collection"), {}},
+			{TEXT("deformer_source"), TEXT("/Script/OptimusCore.OptimusSource"), TEXT("deformer-source"), {}},
+			{TEXT("ml_deformer"), TEXT("/Script/MLDeformerFramework.MLDeformerAsset"), TEXT("ml-deformer"), {}},
+			{TEXT("material_parameter_collection"), TEXT("/Script/Engine.MaterialParameterCollection"), TEXT("material-parameter-collection"), {}},
+			{TEXT("material_function_instance"), TEXT("/Script/Engine.MaterialFunctionInstance"), TEXT("material-function-instance"), {}},
+			{TEXT("material_layer_instance"), TEXT("/Script/Engine.MaterialFunctionMaterialLayerInstance"), TEXT("material-layer-instance"), {}},
+			{TEXT("material_layer_blend_instance"), TEXT("/Script/Engine.MaterialFunctionMaterialLayerBlendInstance"), TEXT("material-layer-blend-instance"), {}},
+			{TEXT("physics_asset"), TEXT("/Script/Engine.PhysicsAsset"), TEXT("physics-asset"), {}},
+			{TEXT("static_mesh"), TEXT("/Script/Engine.StaticMesh"), TEXT("static-mesh"), {}},
+			{TEXT("skeletal_mesh"), TEXT("/Script/Engine.SkeletalMesh"), TEXT("skeletal-mesh"), {}},
+			{TEXT("render_target"), TEXT("/Script/Engine.TextureRenderTarget2D"), TEXT("render-target-2d"), {}},
+			{TEXT("runtime_virtual_texture"), TEXT("/Script/Engine.RuntimeVirtualTexture"), TEXT("runtime-virtual-texture"), {}},
+			{TEXT("sparse_volume_texture"), TEXT("/Script/Engine.StreamableSparseVolumeTexture"), TEXT("sparse-volume-texture"), {}},
+			{TEXT("subuv_animation"), TEXT("/Script/Engine.SubUVAnimation"), TEXT("subuv-animation"), {}},
+			{TEXT("texture_collection"), TEXT("/Script/Engine.TextureCollection"), TEXT("texture-collection"), {}},
+			{TEXT("texture_2d"), TEXT("/Script/Engine.Texture2D"), TEXT("texture-2d"), {}},
+			{TEXT("sound_wave"), TEXT("/Script/Engine.SoundWave"), TEXT("sound-wave"), {}},
+			{TEXT("texture_array"), TEXT("/Script/Engine.Texture2DArray"), TEXT("texture-2d-array"), {}},
+			{TEXT("texture_cube_array"), TEXT("/Script/Engine.TextureCubeArray"), TEXT("texture-cube-array"), {}},
+			{TEXT("texture_cube"), TEXT("/Script/Engine.TextureCube"), TEXT("texture-cube"), {}},
+			{TEXT("volume_texture"), TEXT("/Script/Engine.VolumeTexture"), TEXT("volume-texture"), {}},
+			{TEXT("data_object"), TEXT("/Script/Engine.DataAsset"), TEXT("data-object"), {}},
+			{TEXT("physical_material"), TEXT("/Script/PhysicsCore.PhysicalMaterial"), TEXT("physical-material"), {}},
+			{TEXT("input_action"), TEXT("/Script/EnhancedInput.InputAction"), TEXT("input-action"), {TEXT("PlayerMappableKeySettings"), TEXT("Triggers"), TEXT("Modifiers")}},
+			{TEXT("input_mapping_context"), TEXT("/Script/EnhancedInput.InputMappingContext"), TEXT("input-mapping-context"), {TEXT("Mappings")}},
+			{TEXT("specular_profile"), TEXT("/Script/Engine.SpecularProfile"), TEXT("specular-profile"), {}},
+			{TEXT("media_player"), TEXT("/Script/MediaAssets.MediaPlayer"), TEXT("media-player"), {}},
+			{TEXT("media_source"), TEXT("/Script/MediaAssets.FileMediaSource"), TEXT("media-source"), {}},
+			{TEXT("media_texture"), TEXT("/Script/MediaAssets.MediaTexture"), TEXT("media-texture"), {}},
+			{TEXT("paper_flipbook"), TEXT("/Script/Paper2D.PaperFlipbook"), TEXT("paper-flipbook"), {}},
+			{TEXT("paper_sprite"), TEXT("/Script/Paper2D.PaperSprite"), TEXT("paper-sprite"), {}},
+			{TEXT("paper_sprite_atlas"), TEXT("/Script/Paper2D.PaperSpriteAtlas"), TEXT("paper-sprite-atlas"), {}},
+			{TEXT("paper_tileset"), TEXT("/Script/Paper2D.PaperTileSet"), TEXT("paper-tileset"), {}},
+			{TEXT("sound_attenuation"), TEXT("/Script/Engine.SoundAttenuation"), TEXT("sound-attenuation"), {}},
+			{TEXT("sound_concurrency"), TEXT("/Script/Engine.SoundConcurrency"), TEXT("sound-concurrency"), {}},
+			{TEXT("sound_class"), TEXT("/Script/Engine.SoundClass"), TEXT("sound-class"), {}},
+			{TEXT("sound_submix"), TEXT("/Script/Engine.SoundSubmix"), TEXT("sound-submix"), {}},
+			{TEXT("sound_mix"), TEXT("/Script/Engine.SoundMix"), TEXT("sound-mix"), {}},
+			{TEXT("audio_effect_preset"), TEXT("/Script/AudioMixer.SubmixEffectSubmixEQPreset"), TEXT("submix-eq-preset"), {}},
+			{TEXT("curve_vector"), TEXT("/Script/Engine.CurveVector"), TEXT("curve-vector"), {}},
+			{TEXT("curve_float"), TEXT("/Script/Engine.CurveFloat"), TEXT("curve-float"), {}},
+			{TEXT("curve_linear_color"), TEXT("/Script/Engine.CurveLinearColor"), TEXT("curve-linear-color"), {}}};
+		return Configs;
+	}
 	using namespace HjsonWorkspace;
 	using namespace HjsonWorkspace::DomainAuthoring;
 	namespace

@@ -678,12 +678,23 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			FWorldSpatialViewportInteractionState& Out,
 			FUeAgentWorldSpatialExecutionError& Error)
 		{
+			auto ReadOptional = [&](const TCHAR* Name, TOptional<bool>& Field)
+			{
+				Field.Reset();
+				if (!Object.IsValid() || !Object->HasField(Name)) return true;
+				bool Value = false;
+				if (!RequiredBool(Object, Name, Value, Error)) return false;
+				Field = Value;
+				return true;
+			};
 			return RequiredBool(Object, TEXT("mode_widgets"), Out.bModeWidgets, Error)
 				&& RequiredBool(Object, TEXT("selection"), Out.bSelection, Error)
 				&& RequiredBool(Object, TEXT("pivot"), Out.bPivot, Error)
 				&& RequiredBool(Object, TEXT("editor_primitives"), Out.bEditorPrimitives, Error)
 				&& RequiredBool(Object, TEXT("game_primitives"), Out.bGamePrimitives, Error)
 				&& RequiredString(Object, TEXT("widget_mode"), Out.WidgetMode, Error)
+				&& ReadOptional(TEXT("show_widget"), Out.bShowWidget)
+				&& ReadOptional(TEXT("selection_outline"), Out.bSelectionOutline)
 				&& (ValidateParsedValue(Object, Out, Error));
 		}
 
@@ -1940,6 +1951,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				|| !Builder.AddBoolean(InteractionFields, TEXT("editor_primitives"), Value.Interaction.bEditorPrimitives)
 				|| !Builder.AddBoolean(InteractionFields, TEXT("game_primitives"), Value.Interaction.bGamePrimitives)
 				|| !Builder.AddString(InteractionFields, TEXT("widget_mode"), Value.Interaction.WidgetMode)
+				|| (Value.Interaction.bShowWidget.IsSet() && !Builder.AddBoolean(InteractionFields, TEXT("show_widget"), Value.Interaction.bShowWidget.GetValue()))
+				|| (Value.Interaction.bSelectionOutline.IsSet() && !Builder.AddBoolean(InteractionFields, TEXT("selection_outline"), Value.Interaction.bSelectionOutline.GetValue()))
 				|| !Builder.Object(InteractionFields, Interaction))
 			{
 				return false;
@@ -2339,6 +2352,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 						|| !Builder.AddBoolean(InteractionFields, TEXT("editor_primitives"), InteractionValue.bEditorPrimitives)
 						|| !Builder.AddBoolean(InteractionFields, TEXT("game_primitives"), InteractionValue.bGamePrimitives)
 						|| !Builder.AddString(InteractionFields, TEXT("widget_mode"), InteractionValue.WidgetMode)
+						|| (InteractionValue.bShowWidget.IsSet() && !Builder.AddBoolean(InteractionFields, TEXT("show_widget"), InteractionValue.bShowWidget.GetValue()))
+						|| (InteractionValue.bSelectionOutline.IsSet() && !Builder.AddBoolean(InteractionFields, TEXT("selection_outline"), InteractionValue.bSelectionOutline.GetValue()))
 						|| !Builder.Object(InteractionFields, Interaction)
 						|| !Builder.Add(PatchFields, TEXT("interaction"), Interaction))
 					{

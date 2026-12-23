@@ -57,8 +57,6 @@ namespace UE::UAI::HjsonWorkspace
         const FWorkspacePublication& Publication, TSet<FString>& OutDocuments);
     /** Taken before native capture; later commits cannot be consumed by it. */
     bool TryCaptureCommittedExportFence(TSharedPtr<const FCommittedExportFence>& OutFence, FWorkspaceError& Error);
-    bool TryPrepareCommittedAuthoringWriteback(const FString& Root, const FResolvedSemanticWorkspaceRef& Source,
-        FWorkspaceError& Error);
     bool TryFindAppliedCommittedSource(const FString& Root, const FResolvedSemanticWorkspace& Source,
         bool& bApplied, FWorkspaceError& Error);
     bool TryResolveUnconsumedAuthoring(const FString& Root, const FResolvedSemanticWorkspaceRef& Source,

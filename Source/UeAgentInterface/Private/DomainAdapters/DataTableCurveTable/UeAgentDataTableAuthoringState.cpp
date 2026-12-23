@@ -120,36 +120,7 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 			}
 			else if (Request.SemanticId == RowSemantic)
 			{
-				TSharedPtr<FJsonObject> Schema;
-				if (!BuildDataTableRowSchema(*Table, Schema, OutError))
-				{
-					SupplementDataTableStateOwner(OutError, Table->GetPathName(), Request.RootOwnerPath);
-					return EReadOutcome::Failed;
-				}
-				Value->SetObjectField(TEXT("row_schema"), Schema);
-				Value->SetStringField(TEXT("row_struct_ref"), Table->GetRowStruct()->GetPathName());
-				const TSharedRef<FJsonObject> Rows = MakeShared<FJsonObject>();
-				for (const auto& Pair : Table->GetRowMap())
-				{
-					TSharedPtr<FJsonObject> Properties;
-					TSharedPtr<FJsonObject> RowDefinitions;
-					if (!CaptureRecord(*Table, Pair.Value, Properties, RowDefinitions, OutError))
-					{
-						SupplementDataTableStateOwner(OutError, Table->GetPathName(), Request.RootOwnerPath);
-						const FString RowPointer = TEXT("/rows/") + Pair.Key.ToString().Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
-						if (!OutError.PropertyPath.StartsWith(TEXT("/rows/")))
-							OutError.PropertyPath = RowPointer + (OutError.PropertyPath.IsEmpty() ? FString()
-								: TEXT("/properties/") + OutError.PropertyPath.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
-						if (OutError.SourceKind.IsEmpty()) OutError.SourceKind = TEXT("native_result");
-						return EReadOutcome::Failed;
-					}
-					const TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
-					UeAgentAuthoringEncodedTypes::FScope::SetNameField(Row, TEXT("name"), Pair.Key);
-					Row->SetObjectField(TEXT("properties"), Properties);
-					Rows->SetObjectField(Pair.Key.ToString(), Row);
-				}
-				UeAgentAuthoringEncodedTypes::FScope::RecordNameKeyedObject(Rows);
-				Value->SetObjectField(TEXT("rows"), Rows);
+				if (!CaptureDataTableRows(*Table,Request.RootOwnerPath,Value,OutError)) return EReadOutcome::Failed;
 				OutValue.bEditable = true;
 			}
 			else
@@ -221,6 +192,41 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 			UeAgentAuthoringState::FStateAccessorRegistry::Get(), OutError)
 			&& UeAgentAuthoringState::FStateAccessorRegistry::Get().RegisterAccessor(
 				Accessor, &ReadState, StateResult, OutError);
+	}
+
+	bool CaptureDataTableRows(const UDataTable& Table,const FString& LogicalPath,const TSharedRef<FJsonObject>& Value,UE::UAI::Contract::FDiagnostic& OutError)
+	{
+		TSharedPtr<FJsonObject> Schema;
+		if (!BuildDataTableRowSchema(Table, Schema, OutError))
+		{
+			SupplementDataTableStateOwner(OutError, Table.GetPathName(), LogicalPath);
+			return false;
+		}
+		Value->SetObjectField(TEXT("row_schema"), Schema);
+		Value->SetStringField(TEXT("row_struct_ref"), Table.GetRowStruct()->GetPathName());
+		const TSharedRef<FJsonObject> Rows = MakeShared<FJsonObject>();
+		for (const auto& Pair : Table.GetRowMap())
+		{
+			TSharedPtr<FJsonObject> Properties;
+			TSharedPtr<FJsonObject> RowDefinitions;
+			if (!CaptureRecord(Table, Pair.Value, Properties, RowDefinitions, OutError))
+			{
+				SupplementDataTableStateOwner(OutError, Table.GetPathName(), LogicalPath);
+				const FString RowPointer = TEXT("/rows/") + Pair.Key.ToString().Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+				if (!OutError.PropertyPath.StartsWith(TEXT("/rows/")))
+					OutError.PropertyPath = RowPointer + (OutError.PropertyPath.IsEmpty() ? FString()
+						: TEXT("/properties/") + OutError.PropertyPath.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
+				if (OutError.SourceKind.IsEmpty()) OutError.SourceKind = TEXT("native_result");
+				return false;
+			}
+			const TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
+			UeAgentAuthoringEncodedTypes::FScope::SetNameField(Row, TEXT("name"), Pair.Key);
+			Row->SetObjectField(TEXT("properties"), Properties);
+			Rows->SetObjectField(Pair.Key.ToString(), Row);
+		}
+		UeAgentAuthoringEncodedTypes::FScope::RecordNameKeyedObject(Rows);
+		Value->SetObjectField(TEXT("rows"), Rows);
+		return true;
 	}
 
 	bool BuildDataTableRowSchema(const UDataTable& Table, TSharedPtr<FJsonObject>& OutSchema, UE::UAI::Contract::FDiagnostic& OutError)

@@ -881,6 +881,7 @@ bool FOperationTransactionBackend::CaptureRollback(
   }
   CapturePackageDirtyStates(*Prepared->State);
   if (RequiresPersistentReadback() || Prepared->State->RequiresCheckpointRollback()) {
+    const double BeforeStart = FPlatformTime::Seconds();
     if (!Prepared->State->SupportsPersistentReadback()) {
       SetFailure(OutFailure, TEXT("operation_persistent_readback_not_supported"), TEXT("The prepared operation does not support the persistent readback required for rollback."));
       OutFailure.Diagnostic.SubjectId = Prepared->GetTargetKey();
@@ -893,6 +894,7 @@ bool FOperationTransactionBackend::CaptureRollback(
     if (!CaptureRequests(Requests, Prepared->BeforeSnapshot, OutFailure))
       return false;
     Prepared->BeforeSnapshot.ReleaseNativeValues();
+    UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=rollback_before_capture total_s=%.6f"), FPlatformTime::Seconds() - BeforeStart);
     Prepared->bBeforeCaptured = true;
     CapturedMutations.Add(Prepared);
   }
@@ -915,6 +917,16 @@ bool FOperationTransactionBackend::RequiresCheckpointRollback() const {
 
 bool FOperationTransactionBackend::RequiresMemoryCheckpoint() const {
   return RequiresPersistentReadback() || RequiresCheckpointRollback();
+}
+
+bool FOperationTransactionBackend::CanReloadDiskBeforeImage() const {
+  if (DurablePackagePlans.IsEmpty()) return false;
+  for (const auto& Plan : DurablePackagePlans) {
+    const int32* Index = PackageDirtySnapshotIndex.Find(Plan.PackageName);
+    if (Plan.BeforePresence != EPackageBeforePresence::Present || !Index || PackageDirtySnapshots[*Index].bWasDirty)
+      return false;
+  }
+  return true;
 }
 
 bool FOperationTransactionBackend::UnloadForReadback(FOperationFailure &OutFailure, bool bRestoringBefore) {
@@ -1031,7 +1043,10 @@ bool FOperationTransactionBackend::FinalizeVerification(FOperationFailure &OutFa
     OutFailure = FOperationFailure();
   };
   const auto FinalObservation = [&]() {
-    if (!Options.FinalReadback(OutFailure)) ObservationWarning();
+    if (!Options.FinalReadback(OutFailure)) {
+      if (Options.bRequireJointReadback) return false;
+      ObservationWarning();
+    }
     return true;
   };
   if (CapturedMutations.IsEmpty())
@@ -1078,8 +1093,10 @@ bool FOperationTransactionBackend::FinalizeVerification(FOperationFailure &OutFa
     }
   }
   if (!UnloadForReadback(OutFailure) || !ReloadForReadback(OutFailure) ||
-      !Verify(OutFailure))
+      !Verify(OutFailure)) {
+    if (Options.bRequireJointReadback) return false;
     ObservationWarning();
+  }
   return FinalObservation();
 }
 
@@ -1095,12 +1112,14 @@ bool FOperationTransactionBackend::ReloadCheckpoint(FOperationFailure &OutFailur
 
 bool FOperationTransactionBackend::VerifyRestoredState(FOperationFailure &OutFailure) {
   for (auto *Prepared : CapturedMutations) {
+    const double RestoreStart = FPlatformTime::Seconds();
     TArray<UeAgentAuthoringState::FReadRequest> Requests;
     UeAgentAuthoringState::FStateSnapshot Actual;
     if (!Prepared->bBeforeCaptured ||
         !Prepared->State->BuildBeforeReadRequests(Requests, OutFailure) ||
         !CaptureRequests(Requests, Actual, OutFailure))
       return false;
+    const double RestoreCaptured = FPlatformTime::Seconds();
     UeAgentAuthoringSemanticCompare::FComparisonReport Report;
     if (!UeAgentAuthoringSemanticCompare::CompareSnapshots(
             Prepared->BeforeSnapshot, Actual,
@@ -1109,6 +1128,8 @@ bool FOperationTransactionBackend::VerifyRestoredState(FOperationFailure &OutFai
       SetSemanticComparisonFailure(OutFailure, Requests, Report, true);
       return false;
     }
+    UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=verified_checkpoint capture_s=%.6f compare_s=%.6f"),
+      RestoreCaptured - RestoreStart, FPlatformTime::Seconds() - RestoreCaptured);
   }
   RestorePackageDirtyStates();
   return true;
@@ -1127,8 +1148,10 @@ bool FOperationTransactionBackend::ApplyUnit(
     return false;
   }
 
+  const double ProposedStart = FPlatformTime::Seconds();
   if (!Prepared->State->ApplyProposed(OutFailure))
     return false;
+  UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=apply_proposed total_s=%.6f"), FPlatformTime::Seconds() - ProposedStart);
 
   const bool bExpectedAfterLifecycle = Prepared->State->CaptureExpectedAfterLifecycle();
   const auto CaptureExpected = [&] {
@@ -1496,14 +1519,17 @@ bool FOperationTransactionBackend::VerifyReadbackRequests(
     OutFailure = FOperationFailure();
   };
   for (FOperationReadback& Readback : Readbacks) {
+    const double ReadbackStart = FPlatformTime::Seconds();
     UeAgentAuthoringState::FStateSnapshot ActualSnapshot;
     for (auto& Request : Readback.Requests) Request.bCaptureAuthoringProjection = bObservingPublishedState
         && UeAgentAuthoringWorkspaceTransaction::FScopedDurableConsumer::HasActualStateConsumer();
     if (!CaptureRequests(Readback.Requests, ActualSnapshot, OutFailure))
       { Warn(); continue; }
+    const double NativeCaptured = FPlatformTime::Seconds();
 
     if (bObservingPublishedState && Readback.Before)
       UeAgentAuthoringWorkspaceTransaction::FScopedDurableConsumer::ObserveActualState(*Readback.Before, ActualSnapshot);
+    const double Observed = FPlatformTime::Seconds();
 
     // A missing expected observation already has its warning. It does not
     // erase a real before/final pair needed by the committed consumer.
@@ -1518,6 +1544,8 @@ bool FOperationTransactionBackend::VerifyReadbackRequests(
       SetSemanticComparisonFailure(OutFailure, Readback.Requests, Report, false);
       Warn();
     }
+    UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=persistent_readback published=%s capture_s=%.6f observe_s=%.6f compare_s=%.6f"),
+        bObservingPublishedState ? TEXT("true") : TEXT("false"), NativeCaptured - ReadbackStart, Observed - NativeCaptured, FPlatformTime::Seconds() - Observed);
   }
   return true;
 }
@@ -1690,6 +1718,7 @@ bool ApplyWorkspace(
     return false;
   }
 
+  if (BackendOptions.bPreflightOnly) return true;
   FOperationTransactionBackend Backend(BackendOptions);
   const bool bApplied = UeAgentAuthoringWorkspaceTransaction::ExecuteAtomic(
       WorkspaceContract, Workspace, Graph, OutResult.Preflight, Backend,

@@ -179,6 +179,10 @@ namespace UE::UAI::HjsonWorkspace
 		/** Declared native constructor arguments can select a direct creation path
 		 * when no candidate selector was authored. The native owner validates them. */
 		TSet<FString> DirectCreationFields;
+		/** Visible aliases identify records; existing records retain their native array positions. */
+		bool bRetainCapturedArrayOrder = false;
+		/** String leaves in these read-only context maps are definition references. Map keys name native records. */
+		bool bReadOnlyRootsAreDefinitionReferences = false;
 		bool IsReadOnlyRootField(const FString& Name) const
 		{
 			for (const FString& Field : ReadOnlyRootFields)
@@ -192,6 +196,10 @@ namespace UE::UAI::HjsonWorkspace
 			return false;
 		}
 	};
+
+	bool TryMapKeyedDefinitionReferences(const StateSemantic::FUeAgentCanonicalValueRef& Value,
+		TFunctionRef<const FString*(const FString&)> Lookup, ContextResource::FUeAgentResourceTracker& Resources,
+		StateSemantic::FUeAgentCanonicalValuePtr& Out, StateSemantic::FUeAgentStateSemanticError& Error);
 
 	/** Interpret operation rows and native aliases in the same collection layer.
 	 * Creation identity is verified by its mutation owner; retained edits and

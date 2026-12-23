@@ -28,4 +28,29 @@ namespace UeAgentAuthoringAssetWorkspaceApply
 		const UeAgentAuthoringOperationApply::FBackendOptions& BackendOptions,
 		UeAgentAuthoringOperationApply::FApplyWorkspaceResult& OutResult,
 		FFailure& OutFailure);
+
+// Asset providers are short lived. Take ownership of their native mutations during
+// preparation, then give the entire ordered set to a single durable transaction.
+class FGroup final : private UeAgentAuthoringWorkspaceTransaction::IPreflightProvider
+{
+public:
+	bool Append(const FString& Package, const UeAgentApplyWorkspaceContract::FContract& Contract,
+		const UeAgentAuthoringWorkspaceRouter::FWorkspace& Source,
+		const UeAgentAuthoringOperationApply::FProviderRegistry& Providers,
+		const UeAgentAuthoringOperationApply::FBackendOptions& Options,
+		UeAgentAuthoringDiagnostics::FDiagnostic& Error);
+	// Transfer a preflighted package within a single draft transaction.
+	// Its native proposal and disk observer stay alive until the joint commit.
+	void Adopt(FGroup&& Source);
+	bool Commit(UeAgentAuthoringWorkspaceTransaction::FExecutionResult& Result);
+private:
+	bool PreflightUnit(const UeAgentAuthoringWorkspaceRouter::FWorkspaceUnit& Unit,
+		TUniquePtr<UeAgentAuthoringWorkspaceTransaction::IPreparedMutation>& Mutation,
+		UeAgentAuthoringWorkspaceTransaction::FOperationFailure& Failure) const override;
+	UeAgentApplyWorkspaceContract::FContract Contract;
+	UeAgentAuthoringWorkspaceRouter::FWorkspace Workspace;
+	UeAgentAuthoringWorkspaceDependencyGraph::FDependencyGraph Graph;
+	mutable TMap<FString,TUniquePtr<UeAgentAuthoringWorkspaceTransaction::IPreparedMutation>> Prepared;
+	TArray<TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure&)>> Observers;
+};
 }

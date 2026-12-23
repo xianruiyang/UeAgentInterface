@@ -3,6 +3,7 @@
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Composition/SimpleAuthoring/OperationHost/UeAgentSimpleAuthoringOperationHost.h"
+#include "Composition/SimpleAuthoring/UeAgentSimpleAuthoringRuntimeIdentity.h"
 #include "Core/ContextResource/UeAgentContextResource.h"
 #include "Core/Discovery/UeAgentDiscovery.h"
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
@@ -59,12 +60,17 @@ namespace UE::UAI::QueryOwners::AssetSimple
 				return true;
 			}
 			const FUeAgentCandidateSummary& Summary = Binding.GetSummary();
-			return Summary.GetDisplayName().Contains(
+			if (Summary.GetDisplayName().Contains(
 					Search, ESearchCase::IgnoreCase)
 				|| Summary.GetSummary().Contains(
 					Search, ESearchCase::IgnoreCase)
 				|| Binding.GetPublicRef().Contains(
-					Search, ESearchCase::IgnoreCase);
+					Search, ESearchCase::IgnoreCase)) return true;
+			// This query historically accepted a saved native factory selector.
+			// Its digits already exist in the frozen machine binding.
+			return Search.Len() == 24 && Search.StartsWith(TEXT("factory_"))
+				&& Binding.GetPublicRef().StartsWith(Composition::SimpleAuthoring::RuntimePrivate::NativeFactoryRefPrefix)
+				&& FStringView(Binding.GetBindingId()).Right(64).Left(16).Equals(FStringView(Search).Right(16), ESearchCase::IgnoreCase);
 		}
 	}
 

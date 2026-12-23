@@ -1,4 +1,6 @@
 #include "DomainAdapters/AssetDataSimpleEffect/UeAgentAssetDataSimpleEffectCapabilities.h"
+#include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneOutput.h"
+#include "Animation/AnimSequence.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Dom/JsonValue.h"
 #include "Dom/JsonObject.h"
@@ -2354,17 +2356,14 @@ namespace UE::UAI::DomainAdapters::AssetDataSimpleEffect
 			case EActionKind::CloneObject:
 				{
 					UObject* Source = Action.Source.Get();
-					UObject* Created =
-						Source
-							? StaticDuplicateObject(
-								Source,
-								Package,
-								Action.ObjectName)
-							: nullptr;
+			auto* Sequence=Cast<UAnimSequence>(Source);
+			UObject* Created=Sequence
+				? UE::UAI::BoneAuthoring::Output::CloneSequence(*Sequence,Package,Action.ObjectName,RF_AllFlags)
+				: Source ? StaticDuplicateObject(Source,Package,Action.ObjectName) : nullptr;
 					if (!Created)
 					{
 						return Fail(OutError, NativeFailure(TEXT("asset_data_clone_failed"),
-                            !Source ? TEXT("The captured clone source is no longer available.") : TEXT("StaticDuplicateObject did not return the requested clone."),
+                            !Source ? TEXT("The captured clone source is no longer available.") : TEXT("Native duplication did not return the requested clone."),
                             TEXT("source_ref"), MakeShared<FJsonValueString>(Action.SourceRef), MakeShared<FJsonValueString>(TEXT("live source and successfully duplicated asset"))));
 					}
 					Created->SetFlags(

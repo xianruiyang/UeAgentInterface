@@ -96,6 +96,8 @@ namespace UE::UAI::AssetPreview
 		TArray<UE::UAI::Contract::FDiagnostic> Adjustments;
 	};
 	TArray<FString> GetTargets(const UObject* Asset);
+	bool SupportsNativeConfiguration(const UObject* Asset);
+	bool CaptureNativeConfiguration(UObject& Asset,TArray<UeAgentAuthoringState::FStateEntry>& Entries,UE::UAI::Contract::FDiagnostic& OutError);
 	TSharedPtr<FJsonObject> ReadConfiguration(const FContext& Context);
 	TSharedPtr<FLocalState> FindLocalState(const FString& AssetPath, const FString& Target = FString());
 	bool ResolveLocalOwner(const TSharedPtr<FLocalState>& State, const FString& Group,

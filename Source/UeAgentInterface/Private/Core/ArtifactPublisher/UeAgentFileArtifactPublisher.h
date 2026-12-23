@@ -10,6 +10,11 @@
 namespace UE::UAI::ArtifactPublisher
 {
 	using FFileArtifactPublishError = UE::UAI::Contract::FDiagnostic;
+	inline FString GetFileArtifactOwnerMarkerPath(const FString& FinalPath)
+	{
+		return FinalPath + TEXT(".uai-artifact-owner.json");
+	}
+	class FGenerationFileGuard;
 	class UEAGENTINTERFACE_API FFileArtifactPublishRequest final
 	{
 	public:
@@ -78,6 +83,14 @@ namespace UE::UAI::ArtifactPublisher
 	};
 
 	
+
+	struct FVerifiedFileArtifactOwner
+	{
+		FString ArtifactId, PublisherOwnerId, MarkerHash;
+	};
+	/** Check the v1 marker's recorded fields against its held file. Historical markers omit kind and MIME. */
+	bool TryReadVerifiedFileOwner(const FString& Path, TConstArrayView<uint8> RequiredPrefix,
+		FGenerationFileGuard& File, FGenerationFileGuard& Marker, FVerifiedFileArtifactOwner& Out);
 
 	// A failure after verified publication retains OutReference and reports artifact_published=true;
 	// callers must forward the diagnostic so cleanup failure is not mistaken for an unchanged destination.

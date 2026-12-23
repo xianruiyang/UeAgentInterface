@@ -10,12 +10,18 @@ namespace UE::UAI::Composition::HjsonImport
 {
 	class FPreparedAuthoringImport;
 	struct FSemanticWorkspaceChangeProjection;
+	struct FNativePreviewEdit
+	{
+		FString Source,Asset,Target,Group,ProfileIndex,Profile;
+		TSharedPtr<FJsonValue> Descriptor;
+	};
 
 	class FPreviewWorkspaceApply
 	{
 	public:
 		bool Prepare(const FPreparedAuthoringImport& Import,
 			FSemanticWorkspaceChangeProjection& Projection, HjsonWorkspace::FWorkspaceError& Error);
+		bool PrepareNative(const TArray<FNativePreviewEdit>& Edits,HjsonWorkspace::FWorkspaceError& Error);
 		bool HasChanges() const { return !Profiles.IsEmpty() || !Locals.IsEmpty(); }
 		bool Apply(HjsonWorkspace::FWorkspaceError& Error);
 		bool Verify(HjsonWorkspace::FWorkspaceError& Error);

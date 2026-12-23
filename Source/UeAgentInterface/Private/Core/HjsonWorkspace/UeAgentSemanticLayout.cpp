@@ -20,7 +20,9 @@
 #include "Utilities/UeAgentStructuredHjsonFormatter.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
+#include "Async/ParallelFor.h"
 #include "Containers/StringConv.h"
+#include "String/BytesToHex.h"
 #include "Containers/StaticArray.h"
 #include "Misc/ScopeExit.h"
 #include "Dom/JsonObject.h"
@@ -60,6 +62,7 @@ namespace UE::UAI::HjsonWorkspace
 		};
 		thread_local TWeakPtr<const FAuthoringModel> PreviousCompiledModel;
 		thread_local FWorkspaceLayoutPlanPtr PreviousLayout;
+		thread_local bool bPreviousLayoutWithoutBindings = false;
 		thread_local TMap<EUeAgentResourceDimension, int64> PreviousLayoutCharges;
 		// Resolver and capture own different live immutable units. A single last
 		// model slot would evict each other; keep only bounded weak-storage memos.
@@ -526,9 +529,8 @@ namespace UE::UAI::HjsonWorkspace
 
 		template<typename RefMap> TSharedPtr<FJsonObject> SemanticModelUnitJson(
 			const FSemanticUnit& Unit, FWorkspaceError& OutError,
-			const RefMap* PublicRefs)
+			const RefMap* PublicRefs, bool bValuesOnly)
 		{
-			TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
 			TSharedRef<FJsonObject> Values = MakeShared<FJsonObject>();
 			TArray<FString> ValueKeys;
 			Unit.VisitValues([&](const FString& Key, const auto&) { ValueKeys.Add(Key); return true; });
@@ -549,6 +551,8 @@ namespace UE::UAI::HjsonWorkspace
 				}
 				Values->SetField(Key, MoveTemp(Value));
 			}
+			if (bValuesOnly) return Values;
+			TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
 			Row->SetObjectField(TEXT("values"), Values);
 			if (Unit.GetUnitKind() == ESemanticUnitKind::ItemState && !Unit.GetFieldSetRef().IsEmpty())
 			{
@@ -858,24 +862,17 @@ namespace UE::UAI::HjsonWorkspace
 
 		FString FormatSha256Digest(const uint8* Digest)
 		{
-			FString Hex;
-			Hex.Reserve(SHA256_DIGEST_LENGTH * 2);
-			for (int32 Index = 0; Index < SHA256_DIGEST_LENGTH; ++Index)
-			{
-				Hex.Appendf(TEXT("%02x"), Digest[Index]);
-			}
-			return TEXT("sha256:") + Hex;
+			TCHAR Hex[SHA256_DIGEST_LENGTH * 2];
+			UE::String::BytesToHexLower(MakeArrayView(Digest, SHA256_DIGEST_LENGTH), Hex);
+			FString Result(TEXT("sha256:"));
+			Result.AppendChars(Hex, UE_ARRAY_COUNT(Hex));
+			return Result;
 		}
 		FString HashBytes(const uint8* Data, int32 Size)
 		{
 			uint8 Digest[SHA256_DIGEST_LENGTH] = {};
 			SHA256(Data, Size, Digest);
 			return FormatSha256Digest(Digest);
-		}
-		FString HashText(const FString& Value)
-		{
-			const FTCHARToUTF8 Utf8(*Value, Value.Len());
-			return HashBytes(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
 		}
 
 		template<typename TMaterial> void AppendUnitMaterial(TMaterial& Material, const FSemanticUnit& Unit)
@@ -1022,34 +1019,47 @@ namespace UE::UAI::HjsonWorkspace
 			return FString();
 		}
 
-		FString ReadSemanticString(
-			const FSemanticUnit& Unit,
-			const TCHAR* Field)
+		struct FSemanticStringFields
 		{
-			if (const FUeAgentCanonicalValueRef* Direct =
-				Unit.FindValue(Field))
+			const FSemanticUnit& Unit;
+			TArray<const FUeAgentCanonicalValue*, TInlineAllocator<4>> Objects;
+			bool bVisited = false;
+			explicit FSemanticStringFields(const FSemanticUnit& InUnit) : Unit(InUnit) {}
+			FString Read(const TCHAR* Field)
 			{
-				if ((*Direct)->GetKind() == EUeAgentValueKind::String)
+				if (const auto* Direct = Unit.FindValue(Field); Direct && (*Direct)->GetKind() == EUeAgentValueKind::String)
 				{
 					const FString Name = (*Direct)->GetText().TrimStartAndEnd();
 					if (!Name.IsEmpty()) return Name;
 				}
-			}
-
-			TArray<FString> RootFields;
-			Unit.VisitValues([&](const FString& Key, const auto&) { RootFields.Add(Key); return true; });
-			RootFields.Sort();
-			for (const FString& RootField : RootFields)
-			{
-				const FUeAgentCanonicalValueRef& Value =
-					*Unit.FindValue(RootField);
-				FString Result = ReadObjectString(Value.Get(), Field);
-				if (!Result.IsEmpty())
+				if (!bVisited)
 				{
-					return Result;
+					bVisited = true;
+					const auto Observe = [&](const FUeAgentCanonicalValueRef& Value) {
+						if (Value->GetKind() == EUeAgentValueKind::Object) Objects.Add(&Value.Get());
+					};
+					if (Unit.GetValueCount() == 1)
+						Unit.VisitValues([&](const FString&, const auto& Value) { Observe(Value); return true; });
+					else if (Unit.GetValueCount() > 1)
+					{
+						TArray<FString, TInlineAllocator<4>> Keys;
+						Unit.VisitValues([&](const FString& Key, const auto&) { Keys.Add(Key); return true; });
+						Keys.Sort();
+						for (const auto& Key : Keys) Observe(*Unit.FindValue(Key));
+					}
 				}
+				for (const auto* Object : Objects)
+				{
+					FString Result = ReadObjectString(*Object, Field);
+					if (!Result.IsEmpty()) return Result;
+				}
+				return {};
 			}
-			return FString();
+		};
+
+		FString ReadSemanticString(const FSemanticUnit& Unit, const TCHAR* Field)
+		{
+			return FSemanticStringFields(Unit).Read(Field);
 		}
 
 		FString ReadPathLeaf(FString Value)
@@ -1079,7 +1089,7 @@ namespace UE::UAI::HjsonWorkspace
 			return Value.TrimStartAndEnd();
 		}
 
-		FString SemanticBusinessName(const FSemanticUnit& Unit)
+		FString SemanticBusinessName(const FSemanticUnit& Unit, FSemanticStringFields& Names)
 		{
 			// Aggregated item files and their semantic references use one naming owner.
 			if (Unit.GetUnitKind() == ESemanticUnitKind::ItemState)
@@ -1090,7 +1100,7 @@ namespace UE::UAI::HjsonWorkspace
 						|| !Unit.GetSemanticTypeRef().EndsWith(Contract.AggregatedItemSemanticSuffix)) continue;
 					for (const FString& Field : Contract.NamingPolicy.Fields)
 					{
-						const FString Candidate = MakeReadableSemanticAlias(ReadSemanticString(Unit, *Field));
+						const FString Candidate = MakeReadableSemanticAlias(Names.Read(*Field));
 						if (!Candidate.IsEmpty()) return Candidate;
 					}
 					break;
@@ -1104,7 +1114,7 @@ namespace UE::UAI::HjsonWorkspace
 				TEXT("candidate_name"), TEXT("renderer_name"), TEXT("title")})
 			{
 				const FString Candidate = MakeReadableSemanticAlias(
-					ReadSemanticString(Unit, Field));
+					Names.Read(Field));
 				if (!Candidate.IsEmpty())
 				{
 					return Candidate;
@@ -1113,9 +1123,28 @@ namespace UE::UAI::HjsonWorkspace
 			return FString();
 		}
 
-		FString SemanticAliasBase(const FSemanticUnit& Unit)
+		TOptional<FString> SemanticAliasFromValues(const FSemanticUnit& Unit, int32* PlainValueCount)
 		{
-			const FString BusinessName = SemanticBusinessName(Unit);
+			// A scalar property stored under these keys has neither a naming field
+			// nor a child object containing one. Inspect the original value once.
+			if (Unit.GetUnitKind() == ESemanticUnitKind::PropertySet && Unit.HasInlinePropertyValue())
+			{
+				bool bPlainValue = false;
+				Unit.VisitValues([&](const FString& Key, const FUeAgentCanonicalValueRef& Value) {
+					const auto Kind = Value->GetKind();
+					bPlainValue = (Key == TEXT("literal") || Key == TEXT("selected") || Key == TEXT("value"))
+						&& (Kind == EUeAgentValueKind::Boolean || Kind == EUeAgentValueKind::Integer
+							|| Kind == EUeAgentValueKind::Decimal || Kind == EUeAgentValueKind::String);
+					return false;
+				});
+				if (bPlainValue)
+				{
+					if (PlainValueCount) ++*PlainValueCount;
+					return {};
+				}
+			}
+			FSemanticStringFields Names(Unit);
+			const FString BusinessName = SemanticBusinessName(Unit, Names);
 			if (!BusinessName.IsEmpty()) return BusinessName;
 			if (Unit.GetRole() == TEXT("property_definition"))
 			{
@@ -1124,7 +1153,7 @@ namespace UE::UAI::HjsonWorkspace
 				for (const TCHAR* Field : {TEXT("struct_path"), TEXT("enum_path"),
 					TEXT("class_path"), TEXT("type_id"), TEXT("kind")})
 				{
-					const FString TypeName = ReadPathLeaf(ReadSemanticString(Unit, Field));
+					const FString TypeName = ReadPathLeaf(Names.Read(Field));
 					if (!TypeName.IsEmpty() && !IsOpaqueSemanticIdentity(TypeName))
 						return MakeReadableSemanticAlias(TypeName);
 				}
@@ -1132,7 +1161,7 @@ namespace UE::UAI::HjsonWorkspace
 			for (const TCHAR* Field : {
 				TEXT("asset_path"), TEXT("object_path"), TEXT("target_ref")})
 			{
-				const FString Source = ReadPathLeaf(ReadSemanticString(Unit, Field));
+				const FString Source = ReadPathLeaf(Names.Read(Field));
 				if (IsOpaqueSemanticIdentity(Source)) continue;
 				const FString Candidate = MakeReadableSemanticAlias(Source);
 				if (!Candidate.IsEmpty())
@@ -1141,6 +1170,34 @@ namespace UE::UAI::HjsonWorkspace
 				}
 			}
 
+			return {};
+		}
+
+		// Compiled units keep their exact immutable field strings alive throughout
+		// layout. Alias selection and file placement use the same SafeSegment spelling.
+		struct FLayoutFieldSpellings
+		{
+			struct FSpelling { FString Segment; bool bUsableAlias = false; };
+			TMap<const FString*, FSpelling> Fields;
+			int32 Reuses = 0;
+			const FSpelling* FindOrMake(const FString& Field)
+			{
+				if (const auto* Existing = Fields.Find(&Field)) { ++Reuses; return Existing; }
+				if (Field.IsEmpty() || Field.Len() > 256 || Fields.Num() >= 1024) return nullptr;
+				auto& Added = Fields.Add(&Field);
+				Added.Segment = SafeSegment(Field);
+				Added.bUsableAlias = !Added.Segment.IsEmpty() && !IsOpaqueSemanticIdentity(Field);
+				return &Added;
+			}
+		};
+
+		FString SemanticAliasBase(const FSemanticUnit& Unit, int32* PlainValueCount = nullptr, FLayoutFieldSpellings* FieldNames = nullptr)
+		{
+			auto FromValues = SemanticAliasFromValues(Unit, PlainValueCount);
+			if (FromValues.IsSet()) return MoveTemp(FromValues.GetValue());
+			if (FieldNames && Unit.GetUnitKind() == ESemanticUnitKind::PropertySet)
+				if (const auto* Spelling = FieldNames->FindOrMake(Unit.GetFieldSetRef()); Spelling && Spelling->bUsableAlias)
+					return Spelling->Segment;
 			for (const FString& Fallback : {
 				Unit.GetFieldSetRef(), Unit.GetRole(),
 				Unit.GetSemanticTypeRef(), UnitKindName(Unit.GetUnitKind())})
@@ -1192,17 +1249,75 @@ namespace UE::UAI::HjsonWorkspace
 			return true;
 		}
 
-		FString StableProjectionName(const FString& Base, const FString& UnitId)
+		FString ReadableProjectionBase(const FString& Base)
 		{
-			// Identity, not content or rank. A singleton receives its final suffix
-			// immediately; later members cannot take its name or move its path.
-			return Base.Left(24) + GetStableProjectionIdentitySuffix(UnitId);
+			// Keep the existing component budget for long native field/type names.
+			if (Base.Len() <= 50) return Base;
+			int32 End = 50;
+			if (Base[End - 1] >= 0xd800 && Base[End - 1] <= 0xdbff) --End;
+			return MakeAuthoringContentPathSegment(Base.Left(End));
 		}
 
 		bool IsStableOrLegacyProjectionName(const FString& Name, const FString& Base, const FString& UnitId)
 		{
 			return IsAllocatedReadableName(Name, Base)
-				|| Name.Equals(StableProjectionName(Base, UnitId), ESearchCase::CaseSensitive);
+				|| (Base.Len() > 50 && IsAllocatedReadableName(Name, ReadableProjectionBase(Base)))
+				|| (Name.Len() == FMath::Min(Base.Len(), 24) + 26
+					&& Name.StartsWith(Base.Left(24) + TEXT("--"), ESearchCase::CaseSensitive)
+					&& Name.EndsWith(GetStableProjectionIdentitySuffix(UnitId), ESearchCase::CaseSensitive));
+		}
+
+		FString DefinitionNameBase(const FString& Type)
+		{
+			FString Name = Type;
+			int32 Dot = INDEX_NONE;
+			if (Type.StartsWith(TEXT("/Script/")) && Type.FindLastChar(TEXT('.'), Dot) && Dot + 1 < Type.Len())
+				Name = Type.Mid(Dot + 1);
+			return ReadableProjectionBase(MakeAuthoringContentPathSegment(Name));
+		}
+
+		bool IsUnitProjectionAlias(const FSemanticUnit& Unit, const FString& Alias, const FString& LegacyBase)
+		{
+			if (IsStableOrLegacyProjectionName(Alias, LegacyBase, Unit.GetUnitId())) return true;
+			if (Unit.GetRole() == TEXT("property_definition"))
+				if (const auto* Type = Unit.FindValue(TEXT("type")); Type && (*Type)->GetKind() == EUeAgentValueKind::Object)
+					return IsAllocatedReadableName(Alias, DefinitionNameBase(ReadablePropertyTypeName(Type->Get())));
+			return false;
+		}
+
+		FString NewProjectionAliasBase(const FSemanticUnit& Unit, const FAuthoringModel& Model,
+			int32* PlainValueCount = nullptr, FLayoutFieldSpellings* FieldNames = nullptr)
+		{
+			if (Unit.GetRole() == TEXT("property_definition"))
+			if (const auto* Name = Model.FindReadablePropertyDefinitionName(Unit.GetUnitId()))
+			{
+				if (!Name->Contains(TEXT("/")) && !Name->Contains(TEXT("\\"))) return *Name;
+				if (const auto* Type = Unit.FindValue(TEXT("type")); Type && (*Type)->GetKind() == EUeAgentValueKind::Object)
+				{
+					const FString TypeName = ReadablePropertyTypeName(Type->Get());
+					const FString Suffix = IsAllocatedReadableName(*Name, TypeName) ? Name->Mid(TypeName.Len()) : FString();
+					return DefinitionNameBase(TypeName) + Suffix;
+				}
+			}
+			return ReadableProjectionBase(SemanticAliasBase(Unit, PlainValueCount, FieldNames));
+		}
+
+		FString AllocateUnitAlias(const FSemanticUnit& Unit, const FString& Name, const TSet<FString>& Used)
+		{
+			const auto IsUsed = [&](const FString& Candidate) { return Used.Contains(Candidate.ToLower()); };
+			if (!IsUsed(Name)) return Name;
+			if (Unit.GetRole() == TEXT("property_definition"))
+				if (const auto* Type = Unit.FindValue(TEXT("type")); Type && (*Type)->GetKind() == EUeAgentValueKind::Object)
+					return AllocateReadableName(DefinitionNameBase(ReadablePropertyTypeName(Type->Get())), IsUsed);
+			return AllocateReadableName(Name, IsUsed);
+		}
+
+		FString AllocateProjectionHandle(const FString& Alias, TFunctionRef<bool(const FString&)> IsUsed)
+		{
+			FString Handle = Alias;
+			for (int32 Number = 2; IsUsed(Handle); ++Number)
+				Handle = Alias + TEXT("-") + FString::FromInt(Number);
+			return Handle;
 		}
 
 		bool ReadBoundProjectionAlias(const FSemanticUnit& Unit, const FString& PublicRef, FString& Alias)
@@ -1211,7 +1326,7 @@ namespace UE::UAI::HjsonWorkspace
 			if (!PublicRef.StartsWith(Prefix, ESearchCase::CaseSensitive)) return false;
 			Alias = PublicRef.Mid(Prefix.Len());
 			const FString Base = SemanticAliasBase(Unit);
-			if (IsStableOrLegacyProjectionName(Alias, Base, Unit.GetUnitId())) return true;
+			if (IsUnitProjectionAlias(Unit, Alias, Base)) return true;
 			// The old global allocator appended -N after the scoped alias. Read
 			// only that grammar beside its accepted unit, never by matching a name.
 			int32 Dash = INDEX_NONE;
@@ -1221,7 +1336,7 @@ namespace UE::UAI::HjsonWorkspace
 			for (TCHAR Character : Ordinal)
 				if (Character < TEXT('0') || Character > TEXT('9')) return false;
 			Alias.LeftInline(Dash);
-			return IsAllocatedReadableName(Alias, Base);
+			return IsUnitProjectionAlias(Unit, Alias, Base);
 		}
 
 		bool SameProjectionBindingIdentity(const FSemanticUnit& Unit, const FSemanticUnit& Before)
@@ -1249,56 +1364,48 @@ namespace UE::UAI::HjsonWorkspace
 			const FAuthoringModel& Model,
 			TMap<FString, FString>& OutAliases,
 			FWorkspaceError& OutError,
-			TMap<FString, TSharedPtr<const TSet<FString>>>* OutScopeNames = nullptr)
+			TMap<FString, TSharedPtr<const TSet<FString>>>* OutScopeNames = nullptr,
+			int32* PlainValueCount = nullptr, FLayoutFieldSpellings* FieldNames = nullptr)
 		{
-			struct FAliasInput
-			{
-				const FSemanticUnit* Unit = nullptr;
-				FString Scope;
-				FString Base;
-			};
-			TArray<FAliasInput> Inputs;
-			for (const FSemanticUnit& Unit : Model.GetUnits())
-			{
-				const FString Scope = SemanticAliasScope(Unit);
-				// Accepted aliases already proved their naming inputs. Fresh names
-				// are identity-qualified and cannot claim a retained bare base.
-				const FString Base = OutAliases.Contains(Unit.GetUnitId()) ? FString() : SemanticAliasBase(Unit);
-				Inputs.Add({&Unit, Scope, Base});
-			}
+			const auto& Units = Model.GetUnits();
 			TMap<FString, TSet<FString>> UsedByScope;
-			for (const FAliasInput& Input : Inputs)
-				if (const FString* Bound = OutAliases.Find(Input.Unit->GetUnitId())) {
-					auto& Used = UsedByScope.FindOrAdd(Input.Scope);
-					if (Used.Contains(Bound->ToLower()))
-						return Fail(OutError, TEXT("semantic_alias_collision"), TEXT("Two accepted semantic identities have the same alias in one scope."), Input.Unit->GetUnitId());
-					Used.Add(Bound->ToLower());
-				}
-			for (const FAliasInput& Input : Inputs)
+			// Reserve bound and preferred names in their original unit order
+			// before assigning the remaining identity-qualified names.
+			if (!OutAliases.IsEmpty())
 			{
-				if (OutAliases.Contains(Input.Unit->GetUnitId())) continue;
-				const auto* Preferred = Model.GetPreferredDefinitionBindings().Find(Input.Unit->GetUnitId());
-				if (!Preferred || !IsStableOrLegacyProjectionName(Preferred->ReadableAlias, Input.Base, Input.Unit->GetUnitId())) continue;
-				const FString Folded = Preferred->ReadableAlias.ToLower();
-				auto& Used = UsedByScope.FindOrAdd(Input.Scope);
-				if (Used.Contains(Folded)) continue;
-				Used.Add(Folded);
-				OutAliases.Add(Input.Unit->GetUnitId(), Preferred->ReadableAlias);
-			}
-			for (const FAliasInput& Input : Inputs)
-			{
-				if (OutAliases.Contains(Input.Unit->GetUnitId())) continue;
-				TSet<FString>& Used = UsedByScope.FindOrAdd(Input.Scope);
-				FString Alias = StableProjectionName(Input.Base, Input.Unit->GetUnitId());
-				if (Alias.IsEmpty() || Used.Contains(Alias.ToLower()))
+				for (const FSemanticUnit& Unit : Units)
 				{
-					return Fail(
-						OutError,
-						TEXT("semantic_alias_collision"), TEXT("A stable identity name conflicts with another bound identity; existing names were not reassigned."),
-						Input.Unit->GetUnitId());
+					const FString* Bound = OutAliases.Find(Unit.GetUnitId());
+					if (!Bound) continue;
+					auto& Used = UsedByScope.FindOrAdd(SemanticAliasScope(Unit));
+					FString Folded = Bound->ToLower();
+					if (Used.Contains(Folded))
+						return Fail(OutError, TEXT("semantic_alias_collision"), TEXT("Two accepted semantic identities have the same alias in one scope."), Unit.GetUnitId());
+					Used.Add(MoveTemp(Folded));
 				}
+			}
+			for (const FSemanticUnit& Unit : Units)
+			{
+				const FString& Id = Unit.GetUnitId();
+				if (OutAliases.Contains(Id)) continue;
+				const auto* Preferred = Model.GetPreferredDefinitionBindings().Find(Id);
+				if (!Preferred || !IsUnitProjectionAlias(Unit, Preferred->ReadableAlias, SemanticAliasBase(Unit))) continue;
+				FString Folded = Preferred->ReadableAlias.ToLower();
+				auto& Used = UsedByScope.FindOrAdd(SemanticAliasScope(Unit));
+				if (Used.Contains(Folded)) continue;
+				Used.Add(MoveTemp(Folded));
+				OutAliases.Add(Id, Preferred->ReadableAlias);
+			}
+			for (int32 Index = 0; Index < Units.Num(); ++Index)
+			{
+				const auto& Unit = Units[Index];
+				const FString& Id = Unit.GetUnitId();
+				if (OutAliases.Contains(Id)) continue;
+				TSet<FString>& Used = UsedByScope.FindOrAdd(SemanticAliasScope(Unit));
+				const FString Base = NewProjectionAliasBase(Unit, Model, PlainValueCount, FieldNames);
+				FString Alias = AllocateUnitAlias(Unit, Base, Used);
 				Used.Add(Alias.ToLower());
-				OutAliases.Add(Input.Unit->GetUnitId(), MoveTemp(Alias));
+				OutAliases.Add(Id, MoveTemp(Alias));
 			}
 			if (OutScopeNames) for (auto& Scope : UsedByScope)
 				OutScopeNames->Add(Scope.Key, MakeShared<const TSet<FString>>(MoveTemp(Scope.Value)));
@@ -1424,6 +1531,15 @@ namespace UE::UAI::HjsonWorkspace
 				&& IsGraphAuthoringStructureType(Unit.GetSemanticTypeRef());
 		}
 
+		bool HasKeyedOwnerDocument(const FSemanticUnit::FDeclarationView& Unit)
+		{
+			if (Unit.GetUnitKind() != ESemanticUnitKind::StructureState || IsGraphStructureUnit(Unit)) return false;
+			if (Unit.GetRole() == TEXT("timeline_collection")) return true;
+			for (const auto& Contract : GetKeyedItemProjectionContracts())
+				if (Unit.HasKeyedRoot(Contract.RootField)) return true;
+			return false;
+		}
+
 		// Request-local path lookup over the actual accepted naming owner. Only
 		// a name really read by a path consumer is expanded from its public ref.
 		class FLayoutNameLookup
@@ -1478,32 +1594,36 @@ namespace UE::UAI::HjsonWorkspace
 			const AliasMap& Aliases,
 			TMap<FString, FString>& OwnerBases,
 			int32& ReusedOwnerBases,
-			FWorkspaceError& OutError)
+			FWorkspaceError& OutError, FLayoutFieldSpellings* FieldNames)
 		{
-			const FString Handle =
-				Aliases.FindChecked(Unit.GetUnitId());
+			const auto Handle = [&]() -> const FString& { return Aliases.FindChecked(Unit.GetUnitId()); };
+			const auto FieldSegment = [&](const FString& Field) {
+				if (FieldNames)
+					if (const auto* Spelling = FieldNames->FindOrMake(Field)) return Spelling->Segment;
+				return SafeSegment(Field);
+			};
 			switch (Unit.GetUnitKind())
 			{
 			case ESemanticUnitKind::WorkspaceIndex:
 				return TEXT("index.hjson");
 			case ESemanticUnitKind::TargetState:
-				return TEXT("targets/") + Handle
+				return TEXT("targets/") + Handle()
 					+ TEXT("/state.hjson");
 			case ESemanticUnitKind::EntityState:
-				return TEXT("entities/") + Handle
+				return TEXT("entities/") + Handle()
 					+ TEXT("/state.hjson");
 			case ESemanticUnitKind::StructureState:
 				return IsGraphAuthoringStructureType(Unit.GetSemanticTypeRef())
-						? TEXT("graphs/") + Handle + TEXT(".hjson")
-						: TEXT("structures/") + Handle + TEXT("/structure.hjson");
+						? TEXT("graphs/") + Handle() + TEXT(".hjson")
+						: TEXT("structures/") + Handle() + TEXT("/structure.hjson");
 			case ESemanticUnitKind::ItemState:
 				return OwnerBase(Unit, Model, Aliases, OwnerBases, ReusedOwnerBases, OutError)
 					+ TEXT("/items/")
-					+ Handle
+					+ Handle()
 					+ TEXT("/state.hjson");
 			case ESemanticUnitKind::PropertySet:
 				if (Unit.GetRole().StartsWith(TEXT("preview/")))
-					return Unit.GetRole() + TEXT("/") + SafeSegment(Unit.GetFieldSetRef()) + TEXT(".hjson");
+					return Unit.GetRole() + TEXT("/") + FieldSegment(Unit.GetFieldSetRef()) + TEXT(".hjson");
 				if (Unit.GetRole() == TEXT("authored_inputs"))
 				{
 					return OwnerBase(Unit, Model, Aliases, OwnerBases, ReusedOwnerBases, OutError)
@@ -1513,7 +1633,7 @@ namespace UE::UAI::HjsonWorkspace
 					+ (Unit.GetSemanticTypeRef() == TEXT("uai.semantic.umg.slot.property")
 						? TEXT("/slot/properties/")
 						: TEXT("/properties/"))
-					+ SafeSegment(
+					+ FieldSegment(
 						Unit.GetFieldSetRef().IsEmpty()
 							? Unit.GetRole()
 							: Unit.GetFieldSetRef())
@@ -1529,7 +1649,7 @@ namespace UE::UAI::HjsonWorkspace
 				}
 				const FString Base = OwnerBase(Unit, Model, Aliases, OwnerBases, ReusedOwnerBases, OutError);
 				return SiblingRelationCount > 1
-					? Base + TEXT("/relations/") + Handle + TEXT(".hjson")
+					? Base + TEXT("/relations/") + Handle() + TEXT(".hjson")
 					: Base + TEXT("/relations.hjson");
 			}
 			case ESemanticUnitKind::OrderingState:
@@ -1542,23 +1662,23 @@ namespace UE::UAI::HjsonWorkspace
 				if (Unit.GetRole() == TEXT("property_definition"))
 				{
 					return OwnerBase(Unit, Model, Aliases, OwnerBases, ReusedOwnerBases, OutError)
-						+ TEXT("/collections/") + Handle + TEXT(".hjson");
+						+ TEXT("/collections/") + Handle() + TEXT(".hjson");
 				}
 				return OwnerBase(Unit, Model, Aliases, OwnerBases, ReusedOwnerBases, OutError)
 					+ TEXT("/collections/")
-					+ Handle
+					+ Handle()
 					+ TEXT(".hjson");
 			case ESemanticUnitKind::DependencyState:
 				return OwnerBase(Unit, Model, Aliases, OwnerBases, ReusedOwnerBases, OutError)
 					+ TEXT("/dependencies/")
-					+ Handle
+					+ Handle()
 					+ TEXT(".hjson");
 			case ESemanticUnitKind::ExternalPayloadState:
-				return TEXT("external/") + Handle
+				return TEXT("external/") + Handle()
 					+ TEXT("/state.hjson");
 			case ESemanticUnitKind::OpaqueExtension:
 			default:
-				return TEXT("extensions/") + Handle
+				return TEXT("extensions/") + Handle()
 					+ TEXT("/state.hjson");
 			}
 		}
@@ -1566,7 +1686,12 @@ namespace UE::UAI::HjsonWorkspace
 
 	FString GetStableProjectionIdentitySuffix(const FString& UnitId)
 	{
-		return TEXT("--") + HashText(UnitId).Right(24);
+		const FTCHARToUTF8 Utf8(*UnitId, UnitId.Len());
+	uint8 Digest[SHA256_DIGEST_LENGTH];
+	SHA256(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length(), Digest);
+	TCHAR Suffix[26] = { TEXT('-'), TEXT('-') };
+	UE::String::BytesToHexLower(MakeArrayView(Digest + SHA256_DIGEST_LENGTH - 12, 12), Suffix + 2);
+	return FString(UE_ARRAY_COUNT(Suffix), Suffix);
 	}
 
 	static bool ValidateSemanticValueNames(const FUnitValues& Values, const FString& UnitId,
@@ -2182,8 +2307,10 @@ namespace UE::UAI::HjsonWorkspace
 			Decoded.AppendChar(Name[I] == TEXT('0') ? TEXT('~') : TEXT('/'));
 		}
 		const auto* Type = Unit.FindValue(TEXT("type"));
-		if (!Type || (*Type)->GetKind() != EUeAgentValueKind::Object
-			|| !IsStableOrLegacyProjectionName(Decoded, ReadablePropertyTypeName(Type->Get()), Unit.GetUnitId())) return false;
+		if (!Type || (*Type)->GetKind() != EUeAgentValueKind::Object) return false;
+		const FString TypeName = ReadablePropertyTypeName(Type->Get());
+		if (!IsAllocatedReadableName(Decoded, DefinitionNameBase(TypeName))
+			&& !IsStableOrLegacyProjectionName(Decoded, TypeName, Unit.GetUnitId())) return false;
 		FWorkspaceError Error;
 		// Definition bindings cross the source/native representation boundary.
 		// Use the existing exact canonical-row byte grammar on both sides, as
@@ -2192,22 +2319,10 @@ namespace UE::UAI::HjsonWorkspace
 		OutBinding.DefinitionName = MoveTemp(Decoded);
 		// Global handles can append -N to a scoped readable alias. Only this
 		// owner's exact allocation grammar can recover that optional hint.
-		if (PublicRef.StartsWith(TEXT("collection:"), ESearchCase::CaseSensitive)) {
-			FString Alias = PublicRef.Mid(11);
-			const FString Base = SemanticAliasBase(Unit);
-			if (!IsStableOrLegacyProjectionName(Alias, Base, Unit.GetUnitId())) {
-				int32 Dash = INDEX_NONE;
-				if (Alias.FindLastChar(TEXT('-'), Dash)) {
-					const FString Ordinal = Alias.Mid(Dash + 1);
-					bool bOrdinal = !Ordinal.IsEmpty() && Ordinal[0] != TEXT('0') && Ordinal != TEXT("1");
-					for (TCHAR Character : Ordinal) bOrdinal &= Character >= TEXT('0') && Character <= TEXT('9');
-					if (bOrdinal) Alias.LeftInline(Dash);
-				}
-			}
-			if (IsStableOrLegacyProjectionName(Alias, Base, Unit.GetUnitId())) {
-				OutBinding.ReadableAlias = MoveTemp(Alias);
-				OutBinding.PublicRef = PublicRef;
-			}
+		FString Alias;
+		if (ReadBoundProjectionAlias(Unit, PublicRef, Alias)) {
+			OutBinding.ReadableAlias = MoveTemp(Alias);
+			OutBinding.PublicRef = PublicRef;
 		}
 		return true;
 	}
@@ -2267,8 +2382,17 @@ namespace UE::UAI::HjsonWorkspace
 			if (!Unit) return false;
 			const auto* Type = Unit->FindValue(TEXT("type"));
 			if (Type && (*Type)->GetKind() == EUeAgentValueKind::Object)
+			{
+				auto& Definition = ReadablePropertyDefinitionNames.Add(Declaration.GetUnitId());
+				Definition.Type = ReadablePropertyTypeName(Type->Get());
+				if (HasOwnedCompiledUnits())
+				{
+					const int32 Slot = FindUnitIndex(Declaration.GetUnitId());
+					if (Units.IsValidIndex(Slot) && &Units[Slot] == Unit) Definition.CompiledSlot = Slot;
+				}
 				DefinitionsByOwner.FindOrAdd(Declaration.GetOwnerRef())
-					.FindOrAdd(ReadablePropertyTypeName(Type->Get())).Add(Declaration.GetUnitId());
+					.FindOrAdd(Definition.Type).Add(Declaration.GetUnitId());
+			}
 			return true;
 		});
 		for (auto& Owner : DefinitionsByOwner)
@@ -2285,20 +2409,30 @@ namespace UE::UAI::HjsonWorkspace
 				for (const FString& Definition : Definitions)
 				{
 					const auto* Preferred = PreferredDefinitionBindings.Find(Definition);
-					if (!Preferred || !IsStableOrLegacyProjectionName(Preferred->DefinitionName, Name, Definition)) continue;
+					if (!Preferred || (!IsAllocatedReadableName(Preferred->DefinitionName, Name)
+						&& !IsStableOrLegacyProjectionName(Preferred->DefinitionName, ReadablePropertyDefinitionNames.FindChecked(Definition).Type, Definition))) continue;
 					const FString Folded = Preferred->DefinitionName.ToLower();
 					if (Used.Contains(Folded) || (!Preferred->DefinitionName.Equals(Name, ESearchCase::IgnoreCase)
 						&& Reserved.Contains(Folded))) continue;
 					Used.Add(Folded);
-					ReadablePropertyDefinitionNames.Add(Definition, Preferred->DefinitionName);
+					ReadablePropertyDefinitionNames.FindChecked(Definition).Name = Preferred->DefinitionName;
 				}
-				for (const FString& Definition : Definitions)
+			}
+			for (const FString& Name : Names)
+			{
+				for (const FString& Definition : Owner.Value.FindChecked(Name))
 				{
-					if (ReadablePropertyDefinitionNames.Contains(Definition)) continue;
-					const FString Alias = StableProjectionName(Name, Definition);
-					if (Used.Contains(Alias.ToLower())) { DefinitionProjectionCollision = Definition; return; }
-					Used.Add(Alias.ToLower());
-					ReadablePropertyDefinitionNames.Add(Definition, Alias);
+					auto& Projected = ReadablePropertyDefinitionNames.FindChecked(Definition);
+					if (!Projected.Name.IsEmpty()) continue;
+					const FString Base = ReadableProjectionBase(Name);
+					const FString Alias = AllocateReadableName(Base, [&](const FString& Candidate) {
+						return Used.Contains(Candidate.ToLower())
+							|| (Candidate != Base && Reserved.Contains(Candidate.ToLower()));
+					});
+					bool bAlreadyUsed = false;
+					Used.Add(Alias.ToLower(), &bAlreadyUsed);
+					if (bAlreadyUsed) { DefinitionProjectionCollision = Definition; return; }
+					Projected.Name = Alias;
 				}
 			}
 		}
@@ -2362,7 +2496,7 @@ namespace UE::UAI::HjsonWorkspace
 
 	const FString* FAuthoringModel::FindReadablePropertyDefinitionName(const FString& UnitId) const
 	{
-		if (const auto* Name = ReadablePropertyDefinitionNames.Find(UnitId)) return Name;
+		if (const auto* Projected = ReadablePropertyDefinitionNames.Find(UnitId); Projected && !Projected->Name.IsEmpty()) return &Projected->Name;
 		if (SourceRows) return SourceRows->FindReadablePropertyDefinitionName(UnitId);
 		if (PublicationValues) {
 			if (const auto* Existing = PublishedDefinitionBindings.Find(UnitId)) return Existing->IsValid() ? &(*Existing)->DefinitionName : nullptr;
@@ -2370,6 +2504,16 @@ namespace UE::UAI::HjsonWorkspace
 			PublishedDefinitionBindings.Add(UnitId, Binding);
 			if (Binding) return &Binding->DefinitionName;
 		}
+		return nullptr;
+	}
+	const FString* FAuthoringModel::FindCompiledReadableType(const FSemanticUnit& Definition) const
+	{
+		// A directory or overlay may supply another value under the same id.
+		// Only the very definition whose descriptor produced this spelling qualifies.
+		if (!HasOwnedCompiledUnits()) return nullptr;
+		const auto* Projected = ReadablePropertyDefinitionNames.Find(Definition.GetUnitId());
+		if (Projected && Units.IsValidIndex(Projected->CompiledSlot) && &Units[Projected->CompiledSlot] == &Definition)
+			return &Projected->Type;
 		return nullptr;
 	}
 	const TMap<FString, FDefinitionProjectionBinding>& FAuthoringModel::GetPreferredDefinitionBindings() const
@@ -2508,6 +2652,11 @@ namespace UE::UAI::HjsonWorkspace
 	FString FAuthoringModel::GetRowHashAt(int32 Index) const
 	{
 		const auto& Declaration = GetDeclarations()[Index];
+		if (IsCompiled() && !SourceRows && !PublicationValues && RebasedValues.IsEmpty() && Units.IsValidIndex(Index)) {
+			const auto& Unit = Units[Index];
+			// Both views borrow the same immutable identity in an owned slot.
+			if (&Unit.GetUnitId() == &Declaration.GetUnitId()) return Unit.GetPublicRowHash();
+		}
 		return ReadRowHashByIdentity(Declaration.GetUnitId());
 	}
 	FString FAuthoringModel::ReadRowHashByIdentity(const FString& UnitId) const
@@ -2627,6 +2776,31 @@ namespace UE::UAI::HjsonWorkspace
 				if (Units[Index].GetTargetIdentityKey() == TargetIdentity) Matches.Add(&Units[Index]);
 		return Matches;
 	}
+	TMap<FString, TArray<FString>> FAuthoringModel::FindUnitIdsForTargetIdentities(const TArray<FString>& Targets) const
+	{
+		TMap<FString, TArray<FString>> Matches;
+		if (Targets.IsEmpty()) return Matches;
+		TSet<FString> Requested;
+		for (const FString& Target : Targets) Requested.Add(Target);
+		const auto Add = [&](const FSemanticUnit::FDeclarationView& Declaration) {
+			if (Requested.Contains(Declaration.GetTargetIdentityKey()))
+				Matches.FindOrAdd(Declaration.GetTargetIdentityKey()).AddUnique(Declaration.GetUnitId());
+		};
+		if (bScopedOutputEnumeration) {
+			for (const auto& Declaration : *DeclarationDirectory)
+				if (const auto Current = FindDeclaration(Declaration.GetUnitId())) Add(*Current);
+		} else if (PublicationValues) {
+			if (PublicationValues->GetPublishedUnitCount().IsSet()) PublicationValues->VisitPublishedTargetIdentities(Targets, Add);
+			else for (const auto& Declaration : GetDeclarations()) Add(Declaration);
+		} else if (SourceRows) {
+			const auto SourceMatches = SourceRows->FindUnitIdsForTargetIdentities(Targets);
+			for (const auto& Pair : SourceMatches) for (const FString& Id : Pair.Value)
+				if (const auto Current = FindDeclaration(Id); Current && Current->GetTargetIdentityKey() == Pair.Key) Add(*Current);
+			for (const auto& Pair : RebasedValues) if (!RemovedUnitIds.Contains(Pair.Key)) Add(Pair.Value.GetDeclaration());
+		} else for (const auto& Unit : Units) Add(Unit.GetDeclaration());
+		return Matches;
+	}
+
 	TArray<const FSemanticUnit*> FAuthoringModel::FindUnitsForSemanticType(const FString& SemanticType) const
 	{
 		TArray<const FSemanticUnit*> Matches;
@@ -3024,6 +3198,7 @@ namespace UE::UAI::HjsonWorkspace
 
 	FString MakeReadableSemanticAlias(const FString& Value)
 	{
+		if (Value.IsEmpty()) return {};
 		const FString Candidate = SafeSegment(Value);
 		if (IsExplicitGuidName(Candidate))
 			return FString();
@@ -3049,8 +3224,7 @@ namespace UE::UAI::HjsonWorkspace
 			if (Slot.Document) return bPhysical ? &Slot.Document->PhysicalAt(Slot.Row) : &Slot.Document->Rows[Slot.Row].LogicalPath;
 			return bPhysical ? (Slot.bPhysical ? &Slot.Physical : nullptr) : (Slot.bLogical ? &Slot.Logical : nullptr);
 		}
-		template <typename TUnit, typename StringType> void SetValue(const TUnit& Unit, bool bPhysical, StringType&& Text) {
-			const int32 At = Index(Unit);
+		template <typename StringType> void SetValue(int32 At, bool bPhysical, StringType&& Text) {
 			if (const auto* Old = Value(At, bPhysical); Old && (Old == &Text || Old->Equals(Text, ESearchCase::CaseSensitive))) return;
 			auto& Slot = Slots[At];
 			if (Slot.Document) {
@@ -3067,26 +3241,23 @@ namespace UE::UAI::HjsonWorkspace
 		{
 			FMutableLayoutPlacements& Owner;
 			EColumn Kind;
-			const FString* At(int32 Index) const {
+		public:
+			FColumn(FMutableLayoutPlacements& InOwner, EColumn InKind) : Owner(InOwner), Kind(InKind) {}
+			const FString* FindAt(int32 Index) const {
 				if (Kind == EColumn::BoundPhysical && !Owner.Bound[Index]) return nullptr;
 				return Owner.Value(Index, Kind != EColumn::Logical);
 			}
-		public:
-			FColumn(FMutableLayoutPlacements& InOwner, EColumn InKind) : Owner(InOwner), Kind(InKind) {}
-			const FString* Find(const FString& Id) const { const int32 Index = Owner.Model.FindUnitIndex(Id); return Index == INDEX_NONE ? nullptr : At(Index); }
-			template <typename TUnit> const FString* Find(const TUnit& Unit) const { return At(Owner.Index(Unit)); }
-			const FString& FindChecked(const FString& Id) const { const auto* Text = Find(Id); check(Text); return *Text; }
-			template <typename TUnit> const FString& FindChecked(const TUnit& Unit) const { const auto* Text = Find(Unit); check(Text); return *Text; }
+			const FString* Find(const FString& Id) const { const int32 Index = Owner.Model.FindUnitIndex(Id); return Index == INDEX_NONE ? nullptr : FindAt(Index); }
+			const FString& FindCheckedAt(int32 Index) const { const auto* Text = FindAt(Index); check(Text); return *Text; }
+			const FString& FindChecked(const FSemanticUnit::FDeclarationView& Unit) const { return FindCheckedAt(Owner.Index(Unit)); }
 			bool Contains(const FString& Id) const { return Find(Id) != nullptr; }
-			template <typename TUnit> bool Contains(const TUnit& Unit) const { return Find(Unit) != nullptr; }
-			template <typename TUnit> void Set(const TUnit& Unit, const FString& Text) { Owner.SetValue(Unit, Kind != EColumn::Logical, Text); }
-			template <typename TUnit> void Set(const TUnit& Unit, FString&& Text) { Owner.SetValue(Unit, Kind != EColumn::Logical, MoveTemp(Text)); }
+			template <typename StringType> void SetAt(int32 Index, StringType&& Text) { Owner.SetValue(Index, Kind != EColumn::Logical, Forward<StringType>(Text)); }
 			struct FPair { const FString& Key; const FString& Value; };
 			struct FIterator
 			{
 				const FColumn* Column; int32 Position;
-				void Seek() { while (Position < Column->Owner.Slots.Num() && !Column->At(Position)) ++Position; }
-				FPair operator*() const { return {Column->Owner.Model.GetDeclarations()[Position].GetUnitId(), *Column->At(Position)}; }
+				void Seek() { while (Position < Column->Owner.Slots.Num() && !Column->FindAt(Position)) ++Position; }
+				FPair operator*() const { return {Column->Owner.Model.GetDeclarations()[Position].GetUnitId(), *Column->FindAt(Position)}; }
 				FIterator& operator++() { ++Position; Seek(); return *this; }
 				bool operator!=(const FIterator& Other) const { return Column != Other.Column || Position != Other.Position; }
 			};
@@ -3101,7 +3272,7 @@ namespace UE::UAI::HjsonWorkspace
 			if (Old && Old->Document->Rows[Old->Index].LogicalPath.Equals(Logical, ESearchCase::CaseSensitive)
 				&& Old->Document->PhysicalAt(Old->Index).Equals(Physical, ESearchCase::CaseSensitive)) {
 				Slots[At].Document = Old->Document; Slots[At].Row = Old->Index;
-			} else { SetValue(Unit, false, Logical); SetValue(Unit, true, Physical); }
+			} else { SetValue(At, false, Logical); SetValue(At, true, Physical); }
 			Bound[At] = true;
 		}
 		TSharedRef<const FWorkspacePlacementStorage> Freeze(const TMap<FString, TArray<int32>>& Groups,
@@ -3164,10 +3335,61 @@ namespace UE::UAI::HjsonWorkspace
 		}
 	};
 
-	template <typename PlacementType, typename AliasMap> bool TryBuildAuthoringContentDirectoriesImpl(const FAuthoringModel& Model,
-		const PlacementType& Placements, TMap<FString, FString>& OutDirectories, FWorkspaceError& OutError,
+	class FLayoutContentDirectories
+	{
+	public:
+		struct FDirectory {
+			explicit FDirectory(FString&& InPath) : Path(MoveTemp(InPath)) {}
+			FString Path;
+			FString PropertiesPath;
+			uint32 PropertiesHash = 0;
+		};
+	private:
+		struct FEntry {
+			TUniquePtr<FDirectory> Owned;
+			FDirectory* Directory = nullptr;
+		};
+		TMap<FString, FEntry> Paths;
+	public:
+		void Reset() { Paths.Reset(); }
+		bool Contains(const FString& Id) const { return Paths.Contains(Id); }
+		const FString& FindChecked(const FString& Id) const { return Paths.FindChecked(Id).Directory->Path; }
+		void Add(const FString& Id, FString&& Path) {
+			auto& Entry = Paths.Add(Id);
+			Entry.Owned = MakeUnique<FDirectory>(MoveTemp(Path));
+			Entry.Directory = Entry.Owned.Get();
+		}
+		void Inherit(const FString& Id, const FString& Owner) {
+			// The resolved directory is stable while the map adds more units.
+			FDirectory* Directory = Paths.FindChecked(Owner).Directory;
+			Paths.Add(Id).Directory = Directory;
+		}
+		const FDirectory& PropertiesFor(const FString& Id) {
+			auto& Directory = *Paths.FindChecked(Id).Directory;
+			if (Directory.PropertiesPath.IsEmpty()) {
+				Directory.PropertiesPath = Directory.Path / PropertyDocumentName::Properties;
+				Directory.PropertiesHash = GetTypeHash(Directory.PropertiesPath);
+			}
+			return Directory;
+		}
+	};
+
+	static void InheritContentDirectory(TMap<FString, FString>& Directories, const FString& UnitId, const FString& OwnerId)
+	{
+		FString Directory = Directories.FindChecked(OwnerId);
+		Directories.Add(UnitId, MoveTemp(Directory));
+	}
+
+	static void InheritContentDirectory(FLayoutContentDirectories& Directories, const FString& UnitId, const FString& OwnerId)
+	{
+		Directories.Inherit(UnitId, OwnerId);
+	}
+
+	template <typename PlacementType, typename AliasMap, typename DirectoryMap> bool TryBuildAuthoringContentDirectoriesImpl(const FAuthoringModel& Model,
+		const PlacementType& Placements, DirectoryMap& OutDirectories, FWorkspaceError& OutError,
 		const PlacementType* ProvenPlacements, const AliasMap* ReadableAliases, bool bOnlyUnprovenUnits,
-		const FSemanticUnit::FDeclarationView* Selected = nullptr)
+		const FSemanticUnit::FDeclarationView* Selected = nullptr, const TBitArray<>* AcceptedIdentities = nullptr,
+		const TMap<FString, FString>* AcceptedOwnerFiles = nullptr)
 	{
 		OutDirectories.Reset();
 		TMap<FString, FString> ProvenDirectories;
@@ -3184,6 +3406,9 @@ namespace UE::UAI::HjsonWorkspace
 			case ESemanticUnitKind::TargetState:
 			case ESemanticUnitKind::EntityState:
 			case ESemanticUnitKind::ItemState: DirectoryOwner = Unit->GetUnitId(); break;
+			case ESemanticUnitKind::StructureState:
+				if (HasKeyedOwnerDocument(*Unit)) DirectoryOwner = Unit->GetUnitId();
+				break;
 			case ESemanticUnitKind::PropertySet:
 				if (!Unit->GetRole().StartsWith(TEXT("preview/"))) DirectoryOwner = Unit->GetOwnerRef();
 				break;
@@ -3206,6 +3431,12 @@ namespace UE::UAI::HjsonWorkspace
 		TSet<FString> Visiting;
 		TSet<FString> UsedDirectories;
 		for (const auto& Proven : ProvenDirectories) UsedDirectories.Add(Proven.Value.ToLower());
+		TMap<FString, FString> PublishedChildDirectories;
+		if (AcceptedOwnerFiles) for (const auto& File : *AcceptedOwnerFiles) {
+			const auto Unit = Model.FindDeclaration(File.Key);
+			if (Unit && (Unit->GetUnitKind() == ESemanticUnitKind::ItemState || HasKeyedOwnerDocument(*Unit)))
+				PublishedChildDirectories.Add(FPaths::GetPath(File.Value).ToLower(), File.Key);
+		}
 		TFunction<bool(const FSemanticUnit::FDeclarationView&)> Resolve = [&](const FSemanticUnit::FDeclarationView& Unit)
 		{
 			if (OutDirectories.Contains(Unit.GetUnitId())) return true;
@@ -3223,6 +3454,11 @@ namespace UE::UAI::HjsonWorkspace
 			else
 			{
 				if (!Resolve(*Owner)) return false;
+				if (Role == EAuthoringContentDirectory::Inherited) {
+					InheritContentDirectory(OutDirectories, Unit.GetUnitId(), Owner->GetUnitId());
+					Visiting.Remove(Unit.GetUnitId());
+					return true;
+				}
 				Directory = OutDirectories.FindChecked(Owner->GetUnitId());
 				FString OwnedPath;
 				if (Role == EAuthoringContentDirectory::NamedChild)
@@ -3245,19 +3481,38 @@ namespace UE::UAI::HjsonWorkspace
 						OwnedPath = TEXT("emitters/") + MakeAuthoringContentPathSegment(Emitter);
 					else
 					{
-						// Every owned container needs its own directory, even when no
-						// display name was captured. Reuse the public alias fallback;
-						// inheriting the parent's directory merges unrelated properties.
-						const FString* BoundAlias = ReadableAliases ? ReadableAliases->Find(Unit.GetUnitId()) : nullptr;
+						const FString Folder = IsGraphStructureUnit(Unit) ? TEXT("graphs") : TEXT("items");
+						const FString Parent = Directory / Folder;
+						const FString& Id = Unit.GetUnitId();
 						FString Name;
-						if (BoundAlias) Name = *BoundAlias;
-						else {
-							const auto* Value = Model.FindUnit(Unit.GetUnitId());
-							if (!Value) { Model.CheckValueReadResult(OutError); return false; }
-							Name = StableProjectionName(SemanticAliasBase(*Value), Unit.GetUnitId());
+						if (const FString* File = AcceptedOwnerFiles ? AcceptedOwnerFiles->Find(Id) : nullptr) {
+							const FString PreviousDirectory = FPaths::GetPath(*File);
+							if (FPaths::GetPath(PreviousDirectory) == Parent)
+								Name = FPaths::GetCleanFilename(PreviousDirectory);
 						}
-						OwnedPath = (IsGraphStructureUnit(Unit) ? TEXT("graphs/") : TEXT("items/"))
-							+ MakeAuthoringContentPathSegment(Name);
+						const bool bAccepted = !AcceptedIdentities || (*AcceptedIdentities)[Model.FindUnitIndex(Id)];
+						if (Name.IsEmpty() && bAccepted && ReadableAliases)
+							if (const FString* Alias = ReadableAliases->Find(Id)) Name = MakeAuthoringContentPathSegment(*Alias);
+						if (Name.IsEmpty()) {
+							FString Base, CollectionPath;
+							if (Unit.GetRole() == TEXT("timeline_collection") && Unit.GetUnitKind() == ESemanticUnitKind::StructureState
+								&& Unit.GetSemanticTypeRef().Split(TEXT("#"), nullptr, &CollectionPath)) {
+								const FString Field = FPaths::GetCleanFilename(CollectionPath);
+								if (Unit.HasKeyedRoot(Field)) Base = Field;
+							}
+							if (Base.IsEmpty()) {
+								const auto* Value = Model.FindUnit(Id);
+								if (!Value) { Model.CheckValueReadResult(OutError); return false; }
+								Base = SemanticAliasBase(*Value);
+							}
+							Base = MakeAuthoringContentPathSegment(ReadableProjectionBase(Base));
+							Name = AllocateReadableName(Base, [&](const FString& Candidate) {
+								const FString Path = (Parent / Candidate).ToLower();
+								const auto* Published = PublishedChildDirectories.Find(Path);
+								return UsedDirectories.Contains(Path) || (Published && *Published != Id);
+							});
+						}
+						OwnedPath = Folder / Name;
 					}
 				}
 				if (!OwnedPath.IsEmpty())
@@ -3287,7 +3542,7 @@ namespace UE::UAI::HjsonWorkspace
 		const auto Child = Model.FindDeclaration(Id);
 		if (!Child) return Fail(OutError, TEXT("semantic_owner_directory_missing"), TEXT("The moved directory has no accepted owner declaration."), Id);
 		if (IsGraphStructureUnit(*Child) || HasGraphStructureAncestor(*Child, Model)) return true;
-		TMap<FString, FString> Placements, Aliases, Directories;
+		TMap<FString, FString> Placements, Proven, Aliases, Directories;
 		TSet<FString> Visited;
 		for (auto Unit = Child; Unit; Unit = Model.FindDeclaration(Unit->GetOwnerRef())) {
 			const FString UnitId = Unit->GetUnitId();
@@ -3297,7 +3552,10 @@ namespace UE::UAI::HjsonWorkspace
 			if (Role == EAuthoringContentDirectory::Inherited) continue;
 			if (!Inventory.VisitUnit(UnitId, [&](const FAcceptedWorkspaceInventoryRow& Row) {
 				if (Role == EAuthoringContentDirectory::Placement) Placements.Add(UnitId, Row.DocumentPath);
-				else {
+				else if (!Row.DocumentPath.StartsWith(TEXT(".uai/"))
+					&& (Unit->GetUnitKind() == ESemanticUnitKind::ItemState || HasKeyedOwnerDocument(*Unit))) {
+					Proven.Add(UnitId, Row.DocumentPath);
+				} else {
 					const auto* Value = Model.FindUnit(UnitId);
 					if (!Value || !ReadBoundProjectionAlias(*Value, Row.PublicRef, Aliases.FindOrAdd(UnitId))) return false;
 				}
@@ -3306,10 +3564,10 @@ namespace UE::UAI::HjsonWorkspace
 				if (!Model.CheckValueReadResult(OutError)) return false;
 				return Fail(OutError, TEXT("semantic_owner_directory_missing"), TEXT("The moved directory's accepted placement or readable name is unavailable."), UnitId);
 			}
-			if (Role == EAuthoringContentDirectory::Placement) break;
+			if (Role == EAuthoringContentDirectory::Placement || Proven.Contains(UnitId)) break;
 		}
 		if (!TryBuildAuthoringContentDirectoriesImpl(Model, Placements, Directories, OutError,
-			static_cast<const TMap<FString, FString>*>(nullptr), &Aliases, false, &Child.GetValue())) return false;
+			&Proven, &Aliases, false, &Child.GetValue())) return false;
 		OutDirectory = Directories.FindChecked(Id);
 		return true;
 	}
@@ -3522,7 +3780,7 @@ namespace UE::UAI::HjsonWorkspace
 
 	template<typename RefMap> static bool TryBuildSemanticModelUnitRowImpl(const FSemanticUnit& Unit,
 		TSharedPtr<FJsonObject>& OutRow, FWorkspaceError& OutError, const RefMap* PublicRefs,
-		const FString& SourceFile)
+		const FString& SourceFile, bool bValuesOnly = false)
 	{
 		OutRow.Reset();
 		OutError.Reset();
@@ -3531,7 +3789,7 @@ namespace UE::UAI::HjsonWorkspace
 			OutError.SetFailure(Unit.GetValidationDiagnostic(), SourceFile);
 			return false;
 		}
-		OutRow = SemanticModelUnitJson(Unit, OutError, PublicRefs);
+		OutRow = SemanticModelUnitJson(Unit, OutError, PublicRefs, bValuesOnly);
 		if (!OutRow.IsValid()) OutError.SetFailure(OutError.GetDiagnostic(), SourceFile);
 		return OutRow.IsValid();
 	}
@@ -3546,6 +3804,12 @@ namespace UE::UAI::HjsonWorkspace
 		const FString& SourceFile)
 	{
 		return TryBuildSemanticModelUnitRowImpl(Unit, OutRow, OutError, &PublicRefs, SourceFile);
+	}
+
+	bool TryBuildSemanticModelUnitValues(const FSemanticUnit& Unit,
+		TSharedPtr<FJsonObject>& OutValues, FWorkspaceError& OutError, const FString& SourceFile)
+	{
+		return TryBuildSemanticModelUnitRowImpl<TMap<FString, FString>>(Unit, OutValues, OutError, nullptr, SourceFile, true);
 	}
 
 	bool TrySerializeSemanticModelUnitRow(const FSemanticUnit& Unit,
@@ -4195,10 +4459,10 @@ namespace UE::UAI::HjsonWorkspace
 			const int32 Current = Model.FindUnitIndex(Exception.Key);
 			if (Current != INDEX_NONE && Preserved[Current]) Next->AliasExceptions.Add(Exception.Key, Exception.Value);
 		}
-		struct FInput { const FSemanticUnit* Unit; FString Scope, Base; };
+	struct FInput { const FSemanticUnit* Unit; FString Scope, Base; };
 		TArray<FInput> Inputs;
 		const auto AddInput = [&](const FSemanticUnit& Unit) {
-			Inputs.Add({&Unit, SemanticAliasScope(Unit), Out.ReadableAliases.Contains(Unit.GetUnitId()) ? FString() : SemanticAliasBase(Unit)});
+			Inputs.Add({&Unit, SemanticAliasScope(Unit), Out.ReadableAliases.Contains(Unit.GetUnitId()) ? FString() : NewProjectionAliasBase(Unit, Model)});
 			Next->ChangedNames.Add(Unit.GetSharedUnitId());
 		};
 		if (AppliedChanges) {
@@ -4231,17 +4495,16 @@ namespace UE::UAI::HjsonWorkspace
 			const FString& Id = Input.Unit->GetUnitId();
 			if (Out.ReadableAliases.Contains(Id)) continue;
 			const auto* Preferred = Model.GetPreferredDefinitionBindings().Find(Id);
-			if (!Preferred || !IsStableOrLegacyProjectionName(Preferred->ReadableAlias, Input.Base, Id)) continue;
+			if (!Preferred || !IsUnitProjectionAlias(*Input.Unit, Preferred->ReadableAlias, SemanticAliasBase(*Input.Unit))) continue;
 			auto& Names = ScopeNames(Input.Scope); const FString Folded = Preferred->ReadableAlias.ToLower();
 			if (Names.Contains(Folded)) continue;
 			Names.Add(Folded); Out.ReadableAliases.Add(Id, Preferred->ReadableAlias);
 		}
-		for (const auto& Input : Inputs) {
+		for (auto& Input : Inputs) {
 			const FString& Id = Input.Unit->GetUnitId();
 			if (Out.ReadableAliases.Contains(Id)) continue;
-			FString Alias = StableProjectionName(Input.Base, Id); auto& Names = ScopeNames(Input.Scope);
-			if (Alias.IsEmpty() || Names.Contains(Alias.ToLower())) return Fail(Error, TEXT("semantic_alias_collision"),
-				TEXT("A stable identity name conflicts with another bound identity; existing names were not reassigned."), Id);
+			auto& Names = ScopeNames(Input.Scope);
+			FString Alias = AllocateUnitAlias(*Input.Unit, Input.Base, Names);
 			Names.Add(Alias.ToLower()); Out.ReadableAliases.Add(Id, MoveTemp(Alias));
 		}
 		for (const auto& Input : Inputs) {
@@ -4259,9 +4522,8 @@ namespace UE::UAI::HjsonWorkspace
 		for (const auto& Input : Inputs) {
 			const FString& Id = Input.Unit->GetUnitId();
 			if (Out.Handles.Contains(Id)) continue;
-			FString Handle = StableProjectionName(Input.Base, Id);
-			if (Global->Contains(Handle.ToLower())) return Fail(Error, TEXT("semantic_handle_collision"),
-				TEXT("A stable public handle conflicts with another identity; no existing handle was reassigned."), Id);
+			FString Handle = AllocateProjectionHandle(Out.ReadableAliases.FindChecked(Id),
+				[&](const FString& Name) { return Global->Contains(Name.ToLower()); });
 			Global->Add(Handle.ToLower()); Out.Handles.Add(Id, MoveTemp(Handle));
 		}
 		for (const auto& Scope : ChangedScopes) if (Scope.Value->IsEmpty()) Next->AliasesByScope.Remove(Scope.Key);
@@ -4276,7 +4538,9 @@ namespace UE::UAI::HjsonWorkspace
 	static bool BuildSemanticReferenceProjection(
 		const FAuthoringModel& Model, FSemanticReferenceProjection& OutProjection,
 		FWorkspaceError& OutError, const FSemanticProjectionBindings* Bindings,
-		const FWorkspaceLayoutPlan* Previous, bool bRetainNamespace, const FCommittedWorkspaceDelta* ActualChanges = nullptr)
+		const FWorkspaceLayoutPlan* Previous, bool bRetainNamespace, const FCommittedWorkspaceDelta* ActualChanges = nullptr,
+		int32* PlainValueCount = nullptr, FLayoutFieldSpellings* FieldNames = nullptr,
+		TMap<FString, FString>* AcceptedOwnerFiles = nullptr)
 	{
 		OutProjection = {};
 		OutError.Reset();
@@ -4304,7 +4568,7 @@ namespace UE::UAI::HjsonWorkspace
 			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=projection_actual_delta changed_identities=%d complete_units=%d unchanged_bindings=original_owner"),
 				AppliedChanges->Changes.Num(), Model.GetUnitCount());
 		} else if (BindingScopeMatches(Model, Bindings)
-			&& !Bindings->Visit([&](const FSemanticUnit& Before, const FString& PublicRef, const FString&, const FString&) {
+			&& !Bindings->Visit([&](const FSemanticUnit& Before, const FString& PublicRef, const FString&, const FString& Document) {
 				const auto* Unit = Model.FindUnit(Before.GetUnitId());
 				FString Alias;
 				if (!Unit || !SameProjectionBindingIdentity(*Unit, Before)) return true;
@@ -4320,6 +4584,8 @@ namespace UE::UAI::HjsonWorkspace
 					}
 					Preserved[Model.FindUnitIndex(Unit->GetUnitId())] = true;
 				} else if (!ReadBoundProjectionAlias(Before, PublicRef, Alias)) return true;
+				if (AcceptedOwnerFiles && !Document.IsEmpty() && !Document.StartsWith(TEXT(".uai/")))
+					AcceptedOwnerFiles->Add(Unit->GetUnitId(), Document);
 				if (!bSamePrior || !OutProjection.bBorrowedAcceptedNames) OutProjection.ReadableAliases.Add(Unit->GetUnitId(), MoveTemp(Alias));
 				OutProjection.AcceptedIdentityUnits[Model.FindUnitIndex(Unit->GetUnitId())] = true;
 				if (!bSamePrior || !OutProjection.bBorrowedAcceptedNames) {
@@ -4340,12 +4606,18 @@ namespace UE::UAI::HjsonWorkspace
 		}
 		TSharedPtr<FSemanticReferenceNamespace> Namespace;
 		if (bRetainNamespace) Namespace = MakeShared<FSemanticReferenceNamespace>();
-		if (!TryBuildReadableAliases(Model, OutProjection.ReadableAliases, OutError, Namespace ? &Namespace->AliasesByScope : nullptr)) return false;
+	if (!TryBuildReadableAliases(Model, OutProjection.ReadableAliases, OutError,
+			Namespace ? &Namespace->AliasesByScope : nullptr, PlainValueCount, FieldNames)) return false;
+		const auto RecordAliasException = [&](const FString& Id, const FString* Alias, const FString& Handle) {
+			if (Namespace && Alias && !Alias->Equals(Handle, ESearchCase::CaseSensitive))
+				Namespace->AliasExceptions.Add(Id, *Alias);
+		};
 		TSet<FString> UsedHandles;
 		for (const auto& Bound : OutProjection.Handles) {
 			if (UsedHandles.Contains(Bound.Value.ToLower()))
 				return Fail(OutError, TEXT("semantic_handle_collision"), TEXT("Two accepted semantic identities have the same public handle."), Bound.Key);
 			UsedHandles.Add(Bound.Value.ToLower());
+			if (Namespace) RecordAliasException(Bound.Key, OutProjection.ReadableAliases.Find(Bound.Key), Bound.Value);
 		}
 		const auto IsReserved = [&](const FString& Handle, bool& Reserved) {
 			Reserved = UsedHandles.Contains(Handle.ToLower());
@@ -4364,33 +4636,42 @@ namespace UE::UAI::HjsonWorkspace
 			if (!IsReserved(Handle, Reserved)) return false;
 			if (Handle.IsEmpty() || Reserved) continue;
 			UsedHandles.Add(Handle.ToLower());
+			RecordAliasException(Preferred.Key, Alias, Handle);
 			OutProjection.Handles.Add(Preferred.Key, MoveTemp(Handle));
 		}
-		for (const FSemanticUnit& Unit : Model.GetUnits())
+		// Publish this map only after every local handle has passed its original
+		// reservation checks. External reference reads still follow allocation.
+		TMap<FString, FString> PublicRefs;
+		const auto& HandleUnits = Model.GetUnits();
+		for (int32 Index = 0; Index < HandleUnits.Num(); ++Index)
 		{
-			if (OutProjection.Handles.Contains(Unit.GetUnitId())) continue;
-			FString Handle = StableProjectionName(SemanticAliasBase(Unit), Unit.GetUnitId());
-			bool Reserved = false;
-			if (!IsReserved(Handle, Reserved)) return false;
-			if (Reserved)
-				return Fail(OutError, TEXT("semantic_handle_collision"), TEXT("A stable public handle conflicts with another identity; no existing handle was reassigned."), Unit.GetUnitId());
-			UsedHandles.Add(Handle.ToLower());
-			OutProjection.Handles.Add(Unit.GetUnitId(), MoveTemp(Handle));
-		}
-		for (const FSemanticUnit& Unit : Model.GetUnits())
-		{
+			const FSemanticUnit& Unit = HandleUnits[Index];
+			const FString& Id = Unit.GetUnitId();
+			const FString* Handle = OutProjection.Handles.Find(Id);
+			if (!Handle)
+			{
+				const FString& Alias = OutProjection.ReadableAliases.FindChecked(Id);
+				bool bAvailable = true;
+				FString NewHandle = AllocateProjectionHandle(Alias, [&](const FString& Candidate) {
+					bool Reserved = false;
+					bAvailable = IsReserved(Candidate, Reserved);
+					return bAvailable && Reserved;
+				});
+				if (!bAvailable) return false;
+				UsedHandles.Add(NewHandle.ToLower());
+				RecordAliasException(Id, &Alias, NewHandle);
+				Handle = &OutProjection.Handles.Add(Id, MoveTemp(NewHandle));
+			}
 			const FString Kind = UnitKindName(Unit.GetUnitKind()).Replace(TEXT("_state"), TEXT(""));
-			OutProjection.PublicRefs.Add(Unit.GetUnitId(), Kind + TEXT(":")
-				+ OutProjection.Handles.FindChecked(Unit.GetUnitId()));
+			PublicRefs.Add(Id, Kind + TEXT(":") + *Handle);
 		}
+		OutProjection.PublicRefs = MoveTemp(PublicRefs);
 		if (Bindings && !Bindings->VisitReferencedPublicReferences([&](const FString& Id, const FString& Ref) {
 			OutProjection.PublicRefs.Add(Id, Ref); return true;
 		}, OutError)) return false;
 		OutProjection.AllocatedNames = Model.GetUnitCount();
 		if (Namespace) {
 			Namespace->Handles = MakeShared<const TSet<FString>>(MoveTemp(UsedHandles));
-			for (const auto& Alias : OutProjection.ReadableAliases)
-				if (!Alias.Value.Equals(OutProjection.Handles.FindChecked(Alias.Key), ESearchCase::CaseSensitive)) Namespace->AliasExceptions.Add(Alias.Key, Alias.Value);
 			OutProjection.Namespace = MoveTemp(Namespace);
 		}
 		return true;
@@ -4538,7 +4819,7 @@ namespace UE::UAI::HjsonWorkspace
 		// layout memo can otherwise belong to another workspace, whose lazy
 		// values must never become inputs of this request merely to retire names.
 		const auto* Previous = Model->IsOutputScope() ? nullptr : AcceptedLayout ? AcceptedLayout
-			: PreviousLayout && PreviousLayout->GetModel() == Model ? PreviousLayout.Get() : nullptr;
+			: bPreviousLayoutWithoutBindings && PreviousLayout && PreviousLayout->GetModel() == Model ? PreviousLayout.Get() : nullptr;
 		const bool bReusableScope = Previous && Previous->GetLayoutVersion() == LayoutVersion && Previous->GetSourceMode() == SourceMode
 			&& Previous->GetModel()->GetContractId() == Model->GetContractId()
 			&& Previous->GetModel()->GetContractVersion() == Model->GetContractVersion()
@@ -4580,17 +4861,11 @@ namespace UE::UAI::HjsonWorkspace
 			}) && MatchedBindings == Model->GetUnitCount();
 			if (!Bindings->GetModel().CheckValueReadResult(OutError)) return false;
 			if (!bReuse) FallbackReason = TEXT("accepted_projection_bindings");
-		} else if (bReuse) {
-			// A fresh workspace must not inherit a different workspace's legacy
-			// ordinal policy from the optional last-layout optimization.
-			for (const auto& Unit : Model->GetUnits()) {
-				const auto* Prior = Previous->GetMachineManifest().PublicRefMapping.Find(Unit.GetUnitId());
-				const auto* Preferred = Model->GetPreferredDefinitionBindings().Find(Unit.GetUnitId());
-				const FString Expected = Preferred && !Preferred->PublicRef.IsEmpty() ? Preferred->PublicRef
-					: UnitKindName(Unit.GetUnitKind()).Replace(TEXT("_state"), TEXT("")) + TEXT(":")
-						+ StableProjectionName(SemanticAliasBase(Unit), Unit.GetUnitId());
-				if (!Prior || !Prior->Equals(Expected, ESearchCase::CaseSensitive)) { bReuse = false; FallbackReason = TEXT("fresh_projection_identity"); break; }
-			}
+		} else if (bReuse && !(Previous == PreviousLayout.Get() && bPreviousLayoutWithoutBindings && Previous->GetModel() == Model)) {
+			// The last immutable unbound allocation is reusable only for that exact model.
+			// An accepted namespace can carry different (including legacy) names.
+			bReuse = false;
+			FallbackReason = TEXT("fresh_projection_identity");
 		}
 		if (bReuse && Previous->GetModel() != Model) {
 			TArray<int32> CandidateIndices;
@@ -4716,6 +4991,7 @@ namespace UE::UAI::HjsonWorkspace
 			Manifest.UnitInventory = FWorkspaceUnitInventoryView(Model);
 			OutPlan = MakeShareable(new FWorkspaceLayoutPlan(Model, MoveTemp(Manifest), MoveTemp(Telemetry), *Previous));
 			PreviousLayout = OutPlan;
+			bPreviousLayoutWithoutBindings = !Bindings && !AcceptedLayout;
 			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=layout_reuse units=%d changed_units=%d reused_unit_positions=%d unit_identity_lookups=%d exact_value_reuses=%d property_content_reuses=%d total_s=%.6f"),
 				Model->GetUnitCount(), ChangedHashCount, ReusedUnitPositions, UnitIdentityLookups, ExactValueReuses, PropertyContentLayoutReuses, FPlatformTime::Seconds() - Started);
 			return true;
@@ -4730,7 +5006,12 @@ namespace UE::UAI::HjsonWorkspace
 
 		double PartStarted = FPlatformTime::Seconds();
 		FSemanticReferenceProjection References;
-		if (!BuildSemanticReferenceProjection(Model.Get(), References, OutError, Bindings, bReusableScope ? Previous : nullptr, true, AppliedLayoutChanges)) return false;
+		TMap<FString, FString> AcceptedOwnerFiles;
+		int32 FreshPlainValueAliases = 0;
+		FLayoutFieldSpellings FieldSpellings;
+		auto* FieldNames = !Bindings && !AppliedLayoutChanges && Model->HasOwnedCompiledUnits() ? &FieldSpellings : nullptr;
+		if (!BuildSemanticReferenceProjection(Model.Get(), References, OutError, Bindings, bReusableScope ? Previous : nullptr, true, AppliedLayoutChanges, &FreshPlainValueAliases, FieldNames,
+			Bindings && !AppliedLayoutChanges ? &AcceptedOwnerFiles : nullptr)) return false;
 		const int32 ReusedReferenceNames = References.ReusedNames, AllocatedReferenceNames = References.AllocatedNames;
 		const auto ReferenceNamespace = MoveTemp(References.Namespace);
 		TMap<FString, FString> ReadableAliases = MoveTemp(References.ReadableAliases);
@@ -4844,6 +5125,11 @@ namespace UE::UAI::HjsonWorkspace
 				GraphPhysicalHandles.Add(Alias.Key, MakeAuthoringContentPathSegment(Alias.Value));
 		}
 		const FLayoutNameLookup PhysicalHandles(GraphPhysicalHandles, nullptr, nullptr, &AliasLookup);
+		// With a complete local namespace and no exceptions or graph overrides,
+		// both lookups return the same spelling for every unit and every owner.
+		const bool bSamePathNames = !Bindings && !AcceptedRefs && ReferenceNamespace
+			&& ReferenceNamespace->AliasExceptions.IsEmpty() && GraphPhysicalHandles.IsEmpty()
+			&& ReadableAliases.Num() == Model->GetUnitCount() && Handles.Num() == Model->GetUnitCount();
 		// Accepted bound paths are an unchanged subset of the prior validated
 		// namespace. Only new/recomputed paths can introduce a collision.
 		// Keep the original full check for callers without that actual origin.
@@ -4852,35 +5138,38 @@ namespace UE::UAI::HjsonWorkspace
 		UnitPaths.Reserve(bInheritedLogicalNamespace ? AppliedLayoutChanges->Changes.Num() : Model->GetUnitCount());
 		for (const auto& Declaration : Model->GetDeclarations())
 		{
-			const FString* BoundLogical = Placements.Find(Declaration);
+			const int32 Slot = Model->FindUnitIndex(Declaration.GetUnitId());
+			const FString* BoundLogical = Placements.FindAt(Slot);
 			FString ComputedPath;
 			if (!BoundLogical) {
-				ComputedPath = LogicalPath(Declaration, Model.Get(), HandleLookup, LogicalOwnerBases, ReusedLogicalOwnerBases, OutError);
+				ComputedPath = LogicalPath(Declaration, Model.Get(), HandleLookup, LogicalOwnerBases, ReusedLogicalOwnerBases, OutError, FieldNames);
 			}
 			const FString& Path = BoundLogical ? *BoundLogical : ComputedPath;
 			if (Path.IsEmpty())
 			{
 				return false;
 			}
-			const bool bBoundPlacement = BoundPhysicalPlacements.Contains(Declaration);
+			const bool bBoundPlacement = BoundPhysicalPlacements.FindAt(Slot) != nullptr;
 			if (bInheritedLogicalNamespace && BoundLogical && bBoundPlacement) {
 				++InheritedLogicalPaths;
 			} else {
 				TArray<int32, TInlineAllocator<1>> PathCandidates;
-				UnitPaths.MultiFind(GetTypeHash(Path), PathCandidates);
+				const uint32 PathHash = GetTypeHash(Path);
+				UnitPaths.MultiFind(PathHash, PathCandidates);
 				for (const int32 Candidate : PathCandidates) {
 					++LogicalCollisionTextChecks;
 					if (Placements.FindChecked(Model->GetDeclarations()[Candidate]).Equals(Path, ESearchCase::IgnoreCase))
 						return Fail(OutError, TEXT("logical_path_collision"), TEXT("More than one semantic unit maps to the same workspace file path."), Path);
 				}
-				UnitPaths.Add(GetTypeHash(Path), Model->FindUnitIndex(Declaration.GetUnitId()));
+				UnitPaths.Add(PathHash, Slot);
 			}
-			if (!BoundLogical) Placements.Set(Declaration, MoveTemp(ComputedPath));
+			if (!BoundLogical) Placements.SetAt(Slot, MoveTemp(ComputedPath));
 			// Bind already installed this physical value; setting it again only
 			// repeats the lookup and equality check for every inherited row.
 			if (bBoundPlacement) continue;
 			const auto& Unit = Declaration;
-			FString PhysicalPath = LogicalPath(Unit, Model.Get(), PhysicalHandles, PhysicalOwnerBases, ReusedPhysicalOwnerBases, OutError);
+			FString PhysicalPath = bSamePathNames && !BoundLogical ? Placements.FindCheckedAt(Slot)
+				: LogicalPath(Unit, Model.Get(), PhysicalHandles, PhysicalOwnerBases, ReusedPhysicalOwnerBases, OutError, FieldNames);
 			if (PhysicalPath.IsEmpty()) return false;
 			const auto SurfaceOwner = Unit.GetUnitKind() == ESemanticUnitKind::OrderingState
 				? Model->FindDeclaration(Unit.GetOwnerRef()) : TOptional<FSemanticUnit::FDeclarationView>(Unit);
@@ -4945,14 +5234,15 @@ namespace UE::UAI::HjsonWorkspace
 						+ TEXT("/definitions.hjson");
 				}
 			}
-			PhysicalPlacements.Set(Unit, MoveTemp(PhysicalPath));
+			PhysicalPlacements.SetAt(Slot, MoveTemp(PhysicalPath));
 		}
 		if (bInheritedLogicalNamespace && InheritedLogicalPaths > 0 && UnitPaths.Num() > 0) {
 			// Check new-vs-retained paths without rebuilding an N-entry lookup
 			// for the old-old pairs which the accepted producer already proved.
 			for (const auto& Declaration : Model->GetDeclarations()) {
-				if (!BoundPhysicalPlacements.Contains(Declaration)) continue;
-				const FString& Path = Placements.FindChecked(Declaration);
+				const int32 Slot = Model->FindUnitIndex(Declaration.GetUnitId());
+				if (!BoundPhysicalPlacements.FindAt(Slot)) continue;
+				const FString& Path = Placements.FindCheckedAt(Slot);
 				TArray<int32, TInlineAllocator<1>> PathCandidates;
 				UnitPaths.MultiFind(GetTypeHash(Path), PathCandidates);
 				for (const int32 Candidate : PathCandidates) {
@@ -4964,23 +5254,30 @@ namespace UE::UAI::HjsonWorkspace
 		}
 
 		PlacementSeconds = FPlatformTime::Seconds() - PartStarted; PartStarted = FPlatformTime::Seconds();
-		TMap<FString, FString> ContentDirectories;
+		FLayoutContentDirectories ContentDirectories;
 		if (!TryBuildAuthoringContentDirectoriesImpl(Model.Get(), PhysicalPlacements, ContentDirectories, OutError,
-			&BoundPhysicalPlacements, &AliasLookup, true)) return false;
-		TSet<FString> RelocatedOwnerDocuments;
-		for (const auto& Declaration : Model->GetDeclarations())
+			&BoundPhysicalPlacements, &AliasLookup, true, nullptr, &AcceptedIdentityUnits, &AcceptedOwnerFiles)) return false;
+		TBitArray<> RelocatedOwnerDocuments(false, Model->GetUnitCount());
+		TMap<FString, TArray<int32>> PhysicalGroups;
+		TSet<FString> CollisionCandidates;
+		const auto PlaceOwnerDocument = [&](const FSemanticUnit::FDeclarationView& Unit, int32 Slot,
+			const FLayoutContentDirectories::FDirectory*& SharedProperties)
 		{
-			if (BoundPhysicalPlacements.Contains(Declaration)) continue;
-			const auto& Unit = Declaration;
-			if (PhysicalPlacements.FindChecked(Unit).StartsWith(TEXT(".uai/"))
-				|| IsGraphStructureUnit(Unit) || HasGraphAncestor(Unit)) continue;
-			if (Unit.GetUnitKind() == ESemanticUnitKind::PropertySet
-				&& Unit.GetRole().StartsWith(TEXT("preview/")))
+			if (BoundPhysicalPlacements.FindAt(Slot)) return false;
+			if (PhysicalPlacements.FindCheckedAt(Slot).StartsWith(TEXT(".uai/"))
+				|| IsGraphStructureUnit(Unit) || HasGraphAncestor(Unit)) return false;
+			if (Unit.GetUnitKind() == ESemanticUnitKind::PropertySet)
 			{
-				const FString Path = Unit.GetRole() + TEXT(".hjson");
-				PhysicalPlacements.Set(Unit, Path);
-				RelocatedOwnerDocuments.Add(Unit.GetUnitId());
-				continue;
+				if (Unit.GetRole().StartsWith(TEXT("preview/"))) {
+					const FString Path = Unit.GetRole() + TEXT(".hjson");
+					PhysicalPlacements.SetAt(Slot, Path);
+					return true;
+				}
+				if (Unit.GetRole() != TEXT("authored_inputs") && Unit.GetSemanticTypeRef() != TEXT("uai.semantic.umg.slot.property")) {
+					SharedProperties = &ContentDirectories.PropertiesFor(Unit.GetUnitId());
+					PhysicalPlacements.SetAt(Slot, SharedProperties->PropertiesPath);
+					return true;
+				}
 			}
 			FString OwnerFile;
 			switch (Unit.GetUnitKind())
@@ -4989,9 +5286,7 @@ namespace UE::UAI::HjsonWorkspace
 			case ESemanticUnitKind::PropertySet:
 				OwnerFile = Unit.GetRole() == TEXT("authored_inputs")
 					? PropertyDocumentName::Inputs
-					: Unit.GetSemanticTypeRef() == TEXT("uai.semantic.umg.slot.property")
-						? PropertyDocumentName::SlotProperties
-						: PropertyDocumentName::Properties;
+					: PropertyDocumentName::SlotProperties;
 				break;
 			case ESemanticUnitKind::OrderingState: OwnerFile = TEXT("ordering.hjson"); break;
 			case ESemanticUnitKind::RelationSet: OwnerFile = TEXT("relations.hjson"); break;
@@ -5006,39 +5301,49 @@ namespace UE::UAI::HjsonWorkspace
 				// All documents of an owner share its physical directory, including the
 				// ordering and properties beside its content fragments. Logical identity is unchanged.
 				const FString Path = ContentDirectories.FindChecked(Unit.GetUnitId()) / OwnerFile;
-				PhysicalPlacements.Set(Unit, Path);
-				RelocatedOwnerDocuments.Add(Unit.GetUnitId());
-				continue;
+				if (const FString* Accepted = AcceptedOwnerFiles.Find(Unit.GetUnitId())) {
+					const FString Name = Unit.GetFieldSetRef().IsEmpty() ? Unit.GetRole() : Unit.GetFieldSetRef();
+					const FString Base = MakeAuthoringContentPathSegment(Name) + TEXT("-") + FPaths::GetBaseFilename(OwnerFile);
+					if (*Accepted == Path || (FPaths::GetPath(*Accepted) == FPaths::GetPath(Path)
+						&& IsStableOrLegacyProjectionName(FPaths::GetBaseFilename(*Accepted), Base, Unit.GetUnitId()))) {
+						PhysicalPlacements.SetAt(Slot, *Accepted);
+						return false;
+					}
+				}
+				PhysicalPlacements.SetAt(Slot, Path);
+				return true;
 			}
-			if (Unit.GetUnitKind() != ESemanticUnitKind::StructureState || IsGraphStructureUnit(Unit)
-				|| PhysicalPlacements.FindChecked(Unit).StartsWith(TEXT(".uai/"))) continue;
-			bool bKeyedContent = Unit.GetRole() == TEXT("timeline_collection");
-			for (const auto& Contract : GetKeyedItemProjectionContracts())
-				bKeyedContent |= Unit.HasKeyedRoot(Contract.RootField);
-			if (!bKeyedContent) continue;
+			if (!HasKeyedOwnerDocument(Unit)) return false;
 			FString Name = Unit.GetRole();
 			Name.RemoveFromEnd(TEXT("_collection"));
-			const FString Stem = ContentDirectories.FindChecked(Unit.GetUnitId())
-				/ StableProjectionName(MakeAuthoringContentPathSegment(Name), Unit.GetUnitId());
-			FString Path = Stem + TEXT(".hjson");
-			PhysicalPlacements.Set(Unit, MoveTemp(Path));
-		}
-
-		RelocationSeconds = FPlatformTime::Seconds() - PartStarted; PartStarted = FPlatformTime::Seconds();
-		// Bound paths were installed during placement; relocation skipped them.
-		// Several logical surfaces can share a real owner. Only property/definition
-		// containers support multiple units in one document; other documents remain separate.
-		// The final member list already needs these indices. Do not construct a
-		// second all-unit pointer table merely to revisit inherited documents.
-		TMap<FString, TArray<int32>> PhysicalGroups;
-		TSet<FString> CollisionCandidates;
+			const FString Base = MakeAuthoringContentPathSegment(Name);
+			const FString& Directory = ContentDirectories.FindChecked(Unit.GetUnitId());
+			if (const FString* Accepted = AcceptedOwnerFiles.Find(Unit.GetUnitId()))
+				if (FPaths::GetPath(*Accepted) == Directory && IsStableOrLegacyProjectionName(FPaths::GetBaseFilename(*Accepted), Base, Unit.GetUnitId())) {
+					PhysicalPlacements.SetAt(Slot, *Accepted);
+					return false;
+				}
+			FString Path = Directory / (ReadableProjectionBase(Base) + TEXT(".hjson"));
+			PhysicalPlacements.SetAt(Slot, MoveTemp(Path));
+			return true;
+		};
+		// Add each final owner placement, including bound paths, in declaration
+		// order. That order selects the first spelling of each physical group.
 		for (const auto& Unit : Model->GetDeclarations())
 		{
-			const FString& Path = PhysicalPlacements.FindChecked(Unit);
-			PhysicalGroups.FindOrAdd(Path).Add(Model->FindUnitIndex(Unit.GetUnitId()));
-			if (RelocatedOwnerDocuments.Contains(Unit.GetUnitId()) && !BoundPhysicalPlacements.Contains(Unit))
-				CollisionCandidates.Add(Path);
+			const int32 Slot = Model->FindUnitIndex(Unit.GetUnitId());
+			const FLayoutContentDirectories::FDirectory* SharedProperties = nullptr;
+			const bool bCollisionCandidate = PlaceOwnerDocument(Unit, Slot, SharedProperties);
+			const FString& Path = PhysicalPlacements.FindCheckedAt(Slot);
+			const uint32 PathHash = SharedProperties ? SharedProperties->PropertiesHash : GetTypeHash(Path);
+			PhysicalGroups.FindOrAddByHash(PathHash, Path).Add(Slot);
+			if (bCollisionCandidate) {
+				RelocatedOwnerDocuments[Slot] = true;
+				CollisionCandidates.AddByHash(PathHash, Path);
+			}
 		}
+		RelocationSeconds = FPlatformTime::Seconds() - PartStarted; PartStarted = FPlatformTime::Seconds();
+		// Only property/definition containers support multiple units in one document.
 		struct FPhysicalRelocation { FString Before; FString After; int32 UnitIndex; };
 		TArray<FPhysicalRelocation> Relocations;
 		TSet<FString> RelocationPaths;
@@ -5059,16 +5364,19 @@ namespace UE::UAI::HjsonWorkspace
 			for (const int32 Index : Members)
 			{
 				const auto& Unit = Model->GetDeclarations()[Index];
-				if (!RelocatedOwnerDocuments.Contains(Unit.GetUnitId()) || BoundPhysicalPlacements.Contains(Unit)) continue;
-				const FString Original = PhysicalPlacements.FindChecked(Unit);
+				const int32 Slot = Model->FindUnitIndex(Unit.GetUnitId());
+				if (Slot == INDEX_NONE || !RelocatedOwnerDocuments[Slot] || BoundPhysicalPlacements.FindAt(Slot)) continue;
+				const FString Original = PhysicalPlacements.FindCheckedAt(Slot);
 				const FString Name = Unit.GetFieldSetRef().IsEmpty() ? Unit.GetRole() : Unit.GetFieldSetRef();
-				const FString Stem = FPaths::GetPath(Original) / StableProjectionName(MakeAuthoringContentPathSegment(Name)
-					+ TEXT("-") + FPaths::GetBaseFilename(Original), Unit.GetUnitId());
-				FString Path = Stem + TEXT(".hjson");
-				if (PhysicalGroups.Contains(Path) || RelocationPaths.Contains(Path))
-					return Fail(OutError, TEXT("physical_path_collision"), TEXT("A stable document path conflicts with an accepted identity."), Path);
+				const FString Base = ReadableProjectionBase(MakeAuthoringContentPathSegment(Name) + TEXT("-") + FPaths::GetBaseFilename(Original));
+				const FString Directory = FPaths::GetPath(Original);
+				const FString Stem = AllocateReadableName(Base, [&](const FString& CandidateName) {
+					const FString CandidatePath = Directory / (CandidateName + TEXT(".hjson"));
+					return PhysicalGroups.Contains(CandidatePath) || RelocationPaths.Contains(CandidatePath);
+				});
+				FString Path = Directory / (Stem + TEXT(".hjson"));
 				RelocationPaths.Add(Path); Relocations.Add({Original, Path, Index});
-				PhysicalPlacements.Set(Unit, MoveTemp(Path));
+				PhysicalPlacements.SetAt(Slot, MoveTemp(Path));
 			}
 		}
 		for (const auto& Relocation : Relocations) {
@@ -5127,6 +5435,49 @@ namespace UE::UAI::HjsonWorkspace
 		FString OutputMaterial;
 		TSet<FString> ActualRows;
 		if (AppliedLayoutChanges) for (const auto& Change : AppliedLayoutChanges->Changes) if (Change.After) ActualRows.Add(Change.UnitId);
+		// Only the sealed rows run on workers. Keep model lookup, first error
+		// selection and usage accounting on the caller in declaration order.
+		const bool bParallelInventoryHash = SourceMode == EWorkspaceSourceMode::Directory
+			&& !Model->IsOutputScope() && Model->IsCompiled() && !bReusableScope;
+		constexpr int32 HashBatchSize = 256;
+		TArray<FSemanticUnit, TInlineAllocator<HashBatchSize>> HashBatch;
+		int32 HashBatches = 0;
+		double HashTaskSeconds = 0;
+		const auto FlushHashes = [&]() {
+			if (HashBatch.IsEmpty()) return true;
+			struct FHashResult
+			{
+				FRowDigestWork Work;
+				TSharedPtr<FWorkspaceError> Error;
+			};
+			TArray<FHashResult, TInlineAllocator<HashBatchSize>> Results;
+			Results.SetNum(HashBatch.Num());
+			const double TasksStarted = FPlatformTime::Seconds();
+			ParallelFor(HashBatch.Num(), [&](int32 Index) {
+				auto& Result = Results[Index];
+				TGuardValue<FRowDigestWork*> RowDigestScope(ActiveRowDigestWork, &Result.Work);
+				FWorkspaceError Error;
+				if (!TryPrepareSemanticUnitRowHash(HashBatch[Index], Error))
+					Result.Error = MakeShared<FWorkspaceError>(MoveTemp(Error));
+			});
+			HashTaskSeconds += FPlatformTime::Seconds() - TasksStarted;
+			++HashBatches;
+			for (auto& Result : Results) {
+				if (Result.Error) {
+					OutError = MoveTemp(*Result.Error);
+					return false;
+				}
+				RowWork.Prepare += Result.Work.Prepare;
+				RowWork.Writer += Result.Work.Writer;
+				RowWork.EncodingDigest += Result.Work.EncodingDigest;
+				RowWork.Rows += Result.Work.Rows;
+				RowWork.Tokens += Result.Work.Tokens;
+				RowWork.Utf8Bytes += Result.Work.Utf8Bytes;
+				++GeneratedRowHashes;
+			}
+			HashBatch.Reset();
+			return true;
+		};
 		for (const auto& Declaration : CurrentUnits)
 		{
 			// This inventory is the layout-to-publication handoff. Its content
@@ -5136,14 +5487,27 @@ namespace UE::UAI::HjsonWorkspace
 			// complete unit. Placement, declaration and dependency projection are
 			// still current above; this is not an edited-ID or old-native shortcut.
 			if (!AppliedLayoutChanges || ActualRows.Contains(Declaration.GetUnitId())) {
-				const auto* Unit = Model->FindUnit(Declaration.GetUnitId()); if (!Unit) { Model->CheckValueReadResult(OutError); return false; }
+				const auto* Unit = Model->FindUnit(Declaration.GetUnitId());
+				if (!Unit) {
+					if (!FlushHashes()) return false;
+					Model->CheckValueReadResult(OutError);
+					return false;
+				}
 				if (Unit->GetPublicRowHash().IsEmpty()) {
-					if (!TryEnsureSemanticUnitRowHash(*Unit, OutError, FString())) return false;
-					++GeneratedRowHashes;
+					if (bParallelInventoryHash) {
+						HashBatch.Add(*Unit);
+						if (HashBatch.Num() == HashBatchSize && !FlushHashes()) return false;
+					} else {
+						if (!TryEnsureSemanticUnitRowHash(*Unit, OutError, FString())) return false;
+						++GeneratedRowHashes;
+					}
 				} else ++OwnedRowHashReuses;
 			} else ++OwnedRowHashReuses;
 			if (Resources.CollectsUsage()) AppendToken(OutputMaterial, TEXT("s"), FrozenLogicalPlacements.FindChecked(Declaration.GetUnitId()));
 		}
+		if (!FlushHashes()) return false;
+		if (HashBatches > 0) UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=layout_inventory_hash_tasks batches=%d batch_limit=%d task_wall_s=%.6f digest_parts_are_worker_elapsed_sum=true"),
+			HashBatches, HashBatchSize, HashTaskSeconds);
 		if (Resources.CollectsUsage()) {
 		const FTCHARToUTF8 OutputUtf8(
 			*OutputMaterial,
@@ -5180,7 +5544,11 @@ namespace UE::UAI::HjsonWorkspace
 		// and projection with current consumers. This is not an additional copy
 		// per unit or an unbounded history; reset it with the existing owner.
 		const bool bCompletePublication = !OutPlan->GetModel()->IsOutputScope();
-		if (bCompletePublication) { PreviousLayout = OutPlan; PreviousCharges.Reset(); }
+	if (bCompletePublication) {
+		PreviousLayout = OutPlan;
+		bPreviousLayoutWithoutBindings = !Bindings && !AcceptedLayout;
+		PreviousCharges.Reset();
+	}
 		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=layout_placement_storage documents=%d reused_documents=%d reused_rows=%d built_rows=%d index_rows=%d freeze_s=%.6f owner=physical_document shared_unit_ids=true"),
 			PhysicalFiles.Num(), ReusedPlacementDocuments, ReusedPlacementRows, BuiltPlacementRows, PlacementStorage->Locations.Num(), PlacementFreezeSeconds);
 		const auto UsageAfter = Resources.Snapshot();
@@ -5190,10 +5558,10 @@ namespace UE::UAI::HjsonWorkspace
 			if (bCompletePublication && Delta > 0) PreviousCharges.Add(Dimension, Delta);
 		}
 		InventorySeconds = FPlatformTime::Seconds() - PartStarted;
-		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=layout_owner_inputs logical_computed=%d logical_reused=%d physical_computed=%d physical_reused=%d graph_computed=%d graph_reused=%d alias_folded_inputs=%d context_inherited=%d context_compared=%d logical_namespace_inherited=%d logical_namespace_indexed=%d logical_collision_text_checks=%d"),
+		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=layout_owner_inputs logical_computed=%d logical_reused=%d physical_computed=%d physical_reused=%d graph_computed=%d graph_reused=%d alias_folded_inputs=%d context_inherited=%d context_compared=%d logical_namespace_inherited=%d logical_namespace_indexed=%d logical_collision_text_checks=%d fresh_plain_value_aliases=%d field_spelling_reuses=%d"),
 			LogicalOwnerBases.Num(), ReusedLogicalOwnerBases, PhysicalOwnerBases.Num(), ReusedPhysicalOwnerBases,
 			GraphAncestorsByOwner.Num(), ReusedGraphAncestors, AllocatedReferenceNames, InheritedLayoutContexts, ComparedLayoutContexts,
-			InheritedLogicalPaths, UnitPaths.Num(), LogicalCollisionTextChecks);
+			InheritedLogicalPaths, UnitPaths.Num(), LogicalCollisionTextChecks, FreshPlainValueAliases, FieldSpellings.Reuses);
 		UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=layout_membership_projection reused_names=%d allocated_names=%d complete_current_membership=%s measurement_material=%s"),
 			ReusedReferenceNames, AllocatedReferenceNames, bCompletePublication ? TEXT("true") : TEXT("false"), Resources.CollectsUsage() ? TEXT("collected") : TEXT("not_requested"));
 		return true;

@@ -93,7 +93,7 @@ Blueprint 已知节点可沿用真实导出的 `node_type` 与目标字段声明
 Blueprint 图头中的 `display_name`（与原生名不同时）及 `parent_graph` 是 UE 原生显示名称和子图归属的只读导航。
 例如普通过渡图可显示 `Idle to Move (rule)` 并归于 `Locomotion`；按实际显示名定位，不按 `Transition2` 等后缀猜创建顺序。
 共享规则使用 UE 原生共享名称，不把它误读为仅属于一对状态。图编辑仍使用导出的节点、属性与连接合同。
-重名图还导出只读 `query_name`，作为 `blueprint.node_candidates` 的 graph 参数；未返回时使用 `name`。
+旧目录的重名图还导出只读 `query_name`。现行草稿使用该图返回的相对文件位置，在 `asset.find(want="addable")` 查询节点，拖线查询使用具体节点和引脚的 `key`。
 该值是现有原生对象路径查询，不需要模型搬运 GUID；导入仍由服务器保留捕获身份。
 
 Blueprint 的普通连接使用同图 alias 和实际 Pin 名，例如：
@@ -113,8 +113,8 @@ Blueprint-family 的批量连接由服务端先落实可确定类型的连接，
 
 Pin 默认值在本次导出的节点 `items/<节点>/properties.hjson` 中编辑，使用
 `categories.General.<PinAlias>` 的 `{type,value}`，保留该属性行导出的精确类型标签。
-节点的 `properties_ref` 给出相对于当前图文档的属性文件路径；使用该导航定位属性，
-不要按节点名称猜目录。它不属于节点业务属性，导入时不产生修改。
+节点有已导出的属性文档时，`properties_ref` 给出相对于当前图文档的路径。只在需要编辑对应属性时跟随该路径。
+节点没有此字段时，从公开接口核对所需 Pin 和已有连接。`properties_ref` 仅供导航，导入不会据此改动节点。
 从只读 `interface_ref` companion 确认接口方向与同名消歧；它不能代替属性行的值编码。
 不要在图节点声明内添加旧 `pin_defaults/default_value` 或 Pin GUID 包装。
 Blueprint 的 wildcard/promotable Pin 可能在连线确定类型后才出现可编辑默认值属性行。

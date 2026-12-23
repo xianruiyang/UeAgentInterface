@@ -1003,9 +1003,9 @@ bool FUeAgentAssetDurablePrepareJournalTest::RunTest(
 		JournalText.Contains(
 			Session->GetRequest().GetPlan()->GetFingerprint()));
 	TestTrue(
-		TEXT("journal uses state-bound v3 schema"),
+		TEXT("journal uses state-bound v4 schema"),
 		JournalText.Contains(
-			TEXT("uai.c8d.asset_durable.journal.v3")));
+			TEXT("uai.c8d.asset_durable.journal.v4")));
 	TestEqual(
 		TEXT("prepared session binds one pre-state per artifact"),
 		Session->GetPreMutationStates().Num(),

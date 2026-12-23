@@ -15,6 +15,7 @@ namespace UeAgentAuthoringEncodedTypes
 			// Keep encoded values alive: pointer reuse must never assign another value's type.
 			TSharedPtr<FJsonValue> Value;
 			TSharedPtr<FJsonObject> Descriptor;
+			bool bClosed = false;
 		};
 		static thread_local FImpl* Active;
 		FImpl* Previous = nullptr;
@@ -65,21 +66,26 @@ namespace UeAgentAuthoringEncodedTypes
 		{
 			if (!Value) return nullptr;
 			const FCaptured* Captured = Find(Value);
+			if (Captured && Captured->bClosed) return Captured->Descriptor;
+			// Scalar leaves already have their final descriptor. They cannot
+			// acquire a child or an omitted member during this traversal.
+			if (Value->Type != EJson::Object && Value->Type != EJson::Array)
+				return Captured ? Captured->Descriptor : nullptr;
 			const auto* Omitted = Value->Type == EJson::Object ? FindOmitted(Value->AsObject().Get()) : nullptr;
 
-			auto Definition = MakeShared<FJsonObject>();
-			auto Type = MakeShared<FJsonObject>();
+			FJsonObject Definition;
+			FJsonObject Type;
 			if (Captured)
 			{
 				const TSharedPtr<FJsonObject>* Existing = nullptr;
-				if (Captured->Descriptor->TryGetObjectField(TEXT("type"), Existing)) Type->Values = (*Existing)->Values;
-				if (Captured->Descriptor->TryGetObjectField(TEXT("value_definition"), Existing)) Definition->Values = (*Existing)->Values;
+				if (Captured->Descriptor->TryGetObjectField(TEXT("type"), Existing)) Type.Values = (*Existing)->Values;
+				if (Captured->Descriptor->TryGetObjectField(TEXT("value_definition"), Existing)) Definition.Values = (*Existing)->Values;
 			}
 			if (Value->Type == EJson::Object)
 			{
-				auto Fields = MakeShared<FJsonObject>();
+				FJsonObject Fields;
 				const TSharedPtr<FJsonObject>* ExistingFields = nullptr;
-				if (Definition->TryGetObjectField(TEXT("fields"), ExistingFields)) Fields->Values = (*ExistingFields)->Values;
+				if (Definition.TryGetObjectField(TEXT("fields"), ExistingFields)) Fields.Values = (*ExistingFields)->Values;
 				if (Omitted)
 					for (const auto& Field : Omitted->Values)
 					{
@@ -87,38 +93,39 @@ namespace UeAgentAuthoringEncodedTypes
 						const auto NativeDescriptor = Describe(Field.Value);
 						const auto Descriptor = MakeShared<FJsonObject>();
 						if (NativeDescriptor) Descriptor->Values = NativeDescriptor->Values;
-						else if (const auto Existing = Fields->TryGetField(Field.Key); Existing && Existing->Type == EJson::Object)
+						else if (const auto Existing = Fields.TryGetField(Field.Key); Existing && Existing->Type == EJson::Object)
 							Descriptor->Values = Existing->AsObject()->Values;
 						Descriptor->SetField(TEXT("omitted_value"), Field.Value);
-						Fields->SetObjectField(Field.Key, Descriptor);
+						Fields.SetObjectField(Field.Key, Descriptor);
 					}
 				for (const auto& Field : Value->AsObject()->Values)
 				{
-					if (auto Descriptor = Describe(Field.Value)) Fields->SetObjectField(Field.Key, Descriptor);
+					if (auto Descriptor = Describe(Field.Value)) Fields.SetObjectField(Field.Key, Descriptor);
 				}
-				if (Fields->Values.IsEmpty()) return Captured ? Captured->Descriptor : nullptr;
-				if (!Captured) Type->SetStringField(TEXT("kind"), TEXT("object"));
-				Definition->SetObjectField(TEXT("fields"), Fields);
+				if (Fields.Values.IsEmpty()) return Captured ? Captured->Descriptor : nullptr;
+				if (!Captured) Type.SetStringField(TEXT("kind"), TEXT("object"));
+				Definition.SetObjectField(TEXT("fields"), MakeShared<FJsonObject>(MoveTemp(Fields)));
 			}
-			else if (Value->Type == EJson::Array)
+			else
 			{
 				TArray<TSharedPtr<FJsonValue>> Items;
-				bool bHasTypes = false;
-				for (const auto& Item : Value->AsArray())
+				const auto& ValuesArray = Value->AsArray();
+				for (int32 Index = 0; Index < ValuesArray.Num(); ++Index)
 				{
-					const auto Descriptor = Describe(Item);
-					bHasTypes |= Descriptor.IsValid();
-					Items.Add(Descriptor ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueObject>(Descriptor))
-						: TSharedPtr<FJsonValue>(MakeShared<FJsonValueNull>()));
+					const auto Descriptor = Describe(ValuesArray[Index]);
+					if (!Descriptor) continue;
+					if (Items.IsEmpty()) Items.Reserve(ValuesArray.Num());
+					while (Items.Num() < Index) Items.Add(MakeShared<FJsonValueNull>());
+					Items.Add(MakeShared<FJsonValueObject>(Descriptor));
 				}
-				if (!bHasTypes) return Captured ? Captured->Descriptor : nullptr;
-				if (!Captured) Type->SetStringField(TEXT("kind"), TEXT("array"));
-				Definition->SetArrayField(TEXT("items"), Items);
+				if (Items.IsEmpty()) return Captured ? Captured->Descriptor : nullptr;
+				while (Items.Num() < ValuesArray.Num()) Items.Add(MakeShared<FJsonValueNull>());
+				if (!Captured) Type.SetStringField(TEXT("kind"), TEXT("array"));
+				Definition.SetArrayField(TEXT("items"), MoveTemp(Items));
 			}
-			else return Captured ? Captured->Descriptor : nullptr;
 			auto Descriptor = MakeShared<FJsonObject>();
-			Descriptor->SetObjectField(TEXT("type"), Type);
-			Descriptor->SetObjectField(TEXT("value_definition"), Definition);
+			Descriptor->SetObjectField(TEXT("type"), MakeShared<FJsonObject>(MoveTemp(Type)));
+			Descriptor->SetObjectField(TEXT("value_definition"), MakeShared<FJsonObject>(MoveTemp(Definition)));
 			return Descriptor;
 		}
 	};
@@ -187,6 +194,14 @@ namespace UeAgentAuthoringEncodedTypes
 		}
 		FImpl::Active->Values.Add(Value.Get(), {Value, Descriptor});
 		if (Value->Type == EJson::Object) FImpl::Active->Objects.Add(Value->AsObject().Get(), Value.Get());
+	}
+
+	void FScope::RecordClosedValue(const TSharedPtr<FJsonValue>& Value,
+		const UeAgentAuthoringTypeDescriptors::FDescriptor& Type, const TSharedPtr<FJsonObject>& Definition)
+	{
+		Record(Value, Type, Definition);
+		if (FImpl::Active && Value && Definition)
+			if (auto* Captured = FImpl::Active->Values.Find(Value.Get())) Captured->bClosed = true;
 	}
 
 	void FScope::RecordNameKeyedObject(const TSharedPtr<FJsonObject>& Object)
@@ -277,6 +292,7 @@ namespace UeAgentAuthoringEncodedTypes
 		Project = [&](const TSharedPtr<FJsonValue>& Source) -> TSharedPtr<FJsonValue>
 		{
 			if (!Source) return Source;
+			if (const auto* C = Impl->Find(Source); C && C->bClosed) return Source;
 			if (Source->Type == EJson::Object)
 			{
 				const auto Object = Source->AsObject();

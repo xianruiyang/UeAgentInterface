@@ -928,6 +928,7 @@ namespace UeAgentPCG
 
 		TMap<FString, UPCGNode*> ExistingNodes;
 		const bool bHasConnectionIntent = bPreserveExistingNodes && Connections && Connections->bHasResolvedIntent;
+		const bool bUseProjectedPinAlias = bHasConnectionIntent && !Connections->bDirectionalPinNames;
 		TSet<UPCGNode*> RetainedNodes;
 		if (bPreserveExistingNodes)
 		{
@@ -1212,8 +1213,8 @@ namespace UeAgentPCG
 				}
 				FString ResolvedFromPin;
 				FString ResolvedToPin;
-				UPCGPin* SourcePin = ResolvePCGEdgePin(*FromNode, FromPin, true, ResolvedFromPin, bHasConnectionIntent);
-				UPCGPin* TargetPin = ResolvePCGEdgePin(*ToNode, ToPin, false, ResolvedToPin, bHasConnectionIntent);
+				UPCGPin* SourcePin = ResolvePCGEdgePin(*FromNode, FromPin, true, ResolvedFromPin, bUseProjectedPinAlias);
+				UPCGPin* TargetPin = ResolvePCGEdgePin(*ToNode, ToPin, false, ResolvedToPin, bUseProjectedPinAlias);
 				if (!SourcePin || !TargetPin)
 				{
 					AppendGraphIssue(Issues, GraphFailure(TEXT("edge_pin_not_found"),
@@ -1248,8 +1249,8 @@ namespace UeAgentPCG
 				Edge->TryGetStringField(TEXT("from_pin"), FromPin);
 				Edge->TryGetStringField(TEXT("to_pin"), ToPin);
 				if (bHasConnectionIntent && Connections->IsUnchanged(FromId, FromPin, ToId, ToPin)) continue;
-				UPCGPin* Source = ResolvePCGEdgePin(NodeById.FindRef(FromId), FromPin, true, ResolvedFrom, bHasConnectionIntent);
-				UPCGPin* Target = ResolvePCGEdgePin(NodeById.FindRef(ToId), ToPin, false, ResolvedTo, bHasConnectionIntent);
+				UPCGPin* Source = ResolvePCGEdgePin(NodeById.FindRef(FromId), FromPin, true, ResolvedFrom, bUseProjectedPinAlias);
+				UPCGPin* Target = ResolvePCGEdgePin(NodeById.FindRef(ToId), ToPin, false, ResolvedTo, bUseProjectedPinAlias);
 				if (!Source || !Target || !HasPCGEdge(Source, Target)) {
 					auto Warning = GraphFailure(TEXT("graph_connection_intent_not_retained"),
 						FString::Printf(TEXT("After the graph update, the requested connection %s.%s -> %s.%s is absent."), *FromId, *FromPin, *ToId, *ToPin),

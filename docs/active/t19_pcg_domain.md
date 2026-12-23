@@ -1,39 +1,14 @@
 # T19 PCG HJSON domain
 
-`pcg-domain-provider` is the sole `content_graph.*` domain provider for
-`/Script/PCG.PCGGraph`. Discover nodes with
-`client.pcg.node_candidates(...)`. For edits, obtain
-`workspace = client.content_graph.export_workspace(...)`, edit its ordinary
-HJSON files and call `workspace.import_changes()`; the schema is
-`uai.pcg.edit/1`. For unknown command names or parameter shapes, follow [public command discovery](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
+Create a PCG Graph by passing its folder candidate to `asset.open`. Edit its default graph as needed and submit the draft with `asset.apply`. Use the graph location with `asset.find(want="addable", template=True)` for ordinary nodes. The native `pcg.node.candidates` prototype description is available for selected settings and action forms.
 
-The shared source loader owns inline, single-file, and directory carriers. T19
-consumes only the normalized `source.kind=resolved` document set and does not
-accept legacy top-level `carrier` or `hjson_document` fields.
+## Existing content-graph workspaces
 
 T13 remains the sole common recursive initialization authority. T19 registers
 only PCG root, node, endpoint, and parameter initialization contracts and
 consumes that shared seam; it does not create another recursive dispatcher.
 
-## Root lifecycle
-
-The complete minimal initialization document is:
-
-```hjson
-schema: "uai.pcg.edit/1"
-root: { type: "/Script/PCG.PCGGraph", create: {} }
-```
-
-Pass it to `client.content_graph.import_inline(target, document)` with a new
-full object target. The server derives name and package from that target;
-`root.create` needs no duplicated path fields. Native creation supplies defaults.
-
-A new PCG Graph uses a root `create` object; the server owns the missing-target expectation.
-The public target owns the final package path and asset name; conflicting
-declarations fail before write. Root creation delegates to the existing
-`pcg.graph.asset.create` owner and cannot be combined with an edit in the same
-import. Create the root first, export its ordinary workspace, then edit and
-import that workspace; its hidden manifest owns the current revision.
+The earlier explicit inline carrier creates a missing root before subsequent workspace edits. The target determines its package and name. Its provider owns the native PCG graph construction.
 
 For an existing graph, export its `llm_authoring` workspace, edit the visible
 graph `nodes`, `connections`, or declared properties, and import that directory.
@@ -123,7 +98,7 @@ selectors fail before the first planned write.
 ## Lifecycle and readback
 
 Use the node alias from a fresh ordinary export with
-`client.content_graph.items(target, input={"items": [alias]})`.
+`client.content_graph.compound(target, input={"section": "items", "options": {"items": [alias]}})`.
 Node reads share the export snapshot and common graph projection, including
 `name`, native `node_type`, authored title and position. Request
 `fields: ["name", "node_type", "pin_interface"]` when the current Pin interface

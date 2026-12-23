@@ -1,5 +1,6 @@
 #include "Core/ArtifactPublisher/UeAgentArtifactPublisher.h"
 #include "Core/ArtifactPublisher/UeAgentArtifactPlanBytes.h"
+#include "UeAgentPublicationRename.h"
 #include "Async/ParallelFor.h"
 #include <atomic>
 
@@ -24,6 +25,8 @@
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
 #include "Misc/ScopeExit.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+#include "Policies/PrettyJsonPrintPolicy.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -44,6 +47,7 @@ namespace UE::UAI::ArtifactPublisher
 	{
 		const TCHAR* OwnerMarkerName = TEXT(".uai-export-owner.json");
 		const TCHAR* FormatId = TEXT("uai.c8f.artifact_publish.v1");
+		using FOwnerRecordPrintPolicy = TCondensedJsonPrintPolicy<TCHAR>;
 
 		struct FPublishPaths
 		{
@@ -256,15 +260,16 @@ namespace UE::UAI::ArtifactPublisher
 			return true;
 		}
 
+		template <typename PrintPolicy>
 		bool SerializeJson(
 			const TSharedRef<FJsonObject>& Object,
 			FString& OutText)
 		{
-			const TSharedRef<TJsonWriter<>> Writer =
-				TJsonWriterFactory<>::Create(&OutText);
+			const auto Writer = TJsonWriterFactory<TCHAR, PrintPolicy>::Create(&OutText);
 			return FJsonSerializer::Serialize(Object, Writer);
 		}
 
+		template <typename PrintPolicy = TPrettyJsonPrintPolicy<TCHAR>>
 		bool SaveJson(
 			const FString& Path,
 			const TSharedRef<FJsonObject>& Object,
@@ -273,7 +278,7 @@ namespace UE::UAI::ArtifactPublisher
 			FArtifactPublishError& OutError)
 		{
 			FString Text;
-			if (!SerializeJson(Object, Text))
+			if (!SerializeJson<PrintPolicy>(Object, Text))
 			{
 				SetError(OutError, TEXT("artifact_metadata_serialize_failed"),
 					FString::Printf(TEXT("Could not serialize the export %s."), *Purpose), Target, Path);
@@ -519,59 +524,36 @@ namespace UE::UAI::ArtifactPublisher
 			}
 			IPlatformFile& Files =
 				FPlatformFileManager::Get().GetPlatformFile();
-			constexpr int32 MaxAttempts = 3;
+			UE::UAI::AssetEdit::FPublicationRename Move;
 			bool bInjectedFirstFailure = false;
-			uint32 LastPlatformError = 0;
-			for (int32 Attempt = 0; Attempt < MaxAttempts; ++Attempt)
+			if (Move.Install(Files, Source, Destination, [&]
 			{
-				bool bInjectFailure = false;
-				{
-					FScopeLock Lock(&FailureMutex);
-					bInjectFailure = FirstMoveAttemptFailures > 0
-						&& !bInjectedFirstFailure;
-				}
+				FScopeLock Lock(&FailureMutex);
+				const bool bInjectFailure = FirstMoveAttemptFailures > 0 && !bInjectedFirstFailure;
 				bInjectedFirstFailure |= bInjectFailure;
-				if (!bInjectFailure && Files.MoveFile(*Destination, *Source))
-				{
-					return true;
-				}
-				LastPlatformError = bInjectFailure
-					? 0
-					: FPlatformMisc::GetLastError();
+				return bInjectFailure;
+			})) return true;
 
-				// A missing source or an occupied destination is a permanent state
-				// error. Only retry a transient platform rename failure.
-				const bool bSourceExists = Files.FileExists(*Source)
-					|| Files.DirectoryExists(*Source);
-				const bool bDestinationExists = Files.FileExists(*Destination)
-					|| Files.DirectoryExists(*Destination);
-				if (!bSourceExists || bDestinationExists
-					|| Attempt + 1 == MaxAttempts)
-				{
-					FString Reason = !bSourceExists ? TEXT("The export rename failed; its source is no longer present.")
-						: bDestinationExists ? TEXT("The export rename failed; its destination is occupied.")
-							: TEXT("The filesystem could not complete the atomic export rename after three attempts.");
-					if (LastPlatformError != 0)
-					{
-						TCHAR NativeMessage[1024] = {};
-						FPlatformMisc::GetSystemErrorMessage(NativeMessage, UE_ARRAY_COUNT(NativeMessage), static_cast<int32>(LastPlatformError));
-						const FString NativeReason = FString(NativeMessage).TrimStartAndEnd();
-						if (!NativeReason.IsEmpty()) Reason += TEXT(" System error: ") + NativeReason;
-					}
-					SetError(OutError, TEXT("artifact_move_failed"), Reason, Target,
-						FString::Printf(TEXT("source=%s destination=%s platform_error=%u"), *Source, *Destination, LastPlatformError));
-					TSharedRef<FJsonObject> Facts = MakeShared<FJsonObject>();
-					Facts->SetBoolField(TEXT("source_exists"), bSourceExists);
-					Facts->SetBoolField(TEXT("destination_exists"), bDestinationExists);
-					if (LastPlatformError != 0) Facts->SetNumberField(TEXT("platform_error"), LastPlatformError);
-					OutError.ActualValue = MakeShared<FJsonValueObject>(Facts);
-					return false;
-				}
-				FPlatformProcess::SleepNoStats(
-					Attempt == 0 ? 0.01f : 0.05f);
+			const uint32 LastPlatformError = Move.PlatformError;
+			const bool bSourceExists = Move.bSourceExists;
+			const bool bDestinationExists = Move.bDestinationExists;
+			FString Reason = !bSourceExists ? TEXT("The export rename failed; its source is no longer present.")
+				: bDestinationExists ? TEXT("The export rename failed; its destination is occupied.")
+					: TEXT("The filesystem could not complete the atomic export rename after three attempts.");
+			if (LastPlatformError != 0)
+			{
+				TCHAR NativeMessage[1024] = {};
+				FPlatformMisc::GetSystemErrorMessage(NativeMessage, UE_ARRAY_COUNT(NativeMessage), static_cast<int32>(LastPlatformError));
+				const FString NativeReason = FString(NativeMessage).TrimStartAndEnd();
+				if (!NativeReason.IsEmpty()) Reason += TEXT(" System error: ") + NativeReason;
 			}
-			SetError(OutError, TEXT("artifact_move_failed"), TEXT("The filesystem did not complete the atomic export rename."), Target,
+			SetError(OutError, TEXT("artifact_move_failed"), Reason, Target,
 				FString::Printf(TEXT("source=%s destination=%s platform_error=%u"), *Source, *Destination, LastPlatformError));
+			TSharedRef<FJsonObject> Facts = MakeShared<FJsonObject>();
+			Facts->SetBoolField(TEXT("source_exists"), bSourceExists);
+			Facts->SetBoolField(TEXT("destination_exists"), bDestinationExists);
+			if (LastPlatformError != 0) Facts->SetNumberField(TEXT("platform_error"), LastPlatformError);
+			OutError.ActualValue = MakeShared<FJsonValueObject>(Facts);
 			return false;
 		}
 
@@ -782,17 +764,22 @@ namespace UE::UAI::ArtifactPublisher
 				TEXT("snapshot_evidence_id"),
 				Plan->GetSnapshotEvidenceId());
 			Record->SetStringField(TEXT("inventory_hash"), Inventory);
+			// The validated path list only includes generated files when there are
+			// no preserved files. Keep the explicit bit for every reader.
+			const bool bAllGenerated = Request.GetPreservedFiles().IsEmpty();
 			TSet<FString> GeneratedPaths;
-			for (const FExportFilePlan& File : Plan->GetFiles())
-				GeneratedPaths.Add(File.GetRelativePath().ToLower());
-			for (const auto& File : Plan->GetRetainedFileHashes()) GeneratedPaths.Add(File.Key.ToLower());
+			if (!bAllGenerated) {
+				for (const FExportFilePlan& File : Plan->GetFiles())
+					GeneratedPaths.Add(File.GetRelativePath().ToLower());
+				for (const auto& File : Plan->GetRetainedFileHashes()) GeneratedPaths.Add(File.Key.ToLower());
+			}
 			TArray<TSharedPtr<FJsonValue>> FileRows;
 			for (const FString& Path : Paths)
 			{
 				const TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
 				Row->SetStringField(TEXT("relative_path"), Path);
 				Row->SetStringField(TEXT("content_hash"), Hashes.FindChecked(Path));
-				Row->SetBoolField(TEXT("generated"), GeneratedPaths.Contains(Path.ToLower()));
+				Row->SetBoolField(TEXT("generated"), bAllGenerated || GeneratedPaths.Contains(Path.ToLower()));
 				FileRows.Add(MakeShared<FJsonValueObject>(Row));
 			}
 			Record->SetArrayField(TEXT("files"), FileRows);
@@ -823,11 +810,53 @@ namespace UE::UAI::ArtifactPublisher
 		}
 
 		struct FStagedIoTimings { double Write = 0, Read = 0, Compare = 0; };
+		bool CheckStagedBytes(const TArray<uint8>& Observed, const TArray<uint8>& Expected,
+			const FString& Destination, const FString& Relative, const FString& VerifyCode, FArtifactPublishError& OutError)
+		{
+			if (Observed == Expected) return true;
+			int32 Offset = 0;
+			while (Offset < Observed.Num() && Offset < Expected.Num() && Observed[Offset] == Expected[Offset]) ++Offset;
+			SetError(OutError, VerifyCode, TEXT("The staged export file bytes differ from the bytes written."), Relative, Destination);
+			SetPointer(OutError, FString::Printf(TEXT("/bytes/%d"), Offset));
+			OutError.ActualValuePresent = Observed.IsValidIndex(Offset);
+			OutError.ExpectedValuePresent = Expected.IsValidIndex(Offset);
+			if (Observed.IsValidIndex(Offset)) OutError.ActualValue = MakeShared<FJsonValueNumber>(Observed[Offset]);
+			if (Expected.IsValidIndex(Offset)) OutError.ExpectedValue = MakeShared<FJsonValueNumber>(Expected[Offset]);
+			return false;
+		}
+
+		// Only used by an initial directory publication. Bytes remain owned by
+		// the immutable request until both inventory checks and commit return.
+		struct FInitialStagedFile
+		{
+			FString Relative;
+			const TArray<uint8>* Expected;
+			bool bPreserved;
+		};
+
+		bool VerifyInitialStagedFiles(const FString& Root, const TArray<FInitialStagedFile>& Written,
+			FArtifactPublishError& OutError)
+		{
+			TArray<uint8> Bytes;
+			for (const FInitialStagedFile& File : Written)
+			{
+				const FString Destination = Root / File.Relative;
+				const FString Code = File.bPreserved ? TEXT("artifact_preserved_file_write_failed") : TEXT("artifact_staging_verification_failed");
+				if (!FFileHelper::LoadFileToArray(Bytes, *Destination))
+				{
+					SetError(OutError, Code, TEXT("Could not read back the staged export file."), File.Relative, Destination);
+					return false;
+				}
+				if (!CheckStagedBytes(Bytes, *File.Expected, Destination, File.Relative, Code, OutError)) return false;
+			}
+			return true;
+		}
+
 		bool WriteAndVerifyStagedFile(const FString& Destination, const FString& Relative,
 			const TArray<uint8>& Expected,
 			const FString& WriteCode, const FString& VerifyCode,
 			TArray<uint8>& Observed, FArtifactPublishError& OutError, bool bGeneration = false, bool bParentReady = false,
-			FStagedIoTimings* Timings = nullptr)
+			FStagedIoTimings* Timings = nullptr, bool bVerifyInInventory = false)
 		{
 			if (!bGeneration && !bParentReady && !IFileManager::Get().MakeDirectory(*FPaths::GetPath(Destination), true))
 			{
@@ -842,6 +871,7 @@ namespace UE::UAI::ArtifactPublisher
 				if (OutError.IsEmpty()) SetError(OutError, WriteCode, TEXT("Could not write the staged export file."), Relative, Destination);
 				return false;
 			}
+			if (bVerifyInInventory) return true;
 			FGenerationFileGuard StagedRead;
 			const double ReadStarted = FPlatformTime::Seconds();
 			const bool bRead = bGeneration ? (StagedRead.Open(Destination, false, false, OutError) && StagedRead.Read(Observed, OutError))
@@ -853,24 +883,12 @@ namespace UE::UAI::ArtifactPublisher
 				return false;
 			}
 			const double CompareStarted = FPlatformTime::Seconds();
-			const bool bSameBytes = Observed == Expected;
+			const bool bSameBytes = CheckStagedBytes(Observed, Expected, Destination, Relative, VerifyCode, OutError);
 			if (Timings) Timings->Compare += FPlatformTime::Seconds() - CompareStarted;
-			if (!bSameBytes)
-			{
-				int32 Offset = 0;
-				while (Offset < Observed.Num() && Offset < Expected.Num() && Observed[Offset] == Expected[Offset]) ++Offset;
-				SetError(OutError, VerifyCode, TEXT("The staged export file bytes differ from the bytes written."), Relative, Destination);
-				SetPointer(OutError, FString::Printf(TEXT("/bytes/%d"), Offset));
-				OutError.ActualValuePresent = Observed.IsValidIndex(Offset);
-				OutError.ExpectedValuePresent = Expected.IsValidIndex(Offset);
-				if (Observed.IsValidIndex(Offset)) OutError.ActualValue = MakeShared<FJsonValueNumber>(Observed[Offset]);
-				if (Expected.IsValidIndex(Offset)) OutError.ExpectedValue = MakeShared<FJsonValueNumber>(Expected[Offset]);
-				return false;
-			}
 			// ValidatePlan already bound Expected to the declared hash before
 			// staging. Exact readback equality proves the same hash for Observed;
 			// hashing the identical bytes again adds no independent observation.
-			return true;
+			return bSameBytes;
 		}
 
 		bool StageFiles(
@@ -878,7 +896,8 @@ namespace UE::UAI::ArtifactPublisher
 			const FPublishPaths& Paths,
 			FUeAgentResourceTracker& Resources,
 			const TMap<FString, FString>& Hashes,
-			FArtifactPublishError& OutError, const TSet<FString>* ChangedPaths = nullptr)
+			FArtifactPublishError& OutError, const TSet<FString>* ChangedPaths = nullptr,
+			TArray<FInitialStagedFile>* InitialReadbacks = nullptr)
 		{
 			const double StageStarted = FPlatformTime::Seconds();
 			double WriteReadbackSeconds = 0.0;
@@ -911,7 +930,11 @@ namespace UE::UAI::ArtifactPublisher
 				bool bSucceeded = false;
 			};
 			const auto& PlannedFiles = Request.GetPlan()->GetFiles();
-			const bool bParallelPrivateFiles = !ChangedPaths && !Paths.bSingleFile && PlannedFiles.Num() > 1;
+			// A generation has immutable plan bytes and already owns its private
+			// staging root. Fresh files can use more lanes when verification is deferred.
+			const bool bParallelPrivateFiles = !Paths.bSingleFile && PlannedFiles.Num() > 1
+				&& (!ChangedPaths || ChangedPaths->Num() >= 64);
+			const int32 ParallelIoWorkers = !ChangedPaths && InitialReadbacks ? 4 : 2;
 			TArray<FStagedReadback> Readbacks;
 			TSet<FString> PreparedParents;
 			int32 BatchFirst = 0, BatchEnd = 0;
@@ -923,17 +946,25 @@ namespace UE::UAI::ArtifactPublisher
 					Readbacks.Reset(); BatchFirst = FileIndex;
 					int64 BatchBytes = 0;
 					int32 PreparationFailure = MAX_int32;
-					// At most two independent private-file writers, with bounded
-					// readback storage. A single larger file keeps the original bound.
+					// Bound each batch's files and byte volume before starting any writers.
+					// A single larger file keeps the original allowance.
 					while (BatchEnd < PlannedFiles.Num() && Readbacks.Num() < 64) {
 						const auto& Next = PlannedFiles[BatchEnd];
-						const int64 Bytes = Next.GetCanonicalUtf8().Num();
+						const bool bChanged = !ChangedPaths || ChangedPaths->Contains(Next.GetRelativePath());
+						const int64 Bytes = bChanged ? Next.GetCanonicalUtf8().Num() : 0;
 						if (!Readbacks.IsEmpty() && BatchBytes + Bytes > 8LL * 1024 * 1024) break;
 						auto& Readback = Readbacks.AddDefaulted_GetRef();
 						if (!ValidateRelativePath(Next.GetRelativePath(), Readback.Relative, Readback.Error)) {
 							PreparationFailure = Readbacks.Num() - 1; ++BatchEnd; break;
 						}
 						Readback.Destination = Paths.Staging / Readback.Relative;
+						if (ChangedPaths) {
+							// Namespace/parse errors are still consumed by the owner in plan
+							// order. Unchanged generation files have no private destination.
+							Readback.bSucceeded = !ChangedPaths->Contains(Readback.Relative);
+							BatchBytes += Bytes; ++BatchEnd;
+							continue;
+						}
 						const FString Parent = FPaths::GetPath(Readback.Destination);
 						if (!PreparedParents.Contains(Parent)) {
 							if (!Files.MakeDirectory(*Parent, true)) {
@@ -945,13 +976,18 @@ namespace UE::UAI::ArtifactPublisher
 						BatchBytes += Bytes; ++BatchEnd;
 					}
 					std::atomic<int32> FirstFailure{PreparationFailure};
-					ParallelFor(2, [&](int32 Worker) {
-						for (int32 Offset = Worker; Offset < Readbacks.Num(); Offset += 2) {
+					ParallelFor(ParallelIoWorkers, [&](int32 Worker) {
+						// Directory capabilities are thread-local, never shared across
+						// workers. Their lifetime ends before commit or rollback starts.
+						TOptional<FGenerationDirectoryScope> WorkerDirectories;
+						if (ChangedPaths) WorkerDirectories.Emplace();
+						for (int32 Offset = Worker; Offset < Readbacks.Num(); Offset += ParallelIoWorkers) {
 							if (Offset >= FirstFailure.load()) break;
 							auto& Readback = Readbacks[Offset];
+							if (Readback.bSucceeded) continue;
 							Readback.bSucceeded = WriteAndVerifyStagedFile(Readback.Destination, Readback.Relative,
 								PlannedFiles[BatchFirst + Offset].GetCanonicalUtf8(), TEXT("artifact_staging_write_failed"),
-								TEXT("artifact_staging_verification_failed"), Readback.Observed, Readback.Error, false, true, &Readback.IoTimings);
+								TEXT("artifact_staging_verification_failed"), Readback.Observed, Readback.Error, ChangedPaths != nullptr, true, &Readback.IoTimings, InitialReadbacks != nullptr);
 							if (!Readback.bSucceeded) {
 								int32 Previous = FirstFailure.load();
 								while (Offset < Previous && !FirstFailure.compare_exchange_weak(Previous, Offset)) {}
@@ -979,15 +1015,16 @@ namespace UE::UAI::ArtifactPublisher
 					IoTimings.Write += Readback.IoTimings.Write; IoTimings.Read += Readback.IoTimings.Read; IoTimings.Compare += Readback.IoTimings.Compare;
 				}
 				else if (bWrite && !WriteAndVerifyStagedFile(Destination, Relative, File.GetCanonicalUtf8(),
-					TEXT("artifact_staging_write_failed"), TEXT("artifact_staging_verification_failed"), Observed, OutError, ChangedPaths != nullptr, false, &IoTimings)) return false;
+					TEXT("artifact_staging_write_failed"), TEXT("artifact_staging_verification_failed"), Observed, OutError, ChangedPaths != nullptr, false, &IoTimings, InitialReadbacks != nullptr)) return false;
+				if (InitialReadbacks) InitialReadbacks->Add({Relative, &File.GetCanonicalUtf8(), false});
 				const double ParseStarted = FPlatformTime::Seconds();
 				WriteReadbackSeconds += ParseStarted - WriteStarted;
-				// The exact readback (or generation owner's observed unchanged
-				// bytes) binds this pure encoding fact. It never replaces a later
-				// current-path read/hash or kernel content observation.
+				// Encoding describes the immutable plan bytes. The initial inventory
+				// binds those bytes to disk before commit; existing generations use
+				// their immediate readback or observation of unchanged files.
 				if (Request.ShouldRememberSource(Relative) && TextEncodings.Num() < 16384 && EncodingBytes < 8LL * 1024 * 1024) {
 					const double EncodingStarted = FPlatformTime::Seconds();
-					const auto& EncodingInput = bWrite ? Observed : File.GetCanonicalUtf8();
+					const auto& EncodingInput = bWrite && !InitialReadbacks ? Observed : File.GetCanonicalUtf8();
 					TSharedPtr<const FWorkspaceTextEncodingProof> Encoding;
 					if (EncodingBaseline) if (const auto* Prior = EncodingBaseline->TextEncodings.Find(Relative))
 						if (*Prior && (*Prior)->Matches(Hashes.FindChecked(Relative), EncodingInput.Num())) { Encoding = *Prior; ++ReusedEncodings; }
@@ -1010,7 +1047,8 @@ namespace UE::UAI::ArtifactPublisher
 				const FString Destination = Paths.Staging / File.Key;
 				TArray<uint8> Observed;
 				if (!WriteAndVerifyStagedFile(Destination, File.Key, File.Value,
-					TEXT("artifact_preserved_file_write_failed"), TEXT("artifact_preserved_file_write_failed"), Observed, OutError, ChangedPaths != nullptr, false, &IoTimings)) return false;
+					TEXT("artifact_preserved_file_write_failed"), TEXT("artifact_preserved_file_write_failed"), Observed, OutError, ChangedPaths != nullptr, false, &IoTimings, InitialReadbacks != nullptr)) return false;
+				if (InitialReadbacks) InitialReadbacks->Add({File.Key, &File.Value, true});
 			}
 			const double PreservedFinished = FPlatformTime::Seconds();
 			const double StageFinished = FPlatformTime::Seconds();
@@ -1023,11 +1061,11 @@ namespace UE::UAI::ArtifactPublisher
 			}
 			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=artifact_generated_syntax parser_calls=0 syntax_cache_store=0 builder=canonical_formatter encoding_s=%.6f"), EncodingSeconds);
 			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=artifact_io_functions write_s_sum=%.6f read_s_sum=%.6f compare_s_sum=%.6f workers=%d scope=stage_nested_function_wall_sums"),
-				IoTimings.Write, IoTimings.Read, IoTimings.Compare, bParallelPrivateFiles ? 2 : 1);
+				IoTimings.Write, IoTimings.Read, IoTimings.Compare, bParallelPrivateFiles ? ParallelIoWorkers : 1);
 			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=publish_stage files=%d write_readback_s=%.6f parse_s=%.6f generated_s=%.6f preserved_s=%.6f semantic_verify_s=%.6f total_s=%.6f success=true io_workers=%d"),
 				Request.GetPlan()->GetFiles().Num(), WriteReadbackSeconds, ParseSeconds,
 				GeneratedFinished - StageStarted, PreservedFinished - GeneratedFinished,
-				StageFinished - PreservedFinished, StageFinished - StageStarted, bParallelPrivateFiles ? 2 : 1);
+				StageFinished - PreservedFinished, StageFinished - StageStarted, bParallelPrivateFiles ? ParallelIoWorkers : 1);
 			return true;
 		}
 
@@ -1041,14 +1079,31 @@ namespace UE::UAI::ArtifactPublisher
 
 		bool ObserveGuardedGenerationFile(const FString& Path, const FGenerationFileGuard& Guard,
             FString& Hash, FWorkspaceFileProofPtr& Proof, FArtifactPublishError& Error,
-            bool bRetainObservation = true)
+            bool bRetainObservation = true, TArray<uint8>* OutReadBytes = nullptr)
 		{
 			void* CurrentHandle = Guard.GetCurrentReadHandle(Path);
-            if (const auto* Previous = GenerationObservations.Find(Path); bRetainObservation && CurrentHandle && Previous && Previous->Proof && Previous->Proof->IsCurrentHandle(CurrentHandle)) {
+            if (const auto* Previous = GenerationObservations.Find(Path); !OutReadBytes && bRetainObservation && CurrentHandle && Previous && Previous->Proof && Previous->Proof->IsCurrentHandle(CurrentHandle)) {
 				Hash = Previous->Hash; Proof = Previous->Proof; return true;
 			}
             bool bBudgetExhausted = false;
             Proof = TryBeginWorkspaceFileObservation(Path, &bBudgetExhausted);
+            if (bBudgetExhausted) {
+                const auto Before = GetWorkspaceFileProofUsage();
+                const int32 SourceReadRefs = ReleaseOptionalSemanticSourceReadLeasesForPublication(GenerationObservationRoot);
+                const int32 GenerationReadRefs = GenerationObservations.Num();
+                // CurrentProofs/strong guards own the mandatory commit leases.
+                // This map and Source's read cache are only reuse; accepted
+                // hashes, actual-byte checkpoints and the final fence remain.
+                GenerationObservations.Reset();
+                if (SourceReadRefs > 0 || GenerationReadRefs > 0) {
+                    bBudgetExhausted = false;
+                    Proof = TryBeginWorkspaceFileObservation(Path, &bBudgetExhausted);
+                    const auto After = GetWorkspaceFileProofUsage(true);
+                    UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=publication_optional_proof_reclaim source_refs=%d generation_refs=%d pending_before=%d pending_after=%d retiring_after=%d acquired=%s"),
+                        SourceReadRefs, GenerationReadRefs, Before.PendingOperations,
+                        After.PendingOperations, After.RetiringOperations, Proof ? TEXT("true") : TEXT("false"));
+                }
+            }
             if (bBudgetExhausted) {
                 const auto Usage = GetWorkspaceFileProofUsage(true);
                 UE_LOG(LogTemp, Warning, TEXT("UAI export proof budget pending=%d path_characters=%lld generation_observations=%d lease_pending=%d retiring=%d"),
@@ -1058,7 +1113,8 @@ namespace UE::UAI::ArtifactPublisher
                     TEXT("The bounded kernel file-proof capacity is exhausted; the generation was not committed."), Path);
                 return false;
             }
-			TArray<uint8> Bytes;
+			TArray<uint8> LocalBytes;
+			TArray<uint8>& Bytes = OutReadBytes ? *OutReadBytes : LocalBytes;
             if (!CurrentHandle || !Proof) {
 				SetError(Error, TEXT("workspace_publication_read_lease_unavailable"),
 					TEXT("The file cannot supply a current kernel read lease under the commit guard. A writable mapping or unsupported filesystem cannot use this generation commit."), Path);
@@ -1086,7 +1142,8 @@ namespace UE::UAI::ArtifactPublisher
 				&& FPaths::GetPath(Old).Equals(FPaths::GetPath(New), ESearchCase::CaseSensitive);
 		}
 
-		bool RecoverGenerationJournal(const FString& Root, FArtifactPublishError& Error)
+		bool RecoverGenerationJournal(const FString& Root, FArtifactPublishError& Error,
+			const TFunction<FGenerationFileGuard*(const FString&)>& FindMovedFile = {})
 		{
 			FGenerationDirectoryScope DirectoryScope;
 			const FString JournalPath = GenerationJournalPath(Root);
@@ -1132,15 +1189,17 @@ namespace UE::UAI::ArtifactPublisher
 			auto Cleanup = [&]() {
 				Journal->SetStringField(TEXT("state"), TEXT("cleanup"));
 				if (!SaveGenerationJournal(JournalPath, Journal.ToSharedRef(), Error)) return false;
-				if (!RemoveGenerationPrivateDirectory(Work, Error)) return false;
+				if (!RemoveGenerationPrivateDirectory(Work, Error, FindMovedFile)) return false;
 				FGenerationFileGuard CompletedJournal;
 				return CompletedJournal.Open(JournalPath, true, false, Error) && CompletedJournal.Remove(Error);
 			};
+			// These durable states select cleanup independently of the public generation.
+			// An interrupted publish still has to establish which manifest actually won.
+			if (State == TEXT("cleanup") || State == TEXT("committed") || State == TEXT("prepared") || State == TEXT("staged"))
+				return Cleanup();
 			FWorkspacePublication Current; FWorkspaceError PublicationError;
-			const bool bNewCommitted = TryReadWorkspacePublication(Root, Current, PublicationError)
-				&& Current.bGenerationPublication && Current.Generation == Generation;
-			if (State == TEXT("cleanup") || State == TEXT("committed") || bNewCommitted
-				|| State == TEXT("prepared") || State == TEXT("staged")) return Cleanup();
+			if (TryReadWorkspacePublication(Root, Current, PublicationError)
+				&& Current.bGenerationPublication && Current.Generation == Generation) return Cleanup();
 			if (State != TEXT("publishing")) {
 				SetError(Error, TEXT("workspace_publication_journal_invalid"), TEXT("Unknown generation journal state."), Root); return false;
 			}
@@ -1244,21 +1303,27 @@ namespace UE::UAI::ArtifactPublisher
 			TMap<FString, TUniquePtr<FGenerationFileGuard>> CurrentGuards;
 			TMap<FString, FString> CurrentHashes;
 			TMap<FString, FWorkspaceFileProofPtr> CurrentProofs;
+			TSharedPtr<FJsonObject> OldOwner;
 			// The owner is an actual changing file and the authority for removals.
 			// Read it under its retained guard before classifying other files.
 			{
 				auto Guard = MakeUnique<FGenerationFileGuard>(); FString Hash; FWorkspaceFileProofPtr Proof;
-				if (!Guard->Open(Root / OwnerMarkerName, false, false, Error)
-					|| !ObserveGuardedGenerationFile(Root / OwnerMarkerName, *Guard, Hash, Proof, Error)) return false;
+				const FString OwnerPath = Root / OwnerMarkerName;
+				TArray<uint8> OwnerReadBytes;
+				if (!Guard->Open(OwnerPath, false, false, Error)
+					|| !ObserveGuardedGenerationFile(OwnerPath, *Guard, Hash, Proof, Error, true, &OwnerReadBytes)) return false;
 				if (Guard->WasReadOnlyAtOpen()) {
 					SetError(Error, TEXT("artifact_final_read_only"), TEXT("The export owner record is read-only."), Root / OwnerMarkerName); return false;
 				}
+				FString Text;
+				FFileHelper::BufferToString(Text, OwnerReadBytes.GetData(), OwnerReadBytes.Num());
+				if (!ParseJson(Text, OwnerPath, Root, OldOwner, Error)
+					|| !ValidateMatchingOwnerRecord(OwnerPath, Root, Request.GetPublisherOwnerId(), OldOwner, Error)) return false;
 				CurrentGuards.Add(OwnerMarkerName, MoveTemp(Guard));
 				CurrentHashes.Add(OwnerMarkerName, MoveTemp(Hash)); CurrentProofs.Add(OwnerMarkerName, MoveTemp(Proof));
 			}
-			TSharedPtr<FJsonObject> OldOwner;
-			if (!LoadMatchingOwnerRecord(Root / OwnerMarkerName, Root, Request.GetPublisherOwnerId(), OldOwner, Error)) return false;
 			TSet<FString> Managed;
+			TSet<FString> ExpectedReplacements;
 			struct FLeafRename { FString OldRelative, AcceptedHash; };
 			TMap<FString, FLeafRename> LeafRenames;
 			const TArray<TSharedPtr<FJsonValue>>* Owned = nullptr;
@@ -1269,6 +1334,13 @@ namespace UE::UAI::ArtifactPublisher
 				if (Row->TryGetBoolField(TEXT("generated"), bGenerated) && bGenerated) {
 					Managed.Add(Relative);
 					const auto IntendedId = Hashes.FindId(Relative);
+					// Only an acquisition hint. A changed file is still classified by
+					// its actual guarded bytes, including externally replaced files.
+					if (IntendedId.IsValidId() && !Request.GetPlan()->GetRetainedFileHashes().Contains(Relative)) {
+						FString PreviousHash;
+						if (Row->TryGetStringField(TEXT("content_hash"), PreviousHash) && PreviousHash != Hashes.Get(IntendedId).Value)
+							ExpectedReplacements.Add(Relative);
+					}
 					if (IntendedId.IsValidId() && IsLeafCaseChange(Relative, Hashes.Get(IntendedId).Key)) {
 						FString AcceptedHash;
 						if (!Row->TryGetStringField(TEXT("content_hash"), AcceptedHash) || AcceptedHash.IsEmpty()) {
@@ -1285,7 +1357,8 @@ namespace UE::UAI::ArtifactPublisher
 				Managed.Add(Relative);
 			}
 			TMap<FString, FString> NewHashes = Hashes;
-			FString OwnerText; SerializeJson(BuildOwnerRecord(Request, Root, Paths, Hashes, Inventory), OwnerText);
+			FString OwnerText;
+			SerializeJson<FOwnerRecordPrintPolicy>(BuildOwnerRecord(Request, Root, Paths, Hashes, Inventory), OwnerText);
 			FTCHARToUTF8 OwnerUtf8(*(OwnerText + TEXT("\n"))); TArray<uint8> OwnerBytes;
 			OwnerBytes.Append(reinterpret_cast<const uint8*>(OwnerUtf8.Get()), OwnerUtf8.Length());
 			NewHashes.Add(OwnerMarkerName, Sha256(OwnerBytes));
@@ -1313,6 +1386,7 @@ namespace UE::UAI::ArtifactPublisher
 			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=generation_directory_scope namespace_files=%d observed_paths=%d retained_paths_not_guarded=%d"),
 				ActualPaths.Num(), ObservedPaths.Num() + 1, ActualPaths.Num() - ObservedPaths.Num() - 1);
 			int32 UnchangedFiles = 0, AcceptedByteObservations = 0, ShortReadObservations = 0;
+			int32 GuardedByteReuses = 0, FirstReadProofs = 0;
 			for (const FString& Relative : ActualPaths) {
 				if (Relative == OwnerMarkerName) continue;
 				const FString* Intended = NewHashes.Find(Relative);
@@ -1332,10 +1406,22 @@ namespace UE::UAI::ArtifactPublisher
 					CurrentHashes.Add(Relative, *Intended); ++UnchangedFiles; ++AcceptedByteObservations; continue;
 				}
 				auto Guard = MakeUnique<FGenerationFileGuard>(); FString Hash; FWorkspaceFileProofPtr Proof;
-				if (!Guard->Open(Root / Relative, false, false, Error)) return false;
-				TArray<uint8> ActualBytes;
-				if (!Guard->Read(ActualBytes, Error)) return false;
-				Hash = Sha256(ActualBytes); ++ShortReadObservations;
+				const FString CurrentPath = Root / Relative;
+				if (!Guard->Open(CurrentPath, false, false, Error)) return false;
+				void* CurrentFile = Guard->GetCurrentReadHandle(CurrentPath);
+				if (TryGetObservedWorkspaceFileBytes(Root, CurrentPath, CurrentFile, Hash, Proof)) {
+					++GuardedByteReuses;
+				} else {
+					// Get the optional lease before the real read. If it cannot be
+					// retained, the ordinary replacement path reacquires and rereads.
+					if (!Intended || Rename || ExpectedReplacements.Contains(Relative))
+						Proof = TryBeginWorkspaceFileObservation(CurrentPath);
+					TArray<uint8> ActualBytes;
+					if (!Guard->Read(ActualBytes, Error)) return false;
+					Hash = Sha256(ActualBytes); ++ShortReadObservations;
+					if (Proof && !Proof->IsCurrentHandle(CurrentFile)) Proof.Reset();
+					if (Proof) ++FirstReadProofs;
+				}
 				if (Rename && Hash != Rename->AcceptedHash
 					&& !(Request.HasSourceCheckpoint() && HasAcceptedSemanticSourceByteObservation(Root, Relative, Hash))) {
 					SetError(Error, TEXT("workspace_publication_source_changed"), TEXT("The original file has unaccepted edits and cannot be renamed."), Root / Relative);
@@ -1344,8 +1430,8 @@ namespace UE::UAI::ArtifactPublisher
 				// Untouched bytes have no later lease consumer. Changing/deleting
 				// files still obtain the original stable observation and reread
 				// before entering the recovery write set.
-				if ((Rename || !Intended || *Intended != Hash)
-					&& !ObserveGuardedGenerationFile(Root / Relative, *Guard, Hash, Proof, Error, false)) return false;
+				if ((Rename || !Intended || *Intended != Hash) && !Proof
+					&& !ObserveGuardedGenerationFile(CurrentPath, *Guard, Hash, Proof, Error, false)) return false;
 				if (!Managed.Contains(Relative) && (!Intended || *Intended != Hash)) {
 					SetError(Error, TEXT("workspace_publication_unmanaged_conflict"), TEXT("An unmanaged file changed or was added after preparation; it has been preserved."), Root / Relative); return false;
 				}
@@ -1369,8 +1455,8 @@ namespace UE::UAI::ArtifactPublisher
 			// unchanged files; repeat it after staging before DELETE upgrades.
 			const double CurrentGuardsFinished = FPlatformTime::Seconds();
 			const auto GuardUsage = GetWorkspaceFileProofUsage();
-			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=generation_guard_budget current_guards=%d unchanged_files=%d generation_observations=%d pending_file_proofs=%d proof_path_characters=%lld accepted_byte_reuses=%d short_reads=%d"),
-				CurrentGuards.Num(), UnchangedFiles, GenerationObservations.Num(), GuardUsage.PendingOperations, GuardUsage.PathCharacters, AcceptedByteObservations, ShortReadObservations);
+			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=generation_guard_budget current_guards=%d unchanged_files=%d generation_observations=%d pending_file_proofs=%d proof_path_characters=%lld accepted_byte_reuses=%d short_reads=%d guarded_byte_reuses=%d first_read_proofs=%d"),
+				CurrentGuards.Num(), UnchangedFiles, GenerationObservations.Num(), GuardUsage.PendingOperations, GuardUsage.PathCharacters, AcceptedByteObservations, ShortReadObservations, GuardedByteReuses, FirstReadProofs);
 			// Consume exactly these current strong guards in source checkpoint
 			// and final lease validation. No scope escapes this transaction and a
 			// closed, upgraded or renamed path cannot yield the old handle.
@@ -1451,11 +1537,24 @@ namespace UE::UAI::ArtifactPublisher
 			TArray<FString> PrivatePaths;
 			const double StagingFinished = FPlatformTime::Seconds();
 			TArray<FString> AddedPaths;
+			TSet<FString> PreparedBackupParents, PreparedPublicParents;
 			for (const FString& Relative : ChangedOrder) {
-				PrivatePaths.Add(TEXT("new/") + Relative); PrivatePaths.Add(TEXT("old/") + Relative);
-				if (NewHashes.Contains(Relative) && !CurrentGuards.Contains(Relative)) AddedPaths.Add(Relative);
-				if (!MakeGenerationDirectory(FPaths::GetPath(Work / TEXT("old") / Relative), Error)
-					|| (NewHashes.Contains(Relative) && !MakeGenerationDirectory(FPaths::GetPath(Root / Relative), Error))) return false;
+				const FString Parent = FPaths::GetPath(Relative);
+				if (CurrentGuards.Contains(Relative)) {
+					PrivatePaths.Add(TEXT("old/") + Relative);
+					if (!PreparedBackupParents.Contains(Parent)) {
+						if (!MakeGenerationDirectory(Work / TEXT("old") / Parent, Error)) return false;
+						PreparedBackupParents.Add(Parent);
+					}
+				}
+				if (!NewHashes.Contains(Relative)) continue;
+				PrivatePaths.Add(TEXT("new/") + Relative);
+				if (CurrentGuards.Contains(Relative)) continue;
+				AddedPaths.Add(Relative);
+				if (!PreparedPublicParents.Contains(Parent)) {
+					if (!MakeGenerationDirectory(Root / Parent, Error)) return false;
+					PreparedPublicParents.Add(Parent);
+				}
 			}
 			if (!GuardGenerationDirectories(Work, PrivatePaths, Directories, Error)
 				// CurrentGuards were accepted only after their complete parent
@@ -1511,14 +1610,16 @@ namespace UE::UAI::ArtifactPublisher
 			auto MoveOld = [&](const FString& Relative) {
 				if (auto* Guard = CurrentGuards.Find(Relative)) {
 					const FString Backup = Work / TEXT("old") / Relative;
-					return MakeGenerationDirectory(FPaths::GetPath(Backup), Error) && (*Guard)->Rename(Backup, Error);
+					// Preparation has created and guarded these parents. Rename opens
+					// the exact parent again and pins it for the mutation.
+					return (*Guard)->Rename(Backup, Error);
 				} return true;
 			};
 			if (!MoveOld(Manifest) || !BusyGuard->Rename(Root / Manifest, Error)) return false;
 			for (const FString& Relative : ChangedOrder) if (Relative != Manifest) {
 				if (!MoveOld(Relative)) return false;
 				if (auto* New = NewGuards.Find(Relative)) {
-					if (!MakeGenerationDirectory(FPaths::GetPath(Root / Relative), Error) || !(*New)->Rename(Root / Relative, Error)) return false;
+					if (!(*New)->Rename(Root / Relative, Error)) return false;
 				}
 			}
 			// The committed manifest is the visibility point. Every replaced or
@@ -1563,8 +1664,19 @@ namespace UE::UAI::ArtifactPublisher
 				}
 			}
 			const double SourceRememberFinished = FPlatformTime::Seconds();
-			NewGuards.Reset(); BusyGuard.Reset(); CurrentGuards.Reset(); CurrentProofs.Reset(); Directories.Reset();
-			if (!RecoverGenerationJournal(Root, CleanupError)) Warnings.Add(CleanupError);
+			NewGuards.Reset(); BusyGuard.Reset(); CurrentProofs.Reset(); Directories.Reset();
+			const FString BackupPrefix = Work / TEXT("old/");
+			for (auto It = CurrentGuards.CreateIterator(); It; ++It)
+				if (!Changed.Contains(It.Key())) It.RemoveCurrent();
+			auto FindMovedFile = [&](const FString& Path) -> FGenerationFileGuard* {
+				if (!Path.StartsWith(BackupPrefix, ESearchCase::CaseSensitive)) return nullptr;
+				auto* Guard = CurrentGuards.Find(Path.Mid(BackupPrefix.Len()));
+				if (!Guard) return nullptr;
+				if ((*Guard)->GetCurrentReadHandle(Path)) return Guard->Get();
+				(*Guard)->Close(); // Let ordinary cleanup observe and diagnose the changed leaf.
+				return nullptr;
+			};
+			if (!RecoverGenerationJournal(Root, CleanupError, FindMovedFile)) Warnings.Add(CleanupError);
 			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=generation_publish_parts recovery_s=%.6f namespace_s=%.6f current_guards_s=%.6f source_checkpoint_s=%.6f change_plan_s=%.6f staging_s=%.6f new_guards_s=%.6f final_fence_s=%.6f commit_s=%.6f commit_journal_s=%.6f source_handoff_s=%.6f source_handoff_files=%d cleanup_s=%.6f"),
 				RecoveryFinished - Started, NamespaceFinished - RecoveryFinished, CurrentGuardsFinished - NamespaceFinished,
 				SourceCheckpointFinished - CurrentGuardsFinished, ChangePlanningFinished - SourceCheckpointFinished,
@@ -1584,7 +1696,8 @@ namespace UE::UAI::ArtifactPublisher
 			const FString& Target,
 			FArtifactPublishError& OutError,
 			const bool bRememberFinalSource = false,
-			const FArtifactPublishRequest* SourceRequest = nullptr)
+			const FArtifactPublishRequest* SourceRequest = nullptr,
+			const TArray<FInitialStagedFile>* InitialReadbacks = nullptr)
 		{
 			if (bSingleFile)
 			{
@@ -1634,6 +1747,8 @@ namespace UE::UAI::ArtifactPublisher
 				{
 					continue;
 				}
+				ObservedPaths.Add(Relative);
+				if (InitialReadbacks) continue;
 				const double LeaseStarted = FPlatformTime::Seconds();
 				const bool bSourceObservation = bRememberFinalSource && (!SourceRequest || SourceRequest->ShouldRememberSource(Relative));
 				auto Observation = bSourceObservation && File.EndsWith(TEXT(".hjson"), ESearchCase::IgnoreCase)
@@ -1648,7 +1763,6 @@ namespace UE::UAI::ArtifactPublisher
 				}
 				const double HashStarted = FPlatformTime::Seconds();
 				ReadSeconds += HashStarted - ReadStarted;
-				ObservedPaths.Add(Relative);
 				const FString Hash = Sha256(Bytes);
 				ObservedHashes.Add(Relative, Hash);
 				const double SourceStarted = FPlatformTime::Seconds();
@@ -1671,7 +1785,16 @@ namespace UE::UAI::ArtifactPublisher
 				if (ExpectedPaths.IsValidIndex(Index)) OutError.ExpectedValue = MakeShared<FJsonValueString>(ExpectedPaths[Index]);
 				return false;
 			}
-			if (!ObservedHashes.OrderIndependentCompareEqual(ExpectedHashes))
+			if (InitialReadbacks)
+			{
+				// ValidatePlan already bound these exact immutable bodies to the
+				// expected hashes. Consume the complete checked namespace in plan
+				// order, then still verify the actual final path after publication.
+				const double ReadStarted = FPlatformTime::Seconds();
+				if (!VerifyInitialStagedFiles(Root, *InitialReadbacks, OutError)) return false;
+				ReadSeconds += FPlatformTime::Seconds() - ReadStarted;
+			}
+			else if (!ObservedHashes.OrderIndependentCompareEqual(ExpectedHashes))
 			{
 				for (const auto& Expected : ExpectedHashes)
 				{
@@ -1696,10 +1819,10 @@ namespace UE::UAI::ArtifactPublisher
 			}
 			if (bRememberFinalSource) UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=final_source_observation files=%d retained_content_proofs=%d"), ObservedPaths.Num(), RememberedFiles);
 			const double InventorySeconds = FPlatformTime::Seconds() - InventoryStarted;
-			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=artifact_inventory files=%d remember_source=%s enumerate_s=%.6f lease_s=%.6f read_s=%.6f hash_and_index_s=%.6f source_record_s=%.6f remaining_s=%.6f total_s=%.6f"),
+			UE_LOG(LogTemp, Display, TEXT("UAI export timing phase=artifact_inventory files=%d remember_source=%s enumerate_s=%.6f lease_s=%.6f read_s=%.6f hash_and_index_s=%.6f source_record_s=%.6f remaining_s=%.6f total_s=%.6f initial_exact_readbacks=%d"),
 				ObservedPaths.Num(), bRememberFinalSource ? TEXT("true") : TEXT("false"), EnumerationSeconds,
 				LeaseSeconds, ReadSeconds, HashSeconds, SourceSeconds,
-				InventorySeconds - EnumerationSeconds - LeaseSeconds - ReadSeconds - HashSeconds - SourceSeconds, InventorySeconds);
+				InventorySeconds - EnumerationSeconds - LeaseSeconds - ReadSeconds - HashSeconds - SourceSeconds, InventorySeconds, InitialReadbacks ? InitialReadbacks->Num() : 0);
 			return true;
 		}
 
@@ -2578,31 +2701,45 @@ namespace UE::UAI::ArtifactPublisher
 		bool bOldMoved = false;
 		bool bNewPublished = false;
 		TArray<FArtifactPublishError> PendingWarnings;
+		TArray<FInitialStagedFile> InitialFiles;
+		auto* InitialReadbacks = IsGenerationWorkspaceSchema(PlannedSchema) && !Request.RequiresVerification()
+			&& !Transaction.bSingleFile ? &InitialFiles : nullptr;
+		const auto VerifyEarlierWritesOnFailure = [&]() {
+			if (!InitialReadbacks) return;
+			FArtifactPublishError EarlierError;
+			if (!VerifyInitialStagedFiles(Transaction.Staging, InitialFiles, EarlierError)) OutError = MoveTemp(EarlierError);
+		};
 		const double StageStarted = FPlatformTime::Seconds();
 		if (!StageFiles(
 			Request,
 			Transaction,
 			Resources,
 			Hashes,
-			OutError))
+			OutError, nullptr, InitialReadbacks))
 		{
+			VerifyEarlierWritesOnFailure();
 			CleanupStaging(Transaction, false, OutError);
 			return false;
 		}
 		const double StageFinished = FPlatformTime::Seconds();
-		if (!SaveJson(
+		if (!SaveJson<FOwnerRecordPrintPolicy>(
 				Transaction.StagingOwner,
 				BuildOwnerRecord(
 					Request,
 					Transaction.Final,
 					Paths,
 					Hashes,
-					Inventory), Transaction.Final, TEXT("staged ownership record"), OutError)
-			|| !VerifyInventory(
+					Inventory), Transaction.Final, TEXT("staged ownership record"), OutError))
+		{
+			VerifyEarlierWritesOnFailure();
+			CleanupStaging(Transaction, true, OutError);
+			return false;
+		}
+		if (!VerifyInventory(
 				Transaction.Staging,
 				Transaction.bSingleFile,
 				Paths,
-				Hashes, Transaction.Final, OutError)
+				Hashes, Transaction.Final, OutError, false, nullptr, InitialReadbacks)
 			|| !SaveJournal(
 				Transaction,
 				Request,
@@ -2611,6 +2748,7 @@ namespace UE::UAI::ArtifactPublisher
 			CleanupStaging(Transaction, true, OutError);
 			return false;
 		}
+		InitialFiles.Empty();
 		const double StageVerified = FPlatformTime::Seconds();
 
 		if (Request.RequiresVerification()

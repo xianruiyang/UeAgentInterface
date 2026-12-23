@@ -344,6 +344,8 @@ namespace UE::UAI::DomainAdapters::TimelineAnimation
 					Data.TimePoint = MoveTemp(Value);
 				}
 				if (!ParseStringArray(Root, TEXT("bone_refs"), Data.BoneRefs, false, Error)) return false;
+				if (Root->HasField(TEXT("skeletal_mesh")) &&
+					!RequiredString(Root, TEXT("skeletal_mesh"), Data.SkeletalMesh.Emplace(), Error)) return false;
 				if (!OptionalObject(Root, TEXT("output_frame"), Object, bPresent, Error)) return false;
 				if (bPresent)
 				{
@@ -731,7 +733,8 @@ namespace UE::UAI::DomainAdapters::TimelineAnimation
 		case EUeAgentTimelineAnimationRequestKind::SequenceRootMotionAnalyze:
 			return Required(TemporalRange, TEXT("temporal_range")) && Required(SampleRate, TEXT("sample_rate"));
 		case EUeAgentTimelineAnimationRequestKind::SequencePoseSample:
-			return Required(TimePoint, TEXT("time_point")) && Optional(OutputFrame, TEXT("output_frame"));
+			return Required(TimePoint, TEXT("time_point")) && Optional(OutputFrame, TEXT("output_frame"))
+				&& (!SkeletalMesh.IsSet() || Text(*SkeletalMesh, TEXT("skeletal_mesh")));
 		case EUeAgentTimelineAnimationRequestKind::BlendSpaceSample:
 			return Array(BlendParameters, TEXT("blend_parameters")) && Optional(TimePoint, TEXT("time_point")) && Optional(OutputFrame, TEXT("output_frame"));
 		case EUeAgentTimelineAnimationRequestKind::SequenceBoneTracksReplace:

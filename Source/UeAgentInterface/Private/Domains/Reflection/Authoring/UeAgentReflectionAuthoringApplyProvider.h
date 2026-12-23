@@ -17,6 +17,7 @@ namespace UeAgentAuthoringOperationApply
 
 namespace UeAgentAuthoringWorkspaceTransaction { struct FOperationFailure; }
 
+namespace UeAgentAuthoringAssetWorkspaceApply { class FGroup; }
 namespace UeAgentReflectionAuthoring
 {
 	struct FProfile;
@@ -36,6 +37,7 @@ namespace UeAgentReflectionAuthoring
 		bool bEmitEditorNotifications = false;
 		TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure&)> FinalReadback;
 		TSharedPtr<UeAgentAuthoringOperationApply::IDurablePackageStager> PackageStager;
+	UeAgentAuthoringAssetWorkspaceApply::FGroup* Group = nullptr;
 	};
 
 	struct FAssetApplyResult

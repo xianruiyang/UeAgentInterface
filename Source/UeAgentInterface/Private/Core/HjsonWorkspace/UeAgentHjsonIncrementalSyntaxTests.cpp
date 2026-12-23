@@ -1,5 +1,5 @@
 #include "Misc/AutomationTest.h"
-#include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
+#include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
 #include "Core/HjsonWorkspace/UeAgentCommittedWorkspaceDelta.h"
 #include "Core/HjsonWorkspace/UeAgentSemanticLayout.h"

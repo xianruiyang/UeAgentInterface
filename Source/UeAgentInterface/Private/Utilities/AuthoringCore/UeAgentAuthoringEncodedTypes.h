@@ -34,6 +34,11 @@ namespace UeAgentAuthoringEncodedTypes
 		static void Record(const TSharedPtr<FJsonValue>& Value,
 			const UeAgentAuthoringTypeDescriptors::FDescriptor& Type,
 			const TSharedPtr<FJsonObject>& Definition);
+		// Only for a finished, immutable value with a complete homogeneous
+		// schema. Its descendants have no independent declarations, native
+		// defaults or omission policies. Copy never inherits this promise.
+		static void RecordClosedValue(const TSharedPtr<FJsonValue>& Value,
+			const UeAgentAuthoringTypeDescriptors::FDescriptor& Type, const TSharedPtr<FJsonObject>& Definition);
 		static void Copy(const TSharedPtr<FJsonValue>& Source, const TSharedPtr<FJsonValue>& Destination);
 		/** A native FName collection represented by JSON object members. Ordinary
 		 * document fields and generated display aliases must not use this declaration. */

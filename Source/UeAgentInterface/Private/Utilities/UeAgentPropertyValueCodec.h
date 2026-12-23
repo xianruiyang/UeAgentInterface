@@ -94,6 +94,10 @@ UEAGENTINTERFACE_API TSharedPtr<FJsonValue> ProjectDirectAuthoringValue(
 // Shared enum name/value contract; unnamed native values encode as an empty name.
 UEAGENTINTERFACE_API FString EncodeEnumValueName(const UEnum* Enum, int64 Raw);
 UEAGENTINTERFACE_API bool DecodeEnumValue(const UEnum* Enum, const TSharedPtr<FJsonValue>& Value, int64& OutRaw, FDiagnostic& OutError);
+// Canonical selected-name projection for a declared, visible authoring value.
+// Uses the same name resolver and candidate filtering as ordinary property fields.
+UEAGENTINTERFACE_API bool NormalizeEnumAuthoringValue(const UEnum* Enum,
+    const TSharedPtr<FJsonValue>& Value, TSharedPtr<FJsonValue>& OutValue, FDiagnostic& OutError);
 
 // Shared ordinary reference shape and hard-reference resolution. Null has no path.
 UEAGENTINTERFACE_API TSharedPtr<FJsonValue> EncodeReferencePath(const FString& Path);
@@ -203,6 +207,12 @@ UEAGENTINTERFACE_API TOptional<FValueComparison> CompareCanonicalValues(
     const TSharedPtr<FJsonObject>& Type, const TSharedPtr<FJsonObject>& Definition,
     const TSharedPtr<FJsonValue>& Left, const TSharedPtr<FJsonValue>& Right,
     bool bStoredValues = false);
+
+// Ordered, unrefined math items only. Resume ordinary comparison at the
+// returned index, including on unsupported declarations and decode errors.
+int32 EqualMathPrefix(const TSharedPtr<FJsonObject>& ElementType,
+    TConstArrayView<TSharedPtr<FJsonValue>> Left, TConstArrayView<TSharedPtr<FJsonValue>> Right,
+    bool bStoredValues);
 
 UEAGENTINTERFACE_API FValueComparison ComparePropertyValues(FProperty* Property,
     const void* ExpectedValuePtr, const void* ActualValuePtr, UObject* Owner,

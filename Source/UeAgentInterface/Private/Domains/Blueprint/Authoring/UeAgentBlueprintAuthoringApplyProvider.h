@@ -32,6 +32,7 @@ namespace UeAgentBlueprintAuthoring
 		TArray<TSharedPtr<FJsonValue>> Properties;
 		TSharedPtr<FJsonObject> ProviderExtension;
 		bool bCompactValues = false;
+		bool bPreflightOnly = false;
 		TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure&)> FinalReadback;
 		TSharedPtr<UeAgentAuthoringOperationApply::IDurablePackageStager> PackageStager;
 	};

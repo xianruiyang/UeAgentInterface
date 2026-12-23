@@ -784,6 +784,8 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject
 					DependencyObject->SetStringField(
 						TEXT("type_id"),
 						Dependency.TypeId);
+					if (Dependency.Descriptor.IsValid())
+						DependencyObject->SetObjectField(TEXT("descriptor"), Dependency.Descriptor);
 					FUeAgentCanonicalValuePtr DependencyValue;
 					if (!Dependency.IsValid())
 					{
@@ -1361,6 +1363,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject
 				}
 				if (!Private::TryWriteEditorProjectStagedConfig(
 						Resolved,
+						Binding.GetDurableLocation(),
 						StagedPath,
 						Error))
 				{
@@ -1585,6 +1588,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject
 		ProviderConfig.OwnerLeaseId = Config.OwnerLeaseId;
 		ProviderConfig.PreStatePlane = EUeAgentStatePlane::AuthoringMemory;
 		ProviderConfig.AtomicityMode = EAtomicityMode::CompensatedSaga;
+		ProviderConfig.bRollbackOnVerificationFailure = true;
 		ProviderConfig.Projection = Config.Projection;
 		ProviderConfig.TargetResolver =
 			MakeShared<FEditorProjectTargetResolver>(

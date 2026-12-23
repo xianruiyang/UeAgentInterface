@@ -66,16 +66,27 @@ namespace UE::UAI::Composition::HjsonImport
 		const FResolvedSemanticWorkspaceRef& Workspace, const FString& TargetKey, FJsonObject& Descriptor, const FString& TargetPath)
 	{
 		if (TargetKey.IsEmpty()) return;
+		TArray<FString> UnitIds;
+		for (const auto* Unit : Workspace->GetModel()->FindUnitsForTargetIdentity(TargetKey)) UnitIds.Add(Unit->GetUnitId());
+		AttachSemanticPropertySourceFromUnits(Workspace, UnitIds, Descriptor, TargetPath);
+	}
+
+	void AttachSemanticPropertySourceFromUnits(const FResolvedSemanticWorkspaceRef& Workspace,
+		const TArray<FString>& UnitIds, FJsonObject& Descriptor, const FString& TargetPath, const FString& BoundUnitId)
+	{
 		const FSourceProvenance* Match = nullptr;
 		FString SourceUnit;
-		for (const auto* Unit : Workspace->GetModel()->FindUnitsForTargetIdentity(TargetKey))
-		{
-			const auto* Source = Workspace->FindUnitSource(Unit->GetUnitId());
-			if (!Source) continue;
-			if (Match) return;
+		const auto Select = [&](const FString& Id) {
+			const auto* Source = Workspace->FindUnitSource(Id);
+			if (!Source) return true;
+			if (Match) return false;
 			Match = Source;
-			SourceUnit = Unit->GetUnitId();
-		}
+			SourceUnit = Id;
+			return true;
+		};
+		// Reuse the draft's exact row, but never let it bypass other sources.
+		if (!BoundUnitId.IsEmpty() && UnitIds.Contains(BoundUnitId) && !Select(BoundUnitId)) return;
+		for (const FString& Id : UnitIds) if (Id != BoundUnitId && !Select(Id)) return;
 		if (!Match) return;
 		// Property values have their own source tree, including native wrapper
 		// aliases. Keep that binding so a codec leaf can resolve to the authored value.
@@ -189,7 +200,6 @@ namespace UE::UAI::Composition::HjsonImport
 			return Result;
 		};
 		using UeAgentAuthoringSemanticCompare::BindComparisonObjectRows;
-		const auto NativeEntries = NativeAfter.CopyEntries();
 		for (const auto& Change : Prepared.GetChangeSetDraft().GetChanges())
 		{
 			if (AssetPreview::IsPreviewSemantic(Change.GetIdentity().GetSemanticId())) continue;
@@ -418,23 +428,26 @@ namespace UE::UAI::Composition::HjsonImport
 						const auto* Creation = NativeNormalization ? NativeNormalization->FindKeyedArguments(Field.Key, DesiredRows, NativeKey) : nullptr;
 						if (!BaselineRoot || !CanonicalJson::TryToJsonValue(*BaselineRoot->GetValues().FindChecked(Field.Key), BeforeRows, FailureDetail))
 						{ ValueError = ImportFailure(TEXT("hjson_import_intent_input_binding_missing"), ValueError.IsValid() ? ValueError : FailureDetail, TEXT("The captured input binding needed to verify this edited value is missing.")); DifferencePath = TEXT("/") + EscapeJsonPointerSegment(Field.Key); break; }
-						for (auto Captured : NativeEntries)
+						const auto NativeEntries = NativeAfter.ReadEntries();
+						for (int32 Index = 0; Index < NativeEntries.Num(); ++Index)
 						{
-							if (!Captured.SemanticId.EndsWith(Contract.AggregatedItemSemanticSuffix)
-								|| !Captured.bAvailable || !Captured.Value || Captured.Value->Type != EJson::Object) continue;
+							const auto& Candidate = NativeEntries[Index];
+							if (!Candidate.SemanticId.EndsWith(Contract.AggregatedItemSemanticSuffix)
+								|| !Candidate.bAvailable || !Candidate.Value || Candidate.Value->Type != EJson::Object) continue;
 							const FSemanticUnit* Bound = nullptr;
 							for (const auto& Unit : BeforeModel->GetUnits())
-								if (Unit.GetTargetIdentityKey() == Captured.TargetIdentity.CanonicalKey
-									&& Unit.GetSemanticTypeRef() == Captured.SemanticId) { Bound = &Unit; break; }
+								if (Unit.GetTargetIdentityKey() == Candidate.TargetIdentity.CanonicalKey
+									&& Unit.GetSemanticTypeRef() == Candidate.SemanticId) { Bound = &Unit; break; }
 							if (Bound && Bound->GetOwnerRef() != BaselineRoot->GetUnitId()) continue;
 							// New identities are constrained by the native owner's selector
 							// scope, not by a generated visible title or ordinal alias.
 							bool SameScope = true;
 							for (const auto& Selector : Actual.TargetIdentity.Selectors)
-								if (const auto* Value = Captured.TargetIdentity.Selectors.Find(Selector.Key); Value && *Value != Selector.Value) { SameScope = false; break; }
+								if (const auto* Value = Candidate.TargetIdentity.Selectors.Find(Selector.Key); Value && *Value != Selector.Value) { SameScope = false; break; }
 							if (!Bound && !SameScope) continue;
-							if (Bound) ReadItem(*Bound, Contract.bMergeChildPropertyValues, Captured);
-							else Captured.Value = UeAgentAuthoringState::CloneCanonicalValue(Captured.Value);
+							UeAgentAuthoringState::FStateEntry Captured;
+							if (!Bound || !ReadItem(*Bound, Contract.bMergeChildPropertyValues, Captured))
+								NativeAfter.CopyEntry(Index, Captured);
 							if (Bound) Captured.Value->AsObject()->SetStringField(TEXT("unit_id"), Bound->GetUnitId());
 							// Some native accessors carry identity in the capture envelope
 							// rather than the business value. Keep that provenance available
@@ -3085,6 +3098,19 @@ namespace UE::UAI::Composition::HjsonImport
 			Caller, bDryRun, Selection, Closure, Resources, OutPrepared, Error);
 	}
 
+	bool TryPrepareSemanticWorkspaceImport(const FWorkspaceSource& Source, ESemanticWorkspaceMode ExpectedMode,
+		const FAuthoringModelRef& CurrentModel, const FUeAgentCanonicalSnapshotRef& CurrentSnapshot,
+		FUeAgentDescriptorIdentity DescriptorIdentity, FString RequestId, FString IdempotencyKey,
+		const FUeAgentCallerContext& CallerContext, bool bDryRun, const FString& ExpectedSelectionFingerprint,
+		const FString& ExpectedClosureFingerprint, FUeAgentResourceTracker& Resources,
+		FPreparedAuthoringImportPtr& OutPrepared, FSemanticWorkspaceImportError& OutError,
+		const FScopedCurrentCoverage* Coverage)
+	{
+		return TryPrepareSemanticWorkspaceImport(Source, ExpectedMode, CurrentModel, CurrentSnapshot,
+			MoveTemp(DescriptorIdentity), MoveTemp(RequestId), MoveTemp(IdempotencyKey), CallerContext, bDryRun,
+			ExpectedSelectionFingerprint, ExpectedClosureFingerprint, Resources, OutPrepared, OutError, Coverage, nullptr);
+	}
+
 	bool TryPrepareSemanticWorkspaceImport(
 		const FWorkspaceSource& Source,
 		ESemanticWorkspaceMode ExpectedMode,
@@ -3100,10 +3126,12 @@ namespace UE::UAI::Composition::HjsonImport
 		FUeAgentResourceTracker& Resources,
 		FPreparedAuthoringImportPtr& OutPrepared,
 		FSemanticWorkspaceImportError& OutError,
-		const FScopedCurrentCoverage* Coverage)
+		const FScopedCurrentCoverage* Coverage,
+		TArray<FDocumentValueSourceBinding>* OutDocumentSourceBindings)
 	{
 		OutPrepared.Reset();
 		OutError.Reset();
+		if (OutDocumentSourceBindings) OutDocumentSourceBindings->Reset();
 		FResolvedSemanticWorkspacePtr Workspace;
 		FWorkspaceError WorkspaceError;
 		const TOptional<bool> Accepted = TryConsumeAcceptedWorkspaceForPrepare(
@@ -3140,7 +3168,7 @@ namespace UE::UAI::Composition::HjsonImport
 			MoveTemp(IdempotencyKey),
 			Resources,
 			Draft,
-			OutError, CurrentModel)
+			OutError, CurrentModel, OutDocumentSourceBindings)
 			|| !Draft.IsSet())
 		{
 			return false;

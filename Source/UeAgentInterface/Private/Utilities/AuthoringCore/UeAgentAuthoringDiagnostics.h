@@ -63,18 +63,21 @@ namespace UeAgentAuthoringDiagnostics
 		FScopedWarnings(const FScopedWarnings&) = delete;
 		FScopedWarnings& operator=(const FScopedWarnings&) = delete;
 		FString AppendToPayload(const FString& Payload) const;
-		void Add(const FDiagnostic& Diagnostic);
+		void Add(const FDiagnostic& Diagnostic,bool bConsistency=true);
 		const TArray<FDiagnostic>& GetWarnings() const { return Warnings; }
-		bool HasWarnings() const { return !Warnings.IsEmpty() || (Parent && bForward && Parent->HasWarnings()); }
+		bool HasConsistencyWarnings() const { return bHasConsistency || (Parent && bForward && Parent->HasConsistencyWarnings()); }
 	private:
 		FScopedWarnings* Parent = nullptr;
 		bool bForward = true;
+		bool bHasConsistency = false;
 		TArray<FDiagnostic> Warnings;
 	};
 
 	// Call only for observations after an operation, never for input validation
 	// or a failed native operation. Pure comparison functions retain their result.
 	UEAGENTINTERFACE_API void ReportConsistencyWarning(const FDiagnostic& Diagnostic);
+	/** A measured coverage limitation on successful authoring does not invalidate persistent readback. */
+	UEAGENTINTERFACE_API void ReportAuthoringObservation(const FDiagnostic& Diagnostic);
 	UEAGENTINTERFACE_API void ReportConsistencyWarning(const FString& FallbackCode,
 		FDiagnostic Diagnostic, const FString& Stage);
 	UEAGENTINTERFACE_API bool HasConsistencyWarnings();

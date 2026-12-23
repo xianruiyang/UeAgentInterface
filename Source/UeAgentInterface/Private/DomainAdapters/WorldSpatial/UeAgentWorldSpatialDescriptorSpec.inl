@@ -347,6 +347,8 @@ static constexpr ANSICHAR GWorldSpatialDescriptorSpecJson1[] = R"UAIWSD1(      "
         "pivot":{"type":"boolean"},
         "editor_primitives":{"type":"boolean"},
         "game_primitives":{"type":"boolean"},
+        "show_widget":{"type":"boolean"},
+        "selection_outline":{"type":"boolean"},
         "widget_mode":{"type":"string","minLength":1}
       },
       "required":["mode_widgets","selection","pivot","editor_primitives","game_primitives","widget_mode"],

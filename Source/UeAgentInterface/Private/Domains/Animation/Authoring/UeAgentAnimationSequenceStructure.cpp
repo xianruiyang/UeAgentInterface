@@ -2,12 +2,16 @@
 
 #include "Domains/Animation/Authoring/UeAgentAnimationSequenceStructure.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationEvents.h"
+#include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
+#include "Misc/PackageName.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentNativeNormalizationIntent.h"
 #include "JsonUtils/JsonPointer.h"
 
+#include "Animation/AnimCompressionTypes.h"
+#include <numeric>
 #include "Animation/AnimData/IAnimationDataController.h"
 #include "Animation/AnimData/IAnimationDataModel.h"
 #include "Animation/AnimData/CurveIdentifier.h"
@@ -17,6 +21,8 @@
 #include "Curves/RealCurve.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "Interfaces/ITargetPlatformManagerModule.h"
+#include "Misc/CoreMisc.h"
 #include "Misc/FrameRate.h"
 #include "Misc/ScopeExit.h"
 #include "UObject/Class.h"
@@ -62,6 +68,125 @@ TSharedPtr<FJsonValue> FrameRateValue(const FFrameRate& Rate) {
   return MakeShared<FJsonValueObject>(Value);
 }
 
+} // namespace
+
+bool ValidateSamplingEndpoint(const UAnimSequence& Sequence,FFrameRate DraftRate,int32 Frames,
+    bool bFrameCountSource,bool bRateSource,UE::UAI::Contract::FDiagnostic& OutError, FSamplingGrid* OutGrid, bool bPopulateAuthoredGrid) {
+  const FFrameRate AssetRate = bPopulateAuthoredGrid ? DraftRate : Sequence.GetSamplingFrameRate();
+  const ITargetPlatform* Platform = GetTargetPlatformManagerRef().GetRunningTargetPlatform();
+  const bool bCompress = Platform && Sequence.GetSkeleton() && Sequence.CanBeCompressed();
+  // Populated installs a fresh FPerPlatformFrameRate from the model rate in UE.
+  const FFrameRate CompressionRate = bPopulateAuthoredGrid ? DraftRate :
+      UE::Anim::Compression::GetCompressionFrameRate(Sequence, bCompress ? Platform : nullptr);
+
+  if (OutGrid) *OutGrid = {AssetRate, CompressionRate, bCompress};
+  auto Step = [&](FFrameRate R) {
+    const int64 A = int64(DraftRate.Numerator) * R.Denominator, B = int64(DraftRate.Denominator) * R.Numerator;
+    return A / std::gcd(A, B);
+  };
+  auto CheckEndpoint = [&](FFrameRate Rate, FFrameTime Endpoint, const TCHAR* Grid) {
+    if ((!OutGrid || Frames % Step(Rate) == 0) && FMath::IsNearlyZero(Endpoint.GetSubFrame())) return true;
+    FString Reason = FString::Printf(TEXT("The draft has %d frame intervals at %d/%d fps. Its endpoint falls at %.12g intervals on the %s grid (%d/%d fps), with a subframe of %.9g. Unreal requires a whole interval."),
+        Frames, DraftRate.Numerator, DraftRate.Denominator, Endpoint.AsDecimal(), Grid,
+        Rate.Numerator, Rate.Denominator, Endpoint.GetSubFrame());
+    const int64 AssetStep = Step(AssetRate), CompressionStep = bCompress ? Step(CompressionRate) : 1;
+    const int64 Factor = CompressionStep / std::gcd(AssetStep, CompressionStep);
+    if (AssetStep <= MAX_int32 / Factor) {
+      const int64 Stride = AssetStep * Factor;
+      const int64 Lower = Frames / Stride * Stride;
+      Reason += FString::Printf(TEXT(" Nearest compatible model interval counts: %lld and %lld (positive counts only)."), Lower, Lower + Stride);
+    }
+    if (bCompress && Rate != CompressionRate) {
+      Reason += FString::Printf(TEXT(" The running platform compresses at %d/%d fps."), CompressionRate.Numerator, CompressionRate.Denominator);
+    }
+
+    OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_sequence_sampling_endpoint_incompatible"),
+        bRateSource ? TEXT("/frame_rate") : TEXT("/number_of_frames"),
+        MakeShared<FJsonValueString>(TEXT("endpoint on a whole sampling interval")),
+        bRateSource ? FrameRateValue(DraftRate) : MakeShared<FJsonValueNumber>(Frames), TEXT("animation_apply"), Reason);
+    OutError.SourceKind = bFrameCountSource || bRateSource ? TEXT("related_input") : TEXT("native_result");
+    return false;
+  };
+
+  // BracketClosed transforms the model interval count onto the asset grid.
+  if (DraftRate != AssetRate && !CheckEndpoint(AssetRate, FFrameRate::TransformTime(Frames, DraftRate, AssetRate),
+      bCompress && CompressionRate == AssetRate ? TEXT("asset and compression") : TEXT("asset sampling"))) return false;
+  // FetchData samples the model's double play length, even when both rates match.
+  return !bCompress || CheckEndpoint(CompressionRate, CompressionRate.AsFrameTime(DraftRate.AsSeconds(Frames)), TEXT("running-platform compression"));
+}
+
+bool WriteBoneTrack(UAnimSequence& Sequence, FName Name, const TArray<FVector3f>& Positions,
+    const TArray<FQuat4f>& Rotations, const TArray<FVector3f>& Scales, int32 First, bool bFull,
+    UE::UAI::Contract::FDiagnostic& OutError, const FString& SourcePath, FIntVector SourceCounts) {
+  auto& Controller = Sequence.GetController();
+  const auto* Model = Sequence.GetDataModel();
+  if (!Model || Positions.IsEmpty() || Positions.Num() != Rotations.Num() || Positions.Num() != Scales.Num() ||
+      First < 0 || int64(First) + Positions.Num() > Model->GetNumberOfKeys() || (bFull && First != 0)) {
+    OutError = NativeFailure(TEXT("animation_sequence_invalid_track_span"), TEXT("Invalid native track key span."), Name.ToString());
+    return false;
+  }
+  const bool bTrackReady = Model->IsValidBoneTrackName(Name) || Controller.AddBoneCurve(Name, false);
+  const bool bKeysWritten = bTrackReady && (bFull ? Controller.SetBoneTrackKeys(Name, Positions, Rotations, Scales, false) : Controller.UpdateBoneTrackKeys(Name, FInt32Range(First, First + Positions.Num()), Positions, Rotations, Scales, false));
+  if (!bKeysWritten) {
+    OutError = ControllerFailure(TEXT("animation_sequence_set_bone_track_failed"),
+        bTrackReady ? TEXT("The native animation controller did not write the bone track keys.")
+            : TEXT("The native animation controller did not add the requested bone track."),
+        Name, bTrackReady ? TEXT("set_bone_track_keys") : TEXT("add_bone_track"));
+    return false;
+  }
+  // The Sequencer controller can report an inner write error yet return true.
+  // Read authored sample frames, allowing native constant compression and
+  // quaternion/Euler representation changes instead of comparing raw arrays.
+  TArray<FFrameNumber> SampleFrames;
+  TArray<FTransform> Samples;
+  SampleFrames.Reserve(Positions.Num());
+  Samples.Reserve(Positions.Num());
+  for (int32 Index = 0; Index < Positions.Num(); ++Index) SampleFrames.Emplace(First + Index);
+  Model->GetBoneTrackTransforms(Name, SampleFrames, Samples);
+  for (int32 Index = 0; Index < Positions.Num(); ++Index) {
+    const FTransform3f Expected(Rotations[Index], Positions[Index], Scales[Index]);
+    const FTransform3f Actual(Samples.Num() == Positions.Num() ? Samples[Index]
+        : Model->GetBoneTrackTransform(Name, SampleFrames[Index]));
+    // Keep the native sample oracle, including quaternion sign equivalence.
+    // Each failed channel supplies its own facts; no transform is re-compared as JSON.
+    const bool bTranslation = Actual.TranslationEquals(Expected, UE_KINDA_SMALL_NUMBER);
+    const bool bRotation = Actual.RotationEquals(Expected, UE_KINDA_SMALL_NUMBER);
+    const bool bScale = Actual.Scale3DEquals(Expected, UE_KINDA_SMALL_NUMBER);
+    if (!bTranslation || !bRotation || !bScale) {
+      const TCHAR* Channel = !bTranslation ? TEXT("PosKeys") : !bRotation ? TEXT("RotKeys") : TEXT("ScaleKeys");
+      const int32 Count = !bTranslation ? SourceCounts.X : !bRotation ? SourceCounts.Y : SourceCounts.Z;
+      const int32 AuthoredIndex = Count == 1 ? 0 : First + Index;
+      OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("animation_sequence_bone_key_not_retained"),
+          FString::Printf(TEXT("Bone %s sample %d did not retain %s."), *Name.ToString(), First + Index, Channel), TEXT("animation_apply"));
+      OutError.SubjectId = Name.ToString();
+      OutError.SourceKind = TEXT("related_input");
+      OutError.Source.JsonPath = SourcePath + FString::Printf(TEXT("/fields/%s/items/%d"), Channel, AuthoredIndex);
+      OutError.ExpectedValuePresent = true;
+      OutError.ActualValuePresent = true;
+      if (bTranslation && !bRotation) {
+        const FQuat4f ExpectedRotation = Expected.GetRotation(), ActualRotation = Actual.GetRotation();
+        OutError.ExpectedValue = UeAgentPropertyValueCodec::EncodeStructValue(
+            TVariantStructure<FQuat4f>::Get(), &ExpectedRotation, &Sequence, FCodecOptions());
+        OutError.ActualValue = UeAgentPropertyValueCodec::EncodeStructValue(
+            TVariantStructure<FQuat4f>::Get(), &ActualRotation, &Sequence, FCodecOptions());
+      } else {
+        const FVector3f ExpectedVector = !bTranslation ? Expected.GetTranslation() : Expected.GetScale3D();
+        const FVector3f ActualVector = !bTranslation ? Actual.GetTranslation() : Actual.GetScale3D();
+        for (int32 Component = 0; Component < 3; ++Component) {
+          if (FMath::Abs(ExpectedVector[Component] - ActualVector[Component]) <= UE_KINDA_SMALL_NUMBER) continue;
+          OutError.Source.JsonPath += FString::Printf(TEXT("/components/%d"), Component);
+          OutError.ExpectedValue = MakeShared<FJsonValueNumber>(ExpectedVector[Component]);
+          OutError.ActualValue = MakeShared<FJsonValueNumber>(ActualVector[Component]);
+          break;
+        }
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+namespace {
 FAnimationCurveIdentifier TransformChannel(FName Name, int32 Channel, int32 Axis) {
   FAnimationCurveIdentifier Id(Name, ERawCurveTrackTypes::RCT_Transform);
   Id.Channel = static_cast<ETransformCurveChannel>(Channel);
@@ -191,20 +316,48 @@ bool WriteCurve(IAnimationDataController& Controller, const FAnimationCurveIdent
   return true;
 }
 
-TSharedPtr<FJsonValue> EncodeTrack(const FRawAnimSequenceTrack& Track, UAnimSequence& Sequence) {
-  return UeAgentPropertyValueCodec::EncodeStructValue(
-      FRawAnimSequenceTrack::StaticStruct(), &Track, &Sequence, FCodecOptions());
+TSharedPtr<FJsonValue> EncodeTrack(const FRawAnimSequenceTrack& Track, UAnimSequence& Sequence,
+                                   TSharedPtr<FJsonObject>* RecordedDefinition = nullptr) {
+  auto* Struct = FRawAnimSequenceTrack::StaticStruct();
+  if (!UeAgentAuthoringEncodedTypes::FScope::IsActive())
+    return UeAgentPropertyValueCodec::EncodeStructValue(Struct, &Track, &Sequence, FCodecOptions());
+
+  // Each raw channel has a fixed native element type (Vector3f or Quat4f).
+  // Retain its full reflected field/element declaration once per track. There
+  // are no dynamic per-sample schemas, owned objects or omitted members here.
+  FCodecOptions Options;
+  Options.bCaptureStructFieldDescriptors = true;
+  Options.bCaptureTypeProvenance = false;
+  TSharedPtr<FJsonObject> Definition;
+  auto Value = UeAgentPropertyValueCodec::EncodeStructValue(Struct, &Track, &Sequence, Options, 0, &Definition);
+  if (RecordedDefinition) *RecordedDefinition = Definition;
+  UeAgentAuthoringEncodedTypes::FScope::RecordClosedValue(Value, UeAgentAuthoringTypeDescriptors::DescribeStruct(Struct), Definition);
+  return Value;
 }
 
 FRawAnimSequenceTrack ReadTrack(const IAnimationDataModel& Model, FName Name) {
   TArray<FTransform> Transforms;
   Model.GetBoneTrackTransforms(Name, Transforms);
   FRawAnimSequenceTrack Track;
+  Track.PosKeys.Reserve(Transforms.Num());
+  Track.RotKeys.Reserve(Transforms.Num());
+  Track.ScaleKeys.Reserve(Transforms.Num());
   for (const FTransform& Transform : Transforms) {
     Track.PosKeys.Add(FVector3f(Transform.GetTranslation()));
     Track.RotKeys.Add(FQuat4f(Transform.GetRotation()));
     Track.ScaleKeys.Add(FVector3f(Transform.GetScale3D()));
   }
+  // The document codec already accepts a constant vector per channel.
+  // Keep every rotation as the track's sample clock, even when stationary.
+  // Collapse only bit-identical values; never infer constancy by tolerance.
+  const auto Collapse = [](TArray<FVector3f>& Keys) {
+    for (int32 I = 1; I < Keys.Num(); ++I) {
+      if (FMemory::Memcmp(&Keys[0], &Keys[I], sizeof(FVector3f)) != 0) return;
+    }
+    if (Keys.Num() > 1) Keys.SetNum(1);
+  };
+  Collapse(Track.PosKeys);
+  Collapse(Track.ScaleKeys);
   return Track;
 }
 
@@ -273,7 +426,46 @@ TSharedPtr<FJsonObject> BuildSequenceCurveAuthoringExample(bool bTransformChanne
   return ReadCurve(Curve, !bTransformChannel);
 }
 
-TSharedPtr<FJsonObject> ReadSequenceStructure(UAnimSequence& Sequence, UE::UAI::Contract::FDiagnostic& OutError) {
+TSharedPtr<FJsonObject> BuildSequenceTransformCurveExample() {
+  auto Result = MakeShared<FJsonObject>();
+  for (int32 Channel = 0; Channel < UE_ARRAY_COUNT(TransformChannels); ++Channel) {
+    auto Axes = MakeShared<FJsonObject>();
+    for (const TCHAR* Axis : VectorAxes)
+      Axes->SetObjectField(Axis, BuildSequenceCurveAuthoringExample(true, Channel == 2 ? 1.f : 0.f));
+    Result->SetObjectField(TransformChannels[Channel], Axes);
+  }
+  return Result;
+}
+
+// Only live for a selected output transaction. Each observation is read
+// independently from the current model, including after the disk reopen.
+struct FTrackObservations {
+  struct FEntry {
+    FRawAnimSequenceTrack Raw;
+    TSharedPtr<FJsonValue> Value;
+    TSharedPtr<FJsonObject> Definition;
+  };
+  TMap<FName, FEntry> Tracks;
+  TSharedPtr<FJsonValue> Observe(UAnimSequence& Sequence, FName Name, FRawAnimSequenceTrack&& Raw) {
+    auto& Entry = Tracks.FindOrAdd(Name);
+    const auto Same = [](const auto& L, const auto& R) {
+      return L.Num() == R.Num() && (L.IsEmpty() ||
+          FMemory::Memcmp(L.GetData(), R.GetData(), L.Num() * sizeof(L[0])) == 0);
+    };
+    if (Entry.Value && Entry.Definition && Same(Entry.Raw.PosKeys, Raw.PosKeys) &&
+        Same(Entry.Raw.RotKeys, Raw.RotKeys) && Same(Entry.Raw.ScaleKeys, Raw.ScaleKeys)) {
+      UeAgentAuthoringEncodedTypes::FScope::RecordClosedValue(Entry.Value,
+          UeAgentAuthoringTypeDescriptors::DescribeStruct(FRawAnimSequenceTrack::StaticStruct()), Entry.Definition);
+    } else {
+      Entry.Raw = MoveTemp(Raw);
+      Entry.Value = EncodeTrack(Entry.Raw, Sequence, &Entry.Definition);
+    }
+    return Entry.Value;
+  }
+};
+
+TSharedPtr<FJsonObject> ReadSequenceStructure(UAnimSequence& Sequence, UE::UAI::Contract::FDiagnostic& OutError,
+                                             const FString& VerificationPackage) {
   const IAnimationDataModel* Model = Sequence.GetDataModel();
   if (!Model) {
     OutError = NativeFailure(TEXT("animation_sequence_data_model_missing"), TEXT("The animation sequence has no data model to read."));
@@ -291,8 +483,31 @@ TSharedPtr<FJsonObject> ReadSequenceStructure(UAnimSequence& Sequence, UE::UAI::
   const auto Tracks = MakeShared<FJsonObject>();
   TArray<FName> Names;
   Model->GetBoneTrackNames(Names);
+  FTrackObservations* Observations = nullptr;
+  TSharedPtr<FTrackObservations> PublishedTracks;
+  if (!VerificationPackage.IsEmpty() && UeAgentAuthoringEncodedTypes::FScope::IsActive()) {
+    if (auto* Batch = UE::UAI::BoneAuthoring::Output::FSelectedBatch::Get()) {
+      if (auto* Product = Batch->Products.Find(FPackageName::ObjectPathToPackageName(VerificationPackage))) {
+        if (!Product->TrackObservations) Product->TrackObservations = MakeShared<FTrackObservations>();
+        Observations = Product->TrackObservations.Get();
+      }
+    }
+  } else if (VerificationPackage.IsEmpty()) {
+    // Hand the immutable verification tree to the final workspace refresh
+    // only for the actual reopened product. Observe still reads and checks
+    // every raw key. Later edits cannot mutate the transaction cache.
+    if (auto* Batch = UE::UAI::BoneAuthoring::Output::FSelectedBatch::Get()) {
+      if (auto* Product = Batch->Products.Find(Sequence.GetOutermost()->GetName());
+          Product && Product->Published.Get() == &Sequence) {
+        PublishedTracks = MoveTemp(Product->TrackObservations);
+        Observations = PublishedTracks.Get();
+      }
+    }
+  }
   for (FName Name : Names) {
-    Tracks->SetField(Name.ToString(), EncodeTrack(ReadTrack(*Model, Name), Sequence));
+    auto Raw = ReadTrack(*Model, Name);
+    Tracks->SetField(Name.ToString(), Observations ? Observations->Observe(Sequence, Name, MoveTemp(Raw))
+                                                  : EncodeTrack(Raw, Sequence));
   }
   UeAgentAuthoringEncodedTypes::FScope::RecordNameKeyedObject(Tracks);
   Document->SetObjectField(TEXT("bone_tracks"), Tracks);
@@ -418,11 +633,15 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
         UeAgentAuthoringDiagnostics::PrefixDocumentFailure(OutError, TEXT("/bone_tracks/")
             + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))); return false;
       }
+      // Preserve the codec comparison for any difference, including quaternion
+      // representation changes. Unchanged native arrays need no JSON copies.
+      const bool bIdentical = bExisting && Track.PosKeys == Existing.PosKeys
+          && Track.RotKeys == Existing.RotKeys && Track.ScaleKeys == Existing.ScaleKeys;
       TSharedPtr<FJsonValue> Encoded;
       FTrackSource Source;
       Source.Path = TEXT("/bone_tracks/") + UE::Json::FJsonPointer::EscapePart(Pair.Key);
       Source.KeyCounts = FIntVector(Track.PosKeys.Num(), Track.RotKeys.Num(), Track.ScaleKeys.Num());
-      if (bRecordTrackIntent) {
+      if (!bIdentical && bRecordTrackIntent) {
         // Freeze the decoded input before constant-key expansion. The sample
         // check below independently verifies the expanded native arguments.
         UeAgentAuthoringEncodedTypes::FScope Types;
@@ -430,12 +649,16 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
         Source.Value = Encoded;
         if (const auto Definition = Types.BuildDefinition(Encoded))
           Source.Definition = MakeShared<FJsonValueObject>(Definition);
-      } else {
+      } else if (!bIdentical && bExisting) {
         Encoded = EncodeTrack(Track, Sequence);
       }
       TrackSources.Add(Name, MoveTemp(Source));
-      if (!bExisting || !FJsonValue::CompareEqual(*EncodeTrack(Existing, Sequence), *Encoded)) {
-        const int32 Count = FMath::Max3(Track.PosKeys.Num(), Track.RotKeys.Num(), Track.ScaleKeys.Num());
+      if (!bIdentical && (!bExisting || !FJsonValue::CompareEqual(*EncodeTrack(Existing, Sequence), *Encoded))) {
+        const int32 Declared = FMath::Max3(Track.PosKeys.Num(), Track.RotKeys.Num(), Track.ScaleKeys.Num());
+        // Editing the last varying channel into a single constant must
+        // not shorten an existing track whose two vectors were collapsed.
+        const int32 Count = Declared == 1 && bExisting && Existing.RotKeys.Num() > 1 &&
+            Frames == Model->GetNumberOfFrames() ? Existing.RotKeys.Num() : Declared;
         if (Count == 0 || !ExpandConstant(Track.PosKeys, Count) ||
             !ExpandConstant(Track.RotKeys, Count) || !ExpandConstant(Track.ScaleKeys, Count) || Track.ContainsNaN()) {
           const auto& Counts = TrackSources.FindChecked(Name).KeyCounts;
@@ -540,6 +763,19 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
     }
   }
 
+  // Only model writes that can notify resampling or recompression need this check.
+  const bool bChangesTracks = RequestedTracks && (!Changed.IsEmpty() || Desired.Num() != Model->GetNumBoneTracks());
+  const bool bChangesFloatCurves = RequestedCurves && (!ChangedCurves.IsEmpty() || DesiredCurves.Num() != Model->GetNumberOfFloatCurves());
+  const bool bChangesTransformCurves = RequestedTransforms && (!ChangedTransformChannels.IsEmpty() ||
+      DesiredTransforms.Num() != Model->GetNumberOfTransformCurves() ||
+      Model->GetTransformCurves().ContainsByPredicate([&](const FTransformCurve& Curve) { return !DesiredTransforms.Contains(Curve.GetName()); }));
+  const TArray<TSharedPtr<FJsonValue>>* CurveChanges = nullptr;
+  const bool bWritesCurveChanges = Document->TryGetArrayField(TEXT("curve_changes"), CurveChanges) && !CurveChanges->IsEmpty();
+  if ((FrameRate != Model->GetFrameRate() || Frames != Model->GetNumberOfFrames() ||
+       bChangesTracks || bChangesFloatCurves || bChangesTransformCurves || bWritesCurveChanges) &&
+      !ValidateSamplingEndpoint(Sequence,FrameRate,Frames,Document->HasField(TEXT("number_of_frames")),
+                                !Document->HasField(TEXT("number_of_frames")) && Document->HasField(TEXT("frame_rate")),OutError)) return false;
+
   // Declared before the bracket so all exits settle after BracketClosed, including
   // a controller rejection following an earlier successful change.
   ON_SCOPE_EXIT { Sequence.WaitOnExistingCompression(); };
@@ -588,58 +824,9 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
     }
     for (FName Name : Changed) {
       const FRawAnimSequenceTrack& Track = Desired.FindChecked(Name);
-      const bool bTrackReady = Model->IsValidBoneTrackName(Name) || Controller.AddBoneCurve(Name, false);
-      const bool bKeysWritten = bTrackReady && Controller.SetBoneTrackKeys(Name, Track.PosKeys, Track.RotKeys, Track.ScaleKeys, false);
-      if (!bKeysWritten) {
-        OutError = ControllerFailure(TEXT("animation_sequence_set_bone_track_failed"),
-            bTrackReady ? TEXT("The native animation controller did not write the bone track keys.")
-                : TEXT("The native animation controller did not add the requested bone track."),
-            Name, bTrackReady ? TEXT("set_bone_track_keys") : TEXT("add_bone_track"));
-        return false;
-      }
-      // The Sequencer controller can report an inner write error yet return true.
-      // Read authored sample frames, allowing native constant compression and
-      // quaternion/Euler representation changes instead of comparing raw arrays.
-      for (int32 Index = 0; Index < Track.PosKeys.Num(); ++Index) {
-        const FTransform3f Expected(Track.RotKeys[Index], Track.PosKeys[Index], Track.ScaleKeys[Index]);
-        const FTransform3f Actual(Model->GetBoneTrackTransform(Name, FFrameNumber(Index)));
-        // Keep the native sample oracle, including quaternion sign equivalence.
-        // Each failed channel supplies its own facts; no transform is re-compared as JSON.
-        const bool bTranslation = Actual.TranslationEquals(Expected, UE_KINDA_SMALL_NUMBER);
-        const bool bRotation = Actual.RotationEquals(Expected, UE_KINDA_SMALL_NUMBER);
-        const bool bScale = Actual.Scale3DEquals(Expected, UE_KINDA_SMALL_NUMBER);
-        if (!bTranslation || !bRotation || !bScale) {
-          const auto& Source = TrackSources.FindChecked(Name);
-          const TCHAR* Channel = !bTranslation ? TEXT("PosKeys") : !bRotation ? TEXT("RotKeys") : TEXT("ScaleKeys");
-          const int32 Count = !bTranslation ? Source.KeyCounts.X : !bRotation ? Source.KeyCounts.Y : Source.KeyCounts.Z;
-          const int32 AuthoredIndex = Count == 1 ? 0 : Index;
-          OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("animation_sequence_bone_key_not_retained"),
-              FString::Printf(TEXT("Bone %s sample %d did not retain %s."), *Name.ToString(), Index, Channel), TEXT("animation_apply"));
-          OutError.SubjectId = Name.ToString();
-          OutError.SourceKind = TEXT("related_input");
-          OutError.Source.JsonPath = Source.Path + FString::Printf(TEXT("/fields/%s/items/%d"), Channel, AuthoredIndex);
-          OutError.ExpectedValuePresent = true;
-          OutError.ActualValuePresent = true;
-          if (bTranslation && !bRotation) {
-            const FQuat4f ExpectedRotation = Expected.GetRotation(), ActualRotation = Actual.GetRotation();
-            OutError.ExpectedValue = UeAgentPropertyValueCodec::EncodeStructValue(
-                TVariantStructure<FQuat4f>::Get(), &ExpectedRotation, &Sequence, FCodecOptions());
-            OutError.ActualValue = UeAgentPropertyValueCodec::EncodeStructValue(
-                TVariantStructure<FQuat4f>::Get(), &ActualRotation, &Sequence, FCodecOptions());
-          } else {
-            const FVector3f ExpectedVector = !bTranslation ? Expected.GetTranslation() : Expected.GetScale3D();
-            const FVector3f ActualVector = !bTranslation ? Actual.GetTranslation() : Actual.GetScale3D();
-            for (int32 Component = 0; Component < 3; ++Component) {
-              if (FMath::Abs(ExpectedVector[Component] - ActualVector[Component]) <= UE_KINDA_SMALL_NUMBER) continue;
-              OutError.Source.JsonPath += FString::Printf(TEXT("/components/%d"), Component);
-              OutError.ExpectedValue = MakeShared<FJsonValueNumber>(ExpectedVector[Component]);
-              OutError.ActualValue = MakeShared<FJsonValueNumber>(ActualVector[Component]);
-              break;
-            }
-          }
-          return false;
-        }
-      }
+      const auto& InputSource = TrackSources.FindChecked(Name);
+      if (!WriteBoneTrack(Sequence, Name, Track.PosKeys, Track.RotKeys, Track.ScaleKeys, 0, true,
+            OutError, InputSource.Path, InputSource.KeyCounts)) return false;
       if (const auto* Source = TrackSources.Find(Name); bRecordTrackIntent && Source) {
         // Only the isolated proposal records this proof. It captures the actual
         // controller's constant-channel reduction and Euler/quaternion storage;

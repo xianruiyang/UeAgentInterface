@@ -184,8 +184,7 @@ bool TryGetObject(const TSharedPtr<const FJsonObject> &Owner,
 
 bool CanonicalEqual(const TSharedPtr<FJsonValue> &A,
                     const TSharedPtr<FJsonValue> &B) {
-  return UeAgentAuthoringState::MakeStableCanonicalValueKey(A) ==
-         UeAgentAuthoringState::MakeStableCanonicalValueKey(B);
+  return UeAgentAuthoringState::AreStableCanonicalValuesEqual(A, B);
 }
 
 bool RequireCurrentValue(const TSharedPtr<const FJsonObject> &Requested,
@@ -1770,7 +1769,12 @@ UObject *CreateFactorySeed(const EAssetKind Kind, UObject *Outer,
     if (Kind == EAssetKind::AnimSequence) {
       auto* Factory = NewObject<UAnimSequenceFactory>();
       Factory->TargetSkeleton = Skeleton;
-      return FinishSeed(Factory->FactoryCreateNew(UAnimSequence::StaticClass(), Outer, Name, Flags, nullptr, GWarn), UAnimSequence::StaticClass());
+      TStrongObjectPtr<UAnimSequence> Seed(Cast<UAnimSequence>(
+          Factory->FactoryCreateNew(UAnimSequence::StaticClass(), Outer, Name, Flags, nullptr, GWarn)));
+      // The factory queues derived-data work on NotifyPopulated. A scratch
+      // declaration can be retired on this same game-thread dispatch.
+      if (Seed.IsValid()) Seed->WaitOnExistingCompression();
+      return FinishSeed(Seed.Get(), UAnimSequence::StaticClass());
     }
     int32 Dimension = 2;
     if (SeedDocument && SeedDocument->HasField(TEXT("dimension")) &&
@@ -2005,7 +2009,7 @@ static bool BuildDocumentForPurpose(const EAssetKind Kind, UObject &Asset,
     break;
   case EAssetKind::AnimSequence:
     if (UAnimSequence* Sequence = Cast<UAnimSequence>(&Asset))
-      OutDocument = ReadSequenceStructure(*Sequence, OutError);
+      OutDocument = ReadSequenceStructure(*Sequence, OutError, bForVerification ? CanonicalAssetPath : FString());
     break;
   case EAssetKind::AnimMontage:
     if (auto* Montage = Cast<UAnimMontage>(&Asset)) OutDocument = ReadMontageStructure(*Montage, OutError);

@@ -19,6 +19,8 @@ namespace UE::UAI::DomainAdapters::AnimationRigGraph
 
 namespace UE::UAI::Composition::GraphCompound
 {
+	UOptimusDeformer* CreateOptimusSeed(UPackage& Package,FName Name,EObjectFlags Flags,
+		const FString& MeshPath,const FString& Target,FGraphCompoundRuntimeError& Error);
 	struct FDeformerSemanticNodeEdit
 	{
 		FString Identity;

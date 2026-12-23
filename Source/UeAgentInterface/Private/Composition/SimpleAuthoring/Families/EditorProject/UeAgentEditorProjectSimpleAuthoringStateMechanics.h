@@ -16,6 +16,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 		FString TargetRevision;
 		FString ProfileId;
 		FString TypeId;
+		TSharedPtr<FJsonObject> Descriptor;
 
 		bool IsValid() const
 		{
@@ -49,6 +50,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 	bool TryWriteEditorProjectStagedConfig(
 		const DomainAdapters::EditorProjectSimpleEffect::
 			FUeAgentEditorProjectSimpleEffectResolvedTarget& Target,
+		const FString& FinalPath,
 		const FString& StagedPath,
 		ExecutionMutation::FExecutionMutationError& OutError);
 }

@@ -1,21 +1,34 @@
 # T12 Blueprint Add Component candidate authority
 
-`blueprint.component.candidates` is the sole public candidate query for adding
+Query the Blueprint's actual SCS parent using its draft position. The native Add Component menu accounts for inherited components, asset overrides and native post-create callbacks.
+
+```python
+position = {"root": draft, "file": "components.hjson", "key": ["components", parent]}
+menu = client.asset.find(at=position, want="addable", text="Point Light", template=True)
+menu.raise_for_error()
+row = next(item for item in menu.payload["items"] if "entry" in item)
+```
+
+Add the returned `entry` to the collection at `into`. Short `choose` fields distinguish equal names with different native actions. Commit with `asset.apply`; the refreshed component includes its native properties.
+
+## Earlier workspace format and native selection details
+
+The original workspace carrier and query response described below are available to explicit compatibility callers. Current draft positions and templates are shown above.
+
+`blueprint.component.candidates` is the explicit compatibility query for adding
 an existing Component type to a Blueprint Simple Construction Script. It reads
 the same `FComponentTypeRegistry` used by the Editor's Add Component menu,
 applies the same default Class Viewer filter, and preserves behaviorally
 distinct entries such as Cube, Sphere, and a plain Static Mesh Component.
 
-The public call is `client.blueprint.component_candidates(...)`. Discover it
-with `client.query.command_search(...)` and obtain the minimal Python form with
-`client.query.command_usage(...)`.
+The compatibility call is `client.execute("blueprint.component.candidates", params)`. Inspect its exact compatibility contract with the installed CLI `describe` command.
 
 ```python
-result = client.blueprint.component_candidates(
-    target="/Game/Blueprints/BP_Example.BP_Example",
-    parent="DefaultSceneRoot",
-    query="Point Light",
-)
+result = client.execute("blueprint.component.candidates", {
+    "target": "/Game/Blueprints/BP_Example.BP_Example",
+    "parent": "DefaultSceneRoot",
+    "query": "Point Light",
+})
 name = result.payload["names"][0]
 ```
 

@@ -1,13 +1,13 @@
 # T51 Niagara command authority
 
+Create a fresh System or Emitter with its folder candidate and `asset.open/apply`. A copy initialized from an existing emitter, system or script uses `client.niagara.asset_duplicate(source_ref, target_ref)`, including native compile, settle and persisted readback.
+
 The current default methods are:
 
 ```python
 client.niagara.asset_duplicate(...)
 client.niagara.compile_refresh_settle(...)
-client.niagara.emitter_asset_create(...)
 client.niagara.stack_issue_fix(...)
-client.niagara.system_asset_create(...)
 ```
 
 `asset_duplicate(source_ref, target_ref)` accepts a package path or its matching

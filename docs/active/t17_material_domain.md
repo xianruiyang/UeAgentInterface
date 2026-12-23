@@ -1,5 +1,9 @@
 # T17 Material HJSON domain
 
+Find the folder factory and open the creation draft; Material Instances take `create.inputs.parent`. Ordinary expressions, parameters and connections are edited in the draft and saved with `asset.apply`.
+
+## Existing workspace carrier and domain mechanics
+
 ## Missing-root initialization
 
 Material and MaterialFunction can be created with the complete domain document
@@ -252,7 +256,7 @@ factories and share the existing expression graph owner. Function Instance and i
 two subclasses share the Material Instance parameter codec, while their native
 parent and parameter-update lifecycle remains owned by the function-instance adapter.
 
-`content_graph.items` uses the same Material authoring capture and composition
+The `items` section of `content_graph.compound` uses the same Material authoring capture and composition
 as workspace export. Node `name` values are the ordinary graph aliases, including
 repeated expression types. Nodes expose `node_type`, position, and, for function
 calls, the actual `material_function` asset reference. Request `pin_interface`

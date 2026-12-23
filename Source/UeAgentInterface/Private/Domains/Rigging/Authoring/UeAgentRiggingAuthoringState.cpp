@@ -134,7 +134,8 @@ namespace UeAgentRiggingAuthoring
 			return UeAgentAuthoringNativeDefaults::EProbeOutcome::Resolved;
 		}
 
-		TSet<FName> GetDomainOwnedRootProperties(const EAssetKind Kind)
+	}
+	TSet<FName> GetDomainOwnedRootProperties(const EAssetKind Kind)
 		{
 			switch (Kind)
 			{
@@ -151,8 +152,6 @@ namespace UeAgentRiggingAuthoring
 				return {};
 			}
 		}
-	}
-
 	bool BuildAssetSnapshotReadRequests(
 		const FProfile& Profile,
 		UObject* Asset,

@@ -124,5 +124,5 @@ using UE::UAI::Contract::FDiagnostic;
 	 * Build/BuildAuthoring retain their complete owning DTO defaults. */
 	bool BuildAuthoringSharedDeclaration(const FProperty* Property, UObject* Owner, const void* ValuePtr,
 		FDescriptor& OutDescriptor, FDiagnostic& OutError,
-		bool bShowDefaultsOnly, bool bUseInstanceEditability, const UStruct* Scope);
+		bool bShowDefaultsOnly, bool bUseInstanceEditability, const UStruct* Scope, bool bProvenStaticCodecSupport = false);
 }

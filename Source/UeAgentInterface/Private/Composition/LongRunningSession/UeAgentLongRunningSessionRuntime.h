@@ -24,6 +24,7 @@ namespace UE::UAI::Composition::LongRunningSession
 		// Production resolves the current Editor context for each new request.
 		// Fixed identities remain useful for hosts without a live Editor.
 		TFunction<void(FString&, FString&)> ResolveEditorIdentities;
+		TFunction<void(const FString&, FDateTime)> OnTerminal;
 
 		bool IsValid() const;
 	};
@@ -63,7 +64,7 @@ namespace UE::UAI::Composition::LongRunningSession
 		const TSharedRef<Contract::IUeAgentOperationApplicationPort>&
 		GetOperationPort() const;
 		/** Schedule one shared, non-GameThread observation/cleanup pass. */
-		void Pump();
+		bool Pump(TFunction<void()> AfterPoll = {});
 		void RequestShutdown();
 		bool IsPolling() const;
 		int32 GetPendingCount() const;
@@ -72,7 +73,8 @@ namespace UE::UAI::Composition::LongRunningSession
 		CommandEdge::FUeAgentCommandResult AcceptDeferredCommand(
 			const CommandEdge::FUeAgentCommandRequest& Request,
 			const Contract::FUeAgentCallerContext& CallerContext,
-			TFunction<void(TFunction<bool()>, TFunction<void(CommandEdge::FUeAgentCommandResult)>)> Work);
+			TFunction<void(TFunction<bool()>, TFunction<void(CommandEdge::FUeAgentCommandResult)>)> Work,
+			TFunction<TSharedPtr<FJsonObject>(int64&)> Progress = {});
 
 	private:
 		FUeAgentLongRunningSessionRuntime(

@@ -1,8 +1,12 @@
 # T14 Blueprint Surfaces
 
+For ordinary Blueprint drafts use the destination folder candidate and `create.inputs.parent`. Query addable nodes or Components at their graph, pin or SCS parent with `asset.find`. Save changed business files with `asset.apply`.
+
+## Existing workspace carrier and domain mechanics
+
 To create a generic function graph in an existing asset, edit the always-exported
 `graph_declarations` map with a readable name and `{ graph_kind: "function_graph" }`.
-Import and read the refreshed workspace before querying `client.blueprint.node_candidates(...)`
+Commit the declaration and read the refreshed draft before querying `asset.find(want="addable")`
 for that new graph and adding its returned node name in a second ordinary import.
 Export again only if the workspace was not refreshed. Graph-body
 name/kind are read-only references; nodes, pins, edges and layout stay in the
@@ -185,8 +189,7 @@ non-forced deletion releases the failed creation through the editor lifecycle.
 
 ## Candidate-bound node and Component creation
 
-Use `blueprint.node.candidates` and `blueprint.component.candidates` when adding
-their supported objects. Their exported file shapes are intentionally distinct.
+Use `asset.find(want="addable", template=True)` at the relevant graph or SCS parent. The returned `entry` uses the real destination's HJSON shape. The following examples document the earlier explicit workspace carrier.
 For an ordinary component-tree, put one direct top-level readable `name` selector
 into the new stable-map row:
 
@@ -234,8 +237,7 @@ aliases may be normalized; an input alias is not a persistent node identity.
 Explicit compile/report access follows [the compile workflow](t47_blueprint_command_migration.md#consolidated-blueprint-workflows).
 
 For an existing local dispatcher and a matching Custom Event, query its delegate
-output context with `blueprint.node_candidates(target, "EventGraph",
-query="StatusChanged", node_name="HandleStatus", pin_name="OutputDelegate")`.
+output context with `asset.find` at the actual graph file and `["nodes", node, "outputs", "OutputDelegate"]` using `want="addable", text="StatusChanged", template=True`.
 Use the returned Add Delegate or Remove Delegate name in the ordinary graph:
 
 ```hjson

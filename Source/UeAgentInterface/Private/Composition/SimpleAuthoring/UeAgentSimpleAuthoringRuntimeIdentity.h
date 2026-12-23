@@ -6,6 +6,8 @@
 
 namespace UE::UAI::Composition::SimpleAuthoring::RuntimePrivate
 {
+inline constexpr TCHAR NativeFactoryRefPrefix[] = TEXT("uai://factory/asset-data/generic_default_create/native/");
+
 	inline FString Sha256(const FString& Text)
 	{
 		const FTCHARToUTF8 Utf8(*Text);

@@ -30,6 +30,7 @@ namespace UeAgentRiggingAuthoring
 		TSharedPtr<FJsonObject> Document;
 		TSharedPtr<const FJsonObject> CapturedDocument;
 		bool bCompile = true;
+		bool bCompactValues = false;
 		bool bSave = false;
 		TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure&)>
 			FinalReadback;
@@ -70,7 +71,8 @@ namespace UeAgentRiggingAuthoring
 
 	UEAGENTINTERFACE_API bool RegisterApplyContracts(UE::UAI::Contract::FDiagnostic& OutError);
 	UEAGENTINTERFACE_API TSharedRef<UeAgentAuthoringOperationApply::IApplyProvider> MakeApplyProvider(
-		TSharedPtr<const FJsonObject> CapturedDocument = nullptr);
+		TSharedPtr<const FJsonObject> CapturedDocument = nullptr, bool bCompactValues = false);
+	bool InspectAssetDraft(const FAssetApplyRequest& Request, FWorkspaceInspectResult& OutResult);
 	UEAGENTINTERFACE_API bool ApplyAsset(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult, const FString& RequestId = FString());
 	UEAGENTINTERFACE_API bool ApplyAssetWorkspace(
 		const FProfile& Profile,

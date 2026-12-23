@@ -8,6 +8,8 @@
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentWorldViewportCaptureMechanics.h"
 #include "Core/EditorViewport/UeAgentViewportViewMode.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageProcessing.h"
+#include "DomainAdapters/CaptureMediaLongJob/UeAgentViewportTemporalObservation.h"
+#include "CoreGlobals.h"
 #include "Module/UeAgentInterfaceLogger.h"
 #include "UeAgentInterfaceSettings.h"
 #include "Utilities/UeAgentJsonDiagnostics.h"
@@ -114,7 +116,8 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeActiveV
 		0, OutPixels, OutSize, CaptureInfo, OutError);
 }
 
-bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeActiveViewportScreenshotWithWarmup(int32 WarmupFrames, TArray<FColor>& OutPixels, FIntPoint& OutSize, TSharedPtr<FJsonObject>& OutCaptureInfo, UE::UAI::Contract::FDiagnostic& OutError)
+bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeActiveViewportScreenshotWithWarmup(int32 WarmupFrames, TArray<FColor>& OutPixels, FIntPoint& OutSize, TSharedPtr<FJsonObject>& OutCaptureInfo, UE::UAI::Contract::FDiagnostic& OutError,
+	FViewportTemporalObservation* Observation)
 {
 	FString SelectionReason;
 	FLevelEditorViewportClient* LVC = UE::UAI::DomainAdapters::CaptureMediaLongJob::WorldViewportMechanics::GetPreferredLevelViewportClient(&SelectionReason);
@@ -127,7 +130,7 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeActiveV
 	}
 	UE::UAI::EditorCapture::SlateWindow::FScopedViewportExtent ExtentScope;
 	if (!ExtentScope.Prepare(WorldViewportMechanics::GetLevelSceneViewport(LVC), nullptr, FString(), OutError)) return false;
-	if (!TakeViewportScreenshot(*LVC, WarmupFrames, OutPixels, OutSize, OutCaptureInfo, OutError)) return false;
+	if (!TakeViewportScreenshot(*LVC, WarmupFrames, OutPixels, OutSize, OutCaptureInfo, OutError, Observation)) return false;
 	ExtentScope.Restore();
 	OutCaptureInfo->SetObjectField(TEXT("viewport_initialization"), ExtentScope.Describe());
 	OutCaptureInfo->SetStringField(TEXT("render_path"), TEXT("level_viewport_backbuffer"));
@@ -137,7 +140,8 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeActiveV
 
 bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeViewportScreenshot(
 	FEditorViewportClient& Client, int32 WarmupFrames, TArray<FColor>& OutPixels,
-	FIntPoint& OutSize, TSharedPtr<FJsonObject>& OutCaptureInfo, UE::UAI::Contract::FDiagnostic& OutError)
+	FIntPoint& OutSize, TSharedPtr<FJsonObject>& OutCaptureInfo, UE::UAI::Contract::FDiagnostic& OutError,
+	FViewportTemporalObservation* Observation)
 {
 	FEditorViewportClient* LVC = &Client;
 	if (!LVC->Viewport)
@@ -211,7 +215,7 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeViewpor
 	}
 
 	LVC->Invalidate();
-	if (!TakeViewportScreenshot(*Viewport, WarmupFrames, OutPixels, OutSize, OutCaptureInfo, OutError)) return false;
+	if (!TakeViewportScreenshot(*Viewport, WarmupFrames, OutPixels, OutSize, OutCaptureInfo, OutError, Observation)) return false;
 	RealtimeRestore.RestoreNow();
 	OutCaptureInfo->SetBoolField(TEXT("final_lit_composition"), UeAgentViewportViewMode::IsFinalLitCompositionViewMode(LVC->GetViewMode()));
 	OutCaptureInfo->SetStringField(TEXT("view_mode_name"), UeAgentViewportViewMode::ViewModeIndexToStableName(LVC->GetViewMode()));
@@ -248,7 +252,8 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeViewpor
 
 bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeViewportScreenshot(
 	FViewport& NativeViewport, int32 WarmupFrames, TArray<FColor>& OutPixels,
-	FIntPoint& OutSize, TSharedPtr<FJsonObject>& OutCaptureInfo, UE::UAI::Contract::FDiagnostic& OutError)
+	FIntPoint& OutSize, TSharedPtr<FJsonObject>& OutCaptureInfo, UE::UAI::Contract::FDiagnostic& OutError,
+	FViewportTemporalObservation* Observation)
 {
 	FViewport* Viewport = &NativeViewport;
 	int32 DrawsPerformed = 0;
@@ -259,6 +264,9 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::TakeViewpor
 		DrawsPerformed++;
 	}
 
+	// Arm only the actual primary draw, after all legacy warmup draws. This
+	// observes one family even for immediate single-image capture.
+	if (Observation) Observation->Arm(GFrameCounter);
 	Viewport->Invalidate();
 	Viewport->Draw(/*bShouldPresent*/ false);
 	DrawsPerformed++;
@@ -316,17 +324,39 @@ FString UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::MakeShot
 	return FPaths::Combine(ShotsDir, FString::Printf(TEXT("shot_%s_%s.%s"), *Hostname, *Ts, *Ext));
 }
 
-bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(const FUeAgentRequestContext& Ctx, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError)
+namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 {
-	TArray<TSharedPtr<FJsonValue>> OutArtifacts;
+class FPreparedViewportImage::FImpl
+{
+public:
+    FUeAgentRequestContext Context;
+    FString Format = TEXT("jpg"), ScreenshotOutPath;
+    int32 Quality = 85, MaxSize = 0, WarmupFrames = 2;
+    bool bHasRequestedViewMode = false, bRestoreViewMode = true, bNeedsRestore = false;
+    UeAgentViewportViewMode::FResolvedViewportViewMode RequestedViewMode;
+    UeAgentViewportViewMode::FViewportViewModeState PreviousState;
+    FLevelEditorViewportClient* RequestedLVC = nullptr;
+    FLevelEditorViewportClient* CaptureClient = nullptr;
+    TSharedPtr<FJsonObject> Header;
+
+    void Restore()
+    {
+        if (bNeedsRestore && RequestedLVC)
+        {
+            UeAgentViewportViewMode::RestoreViewportViewModeState(RequestedLVC, PreviousState);
+            bNeedsRestore = false;
+        }
+    }
+    ~FImpl() { Restore(); }
+    bool Prepare(UE::UAI::Contract::FDiagnostic& OutError)
+    {
+        const auto& Ctx = Context;
+        auto& OutData = Header;
 	if (!OutData.IsValid())
 	{
 		OutData = MakeShared<FJsonObject>();
 	}
 
-	FString Format = TEXT("jpg");
-	int32 Quality = 85;
-	int32 MaxSize = 0;
 	const bool bHasExplicitFormat = JsonTryGetString(Ctx.Params, TEXT("format"), Format);
 	double QD = (double)Quality;
 	if (JsonTryGetNumber(Ctx.Params, TEXT("quality"), QD))
@@ -338,7 +368,6 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 	{
 		MaxSize = FMath::Max((int32)MSD, 1);
 	}
-	int32 WarmupFrames = 2;
 	double WarmupFramesD = (double)WarmupFrames;
 	const bool bPrimaryWarmup = JsonTryGetNumber(Ctx.Params, TEXT("warmup_frames"), WarmupFramesD);
 	if (bPrimaryWarmup || JsonTryGetNumber(Ctx.Params, TEXT("render_warmup_frames"), WarmupFramesD))
@@ -360,7 +389,6 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 	}
 
 	FString OutputFile;
-	FString ScreenshotOutPath;
 	if (JsonTryGetString(Ctx.Params, TEXT("output_file"), OutputFile) && !OutputFile.TrimStartAndEnd().IsEmpty())
 	{
 		ScreenshotOutPath = UeAgentJsonDiagnostics::ResolveProjectRelativeFilePath(OutputFile);
@@ -397,7 +425,7 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 	}
 	else
 	{
-		ScreenshotOutPath = MakeShotPath(Format);
+		ScreenshotOutPath = FViewportCapture::MakeShotPath(Format);
 	}
 
 	if (Format != TEXT("png") && Format != TEXT("jpg") && Format != TEXT("webp"))
@@ -409,8 +437,6 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 		return false;
 	}
 
-	bool bHasRequestedViewMode = false;
-	UeAgentViewportViewMode::FResolvedViewportViewMode RequestedViewMode;
 	if (!UeAgentViewportViewMode::TryResolveRequestedViewportViewMode(Ctx.Params, bHasRequestedViewMode, RequestedViewMode, OutError))
 	{
 		// This caller passes command parameters; the resolver supplies the actual selected alias.
@@ -422,33 +448,9 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 		return false;
 	}
 
-	bool bRestoreViewMode = true;
 	JsonTryGetBool(Ctx.Params, TEXT("restore_view_mode"), bRestoreViewMode);
 	JsonTryGetBool(Ctx.Params, TEXT("restore_view_mode_after_capture"), bRestoreViewMode);
 
-	struct FScopedScreenshotViewModeRestore
-	{
-		FLevelEditorViewportClient* Client = nullptr;
-		UeAgentViewportViewMode::FViewportViewModeState PreviousState;
-		bool bNeedsRestore = false;
-
-		~FScopedScreenshotViewModeRestore()
-		{
-			RestoreNow();
-		}
-
-		void RestoreNow()
-		{
-			if (bNeedsRestore && Client)
-			{
-				UeAgentViewportViewMode::RestoreViewportViewModeState(Client, PreviousState);
-				bNeedsRestore = false;
-			}
-		}
-	};
-
-	FScopedScreenshotViewModeRestore ViewModeRestore;
-	FLevelEditorViewportClient* RequestedLVC = nullptr;
 	if (bHasRequestedViewMode)
 	{
 		FString SelectionReason;
@@ -466,9 +468,9 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 		OutData->SetObjectField(TEXT("view_mode_before_capture"), UeAgentViewportViewMode::MakeCurrentViewportViewModeJson(RequestedLVC));
 		OutData->SetBoolField(TEXT("restore_view_mode"), bRestoreViewMode);
 
-		ViewModeRestore.Client = RequestedLVC;
-		ViewModeRestore.PreviousState = UeAgentViewportViewMode::CaptureViewportViewModeState(RequestedLVC);
-		ViewModeRestore.bNeedsRestore = bRestoreViewMode;
+		CaptureClient = RequestedLVC;
+		PreviousState = UeAgentViewportViewMode::CaptureViewportViewModeState(RequestedLVC);
+		bNeedsRestore = bRestoreViewMode;
 		UeAgentViewportViewMode::ApplyResolvedViewportViewMode(RequestedLVC, RequestedViewMode);
 		OutData->SetObjectField(TEXT("view_mode_applied"), UeAgentViewportViewMode::MakeCurrentViewportViewModeJson(RequestedLVC));
 	}
@@ -480,16 +482,18 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 		MaxSize,
 		bHasRequestedViewMode ? *RequestedViewMode.Key : TEXT("current"));
 
-	TArray<FColor> Pixels;
-	FIntPoint Size(0, 0);
-	TSharedPtr<FJsonObject> CaptureInfo;
-	if (!TakeActiveViewportScreenshotWithWarmup(
-			WarmupFrames, Pixels, Size, CaptureInfo, OutError))
-	{
-		FUeAgentInterfaceLogger::Log(TEXT("CmdScreenshotViewport req=%s failed: %s"), *Ctx.RequestId, *OutError.ToPublicDetail());
-		return false;
-	}
 
+    if (!CaptureClient) CaptureClient = WorldViewportMechanics::GetPreferredLevelViewportClient();
+    return true;
+
+    }
+    bool Publish(const TArray<FColor>& Pixels, FIntPoint Size,
+        const TSharedPtr<FJsonObject>& CaptureInfo, TSharedPtr<FJsonObject>& OutData,
+        UE::UAI::Contract::FDiagnostic& OutError)
+    {
+        const auto& Ctx = Context;
+        if (!OutData) OutData = MakeShared<FJsonObject>();
+        for (const auto& Field : Header->Values) OutData->SetField(Field.Key, Field.Value);
 	TArray<FColor> Resized;
 	FIntPoint ResizedSize(0, 0);
 	if (!UE::UAI::DomainAdapters::CaptureMediaLongJob::FCaptureImageProcessing::ResizePixelsMaxSize(Pixels, Size, MaxSize, Resized, ResizedSize, OutError))
@@ -539,11 +543,11 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 	Artifact->SetNumberField(TEXT("height"), ResizedSize.Y);
 	Artifact->SetStringField(TEXT("capture_mode"), bHasRequestedViewMode ? TEXT("level_viewport_view_mode") : TEXT("level_viewport_lit"));
 	Artifact->SetBoolField(TEXT("final_lit_composition"), bCaptureFinalLitComposition);
-	OutArtifacts.Add(MakeShared<FJsonValueObject>(Artifact));
+
 
 	if (bHasRequestedViewMode && bRestoreViewMode && RequestedLVC)
 	{
-		ViewModeRestore.RestoreNow();
+		Restore();
 		OutData->SetObjectField(TEXT("view_mode_after_restore"), UeAgentViewportViewMode::MakeCurrentViewportViewModeJson(RequestedLVC));
 	}
 	else if (bHasRequestedViewMode)
@@ -559,6 +563,52 @@ bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(con
 		(long long)Bytes);
 
 	return true;
+    }
+};
+
+FPreparedViewportImage::FPreparedViewportImage(TUniquePtr<FImpl> InImpl) : Impl(MoveTemp(InImpl)) {}
+FPreparedViewportImage::~FPreparedViewportImage() = default;
+bool FPreparedViewportImage::TryCreate(const FUeAgentRequestContext& Context,
+    TUniquePtr<FPreparedViewportImage>& OutPrepared, UE::UAI::Contract::FDiagnostic& OutError)
+{
+    OutPrepared.Reset();
+    auto State = MakeUnique<FImpl>();
+    State->Context = Context;
+    if (!State->Prepare(OutError)) return false;
+    OutPrepared = TUniquePtr<FPreparedViewportImage>(new FPreparedViewportImage(MoveTemp(State)));
+    return true;
+}
+int32 FPreparedViewportImage::GetWarmupDraws() const { return Impl->WarmupFrames; }
+void FPreparedViewportImage::Restore() { Impl->Restore(); }
+bool FPreparedViewportImage::ReadFrame(int32 WarmupDraws, TArray<FColor>& OutPixels,
+    FIntPoint& OutSize, TSharedPtr<FJsonObject>& OutCaptureInfo, UE::UAI::Contract::FDiagnostic& OutError,
+    FViewportTemporalObservation* Observation)
+{
+    if (WorldViewportMechanics::GetPreferredLevelViewportClient() != Impl->CaptureClient)
+    {
+        OutError = Native(TEXT("viewport_capture_context_changed"), TEXT("The selected level viewport changed after image preparation."),
+            TEXT("capture_native"), TEXT("active_viewport_matches"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
+        return false;
+    }
+    return FViewportCapture::TakeActiveViewportScreenshotWithWarmup(WarmupDraws, OutPixels, OutSize, OutCaptureInfo, OutError, Observation);
+}
+bool FPreparedViewportImage::PublishFrame(const TArray<FColor>& Pixels, FIntPoint Size,
+    const TSharedPtr<FJsonObject>& CaptureInfo, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError)
+{
+    return Impl->Publish(Pixels, Size, CaptureInfo, OutData, OutError);
+}
+}
+
+bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::Capture(const FUeAgentRequestContext& Ctx,
+    TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError)
+{
+    TUniquePtr<FPreparedViewportImage> Prepared;
+    if (!FPreparedViewportImage::TryCreate(Ctx, Prepared, OutError)) return false;
+    TArray<FColor> Pixels;
+    FIntPoint Size;
+    TSharedPtr<FJsonObject> Info;
+    if (!Prepared->ReadFrame(Prepared->GetWarmupDraws(), Pixels, Size, Info, OutError)) return false;
+    return Prepared->PublishFrame(Pixels, Size, Info, OutData, OutError);
 }
 
 bool UE::UAI::DomainAdapters::CaptureMediaLongJob::FViewportCapture::CaptureBuffer(const FUeAgentRequestContext& Ctx, TSharedPtr<FJsonObject>& OutData, UE::UAI::Contract::FDiagnostic& OutError)

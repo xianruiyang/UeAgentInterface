@@ -208,6 +208,8 @@ namespace UE::UAI::Composition::LongRunningSession
 					",\"reason\":{\"minLength\":1,\"type\":\"string\"}");
 				Required += TEXT(",\"reason\"");
 			}
+			if (CommandId == TEXT("operation.resume") || CommandId == TEXT("operation.release"))
+				Properties += TEXT(",\"omit_terminal_result\":{\"type\":\"boolean\"}");
 			return TEXT("{\"additionalProperties\":false,\"properties\":{")
 				+ Properties + TEXT("},\"required\":[") + Required
 				+ TEXT("],\"type\":\"object\"}");
@@ -378,6 +380,8 @@ namespace UE::UAI::Composition::LongRunningSession
 				{
 					Add(TEXT("reason"), EUeAgentCommandWireType::String);
 				}
+				if (CommandId == TEXT("operation.resume") || CommandId == TEXT("operation.release"))
+					Parameters.Emplace(TEXT("omit_terminal_result"), EUeAgentCommandWireType::Boolean, false, false);
 			}
 			return Parameters;
 		}

@@ -4,6 +4,9 @@
 #include "Utilities/UeAgentFileOperationDiagnostic.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
+#include "Core/StateSemantic/UeAgentStateSemantic.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
 
 #include "Containers/StringConv.h"
 #include "Dom/JsonObject.h"
@@ -50,6 +53,62 @@ namespace
 	{
 		FTCHARToUTF8 Converted(*Text);
 		return Converted.Length();
+	}
+
+	// Native providers already supplied a typed object. Keep a separate snapshot
+	// for preflight and preserve the number tokens seen by existing consumers.
+	// Atypical inputs still use the text path for its original diagnostics.
+	bool SnapshotInlineObject(const TSharedPtr<const FJsonObject>& Input, TSharedPtr<const FJsonObject>& Output)
+	{
+		auto Root = UeAgentAuthoringState::CloneCanonicalValue(
+			MakeShared<FJsonValueObject>(ConstCastSharedPtr<FJsonObject>(Input)));
+		if (!Root || !Root->AsObject()) return false;
+		TArray<TSharedPtr<FJsonValue>*, TInlineAllocator<32>> Pending;
+		Pending.Add(&Root);
+		TSet<const void*> Seen;
+		while (!Pending.IsEmpty())
+		{
+			auto& Value = *Pending.Pop(EAllowShrinking::No);
+			if (!Value) return false;
+			switch (Value->Type)
+			{
+			case EJson::Object:
+			{
+				const auto& Object = Value->AsObject();
+				bool bShared = false;
+				Seen.Add(Object.Get(), &bShared);
+				if (bShared) return false; // The textual representation splits shared containers.
+				for (auto& Member : Object->Values) Pending.Add(&Member.Value);
+				break;
+			}
+			case EJson::Array:
+			{
+				TArray<TSharedPtr<FJsonValue>>* Items = nullptr;
+				if (!Value->TryGetArray(Items) || !Items) return false;
+				bool bShared = false;
+				Seen.Add(Items, &bShared);
+				if (bShared) return false;
+				for (auto& Item : *Items) Pending.Add(&Item);
+				break;
+			}
+			case EJson::Number:
+			{
+				FString Token;
+				if (!UE::UAI::StateSemantic::CanonicalJson::TryGetNumberLexeme(*Value, Token)) return false;
+				if (Value->PreferStringRepresentation())
+				{
+					FString Normalized;
+					if (!UE::UAI::StateSemantic::TryNormalizeNumberLexeme(Token, Normalized)) return false;
+				}
+				else Value = MakeShared<FJsonValueNumberString>(Token);
+				break;
+			}
+			default:
+				break;
+			}
+		}
+		Output = Root->AsObject();
+		return true;
 	}
 
 	bool SerializeInlineObject(
@@ -361,6 +420,10 @@ namespace
 		{
 			if (!ParseCandidateText(Source.InlineHjson, Source.SourceLabel, Candidate, OutResult)) return false;
 		}
+		else if (SnapshotInlineObject(Source.InlineObject, Candidate.Document))
+		{
+			Candidate.bEmpty = Candidate.Document->Values.IsEmpty();
+		}
 		else
 		{
 			FString CanonicalText;
@@ -396,14 +459,15 @@ namespace
 			return false;
 		}
 
-		const FDocumentCandidate Bundle = InOutCandidates[0];
+        FDocumentCandidate Bundle = MoveTemp(InOutCandidates[0]);
 		FString Schema;
 		const TSharedPtr<FJsonObject>* Units = nullptr;
-        UeAgentAuthoringWorkspaceRouter::FWorkspaceUnit BundleSource;
-        BundleSource.Provenance = Bundle.Provenance;
-        BundleSource.SourceLocations = Bundle.SourceLocations;
+        auto BundleSource = MakeShared<UeAgentAuthoringWorkspaceRouter::FWorkspaceUnit>();
+        BundleSource->Provenance = Bundle.Provenance;
+        BundleSource->SourceLocations = MoveTemp(Bundle.SourceLocations);
+        BundleSource->ResolveOriginalSource = MoveTemp(Bundle.ResolveOriginalSource);
         const auto BundleFailure = [&](UE::UAI::Contract::FDiagnostic Diagnostic, const FString& Pointer) {
-            if (Diagnostic.Source.SourceFile.IsEmpty()) Diagnostic.Source = BundleSource.ResolveDiagnosticSource(Pointer);
+            if (Diagnostic.Source.SourceFile.IsEmpty()) Diagnostic.Source = BundleSource->ResolveDiagnosticSource(Pointer);
             SetFailure(OutResult, MoveTemp(Diagnostic), &Bundle.Provenance);
         };
         if (!Bundle.Document->TryGetStringField(TEXT("schema"), Schema) || Schema != TEXT("uai.virtual_workspace.v1")) {
@@ -423,9 +487,8 @@ namespace
 			FPaths::Combine(FPaths::ProjectIntermediateDir(), TEXT("UAI/VirtualWorkspace")));
 		TArray<FString> RelativePaths;
 		TArray<FDocumentCandidate> Expanded;
-        UeAgentAuthoringDiagnostics::FScopedSourceLocations BundleLocations(Bundle.Document.Get(), [&](const FString& Pointer) {
-            return BundleSource.ResolveDiagnosticSource(Pointer);
-        });
+        // All units share the same immutable source index. Re-indexing the whole
+        // bundle by object identity per unit made multi-unit imports quadratic.
 		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Units)->Values)
 		{
             FString EscapedKey = Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
@@ -455,8 +518,9 @@ namespace
 			Candidate.RelativePath = Resolved.RelativePath;
 			Candidate.bVirtual = true;
 			Candidate.Document = UnitDocument;
-            Candidate.ResolveOriginalSource = [Locations = UeAgentAuthoringDiagnostics::FScopedSourceLocations::CaptureProjection(*UnitDocument)](const FString& Pointer) {
-                return UeAgentAuthoringDiagnostics::FScopedSourceLocations::ResolveProjection(Locations, Pointer);
+            Candidate.ResolveOriginalSource = [BundleSource, UnitPointer](const FString& Pointer) {
+                return BundleSource->ResolveDiagnosticSource(Pointer.IsEmpty() || Pointer == TEXT("/")
+                    ? UnitPointer : UnitPointer + Pointer);
             };
 			Candidate.bEmpty = UnitDocument->Values.IsEmpty();
 			Candidate.Provenance = Bundle.Provenance;

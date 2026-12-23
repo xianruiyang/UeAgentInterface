@@ -170,6 +170,11 @@ namespace UE::UAI::ExecutionMutation
 		TSharedPtr<const FExecutionMutationError> ValidationDiagnostic;
 	};
 
+	struct FOperationDuration
+	{
+		double QueueMs=0.,CleanupMs=0.,WallMs=0.,AfterStopMs=-1.;
+	};
+
 	class UEAGENTINTERFACE_API FLongRunningOperationSnapshot final
 	{
 	public:
@@ -186,7 +191,9 @@ namespace UE::UAI::ExecutionMutation
 			bool bInStopRequested,
 			TOptional<FLongRunningOperationSignal> InLatestSignal = {},
 			bool bInCleanupComplete = false,
-			FExecutionMutationError InProgressDiagnostic = {});
+			FExecutionMutationError InProgressDiagnostic = {},
+			FOperationDuration InDuration = {});
+		const FOperationDuration& GetDuration() const { return Duration; }
 
 		const FString& GetOperationId() const;
 		const FString& GetOwnerLeaseId() const;
@@ -222,6 +229,7 @@ namespace UE::UAI::ExecutionMutation
 		TOptional<FLongRunningOperationSignal> LatestSignal;
 		bool bCleanupComplete = false;
 		FExecutionMutationError ProgressDiagnostic;
+		FOperationDuration Duration;
 		bool bValid = false;
 	};
 
@@ -300,9 +308,11 @@ namespace UE::UAI::ExecutionMutation
 	public:
 		using FMetadataProjector = TFunction<bool(const FLongRunningOperationSnapshot&,
 			const FLongRunningOperationReceipt*, FString&, FString&)>;
+		using FTerminalObserver = TFunction<void(const FString&, FDateTime)>;
 		FLongRunningOperationOwner(
 			TSharedRef<ILongRunningOperationPort, ESPMode::ThreadSafe> InPort,
-			FUeAgentMonotonicClock InClock, FMetadataProjector InMetadataProjector = {});
+			FUeAgentMonotonicClock InClock, FMetadataProjector InMetadataProjector = {},
+			FTerminalObserver InTerminalObserver = {});
 		~FLongRunningOperationOwner();
 		TUniquePtr<Contract::IUeAgentOperationReadScope> TryBeginMetadataRead(const FString& OperationId) const;
 		bool TryCopyMetadata(const FString& OperationId, const FString& OwnerLeaseId, const FString& ServerSessionId,

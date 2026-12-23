@@ -1,5 +1,9 @@
 # T20 AI Behavior HJSON domain
 
+Open the folder candidate to create a Behavior Tree, Blackboard, EQS, Smart Object or StateTree. Set the chosen `create.inputs.schema` for a StateTree. Edit the asset draft and commit with `asset.apply`; native parent, attachment and prototype information remains available through `ai.behavior.candidates`.
+
+## Existing workspace carrier and domain mechanics
+
 `ai-behavior-domain-owner` is the sole public owner for
 `ai.behavior.candidates` and the `uai.ai_behavior.edit/1` domain. Discover candidates
 with `client.ai.behavior_candidates(...)`. Obtain
@@ -214,7 +218,7 @@ checkpoint/save/reload boundary. Blackboard uses native package replacement to
 rebind loaded external references, then refreshes derived Blackboard caches.
 Unedited child packages are not saved by the parent operation. ContentGraph reads bind KeyType properties to their
 keys and derive revision from canonical content, including property values.
-`content_graph.items` returns each key's native `name`; use that returned name
+The `items` section of `content_graph.compound` returns each key's native `name`; use that returned name
 unchanged in `items` selections or `properties` owners, including names with
 spaces or dots. Property reads consume the canonical type, default and presence
 state used by the common workspace.
@@ -235,8 +239,8 @@ use the exported readable keys. Node, instance, instance-object and editor prope
 use scoped paths in the common property files. Existing root and state parameters
 retain their native descriptor identities; property edits do not invent new IDs.
 
-`content_graph.items` returns readable names for structural items as well as nodes.
-Use those names unchanged as `content_graph.properties` owners; scoped fields such
+The `items` section of `content_graph.compound` returns readable names for structural items as well as nodes.
+Use those names unchanged as the `properties` section of `content_graph.compound` owners; scoped fields such
 as `state.Description` retain the common canonical type, default and presence
 contract. Read-side snapshot validation covers non-node native carrier types too.
 

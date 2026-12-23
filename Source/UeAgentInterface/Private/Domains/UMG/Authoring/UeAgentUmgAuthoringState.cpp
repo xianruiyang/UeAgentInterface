@@ -29,6 +29,7 @@
 #include "Utilities/AuthoringCore/UeAgentAuthoringIdentity.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringNativeDefaults.h"
 #include "WidgetBlueprint.h"
+#include "WidgetBlueprintFactory.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 
 namespace UeAgentUmgAuthoring
@@ -553,6 +554,20 @@ if (OutError.IsEmpty()) {
 			OutValue.Provenance = NativeDefaultProviderId;
 			return UeAgentAuthoringNativeDefaults::EProbeOutcome::Resolved;
 		}
+	}
+
+	UWidgetBlueprint* CreateFolderSeed(UClass* ParentClass, UObject* Outer, FName Name, EObjectFlags Flags, UE::UAI::Contract::FDiagnostic& Error)
+	{
+		if (!Outer || !ParentClass || !ParentClass->IsChildOf(UUserWidget::StaticClass()) || !FKismetEditorUtilities::CanCreateBlueprintOfClass(ParentClass))
+		{
+			Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("umg_factory_input_invalid"), TEXT("Choose a Blueprintable UserWidget parent."), TEXT("asset_create"));
+			return nullptr;
+		}
+		auto* Factory = NewObject<UWidgetBlueprintFactory>();
+		Factory->ParentClass = ParentClass;
+		UFactory* Native = Factory;
+		const FName SeedName = Name.IsNone() ? MakeUniqueObjectName(Outer, UWidgetBlueprint::StaticClass(), TEXT("Widget")) : Name;
+		return Cast<UWidgetBlueprint>(Native->FactoryCreateNew(UWidgetBlueprint::StaticClass(), Outer, SeedName, Flags, nullptr, GWarn));
 	}
 
 	UWidgetBlueprint* CreateFactorySeed(

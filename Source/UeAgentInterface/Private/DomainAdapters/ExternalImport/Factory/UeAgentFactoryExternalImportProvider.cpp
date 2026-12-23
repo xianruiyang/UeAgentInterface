@@ -1,4 +1,5 @@
 #include "DomainAdapters/ExternalImport/Factory/UeAgentFactoryExternalImportProvider.h"
+#include "DomainAdapters/ExternalImport/Factory/UeAgentReimportSurfacePreview.h"
 #include "Dom/JsonValue.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "DomainAdapters/ExternalImport/Factory/UeAgentNativeImportFactory.h"
@@ -473,6 +474,10 @@ namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 			if (!ValidateOption(Spec.Options.CompressionSettings, Compression, TEXT("compression_settings"), TEXT("TextureCompressionSettings"))
 				|| !ValidateOption(Spec.Options.MipGenSettings, Mip, TEXT("mip_gen_settings"), TEXT("TextureMipGenSettings"))
 				|| !ValidateOption(Spec.Options.LodGroup, Group, TEXT("lod_group"), TEXT("TextureGroup"))) return false;
+			// The native factory may already be building this texture asynchronously.
+			// PreEditChange/Modify settles that build before SRGB or format settings
+			// change the live Source gamma observed by its worker.
+			Texture->PreEditChange(nullptr);
 			if (Spec.Options.Srgb.IsSet()) Texture->SRGB = Spec.Options.Srgb.GetValue();
 			if (!Spec.Options.CompressionSettings.IsEmpty()) Texture->CompressionSettings = Compression;
 			if (!Spec.Options.MipGenSettings.IsEmpty()) Texture->MipGenSettings = Mip;
@@ -876,7 +881,8 @@ namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 				{
 					return false;
 				}
-				Primary->PostEditChange();
+				// Texture options own their paired Pre/PostEditChange above.
+				if (Spec.Kind != EFactoryExternalImportKind::Texture) Primary->PostEditChange();
 				if (Spec.Operation == EFactoryExternalImportOperation::Import)
 				{
 					if (Spec.Kind == EFactoryExternalImportKind::FbxSkeletalMesh)
@@ -1073,6 +1079,7 @@ namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 				}
 				OutReadback.bReloaded = true;
 				ReadDetailedState(*Reloaded, OutReadback);
+				OutReadback.SurfaceReport=SurfaceReport;
 				if (!ValidateDetailedState(Spec, OutReadback, OutError))
 				{
 					UeAgentAuthoringDiagnostics::ReportConsistencyWarning(OutError.Code, OutError, TEXT("factory_import_observation"));
@@ -1191,6 +1198,9 @@ namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 				// Reimport can update AssetImportData through SetReimportPaths before
 				// the factory runs. A failed factory still needs the existing backup
 				// restoration; its return value does not delimit mutation start.
+				if (!Spec.Options.SurfaceOverlap.IsEmpty())
+					SurfaceReport=PreviewReimportSurfaces(*CastChecked<UStaticMesh>(Primary),Source,
+						Spec.Options.SurfaceOverlap,Spec.Options.SurfaceTriangleBudget);
 				bMutationStarted = true;
 				if (!FReimportManager::Instance()->Reimport(
 						Primary,
@@ -1341,6 +1351,7 @@ namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 			FString PackageFilename;
 			FString BackupFilename;
 			UObject* Primary = nullptr;
+			TSharedPtr<FJsonObject> SurfaceReport;
 			TArray<UObject*> ImportedObjects;
 			TArray<FString> OwnedPackageNames;
 			TArray<FString> PersistedPackageNames;

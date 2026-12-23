@@ -96,6 +96,7 @@
 #include "MetasoundAssetManager.h"
 #include "MetasoundFrontendDocument.h"
 #include "MetasoundSource.h"
+#include "Metasound.h"
 #include "NiagaraEmitter.h"
 #include "NiagaraNodeAssignment.h"
 #include "NiagaraNodeFunctionCall.h"
@@ -287,7 +288,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				return TEXT("pcg");
 			}
 			if (Owner.IsA<USoundCue>()
-				|| Owner.IsA<UMetaSoundSource>())
+				|| Owner.IsA<UMetaSoundSource>() || Owner.IsA<UMetaSoundPatch>())
 			{
 				return TEXT("audio");
 			}
@@ -1593,10 +1594,10 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 						TEXT("sound_node:") + Cue->FirstNode->GetPathName(), State)) return false;
 				}
 			}
-			else if (UMetaSoundSource* Source = Cast<UMetaSoundSource>(&Owner))
+			else if (Owner.IsA<UMetaSoundSource>() || Owner.IsA<UMetaSoundPatch>())
 			{
 				const IMetaSoundDocumentInterface* Interface =
-					Cast<IMetaSoundDocumentInterface>(Source);
+					Cast<IMetaSoundDocumentInterface>(&Owner);
 				if (!Interface)
 				{
 					return Fail(OutError, CaptureFact(TEXT("content_graph_read_metasound_document_missing"), TEXT("MetaSound source does not expose a document interface."), TEXT("/document"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)));
@@ -1633,7 +1634,10 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 						TEXT("metasound_dependency"), Owner.GetPathName(), Name,
 						GraphId, OutCapture.Items.Num(), State)) return false;
 				}
-				for (const FString& Reference : Source->GetReferencedAssetClassKeys())
+				const auto& References = Owner.IsA<UMetaSoundSource>()
+					? CastChecked<UMetaSoundSource>(&Owner)->GetReferencedAssetClassKeys()
+					: CastChecked<UMetaSoundPatch>(&Owner)->GetReferencedAssetClassKeys();
+				for (const FString& Reference : References)
 				{
 					auto State = MakeShared<FJsonObject>();
 					const auto AssetPath = ReferencePaths.FindRef(Reference);
@@ -1730,7 +1734,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 			}
 			else
 			{
-				return Fail(OutError, CaptureFact(TEXT("content_graph_read_audio_target_unsupported"), TEXT("Audio graph capture supports SoundCue and MetaSoundSource."), TEXT("/class"), MakeShared<FJsonValueString>(Owner.GetClass()->GetPathName()), MakeShared<FJsonValueString>(TEXT("SoundCue or MetaSoundSource"))));
+				return Fail(OutError, CaptureFact(TEXT("content_graph_read_audio_target_unsupported"), TEXT("Audio graph capture supports Sound Cue, MetaSound Source and MetaSound Patch."), TEXT("/class"), MakeShared<FJsonValueString>(Owner.GetClass()->GetPathName()), MakeShared<FJsonValueString>(TEXT("SoundCue, MetaSoundSource or MetaSoundPatch"))));
 			}
 			RevisionFacts.Add(TEXT("compile_settled|true"));
 			OutNativeRevision = CaptureRevision(Owner, MoveTemp(RevisionFacts));
@@ -2379,7 +2383,21 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 						// This reports ownership already present on the Actor; it never assigns it.
 						if (!SetText(TEXT("object_ref"), Identity.GetSelector(TEXT("object_path")))
 							|| !SetText(TEXT("managed_id"), Identity.GetSelector(TEXT("managed_id")))) return Fail(OutError, MoveTemp(StateError));
-						if (AActor* Actor = (!Scope || bIncludeScopedGeometry) ? FindObject<AActor>(nullptr, *Identity.GetSelector(TEXT("object_path"))) : nullptr) {
+						AActor* Actor = FindObject<AActor>(nullptr, *Identity.GetSelector(TEXT("object_path")));
+						if (const AActor* Parent = Actor ? Actor->GetAttachParentActor() : nullptr)
+						{
+							auto* Attachment = Fields.FindByPredicate([](const auto& Field) { return Field.Key == TEXT("attachment"); });
+							if (Attachment && Attachment->Value->GetKind() == EUeAgentValueKind::Object)
+							{
+								auto AttachmentFields = Attachment->Value->GetObjectItems();
+								FUeAgentCanonicalValuePtr ParentRef, AttachmentValue;
+								if (!FUeAgentCanonicalValue::TryString(Parent->GetPathName(), Resources, ParentRef, StateError)) return Fail(OutError, MoveTemp(StateError));
+								AttachmentFields.Emplace(TEXT("parent_object_ref"), ParentRef.ToSharedRef());
+								if (!FUeAgentCanonicalValue::TryObject(MoveTemp(AttachmentFields), Resources, AttachmentValue, StateError)) return Fail(OutError, MoveTemp(StateError));
+								Attachment->Value = AttachmentValue.ToSharedRef();
+							}
+						}
+						if (Actor && (!Scope || bIncludeScopedGeometry)) {
 							FUeAgentCanonicalValuePtr Geometry;
 							if (!TryCanonicalValue(MakeShared<FJsonValueArray>(ReadMeshComponentGeometry(*Actor)), Resources, Geometry, StateError)) return Fail(OutError, MoveTemp(StateError));
 							SetValue(TEXT("geometry_components"), Geometry.ToSharedRef());

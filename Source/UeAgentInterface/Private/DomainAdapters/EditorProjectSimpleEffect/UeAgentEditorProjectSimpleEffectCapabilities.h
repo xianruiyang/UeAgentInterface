@@ -12,9 +12,13 @@
 #include "Templates/SharedPointer.h"
 
 class FConfigFile;
+class FJsonObject;
+class FJsonValue;
 class FProperty;
 class UObject;
 class UStringTable;
+
+namespace UE::UAI::DomainAdapters::EditorProject { class FSettingsConfigBeforeValues; }
 
 namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 {
@@ -52,6 +56,9 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 		FString FieldRevision;
 		FString TypeId;
 		FString CanonicalValue;
+		// Additive ordinary enum descriptor/value; legacy scalar text is unchanged.
+		TSharedPtr<FJsonValue> EncodedValue;
+		TSharedPtr<FJsonObject> Descriptor;
 
 		bool IsValid() const
 		{
@@ -74,7 +81,8 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			FString InConfigSection,
 			UObject* InSettingsObject,
 			UStringTable* InStringTable,
-			TSet<FString>* InLocalizationDirectories);
+			TSet<FString>* InLocalizationDirectories,
+			TSharedPtr<const EditorProject::FSettingsConfigBeforeValues> InSettingsBefore = nullptr);
 
 		const FString& GetCanonicalRef() const;
 		const FString& GetProfileId() const;
@@ -82,6 +90,7 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 		FConfigFile* GetConfigDocument() const;
 		const FString& GetConfigSection() const;
 		UObject* GetSettingsObject() const;
+		const TSharedPtr<const EditorProject::FSettingsConfigBeforeValues>& GetSettingsBefore() const;
 		UStringTable* GetStringTable() const;
 		TSet<FString>* GetLocalizationDirectories() const;
 		bool IsValid() const;
@@ -94,6 +103,7 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 		FConfigFile* ConfigDocument = nullptr;
 		FString ConfigSection;
 		TWeakObjectPtr<UObject> SettingsObject;
+		TSharedPtr<const EditorProject::FSettingsConfigBeforeValues> SettingsBefore;
 		TWeakObjectPtr<UStringTable> StringTable;
 		TSet<FString>* LocalizationDirectories = nullptr;
 		bool bValid = false;
@@ -129,6 +139,11 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			OutError = ExecutionMutation::FExecutionMutationError();
 			return false;
 		}
+
+		// The native action owns this baseline until verification or rollback ends.
+		// Durable-stage resolvers may retain a weak reference, never a session cache.
+		virtual void BindSettingsBefore(const FString& CanonicalRef,
+			TSharedPtr<const EditorProject::FSettingsConfigBeforeValues> Before) {}
 	};
 
 	class UEAGENTINTERFACE_API

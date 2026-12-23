@@ -1,5 +1,7 @@
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageArtifactService.h"
+#include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageRetention.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "Core/ArtifactPublisher/UeAgentArtifactGenerationFiles.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaDiagnostics.h"
 
 #include "Core/Verification/UeAgentIndependentReadback.h"
@@ -15,9 +17,6 @@
 #include "Modules/ModuleManager.h"
 #include "IImageWrapperModule.h"
 
-THIRD_PARTY_INCLUDES_START
-#include <openssl/sha.h>
-THIRD_PARTY_INCLUDES_END
 
 namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 {
@@ -38,28 +37,6 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
         }
 
 
-		FString Sha256(const void* Data, const int64 NumBytes)
-		{
-			uint8 Digest[SHA256_DIGEST_LENGTH] = {};
-			const uint8 Empty = 0;
-			SHA256(NumBytes > 0 ? static_cast<const uint8*>(Data) : &Empty,
-				static_cast<size_t>(FMath::Max<int64>(0, NumBytes)), Digest);
-			FString Result(TEXT("sha256:"));
-			for (const uint8 Byte : Digest) Result += FString::Printf(TEXT("%02x"), Byte);
-			return Result;
-		}
-
-		FString SafeSegment(FString Value)
-		{
-			for (TCHAR& Character : Value)
-			{
-				if (!(FChar::IsAlnum(Character) || Character == TEXT('-') || Character == TEXT('_')))
-				{
-					Character = TEXT('_');
-				}
-			}
-			return Value.IsEmpty() ? TEXT("unknown") : Value;
-		}
 
 		bool TryInspectImage(
 			const FString& Path,
@@ -87,7 +64,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			}
 			OutWidth = static_cast<int32>(Image.SizeX);
 			OutHeight = static_cast<int32>(Image.SizeY);
-			OutPixelHash = Sha256(Image.RawData.GetData(), Image.RawData.Num());
+			OutPixelHash = FCaptureImageProcessing::PixelDigest(Image.RawData.GetData(), Image.RawData.Num());
 			return true;
 		}
 
@@ -171,6 +148,15 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 	{
 	}
 
+	FString GetNativeCaptureStagingParent()
+	{
+		return FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("UeAgentInterface/LongRunningSession/Native"));
+	}
+
+	FUeAgentCaptureImageArtifactService::FUeAgentCaptureImageArtifactService(FCaptureImageRetention* InRetention)
+		: Retention(InRetention ? *InRetention : FCaptureImageRetention::Production())
+	{}
+
 	bool FUeAgentCaptureImageArtifactService::TryStagePngPixels(
 		const FString& OperationId, const FString& SubjectRef, const TArray<FColor>& Pixels,
 		const FIntPoint& Size, FUeAgentResourceTracker& Resources,
@@ -198,9 +184,9 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		{
 			return Fail(OutError, ChargeError);
 		}
-		const FString Root = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()
-			/ TEXT("UeAgentInterface/LongRunningSession/Native") / SafeSegment(OperationId));
-		const FString Native = Root / (FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".png"));
+		// These independently staged frames already own a unique file; release uses that exact path.
+		const FString Native = FPaths::GetPath(Retention.GetArtifactDirectory()) / TEXT("Native")
+			/ (FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".png"));
 		// Runtime scene pixels can carry inverse opacity, not image transparency.
 		// Normalize once, and use these lossless PNG input pixels as the expected
 		// image. The published file is still decoded independently by readback.
@@ -209,23 +195,22 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		UE::UAI::Contract::FDiagnostic WriteError;
 		// PNG -1 selects zlib level 1 in UE; it changes size/cost, not pixel quality.
 		if (!FCaptureImageProcessing::WriteCompressedImage(
-			OpaquePixels, Size, TEXT("png"), -1, Native, WriteError))
+			OpaquePixels, Size, TEXT("png"), -1, Native, WriteError, false))
 		{
 			IFileManager::Get().Delete(*Native, false, true, true);
 			return Fail(OutError, WriteError);
 		}
-		const FString Final = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()
-			/ TEXT("UeAgentInterface/LongRunningSession/Artifacts")
-			/ (FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".png")));
+		const FString Final = Retention.GetArtifactDirectory() / (FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".png"));
 		OutImage = FUeAgentStagedCaptureImage(SubjectRef, Native, Final, TEXT("png"),
-			Size.X, Size.Y, Sha256(OpaquePixels.GetData(), PixelBytes));
+			Size.X, Size.Y, FCaptureImageProcessing::PixelDigest(OpaquePixels.GetData(), PixelBytes));
+		OutImage.bAutomaticOutput = true;
 		return true;
 	}
 
 	bool FUeAgentCaptureImageArtifactService::TryAdoptStagedImage(
 		const FString& OperationId, const FString& SubjectRef, const FString& NativePath,
 		const FString& RequestedFinalPath, const FString& Format,
-		FUeAgentStagedCaptureImage& OutImage, FExecutionMutationError& OutError) const
+		FUeAgentStagedCaptureImage& OutImage, FExecutionMutationError& OutError, const FEncodedPng* Png) const
 	{
 		OutImage = {};
 		FString NormalizedFormat = Format;
@@ -245,13 +230,20 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				TEXT("execution"), TEXT("format"), MakeShared<FJsonValueString>(Format), MakeShared<FJsonValueString>(TEXT("png, jpg/jpeg, or webp"))));
 		OutImage.SubjectRef = SubjectRef;
 		OutImage.NativePath = FPaths::ConvertRelativePathToFull(NativePath);
-		OutImage.FinalPath = RequestedFinalPath.IsEmpty()
-			? FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()
-				/ TEXT("UeAgentInterface/LongRunningSession/Artifacts")
-				/ (FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".") + NormalizedFormat))
+		OutImage.bAutomaticOutput = RequestedFinalPath.IsEmpty();
+		OutImage.FinalPath = OutImage.bAutomaticOutput
+			? Retention.GetArtifactDirectory() / (FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".") + NormalizedFormat)
 			: FPaths::ConvertRelativePathToFull(RequestedFinalPath);
 		OutImage.Format = MoveTemp(NormalizedFormat);
-		if (!TryInspectImage(OutImage.NativePath, OutImage.Width, OutImage.Height, OutImage.PixelHash, OutError))
+		// Lossless captures already have the exact BGRA input. JPEG/WebP and
+		// external producers still need a decode. Publication always reads back.
+		if (Png && OutImage.Format == TEXT("png"))
+		{
+			OutImage.Width = Png->Size.X;
+			OutImage.Height = Png->Size.Y;
+			OutImage.PixelHash = Png->PixelHash;
+		}
+		else if (!TryInspectImage(OutImage.NativePath, OutImage.Width, OutImage.Height, OutImage.PixelHash, OutError))
 		{
 			OutImage = {};
 			return false;
@@ -284,6 +276,25 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		{
 			return Fail(OutError, PublishError);
 		}
+		// The independent readback below must verify the exact publication that
+		// will be eligible for deletion. Keep both namespace bindings throughout.
+		FGenerationDirectoryScope DirectoryScope;
+		FGenerationFileGuard VerifiedFile, VerifiedMarker;
+		FArtifactPublishError GuardError;
+		const bool bBound = Image.bAutomaticOutput
+			&& VerifiedMarker.Open(GetFileArtifactOwnerMarkerPath(OutArtifact.GetLocator()), false, false, GuardError)
+			&& VerifiedFile.Open(OutArtifact.GetLocator(), false, false, GuardError);
+		auto DiscardFailedPublication = [&]
+		{
+			VerifiedFile.Close();
+			VerifiedMarker.Close();
+			if (!Image.bAutomaticOutput || bBound)
+			{
+				IFileManager::Get().Delete(*OutArtifact.GetLocator(), false, true, true);
+				IFileManager::Get().Delete(*GetFileArtifactOwnerMarkerPath(OutArtifact.GetLocator()), false, true, true);
+			}
+			OutArtifact = {};
+		};
 		TSharedPtr<IIndependentReadbackOracle, ESPMode::ThreadSafe> Oracle;
 		FVerificationError VerifyError;
 		FUeAgentCanonicalValuePtr Expected;
@@ -300,11 +311,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			|| Outcome.GetStatus() != EVerificationStatus::Verified
 			|| Outcome.GetEffectOutcome() != EEffectOutcome::Complete)
 		{
-			IFileManager::Get().Delete(*OutArtifact.GetLocator(), false, true, true);
-			IFileManager::Get().Delete(
-				*(OutArtifact.GetLocator() + TEXT(".uai-artifact-owner.json")),
-				false, true, true);
-			OutArtifact = {};
+			DiscardFailedPublication();
 			if (VerifyError.IsEmpty() && (!Oracle.IsValid() || !Readback.IsValid()))
 				VerifyError = Native(TEXT("capture_image_readback_failed"), TEXT("Image verification returned no required readback component."),
 					TEXT("execution"), !Oracle.IsValid() ? TEXT("readback_oracle_available") : TEXT("readback_service_available"),
@@ -314,13 +321,15 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		OutEvidenceId = Outcome.GetEvidenceId();
 		if (OutEvidenceId.IsEmpty())
 		{
-			IFileManager::Get().Delete(*OutArtifact.GetLocator(), false, true, true);
-			IFileManager::Get().Delete(
-				*(OutArtifact.GetLocator() + TEXT(".uai-artifact-owner.json")),
-				false, true, true);
-			OutArtifact = {};
+			DiscardFailedPublication();
 			return Fail(OutError, Native(TEXT("capture_image_readback_evidence_missing"), TEXT("Successful image verification returned no evidence identifier."),
 				TEXT("execution"), TEXT("verification_evidence_available"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)));
+		}
+		if (Image.bAutomaticOutput && (!bBound || !Retention.RecordPublication(OperationId, OutArtifact, VerifiedFile, VerifiedMarker)))
+		{
+			// This verified output is already published. Preserve it for the caller,
+			// even if the retention store is temporarily unavailable.
+			UE_LOG(LogTemp, Warning, TEXT("UAI capture retention: could not register verified publication immediately for %s"), *Image.GetFinalPath());
 		}
 		return true;
 	}

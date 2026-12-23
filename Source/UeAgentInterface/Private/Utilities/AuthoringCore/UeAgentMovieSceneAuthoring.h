@@ -9,6 +9,7 @@ class UMovieScene;
 class UMovieSceneSequence;
 class UMovieSceneTrack;
 class UMovieSceneSection;
+struct FMovieSceneFloatChannel;
 
 namespace UE::UAI::Authoring::Timeline
 {
@@ -25,6 +26,11 @@ namespace UE::UAI::Authoring::Timeline
 		TSharedPtr<FJsonObject> TemplateProperties;
 		TSharedPtr<FJsonObject> TemplateDefinitions;
 	};
+	// Only private snapshots use these ranges. Public structure reads expose every editable key.
+	struct FMovieSceneFloatKeyRanges
+	{
+		TMap<const FMovieSceneFloatChannel*,TArray<TRange<FFrameNumber>>> Channels;
+	};
 	struct FMovieSceneObjectBinding
 	{
 		UObject* Object = nullptr;
@@ -32,14 +38,27 @@ namespace UE::UAI::Authoring::Timeline
 		// Domains may install native binding content while sharing binding identity/track handling.
 		UClass* BoundClass = nullptr;
 		TFunction<bool(UMovieSceneSequence&, const FGuid&, UE::UAI::Contract::FDiagnostic&)> Install;
+		UObject* ParentObject = nullptr;
+		bool bRepairsOriginalObject = false;
 	};
 	using FMovieSceneBindingEdit = TFunction<bool(UE::UAI::Contract::FDiagnostic&)>;
 	using FMovieSceneBindingEditPreparer = TFunction<bool(const FTimelineAnimationBinding&, FMovieSceneBindingEdit&, UE::UAI::Contract::FDiagnostic&)>;
 	using FMovieSceneBindingResolver = TFunction<bool(const FTimelineAnimationBinding&, FMovieSceneObjectBinding&, UE::UAI::Contract::FDiagnostic&)>;
+	struct FBoundedTranslationEdit
+	{
+		FGuid BindingId;
+		FString Binding, Channel;
+		int32 FirstTick = 0, LastTick = 0;
+		bool operator==(const FBoundedTranslationEdit&) const = default;
+	};
 	// Owned by one prepared operation for one MovieScene; never serialized into authoring input.
 	struct FMovieSceneCreationState
 	{
+		bool bSequenceMotionFollows=false;
+		bool bCheckTranslationEdit=false;
+		TOptional<FBoundedTranslationEdit> TranslationEdit;
 		TMap<FString, FGuid> BindingIds;
+		TMap<FString, FGuid> ComponentOwnerIds;
 		TMap<FString, FGuid> ActorTemplateIds;
 		TMap<FString, FName> ObjectNames;
 		UEAGENTINTERFACE_API bool StabilizeObjectName(UObject& Object, const FString& LogicalKey);
@@ -69,6 +88,10 @@ namespace UE::UAI::Authoring::Timeline
 	UEAGENTINTERFACE_API bool TryReadMovieSceneStructure(const UMovieScene& MovieScene, const FString& ClockId,
 		const TMap<FGuid, FMovieSceneBindingIdentity>& Identities, TSharedPtr<FJsonObject>& OutStructure,
 		FUeAgentTimelineAnimationExecutionError& OutError, bool bIncludeSequenceCollections = false);
+	bool TryReadMovieSceneStructure(const UMovieScene& MovieScene, const FString& ClockId,
+		const TMap<FGuid, FMovieSceneBindingIdentity>& Identities, TSharedPtr<FJsonObject>& OutStructure,
+		FUeAgentTimelineAnimationExecutionError& OutError, bool bIncludeSequenceCollections,
+		const FMovieSceneFloatKeyRanges* PrivateKeyRanges);
 	UEAGENTINTERFACE_API bool TryUpdateMovieSceneValues(UMovieScene& MovieScene,
 		const FTimelineAnimationStructure& Current, const FTimelineAnimationStructure& Desired,
 		FUeAgentTimelineAnimationExecutionError& OutError, UMovieSceneSequence* OwnerSequence = nullptr,

@@ -1,4 +1,5 @@
 #include "Domains/BehaviorTree/Authoring/UeAgentBehaviorTreeGraphDocument.h"
+#include "Algo/StableSort.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringGraphLinks.h"
@@ -323,7 +324,8 @@ namespace UeAgentBehaviorTreeAuthoring
 		return true;
 	}
 
-	static TSharedRef<FJsonObject> ReadGraphContentsDocument(const FGraphContents& Capture)
+	static TSharedRef<FJsonObject> ReadGraphContentsDocument(const FGraphContents& Capture,
+		const TFunction<void(const UEdGraphNode&, FJsonObject&)>& ProjectNode = {})
 	{
 		const auto Document = MakeShared<FJsonObject>();
 		const auto Nodes = MakeShared<FJsonObject>();
@@ -333,6 +335,7 @@ namespace UeAgentBehaviorTreeAuthoring
 			NativeNodes.Add(Captured.Id, Captured.NativeNode);
 			const auto Node = Captured.State;
 			Node->RemoveField(TEXT("pins"));
+			if (ProjectNode) ProjectNode(*Captured.NativeNode, *Node);
 			Node->SetStringField(TEXT("payload_class"), Captured.PayloadClass);
 			Node->SetNumberField(TEXT("subnode_order"), Captured.Order);
 			if (Node->HasField(TEXT("logic")))
@@ -375,16 +378,17 @@ namespace UeAgentBehaviorTreeAuthoring
 	}
 
 	bool ReadGraphDocument(UBehaviorTree& Tree, TSharedPtr<FJsonValue>& OutValue, UE::UAI::Contract::FDiagnostic& OutError,
-		TOptional<UeAgentAuthoringState::FStateSnapshot>* OutStructure)
+		TOptional<UeAgentAuthoringState::FStateSnapshot>* OutStructure,
+		TFunction<void(const UEdGraphNode&, FJsonObject&)> ProjectNode)
 	{
 		FGraphCapture Capture;
 		if (!CaptureGraph(Tree, Capture, OutError, OutStructure != nullptr)) return false;
 		if (OutStructure && !CaptureObservedGraph(Tree, Capture, OutStructure->Emplace(), OutError)) return false;
-		const auto Document = ReadGraphContentsDocument(Capture);
+		const auto Document = ReadGraphContentsDocument(Capture, ProjectNode);
 		const auto OwnedGraphs = MakeShared<FJsonObject>();
 		for (const FOwnedGraphCapture& Captured : Capture.OwnedGraphs)
 		{
-			const auto Graph = ReadGraphContentsDocument(Captured);
+			const auto Graph = ReadGraphContentsDocument(Captured, ProjectNode);
 			Graph->SetStringField(TEXT("owner"), Captured.OwnerId);
 			Graph->SetStringField(TEXT("name"), Captured.NativeGraph->GetName());
 			Graph->SetStringField(TEXT("guid"), Captured.NativeGraph->GraphGuid.ToString(EGuidFormats::DigitsWithHyphensLower));
@@ -824,29 +828,31 @@ namespace UeAgentBehaviorTreeAuthoring
 					{{TEXT("graph_name"), TEXT("main")}});
 			}
 		}
-		// The native generic list and typed execution lists have independent ordering.
+		// Resolve each identity once. Generic subnodes and typed execution lists
+		// have independent stable orders, with missing values sorted last.
+		struct FNodeOrder { double Generic = MAX_int32; double Typed = MAX_int32; };
+		TMap<const UAIGraphNode*, FNodeOrder> Orders;
+		Orders.Reserve(Nodes.Num());
+		for (const auto& Pair : Nodes)
+		{
+			if (Orders.Contains(Pair.Value)) continue;
+			auto& Order = Orders.Add(Pair.Value);
+			const TSharedPtr<FJsonObject>* Spec = nullptr;
+			if (Desired->TryGetObjectField(Pair.Key, Spec) && Spec && Spec->IsValid())
+			{
+				(*Spec)->TryGetNumberField(TEXT("subnode_order"), Order.Generic);
+				(*Spec)->TryGetNumberField(TEXT("order"), Order.Typed);
+			}
+		}
+		auto TypedOrder = [&Orders](const auto& Child) { return Orders.FindRef(Child.Get()).Typed; };
 		for (const auto& Pair : Nodes)
 		{
 			UBehaviorTreeGraphNode* Parent = Pair.Value;
 			if (Parent->SubNodes.IsEmpty()) continue;
 			Parent->Modify();
-			auto OrderOf = [&](const UAIGraphNode& Child, const TCHAR* Field) {
-				FString Id;
-				for (const auto& Candidate : Nodes) if (Candidate.Value == &Child) { Id = Candidate.Key; break; }
-				double Order = MAX_int32;
-				const TSharedPtr<FJsonObject>* Spec = nullptr;
-				if (Desired->TryGetObjectField(Id, Spec) && Spec && Spec->IsValid()) (*Spec)->TryGetNumberField(Field, Order);
-				return Order;
-			};
-			Parent->SubNodes.StableSort([&](const TObjectPtr<UAIGraphNode>& Left, const TObjectPtr<UAIGraphNode>& Right) {
-				return OrderOf(*Left, TEXT("subnode_order")) < OrderOf(*Right, TEXT("subnode_order"));
-			});
-			Parent->Decorators.StableSort([&](const TObjectPtr<UBehaviorTreeGraphNode>& Left, const TObjectPtr<UBehaviorTreeGraphNode>& Right) {
-				return OrderOf(*Left, TEXT("order")) < OrderOf(*Right, TEXT("order"));
-			});
-			Parent->Services.StableSort([&](const TObjectPtr<UBehaviorTreeGraphNode>& Left, const TObjectPtr<UBehaviorTreeGraphNode>& Right) {
-				return OrderOf(*Left, TEXT("order")) < OrderOf(*Right, TEXT("order"));
-			});
+			Algo::StableSortBy(Parent->SubNodes, [&Orders](const auto& Child) { return Orders.FindRef(Child.Get()).Generic; });
+			Algo::StableSortBy(Parent->Decorators, TypedOrder);
+			Algo::StableSortBy(Parent->Services, TypedOrder);
 		}
 		for (const auto& Pair : Nodes)
 			for (UEdGraphPin* Pin : Pair.Value->Pins) if (Pin) Pin->BreakAllPinLinks();

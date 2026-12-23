@@ -1,11 +1,15 @@
 # T18 Niagara HJSON domain
 
+Use the folder candidate to open a new Niagara System or Emitter draft, or open a saved asset by package. Commit edited business files through `asset.apply`. To duplicate an existing template with native compile and settle, use `niagara.asset.duplicate`.
+
+## Existing workspace carrier and domain mechanics
+
 `niagara-domain-provider` is the sole `content_graph.*` domain provider for
 `/Script/Niagara.NiagaraSystem`, `/Script/Niagara.NiagaraEmitter`, and
 `/Script/Niagara.NiagaraScript`. The import schema is
 `uai.niagara.edit/1`.
 
-The public SDK uses `client.niagara.module_candidates(...)`,
+The explicit workspace workflow uses `client.niagara.module_candidates(...)`,
 `client.content_graph.import_inline(...)` for new documents, and
 `workspace.import_changes()` for an exported workspace. Use
 `client.query.command_search(...)`, the generated SDK and the formal schema to
@@ -13,7 +17,7 @@ inspect their live contracts. The CLI equivalent is `ueagentinterfacecmd exec`, 
 forwards the same exact generated binding without a task-local helper. No
 legacy Niagara command or tutorial registry is an ingress or fallback.
 
-`client.content_graph.items(target)` includes a read-only `input_schema` on
+`client.content_graph.compound(target, input={"section": "items", "options": {}})` includes a read-only `input_schema` on
 captured Niagara modules. The query and workspace definition catalog consume
 the same native input definition builder. Its keys are accepted input names;
 each row contains `type` and `contract`. The contract gives literal support,

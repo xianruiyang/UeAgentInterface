@@ -148,7 +148,12 @@ namespace UE::UAI::DomainAdapters::EditorProject
 								TEXT("field_ref"), Field.FieldRef);
 							FieldObject->SetStringField(
 								TEXT("type_id"), Field.TypeId);
-							if (Field.TypeId == TEXT("uai.value.boolean.v1"))
+							if (Field.EncodedValue.IsValid())
+							{
+								FieldObject->SetField(TEXT("canonical_value"), Field.EncodedValue);
+								FieldObject->SetObjectField(TEXT("descriptor"), Field.Descriptor);
+							}
+							else if (Field.TypeId == TEXT("uai.value.boolean.v1"))
 							{
 								FieldObject->SetBoolField(
 									TEXT("canonical_value"),

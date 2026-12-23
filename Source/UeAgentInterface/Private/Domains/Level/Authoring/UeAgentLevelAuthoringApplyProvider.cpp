@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Level/Authoring/UeAgentLevelAuthoringApplyProvider.h"
+#include "UObject/LazyObjectPtr.h"
+#include "DomainAdapters/ModelingGeometry/UeAgentModelingSolid.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/AssetDurable/UeAgentPersistedWorld.h"
@@ -470,7 +472,9 @@ struct FActorAttachmentPatch {
   bool bPresent = false;
   TSharedPtr<const FJsonObject> Input;
   FString ParentManagedId;
+  FString ParentGuid;
   FString SocketName;
+  const TCHAR* ParentField() const { return ParentGuid.IsEmpty() ? TEXT("parent_managed_id") : TEXT("parent_actor_guid"); }
 };
 
 bool ParseActorAttachmentExtension(
@@ -482,7 +486,16 @@ bool ParseActorAttachmentExtension(
     return true;
   const TSharedPtr<const FJsonObject> Attachment =
       ReadObject(Extension, TEXT("attachment"));
-  if (!Attachment.IsValid() ||
+  if (Attachment && Attachment->HasField(TEXT("parent_actor_guid"))) {
+    FGuid Guid;
+    if (Attachment->HasField(TEXT("parent_managed_id")) || !Attachment->TryGetStringField(TEXT("parent_actor_guid"), OutPatch.ParentGuid)
+        || !FGuid::Parse(OutPatch.ParentGuid, Guid) || !Guid.IsValid()) {
+      OutError = LevelFailure(TEXT("level_actor_attachment_parent_invalid"), TEXT("Select one bound attachment parent."),
+          TEXT("parent_actor_guid"),Attachment->TryGetField(TEXT("parent_actor_guid")),MakeShared<FJsonValueString>(TEXT("one actor identity")),Attachment.Get(),TEXT("parent_actor_guid"));
+      return false;
+    }
+    OutPatch.ParentGuid = Guid.ToString(EGuidFormats::DigitsWithHyphensLower);
+  } else if (!Attachment.IsValid() ||
       !Attachment->TryGetStringField(TEXT("parent_managed_id"),
                                      OutPatch.ParentManagedId)) {
     OutError = LevelFailure(TEXT("level_actor_attachment_parent_managed_id_required"),
@@ -513,7 +526,10 @@ bool IsUnchangedActorAttachment(const AActor* Actor, const FActorAttachmentPatch
   if (!Actor || !Patch.bPresent) return false;
   const AActor* Parent = Actor->GetAttachParentActor();
   const FString ParentId = Parent ? GetManagedActorId(*Parent) : FString();
-  return ParentId.Equals(Patch.ParentManagedId, ESearchCase::IgnoreCase)
+  const bool SameParent = Patch.ParentGuid.IsEmpty()
+      ? (Parent ? !Patch.ParentManagedId.IsEmpty() && ParentId.Equals(Patch.ParentManagedId, ESearchCase::IgnoreCase) : Patch.ParentManagedId.IsEmpty())
+      : Parent && Parent->GetActorGuid().ToString(EGuidFormats::DigitsWithHyphensLower) == Patch.ParentGuid;
+  return SameParent
       && Actor->GetAttachParentSocketName() == FName(*Patch.SocketName);
 }
 
@@ -523,31 +539,32 @@ bool ApplyActorAttachment(AActor &Actor, UWorld &World,
   OutError.Reset();
   if (!Patch.bPresent)
     return true;
-  if (Patch.ParentManagedId.IsEmpty()) {
+  if (Patch.ParentManagedId.IsEmpty() && Patch.ParentGuid.IsEmpty()) {
     Actor.DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
     return true;
   }
   TSharedRef<FJsonObject> ParentTarget = MakeShared<FJsonObject>();
   ParentTarget->SetStringField(TEXT("world_path"), GetWorldPath(World));
-  ParentTarget->SetStringField(TEXT("managed_id"), Patch.ParentManagedId);
+  if (Patch.ParentGuid.IsEmpty()) ParentTarget->SetStringField(TEXT("managed_id"), Patch.ParentManagedId);
+  else ParentTarget->SetStringField(TEXT("actor_guid"), Patch.ParentGuid);
   FScopedSourceLocations ParentSources(&ParentTarget.Get(), [&Patch](const FString& Pointer) {
     UE::UAI::Contract::FSourceLocation Source;
     if (Patch.Input.IsValid()) FScopedSourceLocations::Locate(*Patch.Input,
-        Pointer == TEXT("/managed_id") ? TEXT("parent_managed_id") : FString(), Source);
+        Pointer == TEXT("/world_path") ? FString() : FString(Patch.ParentField()), Source);
     return Source;
   });
   AActor *Parent = FindActorExact(World, ParentTarget, OutError);
   if (!Parent) {
     if (OutError.IsEmpty())
       OutError = LevelFailure(TEXT("level_actor_attachment_parent_not_found"),
-          TEXT("No actor matches the requested attachment parent managed id."), TEXT("matching_parent_count"),
-          MakeShared<FJsonValueNumber>(0), MakeShared<FJsonValueNumber>(1), Patch.Input.Get(), TEXT("parent_managed_id"));
+          TEXT("No actor matches the requested attachment parent."), TEXT("matching_parent_count"),
+          MakeShared<FJsonValueNumber>(0), MakeShared<FJsonValueNumber>(1), Patch.Input.Get(), Patch.ParentField());
     return false;
   }
   if (Parent == &Actor) {
     OutError = LevelFailure(TEXT("level_actor_attachment_self_parent"), TEXT("An actor cannot be attached to itself."),
         TEXT("parent_is_self"), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false),
-        Patch.Input.Get(), TEXT("parent_managed_id"));
+        Patch.Input.Get(), Patch.ParentField());
     OutError.CandidateName = Actor.GetActorLabel();
     return false;
   }
@@ -555,7 +572,7 @@ bool ApplyActorAttachment(AActor &Actor, UWorld &World,
     OutError = LevelFailure(TEXT("level_actor_attachment_requires_root_components"),
         !Actor.GetRootComponent() ? TEXT("The actor to attach has no root component.") : TEXT("The requested parent actor has no root component."),
         TEXT("root_component_present"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true),
-        Patch.Input.Get(), TEXT("parent_managed_id"));
+        Patch.Input.Get(), Patch.ParentField());
     OutError.CandidateName = !Actor.GetRootComponent() ? Actor.GetActorLabel() : Parent->GetActorLabel();
     return false;
   }
@@ -703,6 +720,7 @@ public:
   bool BuildPackagePlans(TArray<FPackageDurablePlan>& Plans, FOperationFailure& Failure) const {
     const int32 First = Plans.Num();
     if (!BuildPackageDurablePlan(Path, PackageName, World.Get(), EPackageDurableIntent::Save, Plans, Failure)) return false;
+    UE_LOG(LogTemp,Display,TEXT("Level durable save primary=%s additional_level_packages=%d"),*PackageName,TouchedLevelWorlds.Num()-(TouchedLevelWorlds.Contains(PackageName)?1:0));
     for (const auto& Pair : TouchedLevelWorlds)
       if (Pair.Key != PackageName && Pair.Value.IsValid()
           && !BuildPackageDurablePlan(Pair.Value->GetPathName(), Pair.Key, Pair.Value.Get(), EPackageDurableIntent::Save, Plans, Failure)) return false;
@@ -892,7 +910,10 @@ public:
   bool PrepareTopology(UWorld& InWorld, const TSharedPtr<const FJsonObject>& Extension, FOperationFailure& Failure) {
     UE::UAI::Contract::FDiagnostic Error;
     if (!Topology.Prepare(InWorld, Extension, Error)) { SetFailure(Failure, MoveTemp(Error)); return false; }
-    if (Topology.IsPresent() && Persistent.IsValid())
+    if (Topology.IsPresent())
+      UE_LOG(LogTemp,Display,TEXT("Level topology scope world=%s membership_only=%s"),*InWorld.GetPackage()->GetName(),
+             Topology.OnlyChangesStreamingMembership() ? TEXT("true") : TEXT("false"));
+    if (Topology.IsPresent() && Persistent.IsValid() && !Topology.OnlyChangesStreamingMembership())
     {
       for (ULevel* Level : InWorld.GetLevels()) Persistent->TrackLevel(Level);
       // Load and checkpoint each existing destination map before any relation
@@ -944,7 +965,7 @@ public:
     if (Topology.IsPresent() && World.IsValid()) {
       UE::UAI::Contract::FDiagnostic Error;
       if (!Topology.Apply(*World, Error)) { SetFailure(OutFailure, MoveTemp(Error)); return false; }
-      if (Persistent.IsValid()) for (ULevel* Level : World->GetLevels()) Persistent->TrackLevel(Level);
+      if (Persistent.IsValid() && !Topology.OnlyChangesStreamingMembership()) for (ULevel* Level : World->GetLevels()) Persistent->TrackLevel(Level);
     }
     if (Proposed.IsValid() && World.IsValid()) {
       AWorldSettings* Settings = World->GetWorldSettings();
@@ -1260,6 +1281,7 @@ public:
         Context.Add(TEXT("actor_attachment_override"), TEXT("true"));
         Context.Add(TEXT("actor_parent_managed_id_override"),
                     Attachment.ParentManagedId);
+        if (!Attachment.ParentGuid.IsEmpty()) Context.Add(TEXT("actor_parent_guid_override"), Attachment.ParentGuid);
         Context.Add(TEXT("actor_socket_name_override"),
                     Attachment.SocketName);
       } else if (Operation == EOperation::Update && Existing.IsValid()) {
@@ -1268,6 +1290,8 @@ public:
         const AActor* Parent = Existing->GetAttachParentActor();
         Context.Add(TEXT("actor_attachment_override"), TEXT("true"));
         Context.Add(TEXT("actor_parent_managed_id_override"), Parent ? GetManagedActorId(*Parent) : FString());
+        if (Parent && GetManagedActorId(*Parent).IsEmpty())
+          Context.Add(TEXT("actor_parent_guid_override"), Parent->GetActorGuid().ToString(EGuidFormats::DigitsWithHyphensLower));
         Context.Add(TEXT("actor_socket_name_override"), Existing->GetAttachParentSocketName().IsNone()
             ? FString() : Existing->GetAttachParentSocketName().ToString());
       }
@@ -1475,7 +1499,7 @@ public:
       UeAgentAuthoringIdentity::FCanonicalIdentity InIdentity,
       TSharedPtr<const FJsonObject> InOwnerTarget, UActorComponent *InExisting,
       UActorComponent *InProposed, FAttachmentPatch InAttachment,
-      TSharedPtr<const FJsonObject> InPcg)
+      TSharedPtr<const FJsonObject> InPcg,TSharedPtr<const FJsonObject> InRecipe)
       : World(&InWorld), ScratchWorld(MoveTemp(InScratchWorld)),
         RequestedOperation(InRequestedOperation), Operation(InOperation),
         bAdoptMatchingComponentFromSpawnedOwner(
@@ -1483,7 +1507,7 @@ public:
         bDirectPropertyUpdate(bInDirectPropertyUpdate),
         Identity(MoveTemp(InIdentity)), OwnerTarget(MoveTemp(InOwnerTarget)),
         Existing(InExisting), Proposed(InProposed),
-        Attachment(MoveTemp(InAttachment)), Pcg(MoveTemp(InPcg)) {}
+        Attachment(MoveTemp(InAttachment)), Pcg(MoveTemp(InPcg)), SolidRecipe(MoveTemp(InRecipe)) {}
 
   virtual FString GetTargetKey() const override {
     return Identity.CanonicalKey;
@@ -1512,7 +1536,7 @@ public:
     // Native property notifications can replace construction-script components.
     // Their prepared property addresses no longer identify the live instance.
     return Persistent.IsValid() && Existing.IsValid()
-        && Existing->IsCreatedByConstructionScript();
+        && (SolidRecipe.IsValid() || Existing->IsCreatedByConstructionScript());
   }
 
   void ConfigurePropertyOptions(UeAgentAuthoringObjectApply::FOptions& Options) const override {
@@ -1701,6 +1725,8 @@ public:
         SetFailure(OutFailure, MoveTemp(Error));
         return false;
       }
+      // A newly authored instance keeps this native identity through save/reload.
+      FUniqueObjectGuid::GetOrCreateIDForObject(Actual);
       Owner->AddOwnedComponent(Actual);
       Owner->AddInstanceComponent(Actual);
       Actual->OnComponentCreated();
@@ -1711,6 +1737,10 @@ public:
       }
     }
     UE::UAI::Contract::FDiagnostic AttachmentError;
+    if (SolidRecipe && !UE::UAI::DomainAdapters::ModelingGeometry::Solid::ApplyRecipe(*Actual,SolidRecipe,false,AttachmentError)) {
+      SetFailure(OutFailure,MoveTemp(AttachmentError));
+      return false;
+    }
     if (!UeAgentPcgComponentAuthoring::Apply(*Actual, Pcg, AttachmentError,
             ReadString(ReadObject(DiagnosticInput, TEXT("target")), TEXT("world_path")))) {
       if (AttachmentError.CandidateName.IsEmpty()) AttachmentError.CandidateName = Identity.GetSelector(TEXT("component_name"));
@@ -1935,6 +1965,14 @@ private:
           TEXT("component_present"), Actual != nullptr, !bAbsent));
       return false;
     }
+    if (!bBefore && SolidRecipe && Actual) {
+      const auto Geometry=UE::UAI::DomainAdapters::ModelingGeometry::Solid::DescribeComponent(*Actual);
+      const auto Saved=Geometry ? Geometry->TryGetField(TEXT("recipe")) : nullptr;
+      if (!Saved || !FJsonValue::CompareEqual(*Saved,FJsonValueObject(MakeShared<FJsonObject>(*SolidRecipe)))) {
+        SetFailure(Failure,StatePresenceFailure(TEXT("solid_recipe_readback_mismatch"),TEXT("The saved dynamic mesh did not retain the requested recipe."),TEXT("recipe_matches"),false,true));
+        return false;
+      }
+    }
     return true;
   }
 
@@ -1959,6 +1997,7 @@ private:
   FTransform OriginalRelativeTransform = FTransform::Identity;
   FAttachmentPatch Attachment;
   TSharedPtr<const FJsonObject> Pcg;
+  TSharedPtr<const FJsonObject> SolidRecipe;
 };
 
 class FLevelLifecycle final : public IReflectionOperationLifecycle {
@@ -2467,9 +2506,15 @@ private:
       return false;
     }
     const auto Pcg = ReadObject(Request.Input->ProviderExtension, TEXT("pcg"));
+    const auto SolidRecipe=ReadObject(Request.Input->ProviderExtension,TEXT("solid_recipe"));
+    if (SolidRecipe && (!Existing || Operation!=EOperation::Update ||
+        !UE::UAI::DomainAdapters::ModelingGeometry::Solid::ApplyRecipe(*Existing,SolidRecipe,true,Error))) {
+      if (!Error.IsValid()) Error=UE::UAI::Contract::FDiagnostic::Failure(TEXT("solid_target_unavailable"),TEXT("Select an existing component with an editable solid."));
+      SetFailure(OutFailure,MoveTemp(Error)); return false;
+    }
     const FString AssetOverride = ReadString(Request.Input->ProviderExtension, TEXT("asset_override"));
     const bool bDirectPropertyUpdate = Operation == EOperation::Update
-        && !Attachment.bPresent && !Pcg.IsValid() && AssetOverride.IsEmpty()
+        && !Attachment.bPresent && !Pcg.IsValid() && !SolidRecipe && AssetOverride.IsEmpty()
         && CanPrepareScalarComponentUpdate(Existing, Request.Input->Properties);
     const TSharedRef<FLevelAuthoringScratchWorld> ScratchWorld =
         GetScratchWorld();
@@ -2519,7 +2564,7 @@ private:
         World, ScratchWorld, RequestedOperation, Operation,
         bAdoptMatchingComponentFromSpawnedOwner, bDirectPropertyUpdate, MoveTemp(Identity),
         OwnerTarget, Existing, Proposed,
-        MoveTemp(Attachment), Pcg);
+        MoveTemp(Attachment), Pcg,SolidRecipe);
     return true;
   }
 
@@ -2688,6 +2733,7 @@ FContract MakeComponentInputContract() {
             TEXT("property_descriptor_list")),
       Field(TEXT("attachment"), TEXT("provider_extension"), TEXT("object")),
       Field(TEXT("pcg"), TEXT("provider_extension"), TEXT("object")),
+      Field(TEXT("solid_recipe"), TEXT("provider_extension"), TEXT("object")),
       Field(TEXT("asset_override"), TEXT("provider_extension"), TEXT("ue_asset_path")),
   };
   for (const EOperation Item : All) {
@@ -2880,20 +2926,21 @@ bool BuildDependenciesAndValidate(
     const TSharedPtr<const FJsonObject> &Extension = Input.ProviderExtension;
     const TSharedPtr<const FJsonObject> Attachment =
         ReadObject(Extension, TEXT("attachment"));
-    const FString ParentManagedId =
-        ReadString(Attachment, TEXT("parent_managed_id"));
-    if (ParentManagedId.IsEmpty())
+    const bool ByGuid = Attachment && Attachment->HasField(TEXT("parent_actor_guid"));
+    const TCHAR* ParentField = ByGuid ? TEXT("parent_actor_guid") : TEXT("parent_managed_id");
+    const FString ParentSelector = ReadString(Attachment, ParentField);
+    if (ParentSelector.IsEmpty())
       continue;
     TSharedRef<FJsonObject> ParentTarget = MakeShared<FJsonObject>();
     ParentTarget->SetStringField(TEXT("world_path"),
                                  ReadString(Input.Target, TEXT("world_path")));
-    ParentTarget->SetStringField(TEXT("managed_id"), ParentManagedId);
-    FScopedSourceLocations ParentSources(&ParentTarget.Get(), [&Input, &Attachment](const FString& Pointer) {
+    ParentTarget->SetStringField(ByGuid ? TEXT("actor_guid") : TEXT("managed_id"), ParentSelector);
+    FScopedSourceLocations ParentSources(&ParentTarget.Get(), [&Input, &Attachment, ParentField](const FString& Pointer) {
       UE::UAI::Contract::FSourceLocation Source;
       if (Pointer == TEXT("/world_path") && Input.Target.IsValid())
         FScopedSourceLocations::Locate(*Input.Target, TEXT("world_path"), Source);
       else if (Attachment.IsValid())
-        FScopedSourceLocations::Locate(*Attachment, TEXT("parent_managed_id"), Source);
+        FScopedSourceLocations::Locate(*Attachment, ParentField, Source);
       return Source;
     });
     UeAgentAuthoringIdentity::FCanonicalIdentity ParentIdentity;
@@ -2914,7 +2961,7 @@ bool BuildDependenciesAndValidate(
       OutError = ParentError.IsValid() ? MoveTemp(ParentError) : LevelFailure(TEXT("level_actor_attachment_parent_not_found"),
           TEXT("The attachment parent is neither an existing actor nor an actor declared by this workspace."),
           TEXT("parent_actor_present"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true),
-          Attachment.Get(), TEXT("parent_managed_id"));
+          Attachment.Get(), ParentField);
       return false;
     }
     if (ParentUnit) {
@@ -2933,7 +2980,7 @@ bool BuildDependenciesAndValidate(
           OutError = LevelFailure(TEXT("level_actor_attachment_parent_removed"),
               TEXT("The requested attachment parent is removed by the same workspace."),
               TEXT("parent_operation"), MakeShared<FJsonValueString>(TEXT("remove")),
-              MakeShared<FJsonValueString>(TEXT("parent remains present")), Attachment.Get(), TEXT("parent_managed_id"));
+              MakeShared<FJsonValueString>(TEXT("parent remains present")), Attachment.Get(), ParentField);
           if (ActorError.IsValid()) OutError.Append(ActorError);
           if (AttachmentError.IsValid()) OutError.Append(AttachmentError);
           return false;
@@ -2944,7 +2991,7 @@ bool BuildDependenciesAndValidate(
       Dependency.SourceUnitKey = Unit.CanonicalUnitKey;
       Dependency.TargetReference = (*ParentUnit)->RelativePath;
       Dependency.SourceJsonPointer =
-          TEXT("/provider_extension/attachment/parent_managed_id");
+          FString(TEXT("/provider_extension/attachment/")) + ParentField;
       OutInputs.ReferenceDependencies.Add(MoveTemp(Dependency));
     }
   }

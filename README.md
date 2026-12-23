@@ -5,15 +5,12 @@
 HTTP 端点。
 
 当前构建和实践基线是 Windows 上带配套原生补丁的 UE 5.6.1。插件直接使用 PropertyEditor、UMGEditor、
-AudioEditor 和 MetasoundEditor 的补丁接口；原版引擎不能仅复制本插件后直接编译使用。安装前先按
+AudioEditor、MetasoundEditor 和 UnrealEd 的补丁接口。安装前先按
 [引擎补丁说明](EnginePatches/README.md) 应用补丁并重编对应模块，再构建插件。其他引擎版本尚未据此证明兼容。
 
-本 README 提供仓库入口与安装边界，命令参数由正式 manifest 和合同维护。配套版本、升级与旧版恢复
-从 [UeAgentInterfacePak](https://github.com/xianruiyang/UeAgentInterfacePak) 进入；局部编译或实践证据不代表全部能力已经验证。
-
-0.4.0 的主要更新是公共 HJSON 编辑、捕获和输出效率：按实际变更范围准备原生操作，复用未变内容，
-减少完整模型、重复解析和整文件重写；默认 committed 发布与显式外部同步保持各自语义。
-具体适用范围、升级与已知限制见 [2026-11-15 发行说明](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.11.15/docs/releases/2026-11-15.md)。
+**Plugin 0.5.0** 配套 SDK / CLI 0.6.0。可通过资产草稿创建和编辑内容，在 Level Sequence 中按骨骼设置
+动作目标并烘焙为 AnimSequence，再检查蒙皮自交、采集预览。详见 [发行说明](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.23/docs/releases/2026-12-23.md)
+和 [安装、升级与演示](https://github.com/xianruiyang/UeAgentInterfacePak/tree/v2026.12.23)。
 
 ## 正式调用入口
 
@@ -38,8 +35,8 @@ ueagentinterfacecmd exec project.summary
 默认从当前目录定位项目，其他目录用 `uai.connect_project(project)` 或 CLI `--project`。
 独立部署的显式 Connection TOML 用法见 CMD `docs/PYTHON_SDK_AND_CLI.md`。
 
-一条 SDK method、`Client.execute()` 或 `ueagentinterfacecmd exec` 只转发一条同名真实 command。复杂资产优先通过
-`content_graph.export_workspace` / `content_graph.import_workspace` 进行结构化往返；图布局使用
+一条 SDK method、`Client.execute()` 或 `ueagentinterfacecmd exec` 只转发一条同名真实 command。资产编辑通过
+`asset.find` 查位置或候选、`asset.open` 得到可直接编辑的 HJSON、`asset.apply` 提交。已有旧格式目录、项目设置和显式外部来源仍可使用对应 workspace handle。图布局使用
 `graph.layout.apply`。具体命令、参数和版本每次从正式 manifest 与生成的 CMD binding 取得，不在
 README 维护容易失效的命令清单。
 

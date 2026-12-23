@@ -482,12 +482,11 @@ namespace UeAgentBlueprintAssetLifecycle
 	{
 		const FString PackagePath =
 			UeAgentAuthoringAssetIdentity::NormalizePackagePath(InPath);
-		return PackagePath.IsEmpty()
-			? nullptr
-			: Cast<UBlueprint>(StaticLoadObject(
-				UBlueprint::StaticClass(),
-				nullptr,
-				*UeAgentAuthoringAssetIdentity::ToObjectPath(PackagePath)));
+		if (PackagePath.IsEmpty()) return nullptr;
+		const FString ObjectPath = UeAgentAuthoringAssetIdentity::ToObjectPath(PackagePath);
+		if (UBlueprint* Resident = FindObject<UBlueprint>(nullptr, *ObjectPath)) return Resident;
+		if (!FPackageName::DoesPackageExist(PackagePath)) return nullptr;
+		return LoadObject<UBlueprint>(nullptr, *ObjectPath);
 	}
 
 	UBlueprint* DuplicateBlueprint(UBlueprint* Source, UObject* Outer, const FName Name,

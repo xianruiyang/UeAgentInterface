@@ -2454,19 +2454,27 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					return false;
 				}
 
+				FString ReadBinding = ProviderBinding;
+				FString Section;
+				if (ReadBinding == TEXT("content_graph.read.compound") && Input->TryGetStringField(TEXT("section"), Section))
+				{
+					ReadBinding = TEXT("content_graph.read.") + Section;
+					const auto Options = Input->GetObjectField(TEXT("options"));
+					Input = Options;
+				}
 				FUeAgentContentGraphCapture Capture;
 				bool bDeferredProperties = false;
 				const TSet<FString> RequestedFields = AsSet(ReadStringArray(Input, TEXT("fields")));
-				if (!(ProviderBinding == TEXT("content_graph.read.items")
+				if (!(ReadBinding == TEXT("content_graph.read.items")
 					? Environment->TryCaptureItemTopology(Target.GetValue(), Context.GetExecutionContext(), Capture, OutError,
 						RequestedFields.IsEmpty() || RequestedFields.Contains(TEXT("geometry_components")))
-					: ProviderBinding == TEXT("content_graph.read.properties")
+					: ReadBinding == TEXT("content_graph.read.properties")
 					? Environment->TryCapturePropertyTopology(Target.GetValue(), Context.GetExecutionContext(), Capture, bDeferredProperties, OutError)
 					: Environment->TryCapture(Target.GetValue(), Context.GetExecutionContext(), Capture, OutError)))
 				{
 					return false;
 				}
-				const bool bCompound = ProviderBinding
+				const bool bCompound = ReadBinding
 					== TEXT("content_graph.read.compound");
 				TSet<FString> Sections;
 				if (bCompound)
@@ -2474,36 +2482,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					Sections = AsSet(
 						ReadStringArray(Input, TEXT("sections")));
 				}
-				else if (ProviderBinding
-					== TEXT("content_graph.read.summary"))
-				{
-					Sections.Add(TEXT("summary"));
-				}
-				else if (ProviderBinding
-					== TEXT("content_graph.read.structure"))
-				{
-					Sections.Add(TEXT("structure"));
-				}
-				else if (ProviderBinding
-					== TEXT("content_graph.read.items"))
-				{
-					Sections.Add(TEXT("items"));
-				}
-				else if (ProviderBinding
-					== TEXT("content_graph.read.relations"))
-				{
-					Sections.Add(TEXT("relations"));
-				}
-				else if (ProviderBinding
-					== TEXT("content_graph.read.properties"))
-				{
-					Sections.Add(TEXT("properties"));
-				}
-				else if (ProviderBinding
-					== TEXT("content_graph.read.diagnostics"))
-				{
-					Sections.Add(TEXT("diagnostics"));
-				}
+				else Sections.Add(ReadBinding.RightChop(FString(TEXT("content_graph.read.")).Len()));
 				if (Sections.IsEmpty())
 				{
 					return Fail(OutError, ReadInputFact(TEXT("content_graph_read_sections_missing"),

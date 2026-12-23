@@ -55,6 +55,10 @@ tokens from command names, registered keywords and registered synonyms.
 
 ## Generic native asset creation
 
+For Input Action draft authoring, `asset.find` discovers the registered creation selection in a content folder. Pass that selection as `create` to `asset.open` with the intended package path. Opening prepares editable property records from native defaults. A successful `asset.apply` with `mode="check"` leaves the target package untouched. Committing the default draft creates and saves the asset. Existing Input Actions use the same editable files and native property editor. Query the collection field for an addable trigger to obtain its native creation template.
+
+The three draft commands accept readable locations. A location contains the asset or draft in `root`, its relative `file`, and the path within it in `key`. Content changes are submitted by passing the selected absolute draft directories in `drafts`. Whole-package deletion uses the existing asset deletion command.
+
 Call `asset.factory.candidates` with
 `create_command=asset.object.create` to read the live Unreal Engine New Asset
 factory catalog plus explicitly supported noninteractive typed factories. The

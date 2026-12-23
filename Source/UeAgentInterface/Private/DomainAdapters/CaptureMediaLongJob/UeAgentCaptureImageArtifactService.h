@@ -10,8 +10,11 @@ class FJsonValue;
 
 namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 {
+	class FCaptureImageRetention;
+	struct FEncodedPng;
 	// Only for files produced and owned by the current capture, including failed adoption.
 	UEAGENTINTERFACE_API bool DiscardProducedCaptureFile(const FString& Path);
+	FString GetNativeCaptureStagingParent();
 
 	class UEAGENTINTERFACE_API FUeAgentStagedCaptureImage final
 	{
@@ -44,6 +47,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		FString PixelHash;
 		int32 Width = 0;
 		int32 Height = 0;
+		bool bAutomaticOutput = false;
 	};
 
 	class UEAGENTINTERFACE_API IUeAgentCaptureImageArtifactService
@@ -70,7 +74,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			const FString& RequestedFinalPath,
 			const FString& Format,
 			FUeAgentStagedCaptureImage& OutImage,
-			ExecutionMutation::FExecutionMutationError& OutError) const = 0;
+			ExecutionMutation::FExecutionMutationError& OutError, const FEncodedPng* Png = nullptr) const = 0;
 
 		virtual bool TryPublishVerified(
 			const FString& OperationId,
@@ -88,6 +92,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		: public IUeAgentCaptureImageArtifactService
 	{
 	public:
+		explicit FUeAgentCaptureImageArtifactService(FCaptureImageRetention* InRetention = nullptr);
 		bool TryStagePngPixels(const FString& OperationId, const FString& SubjectRef,
 			const TArray<FColor>& Pixels, const FIntPoint& Size,
 			ContextResource::FUeAgentResourceTracker& Resources,
@@ -96,7 +101,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		bool TryAdoptStagedImage(const FString& OperationId, const FString& SubjectRef,
 			const FString& NativePath, const FString& RequestedFinalPath,
 			const FString& Format, FUeAgentStagedCaptureImage& OutImage,
-			ExecutionMutation::FExecutionMutationError& OutError) const override;
+			ExecutionMutation::FExecutionMutationError& OutError, const FEncodedPng* Png = nullptr) const override;
 		bool TryPublishVerified(const FString& OperationId, const FString& PublisherOwnerId,
 			const FUeAgentStagedCaptureImage& Image,
 			ContextResource::FUeAgentResourceTracker& Resources,
@@ -104,6 +109,8 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			FString& OutEvidenceId,
 			ExecutionMutation::FExecutionMutationError& OutError) const override;
 		bool DiscardStaged(const FUeAgentStagedCaptureImage& Image) const override;
+	private:
+		FCaptureImageRetention& Retention;
 	};
 
 	struct FPublishedCaptureImage

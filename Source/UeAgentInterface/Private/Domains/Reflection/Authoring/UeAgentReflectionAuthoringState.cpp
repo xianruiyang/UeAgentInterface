@@ -13,6 +13,7 @@
 #include "Misc/ScopeExit.h"
 #include "LevelSequence.h"
 #include "DomainAdapters/TimelineAnimation/UeAgentTimelineAnimationNative.h"
+#include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
 #include "BehaviorTree/BehaviorTree.h"
 #include "BehaviorTree/BlackboardData.h"
 #include "Domains/Blackboard/Authoring/UeAgentBlackboardAuthoringState.h"
@@ -32,6 +33,7 @@
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringGenerationInput.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringIdentity.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringNativeDefaults.h"
+#include "Utilities/AuthoringCore/UeAgentMovieSceneAuthoring.h"
 #include "Utilities/UeAgentCurveJson.h"
 
 namespace UeAgentReflectionAuthoring {
@@ -168,17 +170,31 @@ ReadState(const UeAgentAuthoringState::FReadRequest &Request,
           UE::UAI::DomainAdapters::TimelineAnimation::ReadLevelSequenceBindingResolverSummary(*Sequence));
   } else if (!Profile->ProfileStateSemanticId.IsEmpty() &&
              Request.SemanticId == Profile->ProfileStateSemanticId) {
+    if (Request.Context.Contains(TEXT("sequence_animation_only"))) {
+      TSharedPtr<FJsonObject> Source;
+      UE::UAI::AssetEdit::FIssue Issue;
+      if (!UE::UAI::DomainAdapters::Sequence::Animation::Read(*CastChecked<ULevelSequence>(Asset),Source,Issue)) {
+        OutError = UE::UAI::Contract::FDiagnostic::Failure(Issue.Code,Issue.Message,TEXT("state_capture"));
+        return UeAgentAuthoringState::EReadOutcome::Failed;
+      }
+      OutValue.Value = MakeShared<FJsonValueObject>(Source);
+      OutValue.bAuthoringVisible = false;
+      OutValue.bAvailable = true;
+      return UeAgentAuthoringState::EReadOutcome::Resolved;
+    }
     TSharedPtr<FJsonValue> ProfileStateValue;
     bool bAuthoringVisible = true;
     TOptional<UeAgentAuthoringState::FStateSnapshot> PublicStructure;
-    if (!ProfileState::Read(
+    const bool bGeneratedKeySnapshot=Request.Context.Contains(TEXT("sequence_generated_key_snapshot"));
+    const bool bNeedsPublicStructure=!bGeneratedKeySnapshot || Request.bCaptureAuthoringProjection;
+    if (bNeedsPublicStructure && !ProfileState::Read(
             *Profile, *Asset,
             Request.TargetIdentity.GetSelector(TEXT("asset_path")),
             ProfileStateValue, bAuthoringVisible, OutError,
             Request.bCaptureAuthoringProjection ? &PublicStructure : nullptr)) {
       return UeAgentAuthoringState::EReadOutcome::Failed;
     }
-    if (!ProfileStateValue.IsValid()) {
+    if (bNeedsPublicStructure && !ProfileStateValue.IsValid()) {
       OutValue.bAvailable = false;
       OutValue.AvailabilityReason = TEXT("profile_state_absent");
       return UeAgentAuthoringState::EReadOutcome::Unavailable;
@@ -215,12 +231,24 @@ ReadState(const UeAgentAuthoringState::FReadRequest &Request,
       }
     }
     if (bSequenceMetadata) {
-      const ULevelSequence* Sequence = Cast<ULevelSequence>(Asset);
+      auto* Sequence = Cast<ULevelSequence>(Asset);
       TSharedPtr<FJsonObject> Metadata;
       UE::UAI::DomainAdapters::TimelineAnimation::FUeAgentTimelineAnimationExecutionError Error;
       if (!Sequence) {
         OutError = ProfileState::TargetFailure(TEXT("sequence_metadata_snapshot_invalid"), *Asset, *ULevelSequence::StaticClass(), TEXT("state_capture"));
         return UeAgentAuthoringState::EReadOutcome::Failed;
+      }
+      if (bGeneratedKeySnapshot) {
+        UE::UAI::Authoring::Timeline::FMovieSceneFloatKeyRanges Ranges;
+        UE::UAI::DomainAdapters::Sequence::Animation::CollectGeneratedKeyRanges(*Sequence,Ranges);
+        TSharedPtr<FJsonObject> PrivateStructure;
+        if (!UE::UAI::DomainAdapters::TimelineAnimation::TryReadLevelSequenceStructure(*Sequence,
+                Request.TargetIdentity.GetSelector(TEXT("asset_path")),PrivateStructure,Error,&Ranges) &&
+            !UE::UAI::DomainAdapters::TimelineAnimation::TryReadLevelSequencePersistentState(*Sequence,PrivateStructure,Error)) {
+          OutError=Error;
+          return UeAgentAuthoringState::EReadOutcome::Failed;
+        }
+        ProfileStateValue=MakeShared<FJsonValueObject>(PrivateStructure);
       }
       if (!UE::UAI::DomainAdapters::TimelineAnimation::TryReadLevelSequenceBindingMetadataState(*Sequence, Metadata, Error)) {
         OutError = Error;

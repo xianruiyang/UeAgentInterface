@@ -96,7 +96,13 @@ is a no-op; a change still requires no active mode-tools tracking interaction.
 Availability of a transform widget in an active editing mode is a UI capability,
 not a prerequisite for restoring level viewport state. Applying state never
 activates an editing mode or removes its overrides; independent readback reports
-any remaining difference.
+any remaining difference. Interaction also observes independent `show_widget`
+and `selection_outline` booleans, distinct from `mode_widgets`, `selection` and
+`widget_mode`. UE Game View can hide the independent widget. Supplied fields
+are restored after the Game View transition. Older snapshots may omit the two
+added booleans: omission means unknown/unchanged, never `false`; an old snapshot
+cannot restore a state it did not observe. The curated `show_flags` projection
+(`Lighting`, `StaticMeshes`) is not all engine show flags.
 
 Blueprint Components reports the effective mode as `none` when it has no
 eligible component selection or otherwise hides the widget. UE does not expose

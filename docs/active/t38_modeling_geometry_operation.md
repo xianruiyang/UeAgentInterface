@@ -21,20 +21,29 @@ required by the selected descriptor. No success is emitted before all required
 stages finish. A prewrite rejection leaves no residue, and `state_unknown` is
 not safe for automatic replay.
 
-`mesh.modeling_session` owns only Modeling Mode lifecycle, active-tool
+`mesh.modeling_session` owns Modeling Mode lifecycle, active-tool
 observation, tool properties/actions, session-native actor selection, mesh
-selection mode and screen selection, and mesh save. Its required `action`
+selection mode and screen selection, mesh save and standalone static asset creation. Its required `action`
 discriminator is one of
 `activate`, `observe_tool`, `start_tool`, `set_tool_property`,
 `invoke_tool_action`, `accept_tool`, `cancel_tool`, `set_actor_selection`,
-`set_selection_mode`, `clear_mesh_selection`, `select_via_screen`, or
-`save_mesh_asset`. Read selection through `world.selection`; use
+`set_selection_mode`, `clear_mesh_selection`, `select_via_screen`,
+`save_mesh_asset`, or `create_static_mesh_asset`. Read selection through `world.selection`; use
 `mesh.element.select_by_ray` and `world.object_snap_to_surface` directly for ray
 selection and surface snapping. Actor-mesh replacement is expressed as HJSON
 desired state. The optional `target`, `input`,
 `context`, and `projection` objects carry only action-specific data. Unknown
 actions and missing required action inputs fail explicitly; historical
 `modeling_*` IDs are not aliases.
+
+`create_static_mesh_asset` accepts the exact source Actor/component as
+`target` and an unused project package or matching object path as
+`input.destination_ref`. Native Geometry Script copies component-local
+triangles and attributes to LOD0. The asset receives the source collision
+settings and simple shapes and is saved independently. The receipt names
+`created_asset_path`, `source_actor_ref`, `source_component_ref`, vertex and
+triangle counts and collision settings. A destination conflict leaves existing
+content untouched. The source Actor retains its transform and components.
 
 ## Public SDK and CLI
 
@@ -109,6 +118,13 @@ after creation; preserve the marker/origin when changing color. Runtime-only
 custom data and transient MIDs are not the persistence mechanism. Voxel apply
 includes these defaults in its existing independent saved-package readback and
 restores them with the prior material on rollback.
+
+The `mesh.modeling_session` action `create_solid` accepts the same optional
+`input.color` for loft and boolean recipes. It uses the metric grid by default.
+Invalid RGB reports `modeling_color_invalid`, and a tint alongside a custom
+`material_ref` reports `modeling_color_requires_metric_material` before actor creation.
+An initially empty, tinted solid uses the actor's local origin for the grid.
+Solid recipe edits and baking retain the component defaults.
 
 The master is a plugin-owned content asset. Keep the plugin's `Content/`
 directory when installing or distributing; a missing default produces a clear

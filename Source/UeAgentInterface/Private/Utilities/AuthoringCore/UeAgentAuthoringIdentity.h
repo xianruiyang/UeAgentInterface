@@ -119,7 +119,7 @@ namespace UeAgentAuthoringIdentity
 
 	/** Same key grammar and diagnostics; a key-only query consumes only these two fields. */
 	bool ValidateCanonicalKey(const FString& CanonicalKey, const FRegistry& Registry, const FModelView& QueryModel,
-		FString& OutModelId, FString& OutTargetKind, FDiagnostic& OutError);
+		FString& OutModelId, FString& OutTargetKind, FDiagnostic& OutError, const FCanonicalIdentity* Current = nullptr);
 
 	UEAGENTINTERFACE_API void WriteSelectorsFlat(
 		const FCanonicalIdentity& Identity,

@@ -1,4 +1,6 @@
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
+#include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
+#include "Core/HjsonWorkspace/UeAgentMachineBucket.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonDiagnostic.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonValidatedHeader.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonSyntaxCache.h"
@@ -193,6 +195,25 @@ namespace UE::UAI::HjsonWorkspace
 			AfterValue,
 		};
 
+		TSharedPtr<FJsonValue> ProjectScalar(EHjsonNodeKind Kind, FStringView Text, FStringView Lexeme, bool bBoolean)
+		{
+			switch (Kind)
+			{
+			case EHjsonNodeKind::Null: return MakeShared<FJsonValueNull>();
+			case EHjsonNodeKind::Boolean: return MakeShared<FJsonValueBoolean>(bBoolean);
+			case EHjsonNodeKind::String: return MakeShared<FJsonValueString>(FString(Text));
+			case EHjsonNodeKind::Integer:
+			case EHjsonNodeKind::Decimal: return MakeShared<FJsonValueNumberString>(FString(Lexeme));
+			default: return nullptr;
+			}
+		}
+
+		struct FDirectJsonProjection
+		{
+			TSharedPtr<FJsonValue> Value;
+			FWorkspaceError Error;
+		};
+
 		struct FParseFrame
 		{
 			bool bObject = false;
@@ -204,6 +225,8 @@ namespace UE::UAI::HjsonWorkspace
 			EFrameState State = EFrameState::ValueOrEnd;
 			TArray<TPair<FString, FHjsonNodeRef>> Entries;
 			TArray<FHjsonNodeRef> Items;
+			TSharedPtr<FJsonObject> JsonObject;
+			TArray<TSharedPtr<FJsonValue>> JsonItems;
 			TSet<FStringView, FParseKeyRefFuncs> Keys;
 			TOptional<FStringView> PendingKey; // Original immutable token/input, until attachment.
 		};
@@ -1202,11 +1225,12 @@ namespace UE::UAI::HjsonWorkspace
 		if (!Node) return nullptr;
 		switch (Node->GetKind())
 		{
-		case EHjsonNodeKind::Null: return MakeShared<FJsonValueNull>();
-		case EHjsonNodeKind::Boolean: return MakeShared<FJsonValueBoolean>(Node->GetBoolean());
-		case EHjsonNodeKind::String: return MakeShared<FJsonValueString>(Node->GetText());
-		case EHjsonNodeKind::Integer:
-		case EHjsonNodeKind::Decimal: return MakeShared<FJsonValueNumberString>(Node->GetLexeme());
+			case EHjsonNodeKind::Null:
+			case EHjsonNodeKind::Boolean:
+			case EHjsonNodeKind::String:
+			case EHjsonNodeKind::Integer:
+			case EHjsonNodeKind::Decimal:
+				return ProjectScalar(Node->GetKind(), Node->GetText(), Node->GetLexeme(), Node->GetBoolean());
 		case EHjsonNodeKind::Array:
 		case EHjsonNodeKind::Object:
 		{
@@ -2068,7 +2092,8 @@ namespace UE::UAI::HjsonWorkspace
 		const FHjsonOperationCheckpoint* Checkpoint, const FSourceProvenance* Origin,
 		TFunctionRef<bool(const FString&, const FString&)>* IncludeSubtree = nullptr,
 		TFunctionRef<bool(const FHjsonScalarLocation&, const FHjsonParsedScalar&)>* SelectScalar = nullptr,
-		TArray<FToken>* ScalarTokenOwner = nullptr, bool* OutExtendsIntoParent = nullptr)
+		TArray<FToken>* ScalarTokenOwner = nullptr, bool* OutExtendsIntoParent = nullptr,
+		FDirectJsonProjection* Direct = nullptr)
 	{
 		OutDocument.Reset();
 		if (OutExtendsIntoParent) *OutExtendsIntoParent = false;
@@ -2172,7 +2197,7 @@ namespace UE::UAI::HjsonWorkspace
 		FParseValueLocation Expected;
 		Expected.SetRoot(Origin ? Origin->GetJsonPointer() : TEXT("/"), Origin ? FStringView(Origin->GetOriginalKey()) : FStringView());
 		bool bExpectingValue = true;
-		auto Attach = [&](FHjsonNodePtr Node) -> bool
+		auto Attach = [&](FHjsonNodePtr Node, const FToken& Start) -> bool
 		{
 			if (Frames.IsEmpty())
 			{
@@ -2189,12 +2214,28 @@ namespace UE::UAI::HjsonWorkspace
 			FParseFrame& Parent = Frames.Last();
 			if (Parent.bObject)
 			{
-				if (Parent.bRetain && Node) Parent.Entries.Emplace(FString(Parent.PendingKey.GetValue()), Node.ToSharedRef());
+				if (Direct)
+				{
+					FString Key(Parent.PendingKey.GetValue());
+					// Parser keys are exact. UE's JSON object may collapse distinct spellings.
+					// Delay this projection error until the grammar has accepted the whole input.
+					if (Parent.JsonObject->Values.Contains(Key) && !Direct->Error.HasErrors())
+					{
+						FString Path = JoinPointer(Parent.Pointer, Key);
+						Direct->Error.SetFailure(WorkspaceValueFailure(TEXT("hjson_json_object_key_collision"),
+							TEXT("Two HJSON entries map to the same JSON object key."), MakeShared<FJsonValueString>(Key)),
+							SourceUnit, Path);
+						Direct->Error.Locate(MakeProvenance(Start, SharedSourceUnit, MoveTemp(Path), FString(Key)));
+					}
+					Parent.JsonObject->SetField(MoveTemp(Key), MoveTemp(Direct->Value));
+				}
+				else if (Parent.bRetain && Node) Parent.Entries.Emplace(FString(Parent.PendingKey.GetValue()), Node.ToSharedRef());
 				Parent.PendingKey.Reset();
 			}
 			else
 			{
-				if (Parent.bRetain && Node) Parent.Items.Add(Node.ToSharedRef());
+				if (Direct) Parent.JsonItems.Add(MoveTemp(Direct->Value));
+				else if (Parent.bRetain && Node) Parent.Items.Add(Node.ToSharedRef());
 				++Parent.ParsedItems;
 			}
 			Parent.State = EFrameState::AfterValue;
@@ -2231,7 +2272,7 @@ namespace UE::UAI::HjsonWorkspace
 					bExpectingValue = false;
 					continue;
 				}
-				const bool bRetain = Frames.IsEmpty() || (Frames.Last().bRetain
+				const bool bRetain = Frames.IsEmpty() || (!Direct && Frames.Last().bRetain
 					&& (!IncludeSubtree || (*IncludeSubtree)(Expected.GetPointer(), FString(Expected.Key))));
 				if (Token.Kind == ETokenKind::OpenObject
 					|| Token.Kind == ETokenKind::OpenArray)
@@ -2248,6 +2289,7 @@ namespace UE::UAI::HjsonWorkspace
 					FParseFrame Frame;
 					Frame.bRetain = bRetain;
 					Frame.bObject = Token.Kind == ETokenKind::OpenObject;
+					if (Direct && Frame.bObject) Frame.JsonObject = MakeShared<FJsonObject>();
 					Frame.Pointer = Expected.TakePointer();
 					Frame.OriginalKey = FString(Expected.Key);
 					Frame.StartToken = MoveTemp(Token);
@@ -2267,7 +2309,7 @@ namespace UE::UAI::HjsonWorkspace
 					Resources,
 					Scalar,
 					OutError, bRetain, SelectScalar)
-					|| !Attach(Scalar))
+					|| !Attach(Scalar, Token))
 				{
 					return false;
 				}
@@ -2334,7 +2376,8 @@ namespace UE::UAI::HjsonWorkspace
 							false,
 							TArray<FHjsonNodeRef>{},
 							MoveTemp(Closed.Entries));
-						if (!Attach(MoveTemp(Container)))
+						if (Direct) Direct->Value = MakeShared<FJsonValueObject>(MoveTemp(Closed.JsonObject));
+						if (!Attach(MoveTemp(Container), Closed.StartToken))
 						{
 							return false;
 						}
@@ -2451,7 +2494,8 @@ namespace UE::UAI::HjsonWorkspace
 							false,
 							MoveTemp(Closed.Items),
 							TArray<TPair<FString, FHjsonNodeRef>>{});
-						if (!Attach(MoveTemp(Container)))
+						if (Direct) Direct->Value = MakeShared<FJsonValueArray>(MoveTemp(Closed.JsonItems));
+						if (!Attach(MoveTemp(Container), Closed.StartToken))
 						{
 							return false;
 						}
@@ -2508,6 +2552,30 @@ namespace UE::UAI::HjsonWorkspace
 		if (!Origin && !IncludeSubtree && !SelectScalar) RememberHjsonSyntax(Text, SourceUnit, *OutDocument, SyntaxUsageBefore, Resources.Snapshot());
 		return true;
 	}
+	bool TryParseHjsonValue(const FString& Text, const FString& SourceUnit,
+		TSharedPtr<FJsonValue>& OutValue, int32& RootLine, int32& RootColumn, FWorkspaceError& OutError)
+	{
+		OutValue.Reset();
+		FDirectJsonProjection Direct;
+		// The scalar projection reads the scanner's borrowed text synchronously.
+		// Retain only the root's provenance for a non-object root diagnostic.
+		auto Emit = [&Direct](const FHjsonScalarLocation& Location, const FHjsonParsedScalar& Scalar)
+		{
+			Direct.Value = ProjectScalar(Scalar.Kind, Scalar.Text, Scalar.Lexeme, Scalar.bBoolean);
+			return !Location.ParentPointer.IsEmpty();
+		};
+		TFunctionRef<bool(const FHjsonScalarLocation&, const FHjsonParsedScalar&)> Select(Emit);
+		FUeAgentResourceTracker Resources(false);
+		FHjsonDocumentPtr Root;
+		if (!TryParseHjsonDocumentImpl(Text, SourceUnit, Resources, Root, OutError,
+			nullptr, nullptr, nullptr, &Select, nullptr, nullptr, &Direct)) return false;
+		if (Direct.Error.HasErrors()) { OutError = MoveTemp(Direct.Error); return false; }
+		RootLine = Root->GetRoot()->GetProvenance().GetLine();
+		RootColumn = Root->GetRoot()->GetProvenance().GetColumn();
+		OutValue = MoveTemp(Direct.Value);
+		return true;
+	}
+
 	bool TryParseHjsonDocument(const FString& Text, const FString& SourceUnit,
 		FUeAgentResourceTracker& Resources, FHjsonDocumentPtr& OutDocument, FWorkspaceError& OutError,
 		const FHjsonOperationCheckpoint* Checkpoint)
@@ -2618,6 +2686,14 @@ namespace UE::UAI::HjsonWorkspace
 				TEXT("The generated source span is outside its formatter bytes."), Span.GetSourceUnit());
 			return false;
 		}
+		if (IsMachineBucketPath(Span.GetSourceUnit())) {
+			FMachineBucketView Bucket; FHjsonNodePtr Value;
+			// These bytes were sealed by the writer or checked when the physical file was first read.
+			if (!Bucket.Open(Utf8, Span.GetSourceUnit(), OutError, false)
+				|| !Bucket.ReadObject({int32(Span.GetByteStart()),int32(Span.GetByteEnd())}, true, Resources,
+					Value, OutError, Span.GetJsonPointer(), IncludeSubtree)) return false;
+			OutDocument = MakeShared<FHjsonDocument>(Value.ToSharedRef()); return true;
+		}
 		const FUTF8ToTCHAR Decoded(reinterpret_cast<const ANSICHAR*>(Utf8.GetData() + Span.GetByteStart()),
 			static_cast<int32>(Span.GetByteEnd() - Span.GetByteStart()));
 		const auto Origin = LocateGeneratedSpan(Utf8, Span);
@@ -2638,7 +2714,7 @@ namespace UE::UAI::HjsonWorkspace
 			&& Consumer(*Parsed->GetRoot(), OutError)) return true;
 		if (!OutError.HasErrors()) OutError.SetSourceFailure(TEXT("hjson_generated_fragment_consumer_failed"),
 			TEXT("The generated fragment consumer returned no result or diagnostic. No alternate parser was selected."), Span.GetSourceUnit(), Span.GetJsonPointer());
-		if (!bDeferred) return false;
+		if (!bDeferred || IsMachineBucketPath(Span.GetSourceUnit())) return false;
 		RelocateGeneratedHjsonFragmentError(Utf8, Span, OutError);
 		return false;
 	}
@@ -2903,6 +2979,25 @@ namespace UE::UAI::HjsonWorkspace
 		return true;
 	}
 
+	static void AppendReadableIndent(FString& Output, int32 Level)
+	{
+		static const TCHAR Spaces[] = TEXT("                                                                ");
+		int32 Remaining = Level * 2;
+		while (Remaining > 0)
+		{
+			const int32 Count = FMath::Min(Remaining, static_cast<int32>(UE_ARRAY_COUNT(Spaces)) - 1);
+			Output.AppendChars(Spaces, Count);
+			Remaining -= Count;
+		}
+	}
+
+	static void AppendReadableKey(FString& Output, const FString& Key)
+	{
+		if (IsBareKey(Key)) Output += Key;
+		else Output += QuoteString(Key);
+		Output += TEXT(": ");
+	}
+
 	bool TryWriteHjsonDocument(
 		FHjsonDocumentRef Document,
 		FUeAgentResourceTracker& Resources,
@@ -2911,116 +3006,79 @@ namespace UE::UAI::HjsonWorkspace
 	{
 		OutCanonicalUtf8.Reset();
 		OutError.Reset();
-		struct FWriteTask
+		// Keep a single cursor per open container. A wide object must not allocate
+		// several pending string/indent tasks for each of its remaining children.
+		struct FWriteFrame
 		{
-			bool bText = false;
-			FString Text;
 			FHjsonNodePtr Node;
-			int32 Level = 0;
+			TArray<const TPair<FString, FHjsonNodeRef>*> Sorted;
+			int32 Next = INDEX_NONE;
 		};
-		TArray<FWriteTask> Tasks;
-		Tasks.Add({false, FString(), Document->GetRoot(), 0});
+		TArray<FWriteFrame> Stack;
+		Stack.Add({Document->GetRoot()});
 		FString Output;
-		while (!Tasks.IsEmpty())
+		while (!Stack.IsEmpty())
 		{
-			FWriteTask Task = MoveTemp(Tasks.Last());
-			Tasks.Pop(EAllowShrinking::No);
-			if (Task.bText)
+			auto& Frame = Stack.Last();
+			if (Frame.Next == INDEX_NONE)
 			{
-				Output += Task.Text;
+				if (!Frame.Node.IsValid())
+				{
+					OutError.SetSourceFailure(TEXT("hjson_writer_node_missing"), TEXT("The HJSON writer encountered a missing document node."),
+						Document->GetSourceUnit());
+					return false;
+				}
+				if (Resources.CollectsUsage() && !Charge(Resources, {{EUeAgentResourceDimension::WorkUnits, 1}},
+					Frame.Node->GetProvenance().GetJsonPointer(), OutError))
+				{
+					return false;
+				}
+				if (Frame.Node->GetKind() == EHjsonNodeKind::Object)
+				{
+					const auto& Entries = Frame.Node->GetEntries();
+					Frame.Sorted.Reserve(Entries.Num());
+					for (const auto& Entry : Entries) Frame.Sorted.Add(&Entry);
+					Frame.Sorted.Sort([](const auto& Left, const auto& Right) { return Left.Key < Right.Key; });
+					Output.AppendChar(TEXT('{'));
+					if (!Entries.IsEmpty()) Output.AppendChar(TEXT('\n'));
+				}
+				else if (Frame.Node->GetKind() == EHjsonNodeKind::Array)
+				{
+					Output.AppendChar(TEXT('['));
+					if (!Frame.Node->GetItems().IsEmpty()) Output.AppendChar(TEXT('\n'));
+				}
+				else
+				{
+					Output += RenderScalar(*Frame.Node);
+					Stack.Pop(EAllowShrinking::No);
+					if (!Stack.IsEmpty()) Output.AppendChar(TEXT('\n'));
+					continue;
+				}
+				Frame.Next = 0;
+			}
+			const bool bObject = Frame.Node->GetKind() == EHjsonNodeKind::Object;
+			const int32 Count = bObject ? Frame.Sorted.Num() : Frame.Node->GetItems().Num();
+			if (Frame.Next == Count)
+			{
+				Output.AppendChar(bObject ? TEXT('}') : TEXT(']'));
+				Stack.Pop(EAllowShrinking::No);
+				if (!Stack.IsEmpty()) Output.AppendChar(TEXT('\n'));
 				continue;
 			}
-			if (!Task.Node.IsValid())
+			AppendReadableIndent(Output, Stack.Num());
+			const int32 Child = Frame.Next++;
+			FHjsonNodePtr ChildNode;
+			if (bObject)
 			{
-				OutError.SetSourceFailure(TEXT("hjson_writer_node_missing"), TEXT("The HJSON writer encountered a missing document node."),
-					Document->GetSourceUnit());
-				return false;
-			}
-			if (Resources.CollectsUsage() && !Charge(
-				Resources,
-				{{EUeAgentResourceDimension::WorkUnits, 1}},
-				Task.Node->GetProvenance().GetJsonPointer(),
-				OutError))
-			{
-				return false;
-			}
-			if (Task.Node->GetKind() == EHjsonNodeKind::Object)
-			{
-				TArray<TPair<FString, FHjsonNodeRef>> Entries =
-					Task.Node->GetEntries();
-				Entries.Sort([](
-					const TPair<FString, FHjsonNodeRef>& Left,
-					const TPair<FString, FHjsonNodeRef>& Right)
-				{
-					return Left.Key < Right.Key;
-				});
-				Tasks.Add({true, TEXT("}"), nullptr, Task.Level});
-				for (int32 Index = Entries.Num() - 1; Index >= 0; --Index)
-				{
-					const FString Key = IsBareKey(Entries[Index].Key)
-						? Entries[Index].Key
-						: QuoteString(Entries[Index].Key);
-					Tasks.Add({true, TEXT("\n"), nullptr, Task.Level + 1});
-					Tasks.Add({
-						false,
-						FString(),
-						Entries[Index].Value,
-						Task.Level + 1,
-					});
-					Tasks.Add({true, TEXT(": "), nullptr, Task.Level + 1});
-					Tasks.Add({true, Key, nullptr, Task.Level + 1});
-					Tasks.Add({
-						true,
-						FString::ChrN(Task.Level + 1, TEXT('\t'))
-							.Replace(TEXT("\t"), TEXT("  ")),
-						nullptr,
-						Task.Level + 1,
-					});
-				}
-				Tasks.Add({
-					true,
-					Entries.IsEmpty() ? TEXT("{") : TEXT("{\n"),
-					nullptr,
-					Task.Level,
-				});
-			}
-			else if (Task.Node->GetKind() == EHjsonNodeKind::Array)
-			{
-				const TArray<FHjsonNodeRef>& Items = Task.Node->GetItems();
-				Tasks.Add({true, TEXT("]"), nullptr, Task.Level});
-				for (int32 Index = Items.Num() - 1; Index >= 0; --Index)
-				{
-					Tasks.Add({true, TEXT("\n"), nullptr, Task.Level + 1});
-					Tasks.Add({
-						false,
-						FString(),
-						Items[Index],
-						Task.Level + 1,
-					});
-					Tasks.Add({
-						true,
-						FString::ChrN(Task.Level + 1, TEXT('\t'))
-							.Replace(TEXT("\t"), TEXT("  ")),
-						nullptr,
-						Task.Level + 1,
-					});
-				}
-				Tasks.Add({
-					true,
-					Items.IsEmpty() ? TEXT("[") : TEXT("[\n"),
-					nullptr,
-					Task.Level,
-				});
+				const auto& Entry = *Frame.Sorted[Child];
+				AppendReadableKey(Output, Entry.Key);
+				ChildNode = Entry.Value;
 			}
 			else
 			{
-				Tasks.Add({
-					true,
-					RenderScalar(*Task.Node),
-					nullptr,
-					Task.Level,
-				});
+				ChildNode = Frame.Node->GetItems()[Child];
 			}
+			Stack.Add({MoveTemp(ChildNode)});
 		}
 		Output += TEXT("\n");
 		OutCanonicalUtf8 = ToUtf8(Output);
@@ -3041,6 +3099,104 @@ namespace UE::UAI::HjsonWorkspace
 		return true;
 	}
 
+	// The native readable producer provides sorted, quoted JSON keys and string
+	// values to the original parser. Formatting that typed value directly has
+	// the same HJSON scalar spellings. Unusual code units and untyped numeric
+	// spellings still go through the original parser and its exact diagnostics.
+	static bool IsDirectReadableString(const FString& Text)
+	{
+		for (int32 I = 0; I < Text.Len(); ++I)
+		{
+			const uint32 C = Text[I];
+			if (C < 0x20 && C != '\n' && C != '\r' && C != '\t' && C != '\b' && C != '\f') return false;
+			if (C >= 0xd800 && C <= 0xdbff)
+			{
+				if (++I == Text.Len() || Text[I] < 0xdc00 || Text[I] > 0xdfff) return false;
+			}
+			else if (C >= 0xdc00 && C <= 0xdfff) return false;
+		}
+		return true;
+	}
+
+	static bool AppendNativeReadable(const TSharedPtr<FJsonValue>& Value, int32 Depth, FString& Output, int64& Nodes)
+	{
+		// Limit only this recursive fast path. The full parser owns other inputs.
+		if (!Value || Depth > 64) return false;
+		++Nodes;
+		switch (Value->Type)
+		{
+		case EJson::Null:
+			Output += TEXT("null"); return true;
+		case EJson::Boolean:
+		{
+			bool Boolean = false;
+			if (!Value->TryGetBool(Boolean)) return false;
+			Output += Boolean ? TEXT("true") : TEXT("false"); return true;
+		}
+		case EJson::Number:
+		{
+			FString Number;
+			if (!Value->TryGetString(Number) || (!IsIntegerLexeme(Number) && !IsDecimalLexeme(Number))) return false;
+			Output += Number; return true;
+		}
+		case EJson::String:
+		{
+			FString Text;
+			if (!Value->TryGetString(Text) || !IsDirectReadableString(Text)) return false;
+			Output += QuoteString(Text); return true;
+		}
+		case EJson::Array:
+		{
+			const auto& Items = Value->AsArray();
+			Output += Items.IsEmpty() ? TEXT("[") : TEXT("[\n");
+			for (const auto& Child : Items)
+			{
+				AppendReadableIndent(Output, Depth + 1);
+				if (!AppendNativeReadable(Child, Depth + 1, Output, Nodes)) return false;
+				Output.AppendChar(TEXT('\n'));
+			}
+			Output.AppendChar(TEXT(']')); return true;
+		}
+		case EJson::Object:
+		{
+			const auto Object = Value->AsObject();
+			if (!Object) return false;
+			TArray<const TPair<FString,TSharedPtr<FJsonValue>>*> Entries;
+			Entries.Reserve(Object->Values.Num());
+			for (const auto& Entry : Object->Values) Entries.Add(&Entry);
+			Entries.Sort([](const auto& A, const auto& B){ return A.Key < B.Key; });
+			Output += Entries.IsEmpty() ? TEXT("{") : TEXT("{\n");
+			for (const auto* Entry : Entries)
+			{
+				if (!IsDirectReadableString(Entry->Key)) return false;
+				AppendReadableIndent(Output, Depth + 1);
+				AppendReadableKey(Output, Entry->Key);
+				if (!AppendNativeReadable(Entry->Value, Depth + 1, Output, Nodes)) return false;
+				Output.AppendChar(TEXT('\n'));
+			}
+			Output.AppendChar(TEXT('}')); return true;
+		}
+		default:
+			return false;
+		}
+	}
+
+	bool TryWriteReadableNativeObject(const TSharedRef<FJsonObject>& Object, const FString& SourceUnit,
+		FUeAgentResourceTracker& Resources, TArray<uint8>& OutBytes, bool& bHandled, FWorkspaceError& OutError)
+	{
+		FString Output;
+		int64 Nodes = 0;
+		bHandled = AppendNativeReadable(MakeShared<FJsonValueObject>(Object), 0, Output, Nodes);
+		if (!bHandled) return true;
+		Output.AppendChar(TEXT('\n'));
+		OutBytes = ToUtf8(Output);
+		return !Resources.CollectsUsage() || Charge(Resources, {
+			{EUeAgentResourceDimension::WorkUnits, Nodes},
+			{EUeAgentResourceDimension::OutputBytes, OutBytes.Num()},
+			{EUeAgentResourceDimension::EstimatedMemoryBytes, int64(Output.GetAllocatedSize()) + OutBytes.GetAllocatedSize()}
+		}, TEXT("hjson-write:") + SourceUnit, OutError);
+	}
+
 	bool TryProjectHjsonNodeToJsonValue(
 		const FHjsonNode& Node,
 		FUeAgentResourceTracker& Resources,
@@ -3052,7 +3208,9 @@ namespace UE::UAI::HjsonWorkspace
 		OutError.Reset();
 		TArray<FHjsonJsonProjectionTask> Tasks;
 		Tasks.Add({&Node, false});
-		TMap<const FHjsonNode*, TSharedPtr<FJsonValue>> Converted;
+		// Children complete in source order. A container consumes the suffix it
+		// owns, so completed subtrees need no document-wide identity table.
+		TArray<TSharedPtr<FJsonValue>, TInlineAllocator<32>> Converted;
 		while (!Tasks.IsEmpty())
 		{
 			if (Checkpoint && !(*Checkpoint)(TEXT("hjson_json_projection"), OutError))
@@ -3074,23 +3232,12 @@ namespace UE::UAI::HjsonWorkspace
 				switch (Task.Node->GetKind())
 				{
 				case EHjsonNodeKind::Null:
-					Converted.Add(Task.Node, MakeShared<FJsonValueNull>());
-					break;
 				case EHjsonNodeKind::Boolean:
-					Converted.Add(
-						Task.Node,
-						MakeShared<FJsonValueBoolean>(Task.Node->GetBoolean()));
-					break;
 				case EHjsonNodeKind::String:
-					Converted.Add(
-						Task.Node,
-						MakeShared<FJsonValueString>(Task.Node->GetText()));
-					break;
 				case EHjsonNodeKind::Integer:
 				case EHjsonNodeKind::Decimal:
-					Converted.Add(
-						Task.Node,
-						MakeShared<FJsonValueNumberString>(Task.Node->GetLexeme()));
+					Converted.Add(ProjectScalar(Task.Node->GetKind(), Task.Node->GetText(),
+						Task.Node->GetLexeme(), Task.Node->GetBoolean()));
 					break;
 				case EHjsonNodeKind::Array:
 				case EHjsonNodeKind::Object:
@@ -3125,31 +3272,29 @@ namespace UE::UAI::HjsonWorkspace
 			if (Task.Node->GetKind() == EHjsonNodeKind::Array)
 			{
 				TArray<TSharedPtr<FJsonValue>> Items;
-				Items.Reserve(Task.Node->GetItems().Num());
-				for (const FHjsonNodeRef& Item : Task.Node->GetItems())
+				const int32 First = Converted.Num() - Task.Node->GetItems().Num();
+				if (First < 0)
 				{
-					const TSharedPtr<FJsonValue>* ConvertedItem = Converted.Find(&Item.Get());
-					if (!ConvertedItem || !ConvertedItem->IsValid())
-					{
 						OutError.SetFailure(WorkspaceValueFailure(TEXT("hjson_json_projection_child_missing"), TEXT("The HJSON array item has no converted JSON value."), nullptr),
-							Item->GetProvenance().GetSourceUnit(), Item->GetProvenance().GetJsonPointer());
-						OutError.Locate(Item->GetProvenance());
+							Task.Node->GetProvenance().GetSourceUnit(), Task.Node->GetProvenance().GetJsonPointer());
+						OutError.Locate(Task.Node->GetProvenance());
 						return false;
-					}
-					Items.Add(*ConvertedItem);
 				}
-				Converted.Add(
-					Task.Node,
-					MakeShared<FJsonValueArray>(MoveTemp(Items)));
+				Items.Reserve(Task.Node->GetItems().Num());
+				for (int32 Index = First; Index < Converted.Num(); ++Index)
+					Items.Add(MoveTemp(Converted[Index]));
+				Converted.SetNum(First, EAllowShrinking::No);
+				Converted.Add(MakeShared<FJsonValueArray>(MoveTemp(Items)));
 			}
 			else
 			{
 				const TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
+				const int32 First = Converted.Num() - Task.Node->GetEntries().Num();
+				int32 Child = First;
+				Object->Values.Reserve(Task.Node->GetEntries().Num());
 				for (const TPair<FString, FHjsonNodeRef>& Entry : Task.Node->GetEntries())
 				{
-					const TSharedPtr<FJsonValue>* ConvertedEntry =
-						Converted.Find(&Entry.Value.Get());
-					if (!ConvertedEntry || !ConvertedEntry->IsValid())
+					if (First < 0 || !Converted[Child])
 					{
 						OutError.SetFailure(WorkspaceValueFailure(TEXT("hjson_json_projection_child_missing"), TEXT("The HJSON object field has no converted JSON value."), nullptr),
 							Entry.Value->GetProvenance().GetSourceUnit(), Entry.Value->GetProvenance().GetJsonPointer());
@@ -3163,12 +3308,13 @@ namespace UE::UAI::HjsonWorkspace
 						OutError.Locate(Entry.Value->GetProvenance());
 						return false;
 					}
-					Object->SetField(Entry.Key, *ConvertedEntry);
+					Object->SetField(Entry.Key, MoveTemp(Converted[Child++]));
 				}
-				Converted.Add(Task.Node, MakeShared<FJsonValueObject>(Object));
+				Converted.SetNum(First, EAllowShrinking::No);
+				Converted.Add(MakeShared<FJsonValueObject>(Object));
 			}
 		}
-		OutValue = Converted.FindRef(&Node);
+		if (Converted.Num() == 1) OutValue = MoveTemp(Converted[0]);
 		if (!OutValue.IsValid())
 		{
 			OutError.SetSourceFailure(TEXT("hjson_json_projection_failed"), TEXT("The HJSON root node has no converted JSON value."),

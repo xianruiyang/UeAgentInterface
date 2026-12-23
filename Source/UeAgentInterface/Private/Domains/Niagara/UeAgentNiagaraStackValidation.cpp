@@ -5,10 +5,14 @@
 #include "Dom/JsonValue.h"
 
 #include "NiagaraEmitter.h"
+#include "NiagaraEmitterHandle.h"
 #include "NiagaraScript.h"
 #include "NiagaraSystem.h"
 #include "NiagaraSystemEditorData.h"
 #include "NiagaraSystemFactoryNew.h"
+#include "NiagaraNodeFunctionCall.h"
+#include "ViewModels/Stack/NiagaraStackModuleItem.h"
+#include "ViewModels/Stack/NiagaraStackFunctionInput.h"
 #include "ViewModels/NiagaraEmitterHandleViewModel.h"
 #include "ViewModels/NiagaraSystemViewModel.h"
 #include "ViewModels/Stack/NiagaraStackEntry.h"
@@ -112,20 +116,100 @@ namespace UeAgentNiagaraStackValidation
 
 		TSharedPtr<FNiagaraSystemViewModel> CreateSystemViewModel(
 			UNiagaraSystem& System,
-			const ENiagaraSystemViewModelEditMode EditMode)
+			const ENiagaraSystemViewModelEditMode EditMode,
+			bool bInspectInheritance = false)
 		{
 			TSharedPtr<FNiagaraSystemViewModel> ViewModel =
 				MakeShared<FNiagaraSystemViewModel>();
 			FNiagaraSystemViewModelOptions Options;
 			Options.bCanModifyEmittersFromTimeline = false;
 			Options.bCanAutoCompile = false;
+			Options.bCompileForEdit = false;
 			Options.bCanSimulate = false;
-			Options.bIsForDataProcessingOnly = true;
-			Options.EditMode = EditMode;
+			// Niagara's data-only model deliberately treats every module as non-inherited.
+			Options.bIsForDataProcessingOnly = !bInspectInheritance;
+			// Merge inspection must not switch the target into compile-for-edit or
+			// schedule a compile while the temporary view model is being destroyed.
+			Options.EditMode = bInspectInheritance ? ENiagaraSystemViewModelEditMode::EmitterDuringMerge : EditMode;
 			Options.MessageLogGuid = System.GetAssetGuid();
 			ViewModel->Initialize(System, Options);
 			return ViewModel;
 		}
+	}
+
+void CollectInheritedInputs(UNiagaraSystem& System, TMap<UNiagaraNodeFunctionCall*, TSet<FString>>& Out)
+{
+	if (!System.GetEmitterHandles().ContainsByPredicate([](const FNiagaraEmitterHandle& Handle)
+		{ const auto* Data = Handle.GetEmitterData(); return Data && Data->GetParent().Emitter; })) return;
+	const auto Model = CreateSystemViewModel(System, ENiagaraSystemViewModelEditMode::SystemAsset, true);
+	for (const auto& Handle : Model->GetEmitterHandleViewModels())
+	{
+		auto* Stack = Handle->GetEmitterStackViewModel();
+		auto* Root = Stack ? Stack->GetRootEntry() : nullptr;
+		if (!Root) continue;
+		TArray<UNiagaraStackModuleItem*> Modules;
+		Root->GetUnfilteredChildrenOfType(Modules, true);
+		for (auto* Item : Modules)
+		{
+			if (!Item->GetIsInherited()) continue;
+			TArray<UNiagaraStackFunctionInput*> Inputs;
+			Item->GetParameterInputs(Inputs);
+			for (auto* Input : Inputs)
+			{
+				if (Input->CanResetToBase() || &Input->GetInputFunctionCallNode() != &Item->GetModuleNode()) continue;
+				auto& Names = Out.FindOrAdd(&Item->GetModuleNode());
+				Names.Add(Input->GetInputParameterHandle().GetName().ToString());
+				Names.Add(Input->GetInputParameterHandle().GetParameterHandleString().ToString());
+			}
+		}
+	}
+}
+
+bool InspectInputSource(UNiagaraNodeFunctionCall& Module, const FString& Name, bool bReset,
+		bool& bInheritedModule, bool& bDiffersFromBase, bool& bHasLocalOverride, FInputChoices* Choices)
+	{
+		auto* System = Module.GetTypedOuter<UNiagaraSystem>();
+		if (!System) return false;
+		const auto Model = CreateSystemViewModel(*System, ENiagaraSystemViewModelEditMode::SystemAsset, true);
+		for (const auto& Handle : Model->GetEmitterHandleViewModels())
+		{
+			auto* Stack = Handle->GetEmitterStackViewModel();
+			auto* Root = Stack ? Stack->GetRootEntry() : nullptr;
+			if (!Root) continue;
+			TArray<UNiagaraStackModuleItem*> Modules;
+			Root->GetUnfilteredChildrenOfType(Modules, true);
+			for (auto* Item : Modules)
+			{
+				TArray<UNiagaraStackFunctionInput*> Inputs;
+				Item->GetUnfilteredChildrenOfType(Inputs, true);
+				for (auto* Input : Inputs)
+				{
+					if (&Input->GetInputFunctionCallNode() != &Module) continue;
+					const auto& InputName = Input->GetInputParameterHandle();
+					if (InputName.GetParameterHandleString().ToString() != Name && InputName.GetName().ToString() != Name) continue;
+					const auto* Emitter = Handle->GetEmitterHandle();
+					const auto* Data = Emitter ? Emitter->GetEmitterData() : nullptr;
+					bInheritedModule = &Item->GetModuleNode() == &Module && Item->GetIsInherited() && Data && Data->GetParent().Emitter;
+					bDiffersFromBase = bInheritedModule && Input->CanResetToBase();
+					bHasLocalOverride = Input->CanReset();
+					if (Choices)
+					{
+						TSet<UNiagaraStackFunctionInput::FNiagaraAvailableParameterInfo> Parameters;
+						UNiagaraStackFunctionInput::FGetAvailableParameterArgs Args;
+						Args.bIncludeConversionScripts = false;
+						Input->GetAvailableParameters(Parameters, Args);
+						for (const auto& Parameter : Parameters)
+							if (!Parameter.ConversionScript) Choices->Parameters.Add(Parameter.Variable.GetName().ToString());
+						Choices->Parameters.Sort();
+						Input->GetAvailableDynamicInputs(Choices->DynamicInputs);
+					}
+					if (bReset && bDiffersFromBase) Input->ResetToBase();
+					else if (bReset && !bInheritedModule && bHasLocalOverride) Input->Reset();
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	UE::UAI::Contract::FDiagnostic FResult::GetFailure(bool bIncludeWarnings) const

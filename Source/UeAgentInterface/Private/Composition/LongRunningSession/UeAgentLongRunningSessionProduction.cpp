@@ -6,6 +6,8 @@
 
 #include "Async/Async.h"
 #include "Async/Future.h"
+#include "HAL/PlatformTime.h"
+#include "Misc/App.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Core/AssetPreview/UeAgentAssetPreviewState.h"
@@ -24,8 +26,10 @@
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaImagePolicy.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageProcessing.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageArtifactService.h"
+#include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageRetention.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaLongJobProduction.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentLevelViewportSequenceCapture.h"
+#include "DomainAdapters/CaptureMediaLongJob/UeAgentSequenceCapture.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentLevelViewportImageCapture.h"
 #include "DomainAdapters/CompileBuildJob/UeAgentCompileBuildJobProduction.h"
 #include "DomainAdapters/CompileBuildJob/UeAgentBlueprintCompilePolicy.h"
@@ -35,6 +39,7 @@
 #include "DomainAdapters/PieRuntimeDebug/UeAgentPieRuntimeScenarioProduction.h"
 #include "Domains/PCG/UeAgentPcgGenerationWork.h"
 #include "Editor.h"
+#include "Utilities/UeAgentEditorCPUThrottleScope.h"
 #include "DataLayer/DataLayerEditorSubsystem.h"
 #include "EditorViewportClient.h"
 #include "Editor/UnrealEdEngine.h"
@@ -69,6 +74,8 @@
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
+#include "Utilities/UeAgentReadableName.h"
+#include <filesystem>
 #include "Modules/ModuleManager.h"
 #include "PlayInEditorDataTypes.h"
 #include "Engine/TextureRenderTarget.h"
@@ -573,15 +580,77 @@ namespace UE::UAI::Composition::LongRunningSession
 				: FString();
 		}
 
-		FString MakeNativeRoot(const FString& OperationId)
+		// MakeDirectory accepts an existing directory. The physical claim must distinguish
+		// the creator, including concurrent Editors that share a capture destination.
+		bool CreateExclusiveCaptureDirectory(const FString& Path, bool& bOccupied)
 		{
-			FString Safe = OperationId;
-			Safe.ReplaceInline(TEXT(":"), TEXT("_"));
-			Safe.ReplaceInline(TEXT("/"), TEXT("_"));
-			return FPaths::ConvertRelativePathToFull(
-				FPaths::ProjectSavedDir()
-				/ TEXT("UeAgentInterface/LongRunningSession/Native")
-				/ Safe);
+			std::error_code Error;
+#if PLATFORM_WINDOWS
+			const std::filesystem::path NativePath(*Path);
+#else
+			const std::filesystem::path NativePath(TCHAR_TO_UTF8(*Path));
+#endif
+			const bool bCreated = std::filesystem::create_directory(NativePath, Error);
+			bOccupied = !bCreated && (!Error || Error == std::errc::file_exists);
+			return bCreated;
+		}
+
+		FString AllocateNativeRoot(const FString& Policy)
+		{
+			const FString Parent = CaptureMediaLongJob::GetNativeCaptureStagingParent();
+			if (!IFileManager::Get().MakeDirectory(*Parent, true)) return {};
+			FString Domain = Policy;
+			int32 Delimiter = INDEX_NONE;
+			if (Domain.FindLastChar(TEXT(':'), Delimiter)) Domain.RightChopInline(Delimiter + 1);
+			if (Domain.FindChar(TEXT('/'), Delimiter)) Domain.LeftInline(Delimiter);
+			Domain = FPaths::MakeValidFileName(Domain);
+			if (Domain.IsEmpty()) Domain = TEXT("capture");
+			for (int32 Ordinal = 1; ; ++Ordinal) {
+				const FString Candidate = Parent / MakeNumberedReadableName(Domain, Ordinal);
+				bool bOccupied;
+				if (CreateExclusiveCaptureDirectory(Candidate, bOccupied)) return Candidate;
+				if (!bOccupied) return {};
+			}
+		}
+
+		bool ReleaseCaptureDirectory(FString& OwnedPath)
+		{
+			auto& Files = IFileManager::Get();
+			if (!OwnedPath.IsEmpty() && Files.DirectoryExists(*OwnedPath) && !Files.DeleteDirectory(*OwnedPath, false, false)) return false;
+			OwnedPath.Reset();
+			return true;
+		}
+
+		bool TryPublishTemporalReport(const FString& Source, const FString& Primary, const FString& Owner, FString& OwnedReservation,
+			FUeAgentResourceTracker& Resources, FFileArtifactReference& Out, FFileArtifactPublishError& Error)
+		{
+			const FString Stem = FPaths::GetBaseFilename(Primary, false) + TEXT("_temporal");
+			auto& Files = IFileManager::Get();
+			const auto Exists = [&](const FString& Path) { return Files.FileExists(*Path) || Files.DirectoryExists(*Path); };
+			for (int32 Ordinal = 1; ; ++Ordinal) {
+				const FString Final = MakeNumberedReadableName(Stem, Ordinal) + TEXT(".json");
+				const FString Marker = GetFileArtifactOwnerMarkerPath(Final);
+				if (Exists(Final) || Exists(Marker)) continue;
+				const FString Reservation = Final + TEXT(".uai-publishing");
+				bool bOccupied;
+				if (!CreateExclusiveCaptureDirectory(Reservation, bOccupied)) {
+					if (bOccupied) continue;
+					Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("capture_report_name_unavailable"),
+						TEXT("The capture report destination could not be reserved."), TEXT("publication"), Reservation);
+					return false;
+				}
+				// A previous claimant may have committed between observation and acquisition.
+				OwnedReservation = Reservation;
+				const bool bClaimed = !Exists(Final) && !Exists(Marker);
+				const bool bPublished = bClaimed && TryPublishFileArtifact(FFileArtifactPublishRequest(Source, Final,
+					Owner, TEXT("report"), TEXT("json"), TEXT("application/json")), Resources, Out, Error);
+				if (!ReleaseCaptureDirectory(OwnedReservation)) {
+					Error.Append(UE::UAI::Contract::FDiagnostic::Failure(TEXT("capture_report_reservation_cleanup_failed"),
+						TEXT("The capture report name reservation could not be released."), TEXT("cleanup"), Reservation));
+					return false;
+				}
+				if (bClaimed) return bPublished;
+			}
 		}
 
 		bool WritePng(
@@ -3641,6 +3710,7 @@ namespace UE::UAI::Composition::LongRunningSession
 			void OnNewSubmixBuffer(const USoundSubmix*, float* Data, int32 Count,
 				int32 InChannels, int32 InRate, double) override
 			{
+				const double CallbackTime = FPlatformTime::Seconds();
 				FScopeLock Lock(&Mutex);
 				if (!Error.IsEmpty() || Count == 0 || (TargetSamples > 0 && Samples.Num() == TargetSamples)) return;
 				if (!Data || Count < 0 || InChannels <= 0 || InRate <= 0 || Count % InChannels != 0)
@@ -3677,6 +3747,12 @@ namespace UE::UAI::Composition::LongRunningSession
 					Error = NativeFailure(TEXT("capture_media_sample_buffer_overflow"), TEXT("The requested recording duration and audio format require an unsupported sample buffer size."), TEXT("audio_samples"), FString(), MakeShared<FJsonValueObject>(Actual), MakeShared<FJsonValueString>(TEXT("required_samples between 1 and MAX_int32")), TEXT("capture_recording"));
 					return;
 				}
+				// Timestamp the start of the callback, not playback at the speaker.
+				// Sample offsets stay on the native mixer clock even when callbacks bunch up.
+				if (Samples.IsEmpty()) FirstCallback = CallbackTime;
+				const double Offset = double(Samples.Num() / InChannels) / InRate;
+				MaxCallbackError = FMath::Max(MaxCallbackError, FMath::Abs(CallbackTime - FirstCallback - Offset));
+				MaxBufferFrames = FMath::Max(MaxBufferFrames, Count / InChannels);
 				Channels = InChannels;
 				Rate = InRate;
 				TargetSamples = static_cast<int32>(Required);
@@ -3688,9 +3764,18 @@ namespace UE::UAI::Composition::LongRunningSession
 				return !Error.IsEmpty() || (TargetSamples > 0 && Samples.Num() == TargetSamples);
 			}
 
-			bool Take(Audio::FAlignedFloatBuffer& Out, int32& OutChannels, int32& OutRate, UE::UAI::Contract::FDiagnostic& OutError)
+			bool Take(Audio::FAlignedFloatBuffer& Out, int32& OutChannels, int32& OutRate,
+				FJsonObject& Timing, UE::UAI::Contract::FDiagnostic& OutError)
 			{
 				FScopeLock Lock(&Mutex);
+				Timing.SetStringField(TEXT("schema"), TEXT("uai.capture.submix.clock.v1"));
+				Timing.SetStringField(TEXT("clock_instance"), FApp::GetInstanceId().ToString());
+				Timing.SetNumberField(TEXT("first_callback_seconds"), FirstCallback);
+				Timing.SetNumberField(TEXT("max_callback_error_seconds"), MaxCallbackError);
+				Timing.SetNumberField(TEXT("max_buffer_frames"), MaxBufferFrames);
+				Timing.SetNumberField(TEXT("sample_rate_hz"), Rate);
+				Timing.SetNumberField(TEXT("channels"), Channels);
+				Timing.SetNumberField(TEXT("sample_frames"), Channels > 0 ? Samples.Num() / Channels : 0);
 				Out = MoveTemp(Samples);
 				OutChannels = Channels;
 				OutRate = Rate;
@@ -3702,6 +3787,8 @@ namespace UE::UAI::Composition::LongRunningSession
 			Audio::FAlignedFloatBuffer Samples;
 			int32 Channels = 0, Rate = 0;
 			int32 TargetSamples = 0;
+			int32 MaxBufferFrames = 0;
+			double FirstCallback = 0.0, MaxCallbackError = 0.0;
 			double Duration;
 			UE::UAI::Contract::FDiagnostic Error;
 		};
@@ -3827,6 +3914,9 @@ namespace UE::UAI::Composition::LongRunningSession
 				}
 				if (State == ECaptureNativeState::NativeReady && !Artifact.IsSet())
 				{
+					// Carry the draft's native tick scope through artifact publication.
+					// On failure, drop it on this return, even if the client never joins.
+					auto Publishing=MoveTemp(PublicationTicks);
 					if (!Resources)
 					{
 						return Fail(OutError, NativeFailure(TEXT("capture_resource_tracker_unavailable"), TEXT("The capture session has no resource tracker for artifact publication."), TEXT("resource_tracker_available"), Request.GetSubjectRef(), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), TEXT("execution")));
@@ -3868,6 +3958,12 @@ namespace UE::UAI::Composition::LongRunningSession
 									AdditionalEvidenceId,
 									OutError))
 							{
+							if (Request.GetPolicyId() == TEXT("policy:image-capture:viewport/v1") && !DiagnosticProducedPath.IsEmpty())
+							{
+								CaptureReceipt->SetObjectField(TEXT("temporal_evidence_error"), OutError.ToPublicJson());
+								OutError.Reset();
+								break;
+							}
 							// Publish the failure with the artifacts already completed;
 							// release only owns staging, not these retained results.
 							StateDiagnostic.Append(OutError);
@@ -3882,6 +3978,25 @@ namespace UE::UAI::Composition::LongRunningSession
 								MoveTemp(AdditionalPublished));
 						}
 						AdditionalArtifacts = MoveTemp(PublishedAdditional);
+						if (!DiagnosticProducedPath.IsEmpty())
+						{
+							FFileArtifactReference Report;
+							FFileArtifactPublishError ReportError;
+							if (!TryPublishTemporalReport(DiagnosticProducedPath, StagedImage->GetFinalPath(),
+								PublisherOwnerId, ReportReservation, *Resources, Report, ReportError))
+							{
+								// Auxiliary evidence failure does not invalidate the image. Keep
+								// its exact diagnostic in the lossless machine envelope.
+								CaptureReceipt->SetStringField(TEXT("flicker"), TEXT("未测"));
+								if (CaptureReceipt->HasField(TEXT("depth_probe")))
+								{
+									auto Unmeasured = MakeShared<FJsonObject>(); Unmeasured->SetStringField(TEXT("status"), TEXT("未测"));
+									CaptureReceipt->SetObjectField(TEXT("depth_probe"), Unmeasured);
+								}
+								CaptureReceipt->SetObjectField(TEXT("temporal_evidence_error"), ReportError.ToPublicJson());
+							}
+							if (Report.IsValid()) AdditionalArtifacts.Add(MoveTemp(Report));
+						}
 					}
 					else
 					{
@@ -3903,6 +4018,7 @@ namespace UE::UAI::Composition::LongRunningSession
 					}
 					Artifact = MoveTemp(Published);
 					if (State != ECaptureNativeState::ExitedFailure) State = ECaptureNativeState::ExitedSuccess;
+					if (State == ECaptureNativeState::ExitedSuccess) PublicationTicks=MoveTemp(Publishing);
 				}
 				ELongRunningWorkState WorkState = ELongRunningWorkState::Running;
 				FString Phase = TEXT("scheduled");
@@ -3946,6 +4062,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				{
 					FScopeLock Lock(&Mutex);
 					bStopRequested = true;
+					PublicationTicks.Reset();
 					Handle = MediaStopTicker;
 					MediaStopTicker.Reset();
 					SequenceHandle = ViewportFrameTicker;
@@ -3960,22 +4077,16 @@ namespace UE::UAI::Composition::LongRunningSession
 				{
 					FTSTicker::GetCoreTicker().RemoveTicker(Handle);
 				}
-				if (SequenceHandle.IsValid())
+				if (SequenceCapture.IsValid() || SequenceHandle.IsValid())
 				{
-					FTSTicker::GetCoreTicker().RemoveTicker(SequenceHandle);
-				}
-				if (SequenceCapture.IsValid())
-				{
-					const auto Self = StaticCastSharedRef<FCaptureNativeSession>(AsShared());
+					const auto Self = AsShared();
 					AsyncTask(
 						ENamedThreads::GameThread,
-						[Self, SequenceCapture]()
+						[Self, SequenceCapture, SequenceHandle]()
 						{
-							SequenceCapture->Cancel();
-							FScopeLock Lock(&Self->Mutex);
-							Self->bViewportCleanupPending = false;
-							Self->StateDiagnostic.Append(NativeFailure(TEXT("capture_cancelled"), TEXT("The viewport capture was cancelled."), TEXT("stop_requested"), Self->Request.GetSubjectRef(), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false), TEXT("native_session")));
-							Self->State = ECaptureNativeState::ExitedFailure;
+							if (SequenceHandle.IsValid()) FTSTicker::GetCoreTicker().RemoveTicker(SequenceHandle);
+							if (!SequenceCapture) return;
+							Self->EndViewportCaptureOnGameThread(SequenceCapture, NativeFailure(TEXT("capture_cancelled"), TEXT("The viewport capture was cancelled."), TEXT("stop_requested"), Self->Request.GetSubjectRef(), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false), TEXT("native_session")));
 						});
 				}
 				if (Request.GetFamily()
@@ -4008,6 +4119,9 @@ namespace UE::UAI::Composition::LongRunningSession
 					SequenceCapture;
 				{
 					FScopeLock Lock(&Mutex);
+					if (PublicationTicks && !bStopRequested && State==ECaptureNativeState::ExitedSuccess)
+						EditorRuntime::FScopedCPUThrottleExemption::BridgeTicks(MoveTemp(PublicationTicks));
+					else PublicationTicks.Reset();
 					SequenceHandle = ViewportFrameTicker;
 					ViewportFrameTicker.Reset();
 					SequenceCapture = MoveTemp(ViewportFrameCapture);
@@ -4036,7 +4150,10 @@ namespace UE::UAI::Composition::LongRunningSession
 				}
 				{
 					FScopeLock Lock(&Mutex);
+					if (bReleased) return true;
 					if (!CaptureMediaLongJob::DiscardProducedCaptureFile(NativePath)) FailedPaths.AddUnique(NativePath);
+					if (!DiagnosticProducedPath.IsEmpty() && !CaptureMediaLongJob::DiscardProducedCaptureFile(DiagnosticProducedPath))
+						FailedPaths.AddUnique(DiagnosticProducedPath);
 					for (const FString& Path : OwnedProducedImagePaths)
 						if (!CaptureMediaLongJob::DiscardProducedCaptureFile(Path)) FailedPaths.AddUnique(Path);
 					for (const CaptureMediaLongJob::FUeAgentStagedCaptureImage& Image
@@ -4044,10 +4161,9 @@ namespace UE::UAI::Composition::LongRunningSession
 					{
 						if (!ImageArtifactService->DiscardStaged(Image)) FailedPaths.AddUnique(Image.GetNativePath());
 					}
-					if (!NativeRoot.IsEmpty() && IFileManager::Get().DirectoryExists(*NativeRoot))
-					{
-						if (!IFileManager::Get().DeleteDirectory(*NativeRoot, false, false)) FailedPaths.AddUnique(NativeRoot);
-					}
+					if (!ReleaseCaptureDirectory(ReportReservation)) FailedPaths.AddUnique(ReportReservation);
+					// Keep the namespace while any cleanup is pending: retries still use its fixed filenames.
+					if (FailedPaths.IsEmpty() && !ReleaseCaptureDirectory(NativeRoot)) FailedPaths.AddUnique(NativeRoot);
 					bReleased = FailedPaths.IsEmpty();
 				}
 				if (FailedPaths.IsEmpty()) return true;
@@ -4066,10 +4182,11 @@ namespace UE::UAI::Composition::LongRunningSession
 
 			bool AdoptImageExecutionResultOnGameThread(
 				CaptureMediaLongJob::FUeAgentCaptureMediaImageExecutionResult
-					ExecutionResult)
+					ExecutionResult, const CaptureMediaLongJob::IViewportFrameCapture* Producer = nullptr)
 			{
 				NativePath = ExecutionResult.ProducedPath;
 				OwnedProducedImagePaths = ExecutionResult.AdditionalProducedPaths;
+				DiagnosticProducedPath = ExecutionResult.DiagnosticProducedPath;
 				Format = ExecutionResult.Format;
 				CaptureMediaLongJob::FUeAgentStagedCaptureImage Image;
 				FExecutionMutationError ImageArtifactError;
@@ -4077,6 +4194,8 @@ namespace UE::UAI::Composition::LongRunningSession
 				{
 					// Keep the owned paths until Release independently confirms cleanup.
 					CaptureMediaLongJob::DiscardProducedCaptureFile(ExecutionResult.ProducedPath);
+						if (!ExecutionResult.DiagnosticProducedPath.IsEmpty())
+							CaptureMediaLongJob::DiscardProducedCaptureFile(ExecutionResult.DiagnosticProducedPath);
 					for (const FString& Path : ExecutionResult.AdditionalProducedPaths)
 					{
 						CaptureMediaLongJob::DiscardProducedCaptureFile(Path);
@@ -4090,7 +4209,7 @@ namespace UE::UAI::Composition::LongRunningSession
 						ExecutionResult.RequestedFinalPath,
 						Format,
 						Image,
-						ImageArtifactError))
+						ImageArtifactError, Producer ? Producer->FindEncodedPng(NativePath) : nullptr))
 				{
 					DiscardProducedImages();
 					FailOnGameThread(ImageArtifactError);
@@ -4107,7 +4226,7 @@ namespace UE::UAI::Composition::LongRunningSession
 							FString(),
 							Format,
 							AdditionalImage,
-							ImageArtifactError))
+							ImageArtifactError, Producer ? Producer->FindEncodedPng(AdditionalPath) : nullptr))
 					{
 						DiscardProducedImages();
 						FailOnGameThread(ImageArtifactError);
@@ -4126,6 +4245,33 @@ namespace UE::UAI::Composition::LongRunningSession
 				return true;
 			}
 
+			void EndViewportCaptureOnGameThread(const TSharedPtr<CaptureMediaLongJob::IViewportFrameCapture>& Capture,
+			                                   UE::UAI::Contract::FDiagnostic Diagnostic)
+			{
+				const auto Self = AsShared();
+				Capture->CancelAndNotify([Self, Diagnostic=MoveTemp(Diagnostic)]() mutable
+				{
+					FScopeLock Lock(&Self->Mutex);
+					Self->StateDiagnostic.Append(Diagnostic);
+					Self->State = ECaptureNativeState::ExitedFailure;
+					Self->bViewportCleanupPending = false;
+				});
+			}
+
+			void FailViewportTickOnGameThread(const TSharedPtr<CaptureMediaLongJob::IViewportFrameCapture>& Capture,
+			                                  UE::UAI::Contract::FDiagnostic Diagnostic)
+			{
+				{
+					FScopeLock Lock(&Mutex);
+					// RequestStop may already own the work and its terminal notification.
+					if (ViewportFrameCapture != Capture) return;
+					ViewportFrameCapture.Reset();
+					ViewportFrameTicker.Reset();
+					bViewportCleanupPending = true;
+				}
+				EndViewportCaptureOnGameThread(Capture, MoveTemp(Diagnostic));
+			}
+
 			bool TickViewportFrameCaptureOnGameThread()
 			{
 				TSharedPtr<CaptureMediaLongJob::IViewportFrameCapture>
@@ -4138,6 +4284,7 @@ namespace UE::UAI::Composition::LongRunningSession
 						bCancelled = true;
 						ViewportFrameTicker.Reset();
 						Capture = MoveTemp(ViewportFrameCapture);
+						if (Capture) bViewportCleanupPending = true;
 					}
 					else
 					{
@@ -4150,8 +4297,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				}
 				if (bCancelled)
 				{
-					Capture->Cancel();
-					FailOnGameThread(NativeFailure(TEXT("capture_cancelled"), TEXT("The viewport capture was cancelled."), TEXT("stop_requested"), Request.GetSubjectRef(), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false), TEXT("capture_native")));
+					EndViewportCaptureOnGameThread(Capture, NativeFailure(TEXT("capture_cancelled"), TEXT("The viewport capture was cancelled."), TEXT("stop_requested"), Request.GetSubjectRef(), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false), TEXT("capture_native")));
 					return false;
 				}
 
@@ -4161,13 +4307,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				if (!Capture->Tick(MechanicsResult, bComplete, LocalError))
 				{
 					PreparedImageExecution.LocateDiagnosticSources(LocalError);
-					Capture->Cancel();
-					{
-						FScopeLock Lock(&Mutex);
-						ViewportFrameCapture.Reset();
-						ViewportFrameTicker.Reset();
-					}
-					FailOnGameThread(MoveTemp(LocalError));
+					FailViewportTickOnGameThread(Capture, MoveTemp(LocalError));
 					return false;
 				}
 				if (!bComplete)
@@ -4184,21 +4324,42 @@ namespace UE::UAI::Composition::LongRunningSession
 						ExecutionResult,
 						LocalError))
 				{
-					Capture->Cancel();
-					{
-						FScopeLock Lock(&Mutex);
-						ViewportFrameCapture.Reset();
-						ViewportFrameTicker.Reset();
-					}
-					FailOnGameThread(MoveTemp(LocalError));
+					FailViewportTickOnGameThread(Capture, MoveTemp(LocalError));
 					return false;
 				}
 				{
 					FScopeLock Lock(&Mutex);
+					if (ViewportFrameCapture != Capture) return false;
 					ViewportFrameCapture.Reset();
 					ViewportFrameTicker.Reset();
 				}
-				AdoptImageExecutionResultOnGameThread(MoveTemp(ExecutionResult));
+				if (AdoptImageExecutionResultOnGameThread(MoveTemp(ExecutionResult), Capture.Get()))
+				{
+					if (auto Ticks=Capture->TakePublicationTicks())
+					{
+						FScopeLock Lock(&Mutex);
+						if (!bStopRequested && !bReleased && State==ECaptureNativeState::NativeReady)
+						{
+							PublicationTicks=MoveTemp(Ticks);
+							// A disconnected client may never observe or release its job.
+							// Bound this optional handoff independently of client custody.
+							// The current tick may include a long render dispatch that
+							// happened before we obtained the lease. Measure from now.
+							const double Until=FPlatformTime::Seconds()+1.;
+							const TWeakPtr<FCaptureNativeSession,ESPMode::ThreadSafe> Weak=AsShared();
+							FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Weak,Until](float)
+							{
+								if (FPlatformTime::Seconds()<Until) return Weak.IsValid();
+								if (auto Session=Weak.Pin())
+								{
+									FScopeLock Guard(&Session->Mutex);
+									Session->PublicationTicks.Reset();
+								}
+								return false;
+							}));
+						}
+					}
+				}
 				return false;
 			}
 
@@ -4220,6 +4381,10 @@ namespace UE::UAI::Composition::LongRunningSession
 					bCreated = CaptureMediaLongJob::FLevelViewportSequenceCapture::TryCreate(
 						PreparedImageExecution.Context, Sequence, LocalError);
 					Capture = MoveTemp(Sequence);
+				}
+				else if (Request.GetPolicyId() == TEXT("policy:image-capture:level-sequence/v1"))
+				{
+					bCreated = CaptureMediaLongJob::FSequenceCapture::TryCreate(PreparedImageExecution.Context, Capture, LocalError);
 				}
 				else
 				{
@@ -4264,8 +4429,11 @@ namespace UE::UAI::Composition::LongRunningSession
 				}
 				if (bCancelled || (!bImmediate && !Handle.IsValid()))
 				{
-					Capture->Cancel();
-					FailOnGameThread(NativeFailure(bCancelled ? TEXT("capture_cancelled") : TEXT("capture_viewport_schedule_failed"),
+					{
+						FScopeLock Lock(&Mutex);
+						bViewportCleanupPending = true;
+					}
+					EndViewportCaptureOnGameThread(Capture, NativeFailure(bCancelled ? TEXT("capture_cancelled") : TEXT("capture_viewport_schedule_failed"),
 						bCancelled ? TEXT("The viewport capture was cancelled during preparation.") : TEXT("The viewport capture ticker could not be registered."),
 						TEXT("viewport_capture_scheduled"), Request.GetSubjectRef(), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), TEXT("capture_native")));
 					return false;
@@ -4276,23 +4444,30 @@ namespace UE::UAI::Composition::LongRunningSession
 
 			void StartOnGameThread()
 			{
+				FString Root;
 				{
 					FScopeLock Lock(&Mutex);
-					if (bStopRequested)
+					if (bStopRequested || bReleased)
 					{
 						StateDiagnostic.Append(NativeFailure(TEXT("capture_cancelled_before_start"), TEXT("A stop was requested before the native capture could start."), TEXT("stop_requested"), Request.GetSubjectRef(), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false), TEXT("native_session")));
 						State = ECaptureNativeState::ExitedFailure;
 						return;
 					}
+					Root = AllocateNativeRoot(Request.GetPolicyId());
+					if (Root.IsEmpty()) {
+						StateDiagnostic.Append(UE::UAI::Contract::FDiagnostic::Failure(TEXT("capture_native_directory_unavailable"),
+							TEXT("The operation's native staging directory could not be created."), TEXT("native_session")));
+						State = ECaptureNativeState::ExitedFailure;
+						return;
+					}
+					NativeRoot = Root;
 					State = ECaptureNativeState::Running;
 				}
-				const FString Root = MakeNativeRoot(OperationId);
-				NativeRoot = Root;
-				IFileManager::Get().MakeDirectory(*Root, true);
 				if (Request.GetFamily()
 						== CaptureMediaLongJob::EUeAgentCaptureMediaLongJobFamily::
 							ImageCapture
 					&& (CaptureMediaLongJob::IsViewportSequenceCapturePolicy(Request.GetPolicyId())
+						|| Request.GetPolicyId() == TEXT("policy:image-capture:level-sequence/v1")
 						|| Request.GetPolicyId() == TEXT("policy:image-capture:viewport/v1")))
 				{
 					StartViewportFrameCaptureOnGameThread(Root);
@@ -4637,7 +4812,8 @@ namespace UE::UAI::Composition::LongRunningSession
 				int32 Channels = 0, Rate = 0;
 				Audio::FAlignedFloatBuffer Recorded;
 				UE::UAI::Contract::FDiagnostic SampleError;
-				if (!Buffer->Take(Recorded, Channels, Rate, SampleError))
+				const auto Timing = MakeShared<FJsonObject>();
+				if (!Buffer->Take(Recorded, Channels, Rate, *Timing, SampleError))
 				{
 					FailOnGameThread(MoveTemp(SampleError));
 					return;
@@ -4650,6 +4826,10 @@ namespace UE::UAI::Composition::LongRunningSession
 					Actual->SetNumberField(TEXT("sample_rate_hz"), Rate);
 					FailOnGameThread(NativeFailure(TEXT("capture_media_recording_empty"), TEXT("The recording yielded no samples or an invalid channel count or sample rate."), TEXT("recorded_audio"), Request.GetSubjectRef(), MakeShared<FJsonValueObject>(Actual), MakeShared<FJsonValueString>(TEXT("nonempty samples; positive channel count and sample rate")), TEXT("capture_native")));
 					return;
+				}
+				{
+					FScopeLock Lock(&Mutex);
+					CaptureReceipt = Timing;
 				}
 				BeginMediaWriteOnGameThread(Audio::TSampleBuffer<int16>(Recorded, Channels, Rate));
 			}
@@ -4667,7 +4847,9 @@ namespace UE::UAI::Composition::LongRunningSession
 			FString OperationId;
 			FString NativeResourceId;
 			FString NativeRoot;
+			FString ReportReservation;
 			FString NativePath;
+			FString DiagnosticProducedPath;
 			FString FinalPath;
 			FString ArtifactKind;
 			FString Format;
@@ -4688,6 +4870,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				PreparedImageExecution;
 			TSharedPtr<CaptureMediaLongJob::IViewportFrameCapture>
 				ViewportFrameCapture;
+			TSharedPtr<EditorRuntime::FScopedCPUThrottleExemption> PublicationTicks;
 			ECaptureNativeState State = ECaptureNativeState::Scheduled;
 			bool bStarted = false;
 			bool bStopRequested = false;
@@ -4717,13 +4900,16 @@ namespace UE::UAI::Composition::LongRunningSession
 				TSharedPtr<ILongRunningOperationPort, ESPMode::ThreadSafe>& OutPort,
 				FExecutionMutationError& OutError) override
 			{
-				return CaptureMediaLongJob::TryCreateCaptureMediaNativeResourcePort(
+				const bool Result=CaptureMediaLongJob::TryCreateCaptureMediaNativeResourcePort(
 					Request,
 					Policy,
 					MakeShared<FCaptureNativeSession, ESPMode::ThreadSafe>(
 						Request, World, PublisherOwnerId, ImageArtifactService),
 					OutPort,
 					OutError);
+				if (Result && IsInGameThread() && Request.GetPolicyId()==TEXT("policy:image-capture:level-sequence/v1"))
+					EditorRuntime::FScopedCPUThrottleExemption::BridgeTicks(MakeShared<EditorRuntime::FScopedCPUThrottleExemption>());
+				return Result;
 			}
 
 		private:
@@ -5372,6 +5558,10 @@ namespace UE::UAI::Composition::LongRunningSession
 		RuntimeConfig.ProjectInstanceId = Config.ProjectInstanceId;
 		RuntimeConfig.EditorInstanceId = Config.EditorInstanceId;
 		RuntimeConfig.ServerSessionId = Config.ServerSessionId;
+		RuntimeConfig.OnTerminal = [](const FString& OperationId, FDateTime TerminalUtc)
+		{
+			CaptureMediaLongJob::FCaptureImageRetention::Production().OnTerminal(OperationId, TerminalUtc);
+		};
 		RuntimeConfig.OwnerLeaseSecret = Config.OwnerLeaseSecret;
 		RuntimeConfig.ResolveEditorIdentities = [Fallback = Config.EditorWorld](FString& WorldId, FString& LevelId)
 		{

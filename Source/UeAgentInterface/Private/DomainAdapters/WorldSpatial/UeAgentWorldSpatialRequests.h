@@ -173,6 +173,9 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 		bool bPivot = true;
 		bool bEditorPrimitives = true;
 		bool bGamePrimitives = false;
+		// Older public snapshots did not observe these independent native bits.
+		TOptional<bool> bShowWidget;
+		TOptional<bool> bSelectionOutline;
 		FString WidgetMode;
 
 		bool TryValidate(FUeAgentWorldSpatialExecutionError& OutError) const;

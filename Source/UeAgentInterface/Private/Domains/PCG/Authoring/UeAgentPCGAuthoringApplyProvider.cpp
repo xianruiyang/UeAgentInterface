@@ -6,6 +6,7 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Domains/PCG/Authoring/UeAgentPCGAuthoringDescriptors.h"
+#include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "Domains/PCG/Authoring/UeAgentPCGAuthoringState.h"
 #include "Domains/PCG/Authoring/UeAgentPCGGraphAuthoring.h"
 #include "Domains/PCG/UeAgentPCGDomainBackend.h"
@@ -307,6 +308,7 @@ public:
       return false;
     }
     FAssetRegistryModule::AssetCreated(Actual);
+    bPublishedNew = true;
     Actual->MarkPackageDirty();
     return true;
   }
@@ -342,11 +344,17 @@ public:
     return BuildPackageDurablePlan(PackagePath, PackagePath,
                                    Operation == EOperation::Remove
                                        ? Existing
-                                       : (Existing ? Existing : Proposed.Get()),
+                                       : (IsNew() ? Actual : (Existing ? Existing : Proposed.Get())),
                                    Operation == EOperation::Remove
                                        ? EPackageDurableIntent::Delete
                                        : EPackageDurableIntent::Save,
-                                   OutPlans, OutFailure);
+                                   OutPlans, OutFailure, true,
+                                   IsNew() ? EPackageBeforePresence::Absent : EPackageBeforePresence::Present,
+                                   UPCGGraph::StaticClass());
+  }
+
+  bool BuildDomainBeforeReadRequests(TArray<UeAgentAuthoringState::FReadRequest>& Out, FOperationFailure& Failure) const override {
+    return BuildReadRequests(IsNew() ? nullptr : Existing, IsNew(), Out, Failure);
   }
 
   virtual bool BuildDomainExpectedReadRequests(
@@ -364,7 +372,28 @@ public:
   }
 
   virtual bool SupportsPersistentReadback() const override {
-    return Operation == EOperation::Update && bSave;
+    return (Operation == EOperation::Update || IsNew()) && bSave;
+  }
+  bool RequiresCheckpointRollback() const override { return SupportsPersistentReadback(); }
+  bool PrepareCheckpointRestore(FOperationFailure& Failure) override {
+    if (!IsNew()) return ReleaseForPersistentReadback(Failure);
+    auto* Created = bPublishedNew ? (Actual ? Actual : LoadGraph(PackagePath)) : nullptr;
+    if (!ReleaseForPersistentReadback(Failure)) return false;
+    if (Created && ObjectTools::DeleteObjects({Created}, false) != 1) {
+      SetFailure(Failure, NativeFailure(TEXT("pcg_created_restore_failed"), TEXT("The newly published graph could not be removed during rollback."),
+          TEXT("target_present"), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false)), PackagePath);
+      return false;
+    }
+    bPublishedNew = false;
+    return true;
+  }
+  bool RebindAfterCheckpointRestore(FOperationFailure& Failure) override {
+    if (!IsNew()) return RebindAfterPersistentReadback(Failure);
+    bool bPresent = false;
+    if (UE::UAI::HjsonWorkspace::DomainAuthoring::TryInspectObjectTargetPresence(PackagePath,bPresent) && !bPresent) return true;
+    SetFailure(Failure,NativeFailure(TEXT("pcg_absent_restore_unconfirmed"),TEXT("Rollback could not confirm that the created PCG graph is absent."),
+        TEXT("target_present"),MakeShared<FJsonValueBoolean>(bPresent),MakeShared<FJsonValueBoolean>(false)),PackagePath);
+    return false;
   }
   virtual bool ReleaseForPersistentReadback(FOperationFailure &OutFailure) override {
     OutFailure = FOperationFailure();
@@ -460,6 +489,8 @@ public:
   }
 
 private:
+  bool IsNew() const { return Operation == EOperation::Create || Operation == EOperation::Clone; }
+  bool bPublishedNew = false;
   void SetFailure(FOperationFailure& OutFailure, UE::UAI::Contract::FDiagnostic Error,
       const FString& Target = FString()) const {
     UeAgentPCGAuthoring::SetFailure(OutFailure, MoveTemp(Error), Target.IsEmpty() ? PackagePath : Target);
@@ -895,7 +926,8 @@ bool ExecuteWorkspaceSource(
     const FString &ExpectedAssetPath, FAssetApplyResult &OutResult,
     const FString &RequestId,
     const TFunction<bool(FOperationFailure&)>& FinalReadback = {},
-    TSharedPtr<const UE::UAI::HjsonWorkspace::FGraphAuthoringConnectionContext> Connections = nullptr) {
+    TSharedPtr<const UE::UAI::HjsonWorkspace::FGraphAuthoringConnectionContext> Connections = nullptr,
+    bool bPreflightOnly = false) {
   OutResult = FAssetApplyResult();
   OutResult.Status = TEXT("failed");
   UeAgentAuthoringAssetWorkspaceInput::FRequest ResolveRequest;
@@ -926,6 +958,7 @@ bool ExecuteWorkspaceSource(
   if (OperationInput.ProviderExtension.IsValid())
     OperationInput.ProviderExtension->TryGetBoolField(TEXT("save"), bSave);
   FBackendOptions BackendOptions;
+  BackendOptions.bPreflightOnly = bPreflightOnly;
   BackendOptions.FinalReadback = FinalReadback;
   BackendOptions.bUseEditorTransaction =
       OperationInput.RequestedOperation != EOperation::Remove;
@@ -1011,6 +1044,13 @@ bool ApplyAsset(const FAssetApplyRequest &Request, FAssetApplyResult &OutResult,
       UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
           MakeApplyDocument(Request), TEXT("inline://pcg-graph-apply")),
       Request.AssetPath, OutResult, RequestId, Request.FinalReadback, Request.Connections);
+}
+
+bool CheckAssetDraft(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult) {
+  return ExecuteWorkspaceSource(
+      UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
+          MakeApplyDocument(Request), TEXT("inline://pcg-graph-check")),
+      Request.AssetPath, OutResult, FString(), {}, Request.Connections, true);
 }
 
 bool ApplyAssetWorkspace(const FString &WorkspaceRoot,

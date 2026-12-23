@@ -4,6 +4,7 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringIdentity.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "Utilities/UeAgentPropertyValueCodec.h"
+#include "UeAgentDraftBindings.h"
 #include "Utilities/UeAgentJsonDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringGraphLinks.h"
@@ -773,6 +774,29 @@ namespace UeAgentBlueprintAuthoring
 		};
 
 		using FComponentPlacements = TMap<FName, FComponentPlacement>;
+
+		// SCS templates have no registered actor transform. Compose their local
+		// transforms through the native construction hierarchy, including sockets.
+		FTransform TemplateActorPose(UBlueprint& Blueprint, USCS_Node* Local, USceneComponent* Inherited)
+		{
+			FTransform Pose = FTransform::Identity;
+			TSet<const USceneComponent*> Visited;
+			while (Local || Inherited)
+			{
+				USceneComponent* Component = Local ? Cast<USceneComponent>(Local->ComponentTemplate) : Inherited;
+				if (!Component || Visited.Contains(Component)) break;
+				Visited.Add(Component);
+				Pose *= Component->GetRelativeTransform();
+				const FName Socket = Local ? Local->AttachToName : Component->GetAttachSocketName();
+				auto* Parent = Local ? Blueprint.SimpleConstructionScript->FindParentNode(Local) : nullptr;
+				Inherited = Local && !Parent ? Cast<USceneComponent>(Local->GetParentComponentTemplate(&Blueprint))
+					: Component->GetAttachParent();
+				USceneComponent* ParentTemplate = Parent ? Cast<USceneComponent>(Parent->ComponentTemplate) : Inherited;
+				if (!Socket.IsNone() && ParentTemplate) Pose *= ParentTemplate->GetSocketTransform(Socket, RTS_Component);
+				Local = Parent;
+			}
+			return Pose;
+		}
 
 		FComponentPlacements GetLocalComponentPlacements(UBlueprint& Blueprint, USimpleConstructionScript& SCS)
 		{
@@ -2264,8 +2288,21 @@ namespace UeAgentBlueprintAuthoring
 				else if (bParentConflict)
 				{
 					FailureField = TEXT("parent");
+					FString TransformSpace;
+					TryGetString(Spec, TEXT("parent_space"), TransformSpace);
+					auto* Scene = Cast<USceneComponent>(Existing->ComponentTemplate);
+					FTransform Retained = Scene ? Scene->GetRelativeTransform() : FTransform::Identity;
+					if (Scene && TransformSpace == TEXT("actor"))
+					{
+						FTransform ParentPose = TemplateActorPose(Blueprint, DesiredParent, InheritedParent);
+						auto* ParentTemplate = DesiredParent ? Cast<USceneComponent>(DesiredParent->ComponentTemplate) : InheritedParent;
+						if (ParentTemplate && !Existing->AttachToName.IsNone())
+							ParentPose = ParentTemplate->GetSocketTransform(Existing->AttachToName, RTS_Component) * ParentPose;
+						Retained = TemplateActorPose(Blueprint, Existing, nullptr).GetRelativeTransform(ParentPose);
+					}
 					if (!UeAgentBlueprintAuthoringOps::TrySetBlueprintComponentParent(
 						Blueprint, *Existing, DesiredParent, InheritedParent, OutError)) return false;
+					if (Scene && !TransformSpace.IsEmpty()) Scene->SetRelativeTransform(Retained);
 					bOutNeedsCompile = true;
 					FailureField.Reset();
 				}
@@ -6360,7 +6397,21 @@ namespace UeAgentBlueprintAuthoring
 				if (!ApplyGraphSpec(Blueprint, Record.Value, *Record.Input, OutCounters, bOutNeedsCompile,
 					bAllowScratchCandidateRebind, EGraphApplyPhase::Interface, OutError, Intents)) return false;
 			bInterfaceNeedsCompile |= bOutNeedsCompile;
-			if (bInterfaceNeedsCompile)
+			// A link replacement removes the old edge before installing its new
+			// endpoint. Compiling that intermediate body rejects valid required pins.
+			// Existing graphs with only connection edits need no new callable interface.
+			const bool bOnlyConnections = !Specs.IsEmpty() && !Specs.ContainsByPredicate([](const FGraphMutationSpec& Record)
+			{
+				if (!Record.Value->HasField(TEXT("edges"))) return true;
+				for (const auto& Field : Record.Value->Values)
+				{
+					if (Field.Key==TEXT("nodes") && Field.Value->Type==EJson::Object && Field.Value->AsObject()->Values.IsEmpty()) continue;
+					if (Field.Key!=TEXT("edges") && Field.Key!=TEXT("name") && Field.Key!=TEXT("guid") &&
+						Field.Key!=TEXT("graph_guid") && Field.Key!=TEXT("graph_kind")) return true;
+				}
+				return false;
+			});
+			if (bInterfaceNeedsCompile && !bOnlyConnections)
 			{
 				FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(&Blueprint);
 				if (!CompileBlueprint(Blueprint, OutError))
@@ -6571,7 +6622,11 @@ namespace UeAgentBlueprintAuthoring
 			FString ParentClassPath;
 			if (TryGetString(Extension, TEXT("parent_class"), ParentClassPath))
 			{
-				UClass* ParentClass = UeAgentBlueprintAuthoringOps::ResolveClassByPath(ParentClassPath);
+				FString ResolvedParent;
+				UE::UAI::AssetEdit::FIssue ParentIssue;
+				if (!UE::UAI::AssetEdit::FDraftBindings::Resolve(ParentClassPath,true,true,ResolvedParent,ParentIssue))
+				{OutError=FDiagnostic::Failure(ParentIssue.Code,ParentIssue.Message);return false;}
+				UClass* ParentClass = UeAgentBlueprintAuthoringOps::ResolveClassByPath(ResolvedParent);
 				if (!ParentClass || !FKismetEditorUtilities::CanCreateBlueprintOfClass(ParentClass))
 				{
 					OutError = MutationFailure(Blueprint, TEXT("blueprint_parent_class_invalid"),

@@ -1,4 +1,5 @@
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingSession.h"
+#include "DomainAdapters/ModelingGeometry/UeAgentModelingSolid.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingMechanics.h"
@@ -27,6 +28,12 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry
 		if (Action == TEXT("clear_mesh_selection")) return ClearMeshSelection(Request, OutObservation, OutError);
 		if (Action == TEXT("select_via_screen")) return SelectViaScreen(Request, OutObservation, OutError);
 		if (Action == TEXT("save_mesh_asset")) return SaveMeshAsset(Request, OutObservation, OutError);
+		if (Action == TEXT("create_static_mesh_asset")) return CreateStaticMeshAsset(Request, OutObservation, OutError);
+		if (Solid::IsAction(Action))
+		{
+			UWorld* World = ResolveEditorWorld(OutError);
+			return World && Solid::Execute(*World, Action, Request.Params, OutObservation, OutError);
+		}
 
 		OutError = UeAgentModelingOps::ModelingFact(TEXT("modeling_session_action_unknown"), TEXT("The modeling session has no implementation for this action."), TEXT("/action"), MakeShared<FJsonValueString>(Action), MakeShared<FJsonValueString>(TEXT("supported modeling session action")));
 		return false;

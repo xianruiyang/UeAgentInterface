@@ -9,6 +9,7 @@ class UWorld;
 class SWidget;
 class SWindow;
 class USceneCaptureComponent2D;
+class UTextureRenderTarget2D;
 struct FMinimalViewInfo;
 
 namespace UE::UAI::EditorCapture
@@ -38,6 +39,9 @@ namespace UE::UAI::EditorCapture
 		~FCaptureSurface();
 		// Remove the transient scene actor while retaining submitted render resources.
 		void Stop();
+		// Enqueue the copy before the caller reuses its BGRA8 render target.
+		static bool SubmitTarget(UTextureRenderTarget2D& Target,
+			TSharedPtr<FAsyncCaptureFrame, ESPMode::ThreadSafe>& Frame, UE::UAI::Contract::FDiagnostic& Error);
 		bool Camera(UWorld& World, const FMinimalViewInfo& View, FIntPoint Size,
 			TSharedPtr<FAsyncCaptureFrame, ESPMode::ThreadSafe>& Frame, UE::UAI::Contract::FDiagnostic& Error);
 		bool Widget(const TSharedRef<SWidget>& Widget, FIntPoint Size, float Scale,

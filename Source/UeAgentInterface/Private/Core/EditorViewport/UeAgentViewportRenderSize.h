@@ -17,7 +17,8 @@ namespace UE::UAI::EditorViewport
 	{
 	public:
 		~FScopedRenderSize();
-		bool Apply(const TSharedPtr<FSceneViewport>& Viewport, FIntPoint Requested, UE::UAI::Contract::FDiagnostic& OutError);
+		bool Apply(const TSharedPtr<FSceneViewport>& Viewport, FIntPoint Requested, UE::UAI::Contract::FDiagnostic& OutError,
+			const FString& RequestedSource = FString());
 		void Restore();
 		TSharedPtr<FJsonObject> Describe() const;
 	private:
@@ -29,5 +30,9 @@ namespace UE::UAI::EditorViewport
 		bool bApplied = false;
 		bool bChanged = false;
 		bool bRestored = true;
+		bool bRestoreSkipped = false;
+		FIntPoint SizeAfterRestore = FIntPoint::ZeroValue;
+		TSharedPtr<FJsonObject> WindowBefore;
+		TSharedPtr<FJsonObject> WindowAfter;
 	};
 }

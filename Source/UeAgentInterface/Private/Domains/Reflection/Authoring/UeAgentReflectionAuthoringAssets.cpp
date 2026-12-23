@@ -207,7 +207,7 @@ namespace UeAgentReflectionAuthoring
 		}
 		const FName EffectiveName = Name.IsNone() ? MakeUniqueObjectName(Outer, AssetClass) : Name;
 		UObject* Asset = nullptr;
-		if (UFactory* Factory = FindFactory(AssetClass))
+		if (UFactory* Factory = Profile.bUseClassConstructor ? nullptr : FindFactory(AssetClass))
 		{
 			Asset = Factory->FactoryCreateNew(AssetClass, Outer, EffectiveName, Flags, nullptr, GWarn);
 		}

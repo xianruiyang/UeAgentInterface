@@ -5,18 +5,17 @@
 #include "CoreMinimal.h"
 #include "Core/Contract/UeAgentMechanicsRequestContext.h"
 
-class FJsonObject;
-
 namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 {
+	class IViewportFrameCapture;
 	/** Level-sequence evaluation and camera capture with full transient-state
 	 * cleanup. */
 	class UEAGENTINTERFACE_API FSequenceCapture final
 	{
 	public:
-		static bool Capture(
+		static bool TryCreate(
 			const FUeAgentRequestContext& Context,
-			TSharedPtr<FJsonObject>& OutData,
+			TSharedPtr<IViewportFrameCapture>& OutCapture,
 			UE::UAI::Contract::FDiagnostic& OutError);
 	};
 }

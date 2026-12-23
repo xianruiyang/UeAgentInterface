@@ -1,7 +1,7 @@
 #include "Utilities/UeAgentStructuredHjsonFormatter.h"
 #include "Utilities/UeAgentNativeNumberFormat.h"
 
-#include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
+#include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonPointerText.h"
 #include "Core/StateSemantic/UeAgentStateSemantic.h"
 
@@ -572,8 +572,8 @@ namespace
 	};
 	static thread_local FCanonicalFragmentRegistry PreviousCanonicalFragments;
 
-	// A digest visitor has no resource-usage consumer. Normal writers retain the
-	// original tracker, including limits/checkpoints and fragment replay charges.
+	// Usage accounting only serves an external tracker or canonical fragment replay.
+	// Structural, numeric and cycle checks are independent of these counters.
 	struct FWriterResourceUsage
 	{
 		FUeAgentStructuredResourceTracker* Tracker = nullptr;
@@ -597,6 +597,11 @@ namespace
 		struct FObjectAnalysis : FContainerAnalysis
 		{
 			FOrderedObjectKeys Keys;
+		};
+		struct FArrayAnalysis : FContainerAnalysis
+		{
+			FString InlineNumbers;
+			TArray<int32> TupleEnds;
 		};
 	public:
 		explicit FHjsonWriter(
@@ -950,7 +955,7 @@ namespace
 			EAnalysisTaskType Type = EAnalysisTaskType::ValueEnter;
 			FWriterNodeView Value;
 			FWriterNodeView Object;
-			FString JsonPointer = TEXT("/");
+			FString JsonPointer;
 
 			static FAnalysisTask ValueEnter(
 				FWriterNodeView InValue,
@@ -1532,6 +1537,99 @@ namespace
 			VisitingObjects.Remove(Object.Get());
 		}
 
+		// Compact scalar tuples have no child keys, object ordering or escaping.
+		// Keep one formatted span instead of two work lists and a cache entry
+		// per coordinate. Fall through for diagnostic paths and tracked writes.
+		struct FNumberRun
+		{
+			double Last=0.;
+			FString Token;
+		};
+		static bool AppendNumericTuple(const FWriterNodeView& ArrayValue, FString& Text,
+		                               TArrayView<FNumberRun> LastColumn = {})
+		{
+			const auto Values = ArrayValue.AsArray();
+			if (Values.Num() == 0 || Values.Num() > InlineContainerCharacterLimit / 3) return false;
+			const int32 Begin = Text.Len();
+			FString Number;
+			int32 Column=0;
+			for (const FWriterNodeView Item : Values)
+			{
+				bool bNonFinite = false;
+				if (Item.Type != EJson::Number) return false;
+				// Only ordinary native doubles are keyed by their exact bits.
+				// Canonical and string-backed numbers always use their own lexeme.
+				const bool Cache=LastColumn.IsValidIndex(Column) && Item.Json && !Item.PreferStringRepresentation();
+				FString& Token=Cache ? LastColumn[Column].Token : Number;
+				if (Cache)
+				{
+					const double Value=Item.AsNumber();
+					auto& Old=LastColumn[Column].Last;
+					if (Token.IsEmpty() || FMemory::Memcmp(&Old,&Value,sizeof(Value)))
+					{
+						if (!TryFormatFiniteNative(Value,false,Token)) return false;
+						Old=Value;
+					}
+				}
+				else if (!FormatNumberToken(Item, Number, bNonFinite)) return false;
+				++Column;
+				if (Text.Len() == Begin) Text.AppendChar(TEXT('['));
+				else Text += TEXT(", ");
+				Text += Token;
+				if (Text.Len() - Begin >= InlineContainerCharacterLimit) return false;
+			}
+			Text.AppendChar(TEXT(']'));
+			return true;
+		}
+
+		bool TryAnalyzeNumericTuple(const FWriterNodeView& ArrayValue) const
+		{
+			FString Text;
+			if (!AppendNumericTuple(ArrayValue, Text)) return false;
+			auto& Summary = ArrayAnalysis.FindOrAdd(ArrayValue.Get());
+			Summary.Length = Text.Len();
+			Summary.Count = Summary.Depth = 1;
+			Summary.bHasCount = Summary.bHasDimensions = true;
+			Summary.InlineNumbers = MoveTemp(Text);
+			return true;
+		}
+
+		// A long array of single-field tuples is always multiline. Keep a
+		// contiguous span and offsets, avoiding a map, key list and render
+		// stack per sample. Mixed shapes and diagnostics use the normal walk.
+		bool TryAnalyzeTupleRows(const FWriterNodeView& ArrayValue) const
+		{
+			const auto Values = ArrayValue.AsArray();
+			if (Values.Num() <= InlineContainerCharacterLimit / 3 ||
+			    Values.Num() > MAX_int32 / InlineContainerCharacterLimit) return false;
+			FString Text;
+			TArray<int32> Ends;
+			FNumberRun LastColumn[4];
+			Ends.Reserve(Values.Num());
+			for (const FWriterNodeView Row : Values)
+			{
+				if (!Row.Json || Row.Type != EJson::Object || !Row.Json->AsObject()) return false;
+				const auto Object = Row.AsObject();
+				if (Object.NumFields() != 1) return false;
+				const int32 Begin = Text.Len();
+				for (const auto& Field : Object.Fields())
+				{
+					if (!Field.Key.Equals(TEXT("components"), ESearchCase::CaseSensitive) ||
+					    Field.Value.Type != EJson::Array) return false;
+					Text += TEXT("{ components: ");
+					if (!AppendNumericTuple(Field.Value, Text, MakeArrayView(LastColumn))) return false;
+					Text += TEXT(" }");
+				}
+				if (Text.Len()-Begin > InlineContainerCharacterLimit) return false;
+				Ends.Add(Text.Len());
+			}
+			auto& Summary = ArrayAnalysis.FindOrAdd(ArrayValue.Get());
+			Summary.bNonInline = true;
+			Summary.InlineNumbers = MoveTemp(Text);
+			Summary.TupleEnds = MoveTemp(Ends);
+			return true;
+		}
+
 		bool AnalyzeArrayEnter(
 			FAnalysisStack& Stack,
 			const FWriterNodeView& ArrayValue,
@@ -1550,6 +1648,8 @@ namespace
 					TEXT("cyclic authoring array"));
 				return false;
 			}
+			if (!Options && !ResourceTracker.Tracker && ArrayValue.Json &&
+			    (TryAnalyzeNumericTuple(ArrayValue) || TryAnalyzeTupleRows(ArrayValue))) return true;
 			const auto Values = ArrayValue->AsArray();
 			const int64 ItemCount = Values.Num();
 			const int64 EstimatedBytes =
@@ -1684,9 +1784,8 @@ namespace
 			VisitingArrays.Remove(ArrayValue.Get());
 		}
 
-		bool FormatNumber(const FWriterNodeView& Value, FString& Out, bool& bNonFinite) const
+		static bool FormatNumberToken(const FWriterNodeView& Value, FString& Out, bool& bNonFinite)
 		{
-			if (const FString* Text = FormattedNumbers.Find(Value.Get())) { Out = *Text; return true; }
 			bNonFinite = false;
 			if (Value->PreferStringRepresentation()) {
 				if (Value.Canonical) {
@@ -1696,6 +1795,13 @@ namespace
 					if (!Value->TryGetString(Token) || !TryCanonicalizeNumberToken(Token, Out, bNonFinite)) return false;
 				}
 			} else if (!TryFormatFiniteNative(Value->AsNumber(), false, Out)) { bNonFinite = true; return false; }
+			return true;
+		}
+
+		bool FormatNumber(const FWriterNodeView& Value, FString& Out, bool& bNonFinite) const
+		{
+			if (const FString* Text = FormattedNumbers.Find(Value.Get())) { Out = *Text; return true; }
+			if (!FormatNumberToken(Value, Out, bNonFinite)) return false;
 			FormattedNumbers.Add(Value.Get(), Out);
 			return true;
 		}
@@ -1945,6 +2051,29 @@ namespace
 						true);
 					break;
 				case EWriteTaskType::Value:
+					if (Task.Value.Type == EJson::Array && !Options && !ResourceTracker.Tracker)
+					{
+						const auto* Tuple = ArrayAnalysis.Find(Task.Value.Get());
+						if (Tuple && !Tuple->TupleEnds.IsEmpty())
+						{
+							Emit(TEXT("["));
+							const FString Indent = TEXT("\n") + Padding(Task.Level + 1);
+							int32 Begin = 0;
+							for (int32 End : Tuple->TupleEnds)
+							{
+								Emit(Indent);
+								Emit(FStringView(*Tuple->InlineNumbers + Begin, End-Begin));
+								Begin = End;
+							}
+							Emit(TEXT("\n") + Padding(Task.Level) + TEXT("]"));
+							break;
+						}
+						if (Tuple && !Tuple->InlineNumbers.IsEmpty())
+						{
+							Emit(Tuple->InlineNumbers);
+							break;
+						}
+					}
 					PushValue(
 						Stack,
 						Task.Value,
@@ -2349,7 +2478,7 @@ namespace
 		// input/leaf projection owns their storage; growing this writer's lookup
 		// map cannot move those input member names. Inputs remain immutable.
 		mutable TMap<const void*, FObjectAnalysis, TInlineSetAllocator<4>> ObjectAnalysis;
-		mutable TMap<const void*, FContainerAnalysis, TInlineSetAllocator<4>> ArrayAnalysis;
+		mutable TMap<const void*, FArrayAnalysis, TInlineSetAllocator<4>> ArrayAnalysis;
 		mutable TMap<const void*, FString, TInlineSetAllocator<4>> FormattedNumbers;
 		mutable TSet<const void*, DefaultKeyFuncs<const void*>, TInlineSetAllocator<4>> VisitingObjects;
 		mutable TSet<const void*, DefaultKeyFuncs<const void*>, TInlineSetAllocator<4>> VisitingArrays;
@@ -2478,7 +2607,7 @@ bool FUeAgentStructuredHjsonFormatter::TryWriteObject(
 	FString& OutText,
 	UE::UAI::Contract::FDiagnostic& OutError)
 {
-	return FHjsonWriter().TryWriteRootObject(Object, OutText, OutError);
+	return FHjsonWriter(nullptr, nullptr, false).TryWriteRootObject(Object, OutText, OutError);
 }
 
 bool FUeAgentStructuredHjsonFormatter::TryWriteObject(
@@ -2514,6 +2643,14 @@ bool FUeAgentStructuredHjsonFormatter::TryWriteObjectFragments(
 	TConstArrayView<FUeAgentStructuredHjsonObjectFragment> Fragments, const FString& ArrayField,
 	TArray<uint8>& OutUtf8, UE::UAI::Contract::FDiagnostic& OutError, TArray<FIntPoint>* OutFragmentByteSpans)
 {
+	return TryWriteObjectFragments(Fragments, ArrayField, OutUtf8, OutError, OutFragmentByteSpans, true);
+}
+
+bool FUeAgentStructuredHjsonFormatter::TryWriteObjectFragments(
+	TConstArrayView<FUeAgentStructuredHjsonObjectFragment> Fragments, const FString& ArrayField,
+	TArray<uint8>& OutUtf8, UE::UAI::Contract::FDiagnostic& OutError, TArray<FIntPoint>* OutFragmentByteSpans,
+	bool bIndentArrayElements)
+{
 	OutUtf8.Reset(); OutError.Reset();
 	if (OutFragmentByteSpans) { OutFragmentByteSpans->Reset(); OutFragmentByteSpans->SetNum(Fragments.Num()); }
 	const bool bArray = !ArrayField.IsEmpty();
@@ -2547,35 +2684,36 @@ bool FUeAgentStructuredHjsonFormatter::TryWriteObjectFragments(
 	auto KeyText = [](const FString& Key) { return IsBareKey(Key) ? Key : EscapeQuotedString(Key); };
 	AppendText(TEXT("{\n"));
 	if (bArray) AppendText(TEXT("  ") + KeyText(ArrayField) + TEXT(": [\n"));
-	const int32 Depth = bArray ? 2 : 1;
+	const int32 Depth = bArray ? (bIndentArrayElements ? 2 : 0) : 1;
+	static constexpr uint8 Indent[] = {' ', ' ', ' ', ' '};
 	for (int32 Index : Order) {
 		const auto& Part = Fragments[Index];
 		if (!Resources.ChargeInputBytes(Part.Utf8.Num(), TEXT("/"), OutError)
 			|| !Resources.ChargeWorkUnits(Part.Utf8.Num(), TEXT("/"), OutError)) { OutUtf8.Reset(); return false; }
-		AppendText(FString::ChrN(Depth * 2, TEXT(' ')));
+		OutUtf8.Append(Indent, Depth * 2);
 		if (!bArray) AppendText(KeyText(Part.Key) + TEXT(": "));
 		const int32 SpanStart = OutUtf8.Num();
 		if (Part.Depth == Depth) OutUtf8.Append(Part.Utf8.GetData(), Part.Utf8.Num());
 		else {
 			// Fresh standalone values have depth zero. Existing accepted spans
 			// already have the correct block depth and take the direct-copy path.
-			int32 Start = 0;
-			for (int32 Pos = 0; Pos < Part.Utf8.Num(); ++Pos) if (Part.Utf8[Pos] == '\n') {
-				OutUtf8.Append(Part.Utf8.GetData() + Start, Pos - Start + 1);
-				Start = Pos + 1;
-				for (int32 N = 0; N < Part.Depth * 2; ++N) {
-					if (Start >= Part.Utf8.Num() || Part.Utf8[Start] != ' ') {
-						OutUtf8.Reset(); OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("hjson_fragment_indent_invalid"),
-							TEXT("A reusable fragment does not have its recorded block indentation."), TEXT("hjson_write")); return false;
-					}
-					++Start;
+			const uint8* Cursor = Part.Utf8.GetData();
+			const uint8* End = Cursor + Part.Utf8.Num();
+			const int32 SourceIndent = Part.Depth * 2;
+			while (const auto* Lf = static_cast<const uint8*>(std::memchr(Cursor, '\n', End - Cursor))) {
+				OutUtf8.Append(Cursor, static_cast<int32>(Lf + 1 - Cursor));
+				Cursor = Lf + 1;
+				if (SourceIndent && (End - Cursor < SourceIndent || std::memcmp(Cursor, Indent, SourceIndent) != 0)) {
+					OutUtf8.Reset(); OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("hjson_fragment_indent_invalid"),
+						TEXT("A reusable fragment does not have its recorded block indentation."), TEXT("hjson_write")); return false;
 				}
-				AppendText(FString::ChrN(Depth * 2, TEXT(' '))); Pos = Start - 1;
+				Cursor += SourceIndent;
+				OutUtf8.Append(Indent, Depth * 2);
 			}
-			OutUtf8.Append(Part.Utf8.GetData() + Start, Part.Utf8.Num() - Start);
+			OutUtf8.Append(Cursor, static_cast<int32>(End - Cursor));
 		}
 		if (OutFragmentByteSpans) (*OutFragmentByteSpans)[Index] = FIntPoint(SpanStart, OutUtf8.Num());
-		AppendText(TEXT("\n"));
+		OutUtf8.Add('\n');
 	}
 	if (bArray) AppendText(TEXT("  ]\n"));
 	AppendText(TEXT("}\n"));
@@ -2587,7 +2725,7 @@ bool FUeAgentStructuredHjsonFormatter::TryWriteValue(
 	FString& OutText,
 	UE::UAI::Contract::FDiagnostic& OutError)
 {
-	return FHjsonWriter().TryWriteValue(Value, OutText, OutError);
+	return FHjsonWriter(nullptr, nullptr, false).TryWriteValue(Value, OutText, OutError);
 }
 
 bool FUeAgentStructuredHjsonFormatter::TryWriteValue(
@@ -2780,11 +2918,12 @@ bool FUeAgentStructuredHjsonParser::ParseDocument(
 		OutError);
 }
 
-bool FUeAgentStructuredHjsonParser::ParseDocument(
+static bool ParseStructuredHjson(
 	const FString& Text,
 	const FString& FilePath,
 	FUeAgentStructuredResourceTracker& ResourceTracker,
 	const bool bInputPrecharged,
+	const bool bIncludeSources,
 	FUeAgentStructuredHjsonDocument& OutDocument,
 	UE::UAI::Contract::FDiagnostic& OutError)
 {
@@ -2812,13 +2951,21 @@ bool FUeAgentStructuredHjsonParser::ParseDocument(
 			Error.SetFailure(CheckpointError, FilePath, Stage);
 			return false;
 		};
-	const bool bParsed = TryParseHjsonDocument(
-		Text, FilePath, CoreResources, CoreDocument, CoreError, &CoreCheckpoint);
 	TSharedPtr<FJsonValue> RootValue;
-	const bool bProjected = bParsed && CoreDocument.IsValid()
-		&& TryProjectHjsonNodeToJsonValue(
-			CoreDocument->GetRoot().Get(), CoreResources, RootValue, CoreError,
-			&CoreCheckpoint);
+	int32 RootLine = 1, RootColumn = 1;
+	bool bProjected = false;
+	if (!bIncludeSources)
+	{
+		bProjected = TryParseHjsonValue(Text, FilePath, RootValue, RootLine, RootColumn, CoreError);
+	}
+	else if (TryParseHjsonDocument(Text, FilePath, CoreResources, CoreDocument, CoreError, &CoreCheckpoint)
+		&& CoreDocument.IsValid())
+	{
+		RootLine = CoreDocument->GetRoot()->GetProvenance().GetLine();
+		RootColumn = CoreDocument->GetRoot()->GetProvenance().GetColumn();
+		bProjected = TryProjectHjsonNodeToJsonValue(
+			CoreDocument->GetRoot().Get(), CoreResources, RootValue, CoreError, &CoreCheckpoint);
+	}
 
 	const FUeAgentResourceUsage CoreUsage = CoreResources.Snapshot();
 	auto ChargeMapped = [&](const EUeAgentResourceDimension Dimension,
@@ -2858,7 +3005,7 @@ bool FUeAgentStructuredHjsonParser::ParseDocument(
 		if (!ChargeMapped(Dimension, CoreUsage.Consumed(Dimension), MappingError))
 			AccountingError.Append(MappingError);
 	}
-	if (!bParsed || !bProjected || !CoreDocument.IsValid() || !RootValue.IsValid())
+	if (!bProjected || !RootValue.IsValid())
 	{
 		OutError = CoreError.GetDiagnostic();
 		if (OutError.IsEmpty()) OutError = CheckpointError;
@@ -2871,8 +3018,7 @@ bool FUeAgentStructuredHjsonParser::ParseDocument(
 	if (!AccountingError.IsEmpty()) { OutError = MoveTemp(AccountingError); return false; }
 	TSharedPtr<FJsonObject> ProjectedRoot;
 	const TSharedPtr<FJsonObject>* ProjectedRootPtr = nullptr;
-	if (CoreDocument->GetRoot()->GetKind() != EHjsonNodeKind::Object
-		|| !RootValue->TryGetObject(ProjectedRootPtr)
+	if (RootValue->Type != EJson::Object || !RootValue->TryGetObject(ProjectedRootPtr)
 		|| ProjectedRootPtr == nullptr || !ProjectedRootPtr->IsValid())
 	{
 		OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("hjson_root_must_be_object"),
@@ -2880,11 +3026,18 @@ bool FUeAgentStructuredHjsonParser::ParseDocument(
 		OutError.DialectId = FUeAgentStructuredHjsonFormatter::DialectId();
 		OutError.Source.SourceFile = FilePath;
 		OutError.Source.JsonPath = TEXT("/");
-		OutError.Source.Line = CoreDocument->GetRoot()->GetProvenance().GetLine();
-		OutError.Source.Column = CoreDocument->GetRoot()->GetProvenance().GetColumn();
+		OutError.Source.Line = RootLine;
+		OutError.Source.Column = RootColumn;
 		return false;
 	}
 	ProjectedRoot = *ProjectedRootPtr;
+	// Object-only consumers have no use for a second full copy of all pointers,
+	// file names and source text. Parse errors still carry the original locations.
+	if (!bIncludeSources)
+	{
+		OutDocument.Root = MoveTemp(ProjectedRoot);
+		return true;
+	}
 	TMap<FString, FUeAgentHjsonSourceLocation> ProjectedLocations;
 	TArray<const FHjsonNode*> Pending;
 	if (!ResourceTracker.ChargeEstimatedMemoryBytes(
@@ -2934,6 +3087,17 @@ bool FUeAgentStructuredHjsonParser::ParseDocument(
 	return true;
 }
 
+bool FUeAgentStructuredHjsonParser::ParseDocument(
+	const FString& Text,
+	const FString& FilePath,
+	FUeAgentStructuredResourceTracker& ResourceTracker,
+	const bool bInputPrecharged,
+	FUeAgentStructuredHjsonDocument& OutDocument,
+	UE::UAI::Contract::FDiagnostic& OutError)
+{
+	return ParseStructuredHjson(Text, FilePath, ResourceTracker, bInputPrecharged, true, OutDocument, OutError);
+}
+
 bool FUeAgentStructuredHjsonParser::ParseObject(
 	const FString& Text,
 	const FString& FilePath,
@@ -2941,11 +3105,8 @@ bool FUeAgentStructuredHjsonParser::ParseObject(
 	UE::UAI::Contract::FDiagnostic& OutError)
 {
 	FUeAgentStructuredHjsonDocument Document;
-	if (!ParseDocument(
-			Text,
-			FilePath,
-			Document,
-			OutError))
+	FUeAgentStructuredResourceTracker Resources;
+	if (!ParseStructuredHjson(Text, FilePath, Resources, false, false, Document, OutError))
 	{
 		OutObject.Reset();
 		return false;

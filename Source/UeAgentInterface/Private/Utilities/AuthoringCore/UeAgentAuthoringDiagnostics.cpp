@@ -121,6 +121,7 @@ namespace UeAgentAuthoringDiagnostics
 
 	TMap<FString, FSourceLocation> FScopedSourceLocations::CaptureProjection(const FJsonObject& Object)
 	{
+		if (!ActiveSources) return {};
 		struct FOrigin { FScopedSourceLocations* Scope; FString Pointer; };
 		TMap<const FJsonValue*, FOrigin> Values;
 		TMap<const FJsonObject*, FOrigin> Objects;
@@ -135,7 +136,8 @@ namespace UeAgentAuthoringDiagnostics
 			{
 				const auto Item = Pending.Pop(EAllowShrinking::No);
 				if (!Item.Key) continue;
-				if (!Values.Contains(Item.Key.Get())) Values.Add(Item.Key.Get(), {Scope, Item.Value});
+				if (Values.Contains(Item.Key.Get())) continue;
+				Values.Add(Item.Key.Get(), {Scope, Item.Value});
 				if (Item.Key->Type == EJson::Object && Item.Key->AsObject())
 				{
 					const auto& Child = Item.Key->AsObject();
@@ -147,6 +149,7 @@ namespace UeAgentAuthoringDiagnostics
 						Pending.Emplace(Item.Key->AsArray()[Index], Item.Value + TEXT("/") + LexToString(Index));
 			}
 		}
+		if (Objects.IsEmpty() && Values.IsEmpty()) return {};
 		TMap<FString, FSourceLocation> Result;
 		auto Add = [&Result](const FString& Pointer, const FOrigin* Origin)
 		{
@@ -194,9 +197,10 @@ namespace UeAgentAuthoringDiagnostics
 	FScopedWarnings::FScopedWarnings(bool bForwardToParent)
 		: Parent(ActiveWarnings), bForward(bForwardToParent) { ActiveWarnings = this; }
 	FScopedWarnings::~FScopedWarnings() { ActiveWarnings = Parent; }
-	void FScopedWarnings::Add(const FDiagnostic& Diagnostic)
+	void FScopedWarnings::Add(const FDiagnostic& Diagnostic,bool bConsistency)
 	{
-		if (Parent && bForward) { Parent->Add(Diagnostic); return; }
+		if (Parent && bForward) { Parent->Add(Diagnostic,bConsistency); return; }
+		bHasConsistency|=bConsistency;
 		auto Warning = Diagnostic;
 		MarkWarning(Warning);
 		Warnings.Add(MoveTemp(Warning));
@@ -224,7 +228,11 @@ namespace UeAgentAuthoringDiagnostics
 		if (ActiveWarnings) ActiveWarnings->Add(Warning);
 		else UE_LOG(LogTemp, Warning, TEXT("UAI consistency observation: %s"), *Warning.ToPublicDetail());
 	}
-	bool HasConsistencyWarnings() { return ActiveWarnings && ActiveWarnings->HasWarnings(); }
+	void ReportAuthoringObservation(const FDiagnostic& Diagnostic)
+	{
+		if (ActiveWarnings) ActiveWarnings->Add(Diagnostic,false);
+	}
+	bool HasConsistencyWarnings() { return ActiveWarnings && ActiveWarnings->HasConsistencyWarnings(); }
 	void ReportConsistencyWarning(const FString& FallbackCode, FDiagnostic Diagnostic, const FString& Stage)
 	{
 		if (Diagnostic.IsEmpty())

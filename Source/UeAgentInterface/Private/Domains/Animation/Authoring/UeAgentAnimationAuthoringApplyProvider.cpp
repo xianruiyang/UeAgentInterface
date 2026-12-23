@@ -1,7 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
-
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringApplyProvider.h"
 
+#include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
+#include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneOutput.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "Dom/JsonObject.h"
@@ -10,6 +11,7 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringState.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintMutationModel.h"
 #include "Engine/Blueprint.h"
+#include "Animation/AnimSequence.h"
 #include "Editor.h"
 #include "Misc/PackageName.h"
 #include "ObjectTools.h"
@@ -147,8 +149,16 @@ bool ExtractDocument(const EAssetKind Kind,
 
 bool ApplyProviderDocument(const EAssetKind Kind, UObject& Asset,
     const TSharedPtr<const FJsonObject>& Document, FMutationStats& Stats,
-    UE::UAI::Contract::FDiagnostic& OutError, const FString& AssetPath) {
+    UE::UAI::Contract::FDiagnostic& OutError, const FString& AssetPath,bool Proposal=false) {
   const bool bApplied = ApplyDocument(Kind, Asset, Document, Stats, OutError, AssetPath);
+  if(bApplied && Kind==EAssetKind::AnimSequence && UE::UAI::BoneAuthoring::Output::HasProduct(AssetPath)) {
+    UE::UAI::AssetEdit::FIssue I;
+    if(!UE::UAI::BoneAuthoring::Output::WriteSelected(*CastChecked<UAnimSequence>(&Asset),AssetPath,Proposal,I)) {
+      OutError=UE::UAI::Contract::FDiagnostic::Failure(I.Code,I.Message,TEXT("animation_apply"));
+      OutError.TargetPath=AssetPath;OutError.SemanticPointer=TEXT("/provider_extension/")+FString::Join(I.Key,TEXT("/"));
+      return false;
+    }
+  }
   if (!bApplied && !OutError.IsEmpty()) {
     if (OutError.TargetPath.IsEmpty()) OutError.TargetPath = AssetPath;
     UeAgentAuthoringDiagnostics::PrefixDocumentFailure(OutError, TEXT("/provider_extension"));
@@ -177,16 +187,16 @@ bool DocumentsEqual(UObject &A, UObject &B, const EAssetKind Kind,
         OutReadError.IsEmpty() ? TEXT("The proposed animation document could not be read for no-op comparison; native readback returned no diagnostic.") : FString());
     return false;
   }
-  return UeAgentAuthoringState::MakeStableCanonicalValueKey(
-             MakeShared<FJsonValueObject>(ADocument)) ==
-             UeAgentAuthoringState::MakeStableCanonicalValueKey(
-                 MakeShared<FJsonValueObject>(BDocument));
+  return UeAgentAuthoringState::AreStableCanonicalValuesEqual(
+      MakeShared<FJsonValueObject>(ADocument), MakeShared<FJsonValueObject>(BDocument));
 }
 
 UObject *DuplicateAsset(UObject *Source, UObject *Outer, const FName Name,
                         const EObjectFlags Flags, UE::UAI::Contract::FDiagnostic& OutError) {
   if (!Source || !Outer) return nullptr;
-  UObject* Copy = Cast<UBlueprint>(Source)
+  auto* Sequence = Cast<UAnimSequence>(Source);
+  UObject* Copy = Sequence ? UE::UAI::BoneAuthoring::Output::CloneSequence(*Sequence, Outer, Name, Flags)
+      : Cast<UBlueprint>(Source)
       ? UeAgentBlueprintAssetLifecycle::DuplicateBlueprint(CastChecked<UBlueprint>(Source), Outer, Name, false, &OutError)
       : StaticDuplicateObject(Source, Outer, Name, Flags);
   if (Copy) FMetaData::CopyMetadata(Source, Copy);
@@ -198,6 +208,18 @@ UObject *PublishAsset(UObject *Source, const FString &PackagePath, UE::UAI::Cont
   const FString Name = FPackageName::GetLongPackageAssetName(PackagePath);
   if (auto* Blueprint = Cast<UBlueprint>(Source))
     return UeAgentBlueprintAssetLifecycle::PublishBlueprint(Blueprint, Package, Name, OutError);
+  if (auto* Sequence = Cast<UAnimSequence>(Source); Sequence && UE::UAI::BoneAuthoring::Output::HasProduct(PackagePath)) {
+    // This is the batch's private, already verified factory object. Adopt its
+    // populated data model and codec together instead of serializing a second
+    // copy using UE's object duplication archive.
+    Sequence->WaitOnExistingCompression();
+    const ERenameFlags Flags = REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty;
+    if (!Sequence->Rename(*Name, Package, Flags | REN_Test) || !Sequence->Rename(*Name, Package, Flags))
+      return nullptr;
+    Sequence->ClearFlags(RF_Transient);
+    Sequence->SetFlags(RF_Public | RF_Standalone | RF_Transactional);
+    return Sequence;
+  }
   UObject *Published = DuplicateAsset(Source, Package, FName(*Name), RF_AllFlags, OutError);
   if (Published) {
     Published->ClearFlags(RF_Transient);
@@ -211,6 +233,7 @@ void RetireTransientAsset(TStrongObjectPtr<UObject> &Asset,
   if (!Asset.IsValid())
     return;
   if (Asset.Get() != PreservedAsset) {
+    if (auto* Sequence = Cast<UAnimSequence>(Asset.Get())) Sequence->WaitOnExistingCompression();
     // Native Blueprint actions can open a toolkit even for a validation copy.
     // End that toolkit's ownership before retiring its only editing object.
     if (GEditor) {
@@ -426,6 +449,13 @@ public:
         return false;
       }
     }
+    if (auto* Sequence = Cast<UAnimSequence>(Actual ? Actual : Existing)) {
+      UE::UAI::AssetEdit::FIssue Verification;
+      if (!UE::UAI::BoneAuthoring::Output::VerifySelected(*Sequence, PackagePath, Verification)) {
+        SetFailure(OutFailure, NativeFailure(Verification.Code, Verification.Message, PackagePath));
+        return false;
+      }
+    }
     const auto* Blueprint = Cast<UBlueprint>(Actual ? Actual : Existing);
     return !Blueprint || UeAgentBlueprintAssetLifecycle::ValidateBlueprintPersistence(*Blueprint, OutFailure.Diagnostic);
   }
@@ -516,12 +546,13 @@ public:
       }
       return true;
     }
-    return RebindAfterPersistentReadback(OutFailure);
+    return RebindReloaded(OutFailure, false);
   }
 
   virtual bool
   ReleaseForPersistentReadback(FOperationFailure &OutFailure) override {
     OutFailure = FOperationFailure();
+    if (Profile.Kind == EAssetKind::AnimSequence) UE::UAI::BoneAuthoring::Output::BindDiskObservation(PackagePath, nullptr);
     RetireProposed();
     Existing = nullptr;
     Actual = nullptr;
@@ -530,6 +561,10 @@ public:
 
   virtual bool
   RebindAfterPersistentReadback(FOperationFailure &OutFailure) override {
+    return RebindReloaded(OutFailure, true);
+  }
+
+  bool RebindReloaded(FOperationFailure& OutFailure, bool bPublished) {
     OutFailure = FOperationFailure();
     Existing = LoadAsset(Profile.Kind, PackagePath);
     Actual = Existing;
@@ -541,6 +576,8 @@ public:
       SetFailure(OutFailure, Diagnostic);
       return false;
     }
+    if (bPublished && Profile.Kind == EAssetKind::AnimSequence)
+      UE::UAI::BoneAuthoring::Output::BindDiskObservation(PackagePath, Cast<UAnimSequence>(Actual));
     return true;
   }
 
@@ -579,6 +616,7 @@ public:
     }
     if ((Operation == EOperation::Create || Operation == EOperation::Clone) &&
         Actual) {
+      if (Proposed.Get() == Actual) Proposed.Reset();
       if (!DeleteAsset(Actual, PackagePath, Error)) {
         TArray<UObject *> Objects = {Actual};
         const int32 DeletedCount = ObjectTools::DeleteObjectsUnchecked(Objects);
@@ -813,17 +851,25 @@ public:
       UPackage *Scratch = CreatePackage(
           *FString::Printf(TEXT("/Temp/UAI/Animation/Proposed_%s"),
                            *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+      TStrongObjectPtr<UPackage> ScratchGuard(Scratch);
       FFactorySeedDiagnosticSource SeedSource;
       SeedSource.TargetPath = PackagePath;
       SeedSource.Skeleton.JsonPath = TEXT("/provider_extension/skeleton");
       SeedSource.Dimension.JsonPath = TEXT("/provider_extension/dimension");
       SeedSource.Settings.JsonPath = TEXT("/provider_extension/settings");
-      Proposed = Operation == EOperation::Create
-                     ? CreateFactorySeed(Profile->Kind, Scratch, NAME_None,
-                                         RF_Transactional, Document, Error, SeedSource)
-                     : DuplicateAsset(Operation == EOperation::Clone ? Source
-                                                                     : Existing,
-                                      Scratch, NAME_None, RF_Transactional, Error);
+    // A regular track edit and a generated output share the same preflight.
+    // Duplicating the entire asset may serialize editor-only subobjects
+    // (including AnimationModifiersAssetUserData) through an incompatible
+    // duplication archive. Mutate the private data model in both cases.
+    if (Operation == EOperation::Update && Cast<UAnimSequence>(Existing)) {
+      Proposed = UE::UAI::BoneAuthoring::Output::MakeSequenceProposal(
+          *CastChecked<UAnimSequence>(Existing), Scratch, NAME_None, RF_Transactional);
+      if (Proposed) FMetaData::CopyMetadata(Existing, Proposed);
+    } else if (Operation == EOperation::Create) {
+      Proposed = CreateFactorySeed(Profile->Kind, Scratch, NAME_None, RF_Transactional, Document, Error, SeedSource);
+    } else {
+      Proposed = DuplicateAsset(Operation == EOperation::Clone ? Source : Existing, Scratch, NAME_None, RF_Transactional, Error);
+    }
       if (!Proposed) {
         if (Error.IsEmpty()) {
           Error = NativeFailure(TEXT("animation_proposed_asset_create_failed"),
@@ -841,11 +887,11 @@ public:
             *ProposedBlueprint, PackagePath, Cast<UBlueprint>(Existing));
       auto ApplyProposedDocument = [&]() {
         if (!UeAgentNativeNormalizationIntent::IsActive())
-          return ApplyProviderDocument(Profile->Kind, *Proposed, Document, Stats, Error, PackagePath);
+          return ApplyProviderDocument(Profile->Kind, *Proposed, Document, Stats, Error, PackagePath,true);
         TArray<UeAgentAuthoringState::FReadRequest> Requests;
         if (!BuildAssetSnapshotReadRequests(*Profile, Proposed, PackagePath, false, Requests, Error)) return false;
         UeAgentNativeNormalizationIntent::FValueScope Scope(Requests[0].TargetIdentity, Requests[0].SemanticId);
-        return ApplyProviderDocument(Profile->Kind, *Proposed, Document, Stats, Error, PackagePath);
+        return ApplyProviderDocument(Profile->Kind, *Proposed, Document, Stats, Error, PackagePath,true);
       };
       if (!ApplyProposedDocument()) {
         RetireTransientAsset(ProposedGuard);
@@ -871,6 +917,7 @@ public:
       UE::UAI::Contract::FDiagnostic ComparisonError;
       const bool bDocumentNoOp =
           Operation == EOperation::Update && Existing &&
+          !UE::UAI::BoneAuthoring::Output::ChangedProduct(PackagePath) &&
           DocumentsEqual(*Existing, *Proposed, Profile->Kind, PackagePath, ComparisonError);
       if (!ComparisonError.IsEmpty()) {
         if (ComparisonError.TargetPath.IsEmpty()) ComparisonError.TargetPath = PackagePath;
@@ -1162,7 +1209,8 @@ bool ExecuteWorkspaceSource(
     const FString &ExpectedAssetPath, FAssetApplyResult &OutResult,
     const FString &RequestId,
     TFunction<bool(FOperationFailure &)> FinalReadback = {},
-    TSharedPtr<IDurablePackageStager> PackageStager = {}) {
+    TSharedPtr<IDurablePackageStager> PackageStager = {},
+    UeAgentAuthoringAssetWorkspaceApply::FGroup* Group = nullptr) {
   OutResult = FAssetApplyResult();
   OutResult.Status = TEXT("failed");
   UeAgentApplyWorkspaceContract::FContract Contract;
@@ -1201,6 +1249,9 @@ bool ExecuteWorkspaceSource(
                 "Apply animation asset workspace");
   FApplyWorkspaceResult ApplyResult;
   UeAgentAuthoringAssetWorkspaceApply::FFailure ApplyFailure;
+  if (Group)
+    return Group->Append(OutResult.AssetPath, Contract, Load.Workspace, FProviderRegistry::Get(),
+                         BackendOptions, OutResult.Diagnostic);
   const bool bApplied = UeAgentAuthoringAssetWorkspaceApply::Execute(
       Contract, Load.Workspace, FProviderRegistry::Get(), RequestId, bSave,
       BackendOptions, ApplyResult, ApplyFailure);
@@ -1316,7 +1367,15 @@ bool ApplyAsset(const FAssetApplyRequest &Request,
       *Profile,
       UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
           MakeApplyDocument(Request), TEXT("inline://animation-asset-apply")),
-      Request.AssetPath, OutResult, RequestId, Request.FinalReadback, Request.PackageStager);
+      Request.AssetPath, OutResult, RequestId, Request.FinalReadback, Request.PackageStager, Request.Group);
+}
+
+bool InspectAssetDraft(const FAssetApplyRequest& Request, FWorkspaceInspectResult& OutResult) {
+  const FProfile* Profile = FindProfile(Request.Kind);
+  return Profile && InspectWorkspaceSource(*Profile,
+      UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
+          MakeApplyDocument(Request), TEXT("inline://animation-draft")),
+      Request.AssetPath, OutResult);
 }
 
 bool ApplyAssetWorkspace(const FProfile &Profile, const FString &WorkspaceRoot,

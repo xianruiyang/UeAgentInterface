@@ -23,7 +23,7 @@ failures after unload and reload. The focused owned-row lifecycle test verifies
 these boundaries; it does not establish all DataTable operations.
 
 The existing-table export/edit/import path supports independent readback:
-`content_graph.structure` supplies the row schema, and `content_graph.items`
+The `structure` section of `content_graph.compound` supplies the row schema, and the `items` section of `content_graph.compound`
 supplies the named rows and their typed values. Re-export uses the same common
 HJSON projection. Numeric spelling may be integer or decimal; the schema and
 the property's type define the value contract.

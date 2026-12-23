@@ -215,24 +215,61 @@ namespace
 		return EContentDiscoveryMatchMode::Text;
 	}
 
+	static FString CompactReadable(const FString& Value)
+	{
+		FString Result;
+		for (const TCHAR Character : Value.ToLower())
+		{
+			if (FChar::IsAlnum(Character))
+			{
+				Result.AppendChar(Character);
+			}
+		}
+		return Result;
+	}
+
+	struct FPaletteScoreQuery
+	{
+		UE::UAI::ContentDiscovery::FContentDiscoveryRequest Request;
+		bool bBlueprintCandidate;
+		bool bSearchReadableTerms = false;
+		bool bIncludeCast = false;
+		FString CompactText;
+		TArray<FString> CompactWords;
+
+		explicit FPaletteScoreQuery(const FSearchParams& Params)
+			: bBlueprintCandidate(Params.CatalogType.StartsWith(TEXT("blueprint_")))
+		{
+			Request.Query = Params.SearchText;
+			Request.MatchMode = ToCommonMatchMode(Params.SearchMode);
+			Request.ContentKinds = {TEXT("catalog_candidate")};
+			if (bBlueprintCandidate)
+			{
+				const FString TrimmedText = Request.Query.TrimStartAndEnd();
+				bIncludeCast = TrimmedText.StartsWith(TEXT("Cast"), ESearchCase::IgnoreCase);
+				bSearchReadableTerms = !TrimmedText.IsEmpty();
+				CompactText = CompactReadable(Request.Query);
+				Request.Query.ParseIntoArrayWS(CompactWords);
+				for (FString& Word : CompactWords)
+				{
+					Word = CompactReadable(Word);
+				}
+			}
+		}
+	};
+
 	static bool TryScoreCandidate(
-		const FSearchParams& Params,
+		const FPaletteScoreQuery& Query,
 		const FCandidate& Candidate,
 		double& OutScore)
 	{
-		UE::UAI::ContentDiscovery::FContentDiscoveryRequest Request;
-		Request.Query = Params.SearchText;
-		Request.MatchMode = ToCommonMatchMode(Params.SearchMode);
-		Request.ContentKinds = {TEXT("catalog_candidate")};
-		const bool bBlueprintCandidate =
-			Params.CatalogType.StartsWith(TEXT("blueprint_"));
+		const bool bBlueprintCandidate = Query.bBlueprintCandidate;
 		const FString PrimaryName = bBlueprintCandidate
 			? GetBlueprintActionPublicName(Candidate)
 			: (Candidate.Name.IsEmpty() ? Candidate.DisplayName : Candidate.Name);
 		if (bBlueprintCandidate
 			&& PrimaryName.StartsWith(TEXT("Cast To "), ESearchCase::IgnoreCase)
-			&& !Request.Query.TrimStartAndEnd().StartsWith(
-				TEXT("Cast"), ESearchCase::IgnoreCase))
+			&& !Query.bIncludeCast)
 		{
 			return false;
 		}
@@ -272,21 +309,9 @@ namespace
 				SearchTerms.Add(Value);
 			}
 		}
-		if (bBlueprintCandidate && !Request.Query.TrimStartAndEnd().IsEmpty())
+		if (Query.bSearchReadableTerms)
 		{
-			auto CompactReadable = [](const FString& Value)
-			{
-				FString Result;
-				for (const TCHAR Character : Value.ToLower())
-				{
-					if (FChar::IsAlnum(Character))
-					{
-						Result.AppendChar(Character);
-					}
-				}
-				return Result;
-			};
-			const FString CompactQuery = CompactReadable(Request.Query);
+			const FString& CompactQuery = Query.CompactText;
 			bool bPhraseMatch = false;
 			// Discovery accepts native menu text/keywords; creation still resolves the
 			// public selector against its native action identity, not these search terms.
@@ -317,11 +342,8 @@ namespace
 			}
 			if (!bPhraseMatch)
 			{
-				TArray<FString> QueryWords;
-				Request.Query.ParseIntoArrayWS(QueryWords);
-				for (const FString& QueryWord : QueryWords)
+				for (const FString& CompactWord : Query.CompactWords)
 				{
-					const FString CompactWord = CompactReadable(QueryWord);
 					const bool bWordMatch = !CompactWord.IsEmpty()
 						&& CompactTerms.ContainsByPredicate(
 							[&CompactWord](const FString& Term)
@@ -338,7 +360,7 @@ namespace
 		int32 CommonScore = 0;
 		FString MatchReason;
 		if (!UE::UAI::ContentDiscovery::TryScoreContentDiscoveryMatch(
-				Request,
+				Query.Request,
 				bBlueprintCandidate ? PrimaryName : Candidate.GetCandidateId(),
 				PrimaryName,
 				SearchTerms,
@@ -517,6 +539,8 @@ bool ExecuteSearch(const FSearchParams& Params, FSearchResult& OutResult, FDiagn
 
 	OutResult.TotalRaw = Candidates.Num();
 	TArray<FCandidate> FilteredCandidates;
+	const FPaletteScoreQuery ScoreQuery(Params);
+	const bool bNativePlaceableSurface = Params.CatalogType.Equals(TEXT("placeable_actor"));
 	for (FCandidate& Candidate : Candidates)
 	{
 		if (!Candidate.Identity.IsValid())
@@ -531,21 +555,26 @@ bool ExecuteSearch(const FSearchParams& Params, FSearchResult& OutResult, FDiagn
 		{
 			continue;
 		}
-		const bool bNativePlaceableSurface = Params.CatalogType.Equals(TEXT("placeable_actor"));
 		if (!bNativePlaceableSurface && !ContainsAnyNormalized(Params.CategoryFilters, Candidate.CategoryPath))
 		{
+			continue;
+		}
+		double CandidateScore = 0.0;
+		if (!Candidate.bMatchesNativeSearch
+			|| (!bNativePlaceableSurface && !TryScoreCandidate(ScoreQuery, Candidate, CandidateScore)))
+		{
+			if (Params.bIncludeNameContext)
+			{
+				OutResult.NameContextCandidates.Add(MoveTemp(Candidate));
+			}
 			continue;
 		}
 		if (Params.bIncludeNameContext)
 		{
 			OutResult.NameContextCandidates.Add(Candidate);
 		}
-		double CandidateScore = 0.0;
-		if (!Candidate.bMatchesNativeSearch
-			|| (!bNativePlaceableSurface && !TryScoreCandidate(Params, Candidate, CandidateScore))) continue;
-
 		Candidate.Score = CandidateScore;
-		FilteredCandidates.Add(Candidate);
+		FilteredCandidates.Add(MoveTemp(Candidate));
 	}
 	if (!Params.CatalogType.Equals(TEXT("placeable_actor")))
 	{

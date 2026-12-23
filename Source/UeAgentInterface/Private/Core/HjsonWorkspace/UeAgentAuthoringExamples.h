@@ -10,6 +10,11 @@ namespace UE::UAI::HjsonWorkspace
 	class FWorkspaceError;
 	struct FKeyedItemProjectionContract;
 	struct FAuthoringExamplePublicationProof;
+	struct FPublishedExampleFiles
+	{
+		const TMap<FString, FString>* FileHashes;
+		TFunctionRef<bool(const FString&, const FString&, TArray<uint8>&)> ReadBytes;
+	};
 
 	/** Reading aids only. No example is an import default, requirement or identity. */
 	struct FAuthoringExample
@@ -37,6 +42,8 @@ namespace UE::UAI::HjsonWorkspace
 	class FAuthoringExampleCatalog
 	{
 	public:
+		explicit FAuthoringExampleCatalog(bool bShareBodies = false, const FPublishedExampleFiles* InPublished = nullptr)
+			: bSharedBodies(bShareBodies), Published(InPublished) {}
 		struct FPropertyInstruction
 		{
 			FString Pointer, TypeName, Definition, Category, Name;
@@ -62,8 +69,11 @@ namespace UE::UAI::HjsonWorkspace
 			const TSet<FString>* ReplacedDocuments = nullptr,
 			const TMap<FString, StateSemantic::FUeAgentCanonicalValueRef>* PreviousGuides = nullptr,
 			const TMap<FString, TArray<FString>>* ReplacedPointers = nullptr,
-			TMap<FString, StateSemantic::FUeAgentCanonicalValueRef>* ProducedGuides = nullptr);
+			TMap<FString, StateSemantic::FUeAgentCanonicalValueRef>* ProducedGuides = nullptr,
+			TSet<FString>* FinalGuidePaths = nullptr);
 	private:
+		bool bSharedBodies;
+		const FPublishedExampleFiles* Published;
 		struct FDocument
 		{
 			FString Path, SemanticType, Role, Field;
