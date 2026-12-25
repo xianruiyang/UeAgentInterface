@@ -29,6 +29,7 @@ namespace UeAgentAuthoringObjectApply
 		bool InitializeScopedMember(UObject* Owner, const FString& RootMember, FObjectPropertyBase* Property,
 			bool bProspective, FDiagnostic& Error);
 		bool Collect(TArray<FOwnedClassCandidate>& Candidates, FDiagnostic& Error) const;
+		UClass* Resolve(const UE::UAI::ContentDiscovery::FNameSelectionEntry& Selection, FDiagnostic& Error) const;
 		bool Allows(UClass* Class) const;
 		UObject* Create(UClass* Class, FDiagnostic& Error);
 	private:

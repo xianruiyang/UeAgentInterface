@@ -1,4 +1,5 @@
 #include "DomainAdapters/DataTableCurveTable/UeAgentDataTableAuthoringApply.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
@@ -178,14 +179,15 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 			};
 			for (const auto& Pair : Rows.Values)
 			{
-				const FString RowPath = TEXT("/rows/") + Escape(Pair.Key);
-				const FName Name(*Pair.Key);
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				const FString RowPath = TEXT("/rows/") + Escape(PairName);
+				const FName Name(*PairName);
 				if (Name.IsNone() || Views.Contains(Name) || !Pair.Value.IsValid() || Pair.Value->Type != EJson::Object)
 				{
 					if (Name.IsNone() || Views.Contains(Name))
 					{
 						Failure.Diagnostic = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("data_table_row_name_invalid"), RowPath,
-							MakeShared<FJsonValueString>(TEXT("a unique non-None row name")), MakeShared<FJsonValueString>(Pair.Key),
+							MakeShared<FJsonValueString>(TEXT("a unique non-None row name")), MakeShared<FJsonValueString>(PairName),
 							TEXT("authoring_apply"), Name.IsNone() ? TEXT("The DataTable row key resolves to the reserved None name.")
 								: TEXT("Two DataTable row keys resolve to the same case-insensitive native name."));
 						Failure.Diagnostic.TargetPath = LogicalTarget;
@@ -201,13 +203,14 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 				TArray<TSharedPtr<FJsonValue>> Descriptors;
 				for (const auto& Property : (*Properties)->Values)
 				{
-					const FString PropertyPath = RowPath + TEXT("/properties/") + Escape(Property.Key);
+					const FString& PropertyName = UaiJson::Name(Property.Key);
+					const FString PropertyPath = RowPath + TEXT("/properties/") + Escape(PropertyName);
 					if (!Property.Value.IsValid() || Property.Value->Type != EJson::Object)
 						return Invalid(TEXT("data_table_property_invalid"), TEXT("Each authored DataTable property must be an object containing value."), PropertyPath, TEXT("object containing value"), Property.Value);
 					const auto Value = Property.Value->AsObject()->TryGetField(TEXT("value"));
 					if (!Value.IsValid()) return Invalid(TEXT("data_table_property_value_missing"), TEXT("The authored DataTable property has no value field."), PropertyPath + TEXT("/value"), TEXT("value"), nullptr);
 					const auto Descriptor = MakeShared<FJsonObject>();
-					Descriptor->SetStringField(TEXT("property_path"), Property.Key);
+					Descriptor->SetStringField(TEXT("property_path"), PropertyName);
 					Descriptor->SetField(TEXT("value"), Value);
 					Descriptors.Add(MakeShared<FJsonValueObject>(Descriptor));
 				}
@@ -493,13 +496,13 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 				const TSharedPtr<FJsonObject>* Rows = nullptr;
 				if (!Request.Input->Target.IsValid()
 					|| !Request.Input->Target->TryGetStringField(TEXT("asset_path"), Path))
-					return Fail(Failure, DataInputFailure(TEXT("data_table_apply_document_invalid"), TEXT("The DataTable target requires a string asset_path."), FString(), TEXT("/target/asset_path"), Request.Input->Target.IsValid() ? Request.Input->Target->Values.FindRef(TEXT("asset_path")) : nullptr, MakeShared<FJsonValueString>(TEXT("asset object path"))));
+					return Fail(Failure, DataInputFailure(TEXT("data_table_apply_document_invalid"), TEXT("The DataTable target requires a string asset_path."), FString(), TEXT("/target/asset_path"), Request.Input->Target.IsValid() ? UaiJson::FindRef(Request.Input->Target->Values, TEXT("asset_path")) : nullptr, MakeShared<FJsonValueString>(TEXT("asset object path"))));
 				const bool bHasRows = Request.Input->ProviderExtension.IsValid()
 					&& !Request.Input->ProviderExtension->Values.IsEmpty();
 				if (bHasRows && !Request.Input->ProviderExtension->TryGetStringField(TEXT("row_struct_ref"), StructPath))
-					return Fail(Failure, DataInputFailure(TEXT("data_table_apply_document_invalid"), TEXT("The DataTable provider extension requires a string row_struct_ref."), Path, TEXT("/provider_extension/row_struct_ref"), Request.Input->ProviderExtension->Values.FindRef(TEXT("row_struct_ref")), MakeShared<FJsonValueString>(TEXT("UScriptStruct object path"))));
+					return Fail(Failure, DataInputFailure(TEXT("data_table_apply_document_invalid"), TEXT("The DataTable provider extension requires a string row_struct_ref."), Path, TEXT("/provider_extension/row_struct_ref"), UaiJson::FindRef(Request.Input->ProviderExtension->Values, TEXT("row_struct_ref")), MakeShared<FJsonValueString>(TEXT("UScriptStruct object path"))));
 				if (bHasRows && !Request.Input->ProviderExtension->TryGetObjectField(TEXT("rows"), Rows))
-					return Fail(Failure, DataInputFailure(TEXT("data_table_apply_document_invalid"), TEXT("The DataTable provider extension requires an object of rows."), Path, TEXT("/provider_extension/rows"), Request.Input->ProviderExtension->Values.FindRef(TEXT("rows")), MakeShared<FJsonValueString>(TEXT("object"))));
+					return Fail(Failure, DataInputFailure(TEXT("data_table_apply_document_invalid"), TEXT("The DataTable provider extension requires an object of rows."), Path, TEXT("/provider_extension/rows"), UaiJson::FindRef(Request.Input->ProviderExtension->Values, TEXT("rows")), MakeShared<FJsonValueString>(TEXT("object"))));
 				if (bCreate)
 				{
 					const FString PackageName = FPackageName::ObjectPathToPackageName(Path);

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringProfileState.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Domains/Material/Authoring/UeAgentMaterialInstanceAuthoring.h"
@@ -372,7 +373,7 @@ namespace UeAgentReflectionAuthoring::ProfileState
 		{
 			return true;
 		}
-		const TSharedPtr<FJsonValue>* Found = ProviderExtension->Values.Find(Profile.ProfileStateField);
+		const TSharedPtr<FJsonValue>* Found = UaiJson::Find(ProviderExtension->Values, Profile.ProfileStateField);
 		if (!Found)
 		{
 			return true;

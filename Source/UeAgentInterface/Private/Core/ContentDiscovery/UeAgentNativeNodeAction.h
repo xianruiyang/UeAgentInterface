@@ -6,6 +6,9 @@
 #include "Math/Vector2D.h"
 
 class UBlueprintNodeSpawner;
+class FObjectProperty;
+class FMulticastDelegateProperty;
+class UK2Node_ComponentBoundEvent;
 class UEdGraph;
 class UEdGraphNode;
 class UEdGraphPin;
@@ -26,6 +29,10 @@ namespace UE::UAI::ContentDiscovery::NativeNodeAction
 	UEAGENTINTERFACE_API UEdGraphNode* Invoke(const UBlueprintNodeSpawner& Spawner, UEdGraph& Graph,
 		UEdGraphPin* FromPin, const FVector2f& Location,
 		const IBlueprintNodeBinder::FBindingSet& Bindings);
+
+	// Component events are reflected delegates. There is no menu action to replay.
+	UK2Node_ComponentBoundEvent* SpawnBoundEvent(UEdGraph& Graph, const FVector2D& Location,
+		FObjectProperty* Component, FMulticastDelegateProperty* Delegate);
 
 	enum class EPinInitialization { BeforePlacement, AfterPlacement };
 	// Template menus that ignore bSelectNewNode use the same native node hooks,

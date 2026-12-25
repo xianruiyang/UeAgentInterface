@@ -1,4 +1,5 @@
 #include "OperationOwners/DestructiveContent/UeAgentDestructiveContentOperationOwner.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -334,7 +335,7 @@ namespace UE::UAI::OperationOwners::DestructiveContent
 								TEXT("terminal_state"), TEXT("readback")})
 							{
 								const TSharedPtr<FJsonValue>* FieldValue =
-									(*NativeTarget)->Values.Find(Field);
+									UaiJson::Find((*NativeTarget)->Values, Field);
 								if (FieldValue && FieldValue->IsValid())
 								{
 									Target->SetField(Field, *FieldValue);
@@ -351,7 +352,7 @@ namespace UE::UAI::OperationOwners::DestructiveContent
 								TEXT("terminal_state"), TEXT("failure_reason")})
 							{
 								const TSharedPtr<FJsonValue>* FieldValue =
-									NativeProjection->Values.Find(Field);
+									UaiJson::Find(NativeProjection->Values, Field);
 								if (FieldValue && FieldValue->IsValid())
 								{
 									Root->SetField(Field, *FieldValue);

@@ -1,4 +1,5 @@
 #include "Domains/Reflection/Authoring/UeAgentPhysicsAssetAuthoringState.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringProfileState.h"
 
 #include "Core/HjsonWorkspace/UeAgentKeyedItemAuthoringProjection.h"
@@ -361,7 +362,7 @@ bool Validate(const TSharedPtr<FJsonValue>& Value, UE::UAI::Contract::FDiagnosti
             && Field.Key != TEXT("physical_animation_profiles") && Field.Key != TEXT("constraint_profiles"))
         {
             Error = ValueFailure(TEXT("physics_structure_unknown_field"),
-                TEXT("This field is not supported in physics asset structure."), TEXT("/") + Token(Field.Key),
+                TEXT("This field is not supported in physics asset structure."), TEXT("/") + Token(UaiJson::Name(Field.Key)),
                 Field.Value, MakeShared<FJsonValueString>(TEXT("bodies, constraints, physical_animation_profiles, or constraint_profiles")));
             BindInput(Error, Value);
             return false;
@@ -451,7 +452,7 @@ bool Apply(UPhysicsAsset& Asset, const TSharedPtr<FJsonValue>& Value, UE::UAI::C
         for (auto It = Constraints->AsObject()->Values.CreateIterator(); It; ++It)
         {
             const FName* Reconnected = ReconnectedNames.Find(FName(*It.Key()));
-            const FString NativeName = Reconnected ? Reconnected->ToString() : It.Key();
+            const FString NativeName = Reconnected ? Reconnected->ToString() : UaiJson::Name(It.Key());
             if (Native->HasField(NativeName)) Represented.Add(NativeName);
             else if (const auto Old = OldConstraints->TryGetField(It.Key()); Old.IsValid()
                 && UeAgentAuthoringState::MakeStableCanonicalValueKey(Old) == UeAgentAuthoringState::MakeStableCanonicalValueKey(It.Value()))
@@ -460,7 +461,7 @@ bool Apply(UPhysicsAsset& Asset, const TSharedPtr<FJsonValue>& Value, UE::UAI::C
             }
         }
         for (const auto& Row : Native->Values)
-            if (!OldConstraints->HasField(Row.Key) && !Represented.Contains(Row.Key) && !ExplicitlyRemoved.Contains(Row.Key))
+            if (!OldConstraints->HasField(Row.Key) && !Represented.Contains(UaiJson::Name(Row.Key)) && !ExplicitlyRemoved.Contains(UaiJson::Name(Row.Key)))
                 Constraints->AsObject()->SetField(Row.Key, Row.Value);
     }
 
@@ -476,37 +477,39 @@ bool Apply(UPhysicsAsset& Asset, const TSharedPtr<FJsonValue>& Value, UE::UAI::C
     for (UPhysicsConstraintTemplate* Constraint : Asset.ConstraintSetup) ExistingConstraints.Add(Constraint->DefaultInstance.JointName, Constraint);
     for (const auto& Item : Bodies->AsObject()->Values)
     {
+        const FString& ItemFieldKey = UaiJson::Name(Item.Key);
         auto Plan = MakeUnique<FBodyPlan>(); const FName Name(*Item.Key);
         Plan->Body = ExistingBodies.FindRef(Name);
         if (!Plan->Body) { Plan->Body = NewObject<USkeletalBodySetup>(&Asset, NAME_None, RF_Transactional); Plan->Body->BoneName = Name; NewObjects.Add(Plan->Body); }
         const auto Data = Item.Value->AsObject();
         if (!PrepareSettings(*Plan->Body, nullptr, nullptr, Data->TryGetField(TEXT("settings")),
-            TEXT("/bodies/") + Token(Item.Key) + TEXT("/settings"), Value, Plans, Error)) return false;
+            TEXT("/bodies/") + Token(ItemFieldKey) + TEXT("/settings"), Value, Plans, Error)) return false;
         const auto Profiles = Data->TryGetField(TEXT("profiles"));
         if (Profiles)
         {
             if (Profiles->Type != EJson::Object)
                 return Reject(TEXT("physics_profiles_object_required"), TEXT("Body profiles must be an object keyed by profile name."),
-                    TEXT("/bodies/") + Token(Item.Key) + TEXT("/profiles"), Profiles, MakeShared<FJsonValueString>(TEXT("an object")));
+                    TEXT("/bodies/") + Token(ItemFieldKey) + TEXT("/profiles"), Profiles, MakeShared<FJsonValueString>(TEXT("an object")));
             Plan->Profiles.Reserve(Profiles->AsObject()->Values.Num());
             for (const auto& Profile : Profiles->AsObject()->Values)
             {
+                const FString& ProfileFieldKey = UaiJson::Name(Profile.Key);
                 const FName ProfileName(*Profile.Key);
                 if (!PhysicalNames.Contains(ProfileName))
                 {
                     if (Asset.PhysicalAnimationProfiles.Contains(ProfileName)
-                        && IsUnchangedProfile(TEXT("bodies"), Item.Key, Profile.Key, Profile.Value)) continue;
+                        && IsUnchangedProfile(TEXT("bodies"), ItemFieldKey, ProfileFieldKey, Profile.Value)) continue;
                     return Reject(TEXT("physics_body_profile_undeclared"),
                         TEXT("The body profile name is not declared in physical_animation_profiles."),
-                        TEXT("/bodies/") + Token(Item.Key) + TEXT("/profiles/") + Token(Profile.Key),
-                        MakeShared<FJsonValueString>(Profile.Key), NameValues(PhysicalNames));
+                        TEXT("/bodies/") + Token(ItemFieldKey) + TEXT("/profiles/") + Token(ProfileFieldKey),
+                        MakeShared<FJsonValueString>(ProfileFieldKey), NameValues(PhysicalNames));
                 }
                 auto& Target = Plan->Profiles.AddDefaulted_GetRef();
                 if (const auto* Existing = Plan->Body->FindPhysicalAnimationProfile(ProfileName)) Target = *Existing;
                 Target.ProfileName = ProfileName;
                 if (!PrepareSettings(*Plan->Body, FPhysicalAnimationData::StaticStruct(), &Target.PhysicalAnimationData,
                     Profile.Value->AsObject()->TryGetField(TEXT("settings")),
-                    TEXT("/bodies/") + Token(Item.Key) + TEXT("/profiles/") + Token(Profile.Key) + TEXT("/settings"),
+                    TEXT("/bodies/") + Token(ItemFieldKey) + TEXT("/profiles/") + Token(ProfileFieldKey) + TEXT("/settings"),
                     Value, Plans, Error)) return false;
             }
         }
@@ -514,9 +517,10 @@ bool Apply(UPhysicsAsset& Asset, const TSharedPtr<FJsonValue>& Value, UE::UAI::C
     }
     for (const auto& Item : Constraints->AsObject()->Values)
     {
+        const FString& ItemFieldKey = UaiJson::Name(Item.Key);
         auto Plan = MakeUnique<FConstraintPlan>(); const FName Name(*Item.Key);
         Plan->SourceName = Name;
-        Plan->InputKey = Item.Key;
+        Plan->InputKey = ItemFieldKey;
         const FName* Reconnected = ReconnectedNames.Find(Name);
         Plan->Constraint = ExistingConstraints.FindRef(Reconnected ? *Reconnected : Name);
         if (!Plan->Constraint) { Plan->Constraint = NewObject<UPhysicsConstraintTemplate>(&Asset, NAME_None, RF_Transactional); Plan->Constraint->DefaultInstance.JointName = Name; NewObjects.Add(Plan->Constraint); }
@@ -532,25 +536,26 @@ bool Apply(UPhysicsAsset& Asset, const TSharedPtr<FJsonValue>& Value, UE::UAI::C
         const auto Data = Item.Value->AsObject();
         Plan->Settings = Data->TryGetField(TEXT("settings"));
         if (!PrepareSettings(*Plan->Constraint, FConstraintInstance::StaticStruct(), &Plan->Default,
-            Plan->Settings, TEXT("/constraints/") + Token(Item.Key) + TEXT("/settings"), Value, Plans, Error)) return false;
+            Plan->Settings, TEXT("/constraints/") + Token(ItemFieldKey) + TEXT("/settings"), Value, Plans, Error)) return false;
         const auto Profiles = Data->TryGetField(TEXT("profiles"));
         if (Profiles)
         {
             if (Profiles->Type != EJson::Object)
                 return Reject(TEXT("physics_profiles_object_required"), TEXT("Constraint profiles must be an object keyed by profile name."),
-                    TEXT("/constraints/") + Token(Item.Key) + TEXT("/profiles"), Profiles, MakeShared<FJsonValueString>(TEXT("an object")));
+                    TEXT("/constraints/") + Token(ItemFieldKey) + TEXT("/profiles"), Profiles, MakeShared<FJsonValueString>(TEXT("an object")));
             Plan->Profiles.Reserve(Profiles->AsObject()->Values.Num());
             for (const auto& Profile : Profiles->AsObject()->Values)
             {
+                const FString& ProfileFieldKey = UaiJson::Name(Profile.Key);
                 const FName ProfileName(*Profile.Key);
                 if (!ConstraintNames.Contains(ProfileName))
                 {
                     if (Asset.ConstraintProfiles.Contains(ProfileName)
-                        && IsUnchangedProfile(TEXT("constraints"), Item.Key, Profile.Key, Profile.Value)) continue;
+                        && IsUnchangedProfile(TEXT("constraints"), ItemFieldKey, ProfileFieldKey, Profile.Value)) continue;
                     return Reject(TEXT("physics_constraint_profile_undeclared"),
                         TEXT("The constraint profile name is not declared in constraint_profiles."),
-                        TEXT("/constraints/") + Token(Item.Key) + TEXT("/profiles/") + Token(Profile.Key),
-                        MakeShared<FJsonValueString>(Profile.Key), NameValues(ConstraintNames));
+                        TEXT("/constraints/") + Token(ItemFieldKey) + TEXT("/profiles/") + Token(ProfileFieldKey),
+                        MakeShared<FJsonValueString>(ProfileFieldKey), NameValues(ConstraintNames));
                 }
                 auto& Target = Plan->Profiles.AddDefaulted_GetRef(); Target.ProfileName = ProfileName;
                 Target.ProfileProperties = Plan->Constraint->GetConstraintProfilePropertiesOrDefault(ProfileName);
@@ -559,7 +564,7 @@ bool Apply(UPhysicsAsset& Asset, const TSharedPtr<FJsonValue>& Value, UE::UAI::C
                         Target.ProfileProperties = Old->ProfileProperties;
                 if (!PrepareSettings(*Plan->Constraint, FConstraintProfileProperties::StaticStruct(), &Target.ProfileProperties,
                     Profile.Value->AsObject()->TryGetField(TEXT("settings")),
-                    TEXT("/constraints/") + Token(Item.Key) + TEXT("/profiles/") + Token(Profile.Key) + TEXT("/settings"),
+                    TEXT("/constraints/") + Token(ItemFieldKey) + TEXT("/profiles/") + Token(ProfileFieldKey) + TEXT("/settings"),
                     Value, Plans, Error)) return false;
             }
         }

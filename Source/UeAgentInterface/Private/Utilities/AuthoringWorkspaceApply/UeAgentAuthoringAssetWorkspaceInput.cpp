@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringWorkspaceApply/UeAgentAuthoringAssetWorkspaceInput.h"
+#include "UeAgentJsonFields.h"
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -126,7 +127,7 @@ namespace UeAgentAuthoringAssetWorkspaceInput
             return false;
         }
         const auto RejectAssetPath = [&](const TCHAR* Reason) {
-            const TSharedPtr<FJsonValue> Value = OutResult.Input.Target ? OutResult.Input.Target->Values.FindRef(TEXT("asset_path")) : nullptr;
+            const TSharedPtr<FJsonValue> Value = OutResult.Input.Target ? UaiJson::FindRef(OutResult.Input.Target->Values, TEXT("asset_path")) : nullptr;
             SetFailure(OutResult.Phase, OutResult.Diagnostic, UeAgentAuthoringDiagnostics::MakeValueFailure(
                 OrFallback(Request.Errors.EntryInvalid, TEXT("asset_workspace_entry_invalid")), TEXT("/target/asset_path"),
                 MakeShared<FJsonValueString>(TEXT("nonempty asset package path")), Value, TEXT("preflight"), Reason));

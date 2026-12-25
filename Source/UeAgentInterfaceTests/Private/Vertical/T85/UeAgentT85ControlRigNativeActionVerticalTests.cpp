@@ -3,7 +3,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "ControlRig.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigBlueprintFactory.h"
 #include "Core/Contract/UeAgentCommandJson.h"
 #include "Core/HjsonWorkspace/SourceLoader/UeAgentHjsonSourceLoader.h"
@@ -235,7 +235,7 @@ namespace
 				bOutEdited = true;
 			}
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+		for (const auto& Field : Object->Values)
 		{
 			if (!Field.Value.IsValid()) continue;
 			if (Field.Value->Type == EJson::Object)

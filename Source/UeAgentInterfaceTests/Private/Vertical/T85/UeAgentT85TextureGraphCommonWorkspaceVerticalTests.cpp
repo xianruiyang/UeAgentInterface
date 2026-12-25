@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "CommandEdge/UeAgentCommandProtocol.h"
@@ -222,20 +223,21 @@ namespace
 		TSharedPtr<FJsonObject> ScalarNode;
 		FString ScalarAlias;
 		FString ResolvedOutputAlias;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Nodes)->Values)
+		for (const auto& Pair : (*Nodes)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const TSharedPtr<FJsonObject> Candidate = Pair.Value.IsValid()
 				&& Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
-			FString Name = Pair.Key;
+			FString Name = PairName;
 			if (Candidate.IsValid()) Candidate->TryGetStringField(TEXT("name"), Name);
 			if (Candidate.IsValid() && Name == InitialParameterAlias)
 			{
 				ScalarNode = Candidate;
-				ScalarAlias = Pair.Key;
+				ScalarAlias = PairName;
 			}
 			if (Candidate.IsValid() && Name == OutputAlias)
 			{
-				ResolvedOutputAlias = Pair.Key;
+				ResolvedOutputAlias = PairName;
 			}
 		}
 		const TSharedPtr<FJsonObject>* Inputs = nullptr;
@@ -312,16 +314,17 @@ namespace
 		bool bParameterFound = false;
 		FString ScalarAlias;
 		FString ResolvedOutputAlias;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Nodes)->Values)
+		for (const auto& Pair : (*Nodes)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const TSharedPtr<FJsonObject> Node = Pair.Value.IsValid()
 				&& Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
 			const TSharedPtr<FJsonObject>* Inputs = nullptr;
 			const TSharedPtr<FJsonObject>* ScalarInput = nullptr;
 			if (!Node.IsValid()) continue;
-			FString Name = Pair.Key;
+			FString Name = PairName;
 			Node->TryGetStringField(TEXT("name"), Name);
-			if (Name == OutputAlias) ResolvedOutputAlias = Pair.Key;
+			if (Name == OutputAlias) ResolvedOutputAlias = PairName;
 			if (!Node->TryGetObjectField(TEXT("inputs"), Inputs)
 				|| !Inputs || !Inputs->IsValid()
 				|| !(*Inputs)->TryGetObjectField(GET_MEMBER_NAME_CHECKED(UTG_Expression_Scalar, Scalar).ToString(), ScalarInput)
@@ -335,7 +338,7 @@ namespace
 					static_cast<float>(Value), AuthoredParameterValue))
 			{
 				bParameterFound = true;
-				ScalarAlias = Pair.Key;
+				ScalarAlias = PairName;
 			}
 		}
 		if (!bParameterFound)
@@ -753,9 +756,10 @@ bool FUeAgentT85TextureGraphAtomicLifecycleTest::RunTest(const FString&)
 		FString RemoveKey;
 		for (const auto& Pair : Nodes->Values)
 		{
-			FString VisibleName = Pair.Key;
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			FString VisibleName = PairName;
 			if (Pair.Value->Type == EJson::Object) Pair.Value->AsObject()->TryGetStringField(TEXT("name"), VisibleName);
-			if (VisibleName == TEXT("RemovedGain")) RemoveKey = Pair.Key;
+			if (VisibleName == TEXT("RemovedGain")) RemoveKey = PairName;
 		}
 		if (!TestFalse(TEXT("ordinary removed member identified"), RemoveKey.IsEmpty())) return false;
 		Nodes->RemoveField(RemoveKey);

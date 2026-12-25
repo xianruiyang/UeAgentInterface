@@ -25,7 +25,7 @@ namespace UeAgentPaletteSearch
 {
 	using FDiagnostic = UE::UAI::Contract::FDiagnostic;
 	// Reuse native catalogs only within one synchronous normalization or graph body phase.
-	class FBlueprintActionBatchScope final
+	class UEAGENTINTERFACE_API FBlueprintActionBatchScope final
 	{
 	public:
 		FBlueprintActionBatchScope();
@@ -64,6 +64,8 @@ namespace UeAgentPaletteSearch
 		bool bContextSensitive;
 		/** Retain naming context from the same collection used to match this query. */
 		bool bIncludeNameContext = false;
+		/** A creation-template lookup may omit spaces in a unique display name. */
+		bool bAllowJoinedDisplayName = false;
 	};
 
 	struct UEAGENTINTERFACE_API FCandidate
@@ -162,7 +164,8 @@ namespace UeAgentPaletteSearch
 		const FVector2f& Location,
 		class UEdGraphNode*& OutNode,
 		FCandidate& OutCandidate,
-		FDiagnostic& OutError);
+		FDiagnostic& OutError,
+		const TFunction<TArray<FName>()>& DeclaredInputs = {});
 	/** Resolve one exact Material expression action from the same native menu used by search. */
 	UEAGENTINTERFACE_API bool TryResolveMaterialActionCandidate(
 		const FSearchParams& Params,

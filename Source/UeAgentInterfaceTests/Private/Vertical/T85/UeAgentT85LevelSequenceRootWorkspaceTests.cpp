@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Algo/Reverse.h"
 
@@ -1767,7 +1768,7 @@ static bool RunLevelSequenceStructureEdit(FAutomationTestBase& Test, const int32
 						if (Key.IsValid() && Key->TryGetStringField(TEXT("value_lexeme"), Lexeme)
 							&& Lexeme == ValueLexeme)
 						{
-							if (OutReadableKey) *OutReadableKey = Pair.Key;
+							if (OutReadableKey) *OutReadableKey = UaiJson::Name(Pair.Key);
 							if (OutCollection) *OutCollection = *Keys;
 							if (OutTemplate && KeyDefinitions.Num() == 1) *OutTemplate = KeyDefinitions.CreateConstIterator().Value();
 							return Key;
@@ -2176,7 +2177,7 @@ static bool RunSequenceSectionsPublic(FAutomationTestBase& Test, bool bEmptyAdd)
 							const auto Keys = SingleChannel(Pair.Value->AsObject())->GetObjectField(TEXT("keys"));
 							for (const auto& Key : Keys->Values)
 								if (Key.Value->AsObject()->GetStringField(TEXT("value_lexeme")) == TEXT("1.25")
-									&& (*FoundSections)->Values.Num() == 2) { bTarget = true; SelectedKey = Pair.Key; }
+									&& (*FoundSections)->Values.Num() == 2) { bTarget = true; SelectedKey = UaiJson::Name(Pair.Key); }
 						}
 						if (bTarget) { TargetDocument = Document; Sections = *FoundSections; TargetFile = File; }
 					}
@@ -2451,9 +2452,9 @@ bool FUeAgentT85LevelSequenceTrackCollectionTest::RunTest(const FString&)
 		{ TargetFile = File; TargetDocument = Document; Tracks = Found; break; }
 	}
 	if (!TestTrue(TEXT("ordinary duplicate root track collection located"), Tracks.IsValid())) return false;
-	TestNotNull(TEXT("first duplicate alias exists"), Tracks->Values.Find(TEXT("Shared")));
-	TestNotNull(TEXT("second duplicate alias exists"), Tracks->Values.Find(TEXT("Shared2")));
-	TestNotNull(TEXT("literal suffix collision remains a third editable track"), Tracks->Values.Find(TEXT("Shared22")));
+	TestNotNull(TEXT("first duplicate alias exists"), UaiJson::Find(Tracks->Values, TEXT("Shared")));
+	TestNotNull(TEXT("second duplicate alias exists"), UaiJson::Find(Tracks->Values, TEXT("Shared2")));
+	TestNotNull(TEXT("literal suffix collision remains a third editable track"), UaiJson::Find(Tracks->Values, TEXT("Shared22")));
 	TestFalse(TEXT("ordinary track omits captured identity"),
 		Tracks->GetObjectField(TEXT("Shared2"))->HasField(TEXT("track_ref")));
 	auto Source = MakeShared<FJsonObject>(); Source->SetStringField(TEXT("kind"), TEXT("directory")); Source->SetStringField(TEXT("path"), Workspace);
@@ -4236,8 +4237,9 @@ bool FUeAgentSequenceBindingIdentityTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("ordinary bindings are one keyed collection"), Bindings.IsValid())) return false;
 	TArray<FString> SharedAliases;
 	for (const auto& Pair : Bindings->Values) {
+		const FString& PairName = UaiJson::Name(Pair.Key);
 		const auto Record = Pair.Value->AsObject(); TestFalse(TEXT("ordinary binding omits native identity"), Record->HasField(TEXT("binding_ref")));
-		if (Pair.Key.StartsWith(TEXT("Shared"))) SharedAliases.Add(Pair.Key);
+		if (PairName.StartsWith(TEXT("Shared"))) SharedAliases.Add(PairName);
 	}
 	SharedAliases.Sort();
 	if (!TestEqual(TEXT("duplicate and literal suffix names receive three readable aliases"), SharedAliases.Num(), 3)) return false;
@@ -4719,7 +4721,7 @@ static bool RunSequenceBindingDependencies(FAutomationTestBase& Test, bool bMeta
 					&& !Sequence->GetOutermost()->IsDirty() && PreservedObjects(0) && FFileHelper::LoadFileToArray(DiskAfter, *Filename) && DiskAfter == DiskBefore)) return false;
 			if (!Export()) return false;
 		}
-		TArray<FString> TrackKeys; RootTracks->Values.GetKeys(TrackKeys);
+		TArray<FString> TrackKeys; UaiJson::GetKeys(RootTracks->Values, TrackKeys);
 		if (!TrackKeys.Remove(TEXT("CascadeRoot")) || TrackKeys.Num() != 1) return false;
 		auto Parent = MakeShared<FJsonObject>(); Parent->SetStringField(TEXT("name"), TEXT("CreatedParent")); Folders->SetObjectField(TEXT("CreatedParent"), Parent);
 		auto Child = MakeShared<FJsonObject>(); Child->SetStringField(TEXT("name"), TEXT("CreatedChild")); Child->SetStringField(TEXT("parent"), TEXT("CreatedParent"));

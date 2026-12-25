@@ -1,5 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 #include "Domains/Reflection/Authoring/UeAgentStaticMeshAuthoringState.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringProfileState.h"
 
 #include "Dom/JsonObject.h"
@@ -167,8 +168,8 @@ bool Validate(const TSharedPtr<FJsonValue>& Value, UE::UAI::Contract::FDiagnosti
         if (Field.Key != TEXT("collision") && Field.Key != TEXT("build_settings") && Field.Key != TEXT("sockets"))
             return InputFailure(OutError, Value, TEXT("static_mesh_structure_unknown_field"),
                 TEXT("This field is not supported in static mesh structure."),
-                TEXT("/") + Field.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
-                MakeShared<FJsonValueString>(Field.Key),
+                TEXT("/") + UaiJson::Name(Field.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
+                MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)),
                 MakeShared<FJsonValueString>(TEXT("collision, build_settings, or sockets")));
     if (const auto Collision = Value->AsObject()->TryGetField(TEXT("collision")))
     {
@@ -329,7 +330,7 @@ bool Apply(UStaticMesh& Mesh, const TSharedPtr<FJsonValue>& Value, UE::UAI::Cont
         TSet<FName> DesiredNames;
         for (const auto& Item : Resolved->AsObject()->Values) DesiredNames.Add(FName(*Item.Key));
         for (UStaticMeshSocket* Socket : Mesh.Sockets) if (DesiredNames.Contains(Socket->SocketName)) DesiredSockets.Add(Socket);
-        TArray<FString> Names; Resolved->AsObject()->Values.GetKeys(Names); Names.Sort();
+        TArray<FString> Names; UaiJson::GetKeys(Resolved->AsObject()->Values, Names); Names.Sort();
         for (const FString& Name : Names)
         {
             const auto Record = Resolved->AsObject()->GetObjectField(Name);

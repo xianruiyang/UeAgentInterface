@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringExport/UeAgentExportPublisher.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/ArtifactPublisher/UeAgentArtifactPublisher.h"
 #include "Core/ArtifactPublisher/UeAgentArtifactPublisherTestHooks.h"
@@ -397,7 +398,7 @@ namespace
 				TEXT("The export ownership record has no string publisher identifier."), Target, TEXT("/publisher_owner_id"));
 			CurrentError.Source.SourceUnit = C8fOwnerMarker;
 			CurrentError.ActualValuePresent = Owner->Values.Contains(TEXT("publisher_owner_id"));
-			CurrentError.ActualEvidence = Owner->Values.FindRef(TEXT("publisher_owner_id"));
+			CurrentError.ActualEvidence = UaiJson::FindRef(Owner->Values, TEXT("publisher_owner_id"));
 			CurrentError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("a string"));
 		}
 		FString LegacyText;

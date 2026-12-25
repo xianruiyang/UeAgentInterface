@@ -2,7 +2,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
-#include "Animation/SkinWeightProfile.h"
+#include "Compatibility/UeAgentSkinWeightProfile.h"
 #include "Animation/MorphTarget.h"
 #include "Composition/DestructiveImport/UeAgentDestructiveImportActivation.h"
 #include "Curves/CurveFloat.h"

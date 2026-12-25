@@ -310,7 +310,7 @@ namespace
 		{
 			return false;
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+		for (const auto& Field : Object->Values)
 		{
 			if (!Field.Value.IsValid())
 			{

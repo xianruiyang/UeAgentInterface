@@ -1,4 +1,5 @@
 #include "Domains/Animation/Authoring/UeAgentAnimationMontageStructure.h"
+#include "UeAgentJsonFields.h"
 
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimCompositeBase.h"
@@ -102,7 +103,7 @@ bool ApplySettings(T& Record, UAnimMontage& Asset, const FJsonObject& Row, UE::U
   TArray<TSharedPtr<FJsonValue>> Descriptors;
   for (const auto& Field : (*Fields)->Values) {
     auto Descriptor = MakeShared<FJsonObject>();
-    Descriptor->SetStringField(TEXT("property_path"), Field.Key);
+    Descriptor->SetStringField(TEXT("property_path"), UaiJson::Name(Field.Key));
     Descriptor->SetField(TEXT("value"), Field.Value);
     Descriptors.Add(MakeShared<FJsonValueObject>(Descriptor));
   }

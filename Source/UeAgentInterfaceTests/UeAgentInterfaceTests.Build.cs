@@ -19,10 +19,17 @@ public class UeAgentInterfaceTests : ModuleRules
 			}
 		);
 
+		// Cascade became a separate plugin in UE 5.9.
+		if (System.IO.File.Exists(System.IO.Path.Combine(EngineDirectory, "Plugins/FX/Cascade/Source/CascadeRuntime/CascadeRuntime.Build.cs")))
+		{
+			PrivateDependencyModuleNames.Add("CascadeRuntime");
+		}
+
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
 			{
 				"UeAgentInterface",
+				"UeAgentAssetAuthoring",
 				"Core",
 				"CoreUObject",
 				"Engine",

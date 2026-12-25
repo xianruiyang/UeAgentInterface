@@ -1,4 +1,5 @@
 #include "DomainAdapters/Sequence/UeAgentSequenceMotionEvaluation.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "ControlRig.h"
@@ -9,6 +10,7 @@
 #include "LevelSequenceActor.h"
 #include "LevelSequencePlayer.h"
 #include "MovieScene.h"
+#include "Utilities/AuthoringCore/UeAgentMovieSceneBindingName.h"
 #include "Rigs/RigHierarchy.h"
 #include "Sequencer/MovieSceneControlRigParameterSection.h"
 #include "UObject/Package.h"
@@ -21,7 +23,11 @@ bool FEvaluation::Control(const FRigTarget& Target,FName Name,FTransform& World,
 	for (auto* Section:Target.Sections)
 	{
 		if (!Section->GetRange().Contains(Current.FloorToFrame())) continue;
+		#if UE_VERSION_OLDER_THAN(5, 9, 0)
 		auto* Rig=Section->GetControlRig(WorldContext->IsGameWorld() ? WorldContext : nullptr);
+#else
+		auto* Rig=WorldContext->IsGameWorld() ? Section->GetControlRig(WorldContext,BoundObject(Target.BindingId)) : Section->GetControlRig();
+#endif
 		if (!Rig || !Rig->GetObjectBinding()) continue;
 		auto* Object=Cast<USceneComponent>(Rig->GetObjectBinding()->GetBoundObject());
 		auto* ControlElement=Rig->FindControl(Name);
@@ -61,7 +67,7 @@ bool FEvaluation::Reference(const FString& Name,const FRigTarget* Local,FTransfo
 	}
 	for (const auto& B:Sequence.GetMovieScene()->GetBindings())
 	{
-		if (B.GetName()!=Name || !Player) continue;
+		if (!Player || UeAgentTimeline::NativeBindingName(*Sequence.GetMovieScene(), B) != Name) continue;
 		auto* Bound=BoundObject(B.GetObjectGuid());
 		if (!Bound) return false;
 		if (const auto* A=Cast<AActor>(Bound)) {World=A->GetActorTransform(); if (Component) *Component=A->GetRootComponent(); return true;}
@@ -75,7 +81,11 @@ bool FEvaluation::Bones(const FRigTarget& Target,const TArray<FName>& Names,TArr
 	for (auto* Section:Target.Sections)
 	{
 		if (!Section->GetRange().Contains(Current.FloorToFrame())) continue;
+		#if UE_VERSION_OLDER_THAN(5, 9, 0)
 		auto* Rig=Section->GetControlRig(WorldContext->IsGameWorld() ? WorldContext : nullptr);
+#else
+		auto* Rig=WorldContext->IsGameWorld() ? Section->GetControlRig(WorldContext,BoundObject(Target.BindingId)) : Section->GetControlRig();
+#endif
 		auto* Mesh=Rig && Rig->GetObjectBinding() ? Cast<USkeletalMeshComponent>(Rig->GetObjectBinding()->GetBoundObject()) : nullptr;
 		if (!Mesh || !Mesh->IsRegistered() || Mesh->GetWorld()!=WorldContext || Mesh->LeaderPoseComponent.IsValid()) continue;
 		Mesh->RefreshBoneTransforms();

@@ -1,4 +1,11 @@
 #include "DomainAdapters/AssetSimple/UeAgentProfileItemLayout.h"
+#include "QueryOwners/AiBehavior/UeAgentAiBehaviorCandidateQuery.h"
+#include "Core/Contract/UeAgentDiagnostic.h"
+#include "Domains/StateTree/Authoring/UeAgentStateTreeDocument.h"
+#include "Domains/SmartObject/Authoring/UeAgentSmartObjectDocument.h"
+#include "StateTree.h"
+#include "SmartObjectDefinition.h"
+#include "UeAgentJsonFields.h"
 #include "UObject/Package.h"
 
 namespace UE::UAI::DomainAdapters::AssetSimple
@@ -48,7 +55,7 @@ bool RestoreFields(const FObject& Fields,const FObject& Original,FObject& Result
 		if (auto Authored=Fields->TryGetField(Name)) Row->SetField(TEXT("value"),Authored);
 		Restored.Add(MakeShared<FJsonValueObject>(Row));
 	}
-	for (const auto& Pair:Fields->Values) if (!Known.Contains(Pair.Key)) return Invalid(Issue,TEXT("The field does not exist on this native item type."));
+	for (const auto& Pair:Fields->Values) if (!Known.Contains(UaiJson::Name(Pair.Key))) return Invalid(Issue,TEXT("The field does not exist on this native item type."));
 	Result=Copy(Original);
 	Result->SetArrayField(TEXT("properties"),Restored);
 	return true;
@@ -63,9 +70,9 @@ void FProfileItemLayout::Project(const FObject& State,const FObject& Previous,FO
 	TMap<FString,FString> Prior;
 	TSet<FString> Reserved;
 	if (Previous) for (const auto& Row:Previous->Values) if (Items->HasField(Row.Value->AsString()))
-	{ Prior.Add(Row.Value->AsString(),Row.Key);Reserved.Add(Row.Key); }
+	{ Prior.Add(Row.Value->AsString(),UaiJson::Name(Row.Key));Reserved.Add(UaiJson::Name(Row.Key)); }
 	TArray<FString> Keys;
-	Items->Values.GetKeys(Keys);
+	UaiJson::GetKeys(Items->Values, Keys);
 	Keys.Sort([&](const FString& A,const FString& B){
 		const auto Left=Items->GetObjectField(A),Right=Items->GetObjectField(B);
 		const int32 OrderA=Left->GetIntegerField(TEXT("index")),OrderB=Right->GetIntegerField(TEXT("index"));
@@ -98,6 +105,90 @@ void FProfileItemLayout::Project(const FObject& State,const FObject& Previous,FO
 	}
 	Document->SetObjectField(TEXT("items"),Published);
 }
+bool FProfileItemLayout::Find(const FJsonObject& Request,const TArray<FString>& Key,FObject& Out,AssetEdit::FIssue& Issue) const
+{
+	using namespace QueryOwners::AiBehavior;
+	const bool IsFunction = NativeOwner->IsA<UStateTree>();
+	FAiBehaviorCandidateContext Context;
+	Context.bTargetMenu=true;
+	Context.ParentAlias=Key.Num()>2 ? Key[2] : TEXT("root");
+	if (Context.ParentAlias!=TEXT("root"))
+		FGuid::Parse(Field(Bindings,*Context.ParentAlias),Context.StateTreeParentId);
+	if (IsFunction)
+	{
+		Context.AttachmentKind=TEXT("property_function");
+		Context.TargetPath=Key[4];
+		// Draft properties qualify a leaf by the storage object. StateTree's binding owner
+		// already identifies the instance, so pass the native relative path to its resolver.
+		Context.TargetPath.RemoveFromStart(TEXT("instance."));
+	}
+	else if (Key.Num()==4) Context.AttachmentKind=Key[3];
+	FString Search;
+	Request.TryGetStringField(TEXT("text"),Search);
+	FAiBehaviorCandidateQueryResult Menu;
+	Contract::FDiagnostic Error;
+	if (!TryQueryAiBehaviorCandidates(*NativeOwner,Search,Menu,Error,{},Context))
+	{Issue.Code=Error.Code;Issue.Message=Error.PublicMessage;return false;}
+	TMap<FString,int32> Counts;
+	for (const auto& Item:Menu.Candidates) ++Counts.FindOrAdd(Item.Name);
+	const FObject* At=nullptr;
+	Request.TryGetObjectField(TEXT("at"),At);
+	bool Include=false;
+	Request.TryGetBoolField(TEXT("template"),Include);
+	TArray<FValue> Rows;
+	for (const auto& Item:Menu.Candidates)
+	{
+		const FString Output=Item.SelectionFields.FindRef(TEXT("output"));
+		const FString Type=Item.SelectionFields.FindRef(TEXT("type"));
+		auto Row=MakeShared<FJsonObject>();
+		Row->SetStringField(TEXT("name"),Item.Name);
+		if (Counts.FindRef(Item.Name)>1 && !Type.IsEmpty()) Row->SetStringField(TEXT("type"),Type);
+		if (!Output.IsEmpty()) Row->SetStringField(TEXT("output"),Output);
+		if (!Item.bSupported) Row->SetStringField(TEXT("pending"),Item.SupportReason);
+		else if (At && Include)
+		{
+			auto Where=MakeShared<FJsonObject>(**At);
+			Where->SetArrayField(TEXT("key"),{MakeShared<FJsonValueString>(Key[0]),MakeShared<FJsonValueString>(TEXT("items"))});
+			auto Candidate=MakeShared<FJsonObject>();
+			Candidate->SetStringField(TEXT("name"),Item.Name);
+			if (Counts.FindRef(Item.Name)>1 && !Type.IsEmpty())
+			{
+				auto Selection=MakeShared<FJsonObject>();
+				Selection->SetStringField(TEXT("type"),Type);
+				Candidate->SetObjectField(TEXT("select"),Selection);
+			}
+			FString Alias=Item.Name;
+			for (int32 N=2; Bindings->HasField(Alias); ++N) Alias=Item.Name+FString::FromInt(N);
+			auto Entry=MakeShared<FJsonObject>();
+			auto NewItem=MakeShared<FJsonObject>();
+			NewItem->SetObjectField(TEXT("candidate"),Candidate);
+			if (Item.Kind!=TEXT("smart_object_binding")) NewItem->SetStringField(TEXT("parent"),Context.ParentAlias);
+			Entry->SetObjectField(Alias,NewItem);
+			if (IsFunction)
+			{
+				NewItem->SetStringField(TEXT("placement"),Context.AttachmentKind);
+				auto Binding=MakeShared<FJsonObject>();
+				auto Choice=MakeShared<FJsonObject>();
+				Choice->SetStringField(TEXT("name"),TEXT("Binding"));
+				Binding->SetObjectField(TEXT("candidate"),Choice);
+				Binding->SetStringField(TEXT("source"),Alias);
+				Binding->SetStringField(TEXT("source_path"),Output);
+				Binding->SetStringField(TEXT("target"),Context.ParentAlias);
+				Binding->SetStringField(TEXT("target_path"),Context.TargetPath);
+				FString Link=Alias+TEXT("Binding");
+				for (int32 N=2; Bindings->HasField(Link); ++N) Link=Alias+TEXT("Binding")+FString::FromInt(N);
+				Entry->SetObjectField(Link,Binding);
+			}
+			Row->SetObjectField(TEXT("entry"),Entry);
+			Row->SetObjectField(TEXT("into"),Where);
+		}
+		Rows.Add(MakeShared<FJsonValueObject>(Row));
+	}
+	Out=MakeShared<FJsonObject>();
+	Out->SetArrayField(TEXT("items"),MoveTemp(Rows));
+	return true;
+}
+
 bool FProfileItemLayout::ToNative(const FObject& Document,FValue& Native,AssetEdit::FIssue& Issue)
 {
 	const FObject* Authored=nullptr;
@@ -105,6 +196,31 @@ bool FProfileItemLayout::ToNative(const FObject& Document,FValue& Native,AssetEd
 	const auto Existing=Original->GetObjectField(TEXT("items"));
 	auto Result=Copy(Original);
 	auto Items=MakeShared<FJsonObject>();
+	auto* Tree=Cast<UStateTree>(NativeOwner.Get());
+	auto* Definition=Cast<USmartObjectDefinition>(NativeOwner.Get());
+	TMap<FString,FObject> Defaults;
+	TMap<FString,FString> ChangedBindings;
+	TMap<FString,int32> NextIndices;
+	auto Group=[](const FObject& Item)
+	{
+		return Field(Item,TEXT("kind")) + TEXT("|") + Field(Item,TEXT("parent")) + TEXT("|") + Field(Item,TEXT("placement"));
+	};
+	for (const auto& Pair:Existing->Values)
+	{
+		const auto Row=Pair.Value->AsObject();
+		int32 Index=0;
+		if (Row->TryGetNumberField(TEXT("index"),Index))
+		{
+			int32& Next=NextIndices.FindOrAdd(Group(Row));
+			Next=FMath::Max(Next,Index+1);
+		}
+	}
+	auto Failure=[&](const FString& Key,const Contract::FDiagnostic& Error)
+	{
+		Issue.Code=Error.Code;Issue.Message=Error.PublicMessage;
+		Issue.Key={Tree?TEXT("state_tree"):TEXT("smart_object"),TEXT("items"),Key};
+		return false;
+	};
 	for (const auto& FieldValue:Document->Values) if (FieldValue.Key!=TEXT("items")) Result->SetField(FieldValue.Key,FieldValue.Value);
 	for (const auto& Pair:(*Authored)->Values)
 	{
@@ -112,20 +228,63 @@ bool FProfileItemLayout::ToNative(const FObject& Document,FValue& Native,AssetEd
 		if (!Pair.Value->TryGetObject(Row)) return Invalid(Issue,TEXT("A tree item requires a named declaration."));
 		if (!Bindings->HasField(Pair.Key))
 		{
-			const auto Kind=Field(*Row,TEXT("kind"));
+			const FString Key=UaiJson::Name(Pair.Key);
+			FObject Seed;
+			if ((*Row)->HasField(TEXT("candidate")))
+			{
+				Contract::FDiagnostic Error;
+				if (Tree)
+				{
+					FGuid Receiver;
+					FString TargetPath,Output;
+					if (Field(*Row,TEXT("placement"))==TEXT("property_function"))
+					{
+						for(const auto& Entry:(*Authored)->Values)
+						{
+							const FObject* Binding=nullptr;
+							if (!Entry.Value->TryGetObject(Binding) || Field(*Binding,TEXT("source"))!=Key) continue;
+							const FString TargetId=Field(Bindings, *Field(*Binding,TEXT("target")));
+							if (Existing->HasField(TargetId)) FGuid::Parse(TargetId,Receiver);
+							TargetPath=Field(*Binding,TEXT("target_path"));
+							Output=Field(*Binding,TEXT("source_path"));
+							break;
+						}
+					}
+					FObject Parameters;
+					if (!UeAgentStateTreeAuthoring::BuildDraftTreeItem(*Tree,Key,*Row,Receiver,TargetPath,Output,Seed,Parameters,Error))
+						return Failure(Key,Error);
+					if (Parameters) Items->SetObjectField(Field(Parameters,TEXT("id")),Parameters);
+				}
+				else if (Definition)
+				{
+					const FString Parent = Field(*Row, TEXT("parent"));
+					FGuid Slot;
+					const FString ParentId = Field(Bindings, *Parent);
+					if (Existing->HasField(ParentId)) FGuid::Parse(ParentId, Slot);
+					if (!UeAgentSmartObjectAuthoring::BuildDraftDefinitionItem(*Definition, Key, *Row, Slot, Seed, Error))
+						return Failure(Key,Error);
+				}
+				if (!Seed) return Invalid(Issue,TEXT("No native item defaults exist at this location."));
+				Defaults.Add(Key,Seed);
+			}
+			const auto Kind=Field(Seed?Seed:*Row,TEXT("kind"));
 			const auto Id=FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
-			Bindings->SetStringField(Pair.Key,Kind==TEXT("color") ? TEXT("color:")+Id : Id);
+			const auto NativeId=Seed ? Field(Seed,TEXT("id")) : FString();
+			Bindings->SetStringField(Pair.Key,!NativeId.IsEmpty()?NativeId:Kind==TEXT("color") ? TEXT("color:")+Id : Id);
 		}
 	}
 	for (const auto& Pair:(*Authored)->Values)
 	{
 		const auto Source=Pair.Value->AsObject();
-		const auto Kind=Field(Source,TEXT("kind"));
+		const FString AliasKey=UaiJson::Name(Pair.Key);
+		const auto Seed=Defaults.FindRef(AliasKey);
+		const auto Kind=Field(Seed?Seed:Source,TEXT("kind"));
 		auto Id=Bindings->GetStringField(Pair.Key);
 		const FObject* Before=nullptr;
 		Existing->TryGetObjectField(Id,Before);
-		auto Row=Before ? Copy(*Before) : MakeShared<FJsonObject>();
-		for (const auto& Val:Source->Values) if (Val.Key!=TEXT("properties")) Row->SetField(Val.Key,Val.Value);
+		auto Row=Before ? Copy(*Before) : Seed ? Copy(Seed) : MakeShared<FJsonObject>();
+		for (const auto& Val:Source->Values)
+			if (Val.Key!=TEXT("properties") && Val.Key!=TEXT("candidate")) Row->SetField(Val.Key,Val.Value);
 		for (const auto* Ref:References)
 		{
 			const auto Alias=Field(Source,Ref);
@@ -136,10 +295,23 @@ bool FProfileItemLayout::ToNative(const FObject& Document,FValue& Native,AssetEd
 				Row->SetStringField(Ref,Target);
 			}
 		}
+		if (Seed && !Source->HasField(TEXT("index")))
+			Row->SetNumberField(TEXT("index"),NextIndices.FindOrAdd(Group(Row))++);
+		if (Tree && Kind==TEXT("binding"))
+		{
+			Contract::FDiagnostic Error;
+			bool bChanged = false;
+			if (!UeAgentStateTreeAuthoring::UpdateDraftBindingPaths(Row,Before?*Before:nullptr,bChanged,Error)) return Failure(AliasKey,Error);
+			if (bChanged) ChangedBindings.Add(AliasKey, Before ? Id : TEXT("binding:")+Field(Row,TEXT("target"))+TEXT(":")+Field(Row,TEXT("target_path")));
+		}
 		if (Kind==TEXT("behavior"))
 		{
 			Id=TEXT("behavior:")+Field(Row,TEXT("parent"))+TEXT(":")+LexToString(Row->GetIntegerField(TEXT("index")));
-			if (!Before) Row->SetStringField(TEXT("object_name"),Field(Row,TEXT("class_path")).IsEmpty() ? FString() : MakeUniqueObjectName(GetTransientPackage(),UObject::StaticClass(),TEXT("Behavior")).ToString());
+			// Seed is the actual native default, including the unique inline behavior name.
+			// A transient-package counter can restart and alias an existing saved child.
+			if (!Before && !Seed)
+				Row->SetStringField(TEXT("object_name"), Field(Row,TEXT("class_path")).IsEmpty() ? FString()
+					: TEXT("Behavior_") + FGuid::NewGuid().ToString(EGuidFormats::Digits));
 		}
 		if (Kind==TEXT("binding") && !Before) Id=TEXT("binding:")+Field(Row,TEXT("target"))+TEXT(":" )+Field(Row,TEXT("target_path"));
 		Row->SetStringField(TEXT("id"),Id);
@@ -149,7 +321,8 @@ bool FProfileItemLayout::ToNative(const FObject& Document,FValue& Native,AssetEd
 		{
 			const FObject* Descriptor=nullptr;
 			FObject Restored;
-			if (!Before || !(*Before)->TryGetObjectField(TEXT("properties"),Descriptor))
+			const auto SourceItem=Before ? *Before : Seed;
+			if (!SourceItem || !SourceItem->TryGetObjectField(TEXT("properties"),Descriptor))
 			{ if (!(*Fields)->Values.IsEmpty()) return Invalid(Issue,TEXT("Save the native item to expose its concrete properties.")); }
 			else if (!RestoreFields(*Fields,*Descriptor,Restored,Issue)) return false;
 			else Row->SetObjectField(TEXT("properties"),Restored);
@@ -158,6 +331,13 @@ bool FProfileItemLayout::ToNative(const FObject& Document,FValue& Native,AssetEd
 	}
 	Result->SetObjectField(TEXT("items"),Items);
 	Native=MakeShared<FJsonValueObject>(Result);
+	if (Tree && !ChangedBindings.IsEmpty())
+	{
+		FString BadKey;
+		Contract::FDiagnostic Error;
+		if (!UeAgentStateTreeAuthoring::ResolveDraftBindings(*Tree,Native,ChangedBindings,BadKey,Error))
+			return Failure(BadKey,Error);
+	}
 	return true;
 }
 }

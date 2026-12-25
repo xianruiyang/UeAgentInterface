@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentContract.h"
 #include "Core/Contract/UeAgentContractJson.h"
@@ -107,7 +108,7 @@ namespace
 					return nullptr;
 				}
 				const TSharedPtr<FJsonValue>* Definition =
-					Examples->Values.Find(ExampleName);
+					UaiJson::Find(Examples->Values, ExampleName);
 				if (!Definition || !Definition->IsValid())
 				{
 					OutError = TEXT("world_spatial_example_missing:")
@@ -132,7 +133,7 @@ namespace
 
 			const TSharedPtr<FJsonObject> Expanded =
 				MakeShared<FJsonObject>();
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+			for (const auto& Pair
 				: Object->Values)
 			{
 				TSharedPtr<FJsonValue> ExpandedField = ExpandExample(
@@ -188,7 +189,7 @@ namespace
 		TSet<FString> Result;
 		if (Object.IsValid())
 		{
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+			for (const auto& Pair
 				: Object->Values)
 			{
 				Result.Add(Pair.Key);

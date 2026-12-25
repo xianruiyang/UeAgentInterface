@@ -22,6 +22,8 @@ namespace UeAgentBlueprintAuthoring
 
 	/** Human-readable node identity shared by state export and scoped queries. */
 	UEAGENTINTERFACE_API FString NodeSemanticName(const UEdGraphNode& Node);
+	/** Graph-scoped internal identity for UE factory defaults before first save. */
+	UEAGENTINTERFACE_API FString FactoryNodeReference(const UEdGraphNode& Node);
 	/** Native lookup for the same node-local pin aliases used by HJSON. */
 	UEAGENTINTERFACE_API bool BuildPinAliasLookup(
 		const UEdGraphNode& Node, TMap<FString, UEdGraphPin*>& OutPins, UE::UAI::Contract::FDiagnostic& OutError);

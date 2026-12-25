@@ -1,5 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 #include "Domains/Level/Authoring/UeAgentLevelWorldTopology.h"
+#include "UeAgentJsonFields.h"
 
 #include "Domains/Level/Authoring/UeAgentLevelAuthoringSpatial.h"
 #include "Dom/JsonObject.h"
@@ -147,7 +148,7 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
   Desired = CaptureWorldTopology(World);
   for (const auto& Field : Extension->Values)
     if (Field.Key != TEXT("streaming_levels") && Field.Key != TEXT("world_partition") && Field.Key != TEXT("data_layers"))
-      return Fail(Error, *Extension, Field.Key, TEXT("Unknown Level world state field."));
+      return Fail(Error, *Extension, UaiJson::Name(Field.Key), TEXT("Unknown Level world state field."));
   if (Extension->HasField(TEXT("streaming_levels"))) {
     const TSharedPtr<FJsonObject>* Levels = nullptr;
     if (!Extension->TryGetObjectField(TEXT("streaming_levels"), Levels))
@@ -156,16 +157,17 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
       return Fail(Error, *Extension, TEXT("streaming_levels"), TEXT("Legacy streaming relations require a non-partitioned World."));
     auto Normalized = MakeShared<FJsonObject>();
     for (const auto& Pair : (*Levels)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       // Workspace omissions preserve baseline state. An explicit null row is
       // the request to unlink a map while retaining its package and contents.
       if (Pair.Value->Type == EJson::Null) continue;
-      if (!FPackageName::IsValidLongPackageName(Pair.Key) || Pair.Key == World.GetPackage()->GetName()
-          || !FPackageName::DoesPackageExist(Pair.Key) || Pair.Value->Type != EJson::Object)
-        return Fail(Error, **Levels, Pair.Key, TEXT("Each relation must reference an existing distinct map package and contain an object."));
-      UWorld* Map = LoadObject<UWorld>(nullptr, *(Pair.Key + TEXT(".") + FPackageName::GetShortName(Pair.Key)));
+      if (!FPackageName::IsValidLongPackageName(PairName) || PairName == World.GetPackage()->GetName()
+          || !FPackageName::DoesPackageExist(PairName) || Pair.Value->Type != EJson::Object)
+        return Fail(Error, **Levels, PairName, TEXT("Each relation must reference an existing distinct map package and contain an object."));
+      UWorld* Map = LoadObject<UWorld>(nullptr, *(PairName + TEXT(".") + FPackageName::GetShortName(PairName)));
       if (!Map || !Map->PersistentLevel || Map->GetWorldPartition())
-        return Fail(Error, **Levels, Pair.Key, TEXT("A streaming relation requires an existing non-partitioned map."));
-      ULevelStreaming* Existing = FindStreaming(World, Pair.Key);
+        return Fail(Error, **Levels, PairName, TEXT("A streaming relation requires an existing non-partitioned map."));
+      ULevelStreaming* Existing = FindStreaming(World, PairName);
       auto Row = Existing ? CaptureStreaming(*Existing) : MakeShared<FJsonObject>();
       if (!Existing) {
         Row->SetStringField(TEXT("streaming_class"), ULevelStreamingDynamic::StaticClass()->GetPathName());
@@ -178,7 +180,7 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
         if (Field.Key != TEXT("streaming_class") && Field.Key != TEXT("editor_visible")
             && Field.Key != TEXT("initially_loaded") && Field.Key != TEXT("initially_visible") && Field.Key != TEXT("transform")
             && Field.Key != TEXT("streaming_volumes"))
-          return Fail(Error, *Input, Field.Key, TEXT("Unknown streaming relation field; Editor loaded state is not a persistent streaming setting."));
+          return Fail(Error, *Input, UaiJson::Name(Field.Key), TEXT("Unknown streaming relation field; Editor loaded state is not a persistent streaming setting."));
         Row->SetField(Field.Key, Field.Value);
       }
       FString ClassPath;
@@ -241,12 +243,13 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
       return Fail(Error, *Extension, TEXT("data_layers"), TEXT("Data Layer instances require a partitioned map and an object keyed by asset object path."));
     auto Layers = Desired->GetObjectField(TEXT("data_layers"));
     for (const auto& Pair : (*Input)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       UDataLayerAsset* Asset = LoadObject<UDataLayerAsset>(nullptr, *Pair.Key);
-      if (!Asset || Asset->GetClass() != UDataLayerAsset::StaticClass() || Asset->GetPathName() != Pair.Key || Pair.Value->Type != EJson::Object)
-        return Fail(Error, **Input, Pair.Key, TEXT("Each entry requires an existing DataLayerAsset object path and state object. Private/external layers and deletion are not supported by this field."));
-      UDataLayerInstance* Existing = FindDataLayer(World, Pair.Key);
+      if (!Asset || Asset->GetClass() != UDataLayerAsset::StaticClass() || Asset->GetPathName() != PairName || Pair.Value->Type != EJson::Object)
+        return Fail(Error, **Input, PairName, TEXT("Each entry requires an existing DataLayerAsset object path and state object. Private/external layers and deletion are not supported by this field."));
+      UDataLayerInstance* Existing = FindDataLayer(World, PairName);
       if (Existing && Existing->IsReadOnly())
-        return Fail(Error, **Input, Pair.Key, TEXT("The selected Data Layer instance is read-only."));
+        return Fail(Error, **Input, PairName, TEXT("The selected Data Layer instance is read-only."));
       auto Row = Existing ? CaptureDataLayer(*Existing) : MakeShared<FJsonObject>();
       if (!Existing) {
         Row->SetBoolField(TEXT("initially_visible"), true);
@@ -254,15 +257,16 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
       }
       const auto Fields = Pair.Value->AsObject();
       for (const auto& Field : Fields->Values) {
+        const FString& FieldName = UaiJson::Name(Field.Key);
         if (Field.Key == TEXT("initially_visible")) {
           bool Value;
-          if (!Field.Value->TryGetBool(Value)) return Fail(Error, *Fields, Field.Key, TEXT("Expected a boolean."));
+          if (!Field.Value->TryGetBool(Value)) return Fail(Error, *Fields, FieldName, TEXT("Expected a boolean."));
         } else if (Field.Key == TEXT("initial_runtime_state")) {
           FString Value;
           if (!Asset->IsRuntime() || !Field.Value->TryGetString(Value)
               || (Value != TEXT("Unloaded") && Value != TEXT("Loaded") && Value != TEXT("Activated")))
-            return Fail(Error, *Fields, Field.Key, TEXT("A Runtime Data Layer requires Unloaded, Loaded or Activated."));
-        } else return Fail(Error, *Fields, Field.Key, TEXT("Unknown persistent Data Layer state. Temporary loaded/visible state belongs to the Editor session."));
+            return Fail(Error, *Fields, FieldName, TEXT("A Runtime Data Layer requires Unloaded, Loaded or Activated."));
+        } else return Fail(Error, *Fields, FieldName, TEXT("Unknown persistent Data Layer state. Temporary loaded/visible state belongs to the Editor session."));
         Row->SetField(Field.Key, Field.Value);
       }
       Layers->SetObjectField(Pair.Key, Row);
@@ -274,10 +278,11 @@ bool FWorldTopologyEdit::Prepare(UWorld& World, const TSharedPtr<const FJsonObje
       return Fail(Error, *Extension, TEXT("world_partition"), TEXT("World Partition settings require an existing partitioned map."));
     auto Settings = Desired->GetObjectField(TEXT("world_partition"));
     for (const auto& Pair : (*Input)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       if (Pair.Key == TEXT("streaming_enabled")) {
         bool Value;
-        if (!Pair.Value->TryGetBool(Value)) return Fail(Error, **Input, Pair.Key, TEXT("Expected a boolean."));
-      } else return Fail(Error, **Input, Pair.Key, TEXT("Unknown World Partition setting."));
+        if (!Pair.Value->TryGetBool(Value)) return Fail(Error, **Input, PairName, TEXT("Expected a boolean."));
+      } else return Fail(Error, **Input, PairName, TEXT("Unknown World Partition setting."));
       Settings->SetField(Pair.Key, Pair.Value);
     }
   }
@@ -291,13 +296,14 @@ bool FWorldTopologyEdit::ApplyState(UWorld& World, const TSharedPtr<FJsonObject>
     UDataLayerEditorSubsystem* EditorLayers = GEditor ? GEditor->GetEditorSubsystem<UDataLayerEditorSubsystem>() : nullptr;
     if (!EditorLayers) return Fail(Error, *State, TEXT("data_layers"), TEXT("The Data Layer Editor subsystem is unavailable."));
     for (const auto& Pair : (*Layers)->Values) {
-      UDataLayerInstance* Layer = FindDataLayer(World, Pair.Key);
+      const FString& PairName = UaiJson::Name(Pair.Key);
+      UDataLayerInstance* Layer = FindDataLayer(World, PairName);
       if (!Layer) {
         FDataLayerCreationParameters Parameters;
         Parameters.DataLayerAsset = LoadObject<UDataLayerAsset>(nullptr, *Pair.Key);
         Parameters.WorldDataLayers = World.GetWorldDataLayers();
         Layer = EditorLayers->CreateDataLayerInstance(Parameters);
-        if (!Layer) return Fail(Error, **Layers, Pair.Key, TEXT("Unreal could not create the Data Layer instance."));
+        if (!Layer) return Fail(Error, **Layers, PairName, TEXT("Unreal could not create the Data Layer instance."));
         CreatedDataLayers.Add(Layer);
       }
       const auto Row = Pair.Value->AsObject();
@@ -333,11 +339,12 @@ bool FWorldTopologyEdit::ApplyState(UWorld& World, const TSharedPtr<FJsonObject>
     }
   }
   for (const auto& Pair : Levels->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     const auto Row = Pair.Value->AsObject();
-    ULevelStreaming* Streaming = FindStreaming(World, Pair.Key);
+    ULevelStreaming* Streaming = FindStreaming(World, PairName);
     if (Streaming && FJsonValue::CompareEqual(FJsonValueObject(CaptureStreaming(*Streaming)),*Pair.Value)) continue;
     if (!Streaming) {
-      if (const auto* Previous = Removed.Find(Pair.Key); Previous && Previous->IsValid()) {
+      if (const auto* Previous = Removed.Find(PairName); Previous && Previous->IsValid()) {
         Streaming = Previous->Get();
         World.AddStreamingLevel(Streaming);
         if (ULevel* Loaded = Streaming->GetLoadedLevel(); Loaded && !Loaded->bAlreadyMovedActors) {
@@ -350,7 +357,7 @@ bool FWorldTopologyEdit::ApplyState(UWorld& World, const TSharedPtr<FJsonObject>
       }
     }
     if (!Streaming || !Streaming->GetLoadedLevel())
-      return Fail(Error, *Levels, Pair.Key, TEXT("Unreal could not load the requested streaming map."));
+      return Fail(Error, *Levels, PairName, TEXT("Unreal could not load the requested streaming map."));
     Streaming->Modify();
     TArray<TObjectPtr<ALevelStreamingVolume>> Volumes;
     if (!ResolveStreamingVolumes(World, *Row, Volumes, Error)) return false;

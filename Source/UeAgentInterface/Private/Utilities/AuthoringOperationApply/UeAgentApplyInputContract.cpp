@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringOperationApply/UeAgentApplyInputContract.h"
+#include "UeAgentJsonFields.h"
 #include "Misc/ScopeExit.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
@@ -96,9 +97,10 @@ namespace
 		for (const TCHAR* Field : AllowedFields) Allowed.Add(Field);
 		for (const auto& Pair : Object->Values)
 		{
-			if (!Allowed.Contains(Pair.Key))
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			if (!Allowed.Contains(PairName))
 			{
-				OutError = MakeValueFailure(TEXT("apply_input_unknown_field"), Pair.Key, nullptr, nullptr,
+				OutError = MakeValueFailure(TEXT("apply_input_unknown_field"), PairName, nullptr, nullptr,
 					TEXT("contract"), TEXT("The contract section does not accept this field."));
 				UeAgentAuthoringDiagnostics::PrefixDocumentFailure(OutError, Path, true);
 				OutError.ActualValuePresent = true;
@@ -114,7 +116,7 @@ namespace
 		if (!Object->TryGetObjectField(Field, OutValue) || !OutValue || !OutValue->IsValid())
 		{
 			OutError = MakeValueFailure(TEXT("apply_input_object_required"), TEXT("/") + FString(Field),
-				StringValue(TEXT("object")), Object->Values.FindRef(Field), TEXT("contract"), TEXT("The contract section must be an object."));
+				StringValue(TEXT("object")), UaiJson::FindRef(Object->Values, Field), TEXT("contract"), TEXT("The contract section must be an object."));
 			OutError.ActualValuePresent = Object->HasField(Field);
 			return false;
 		}
@@ -127,7 +129,7 @@ namespace
 		if (!Object.IsValid() || !Object->TryGetStringField(Field, OutValue) || OutValue.IsEmpty())
 		{
 			OutError = MakeValueFailure(TEXT("apply_input_missing"), Path + TEXT("/") + Field,
-				StringValue(TEXT("nonempty string")), Object ? Object->Values.FindRef(Field) : nullptr,
+				StringValue(TEXT("nonempty string")), Object ? UaiJson::FindRef(Object->Values, Field) : nullptr,
 				TEXT("contract"), TEXT("The contract field must contain a nonempty string."));
 			OutError.ActualValuePresent = Object && Object->HasField(Field);
 			return false;
@@ -141,7 +143,7 @@ namespace
 		if (!Object.IsValid() || !Object->TryGetBoolField(Field, OutValue))
 		{
 			OutError = MakeValueFailure(TEXT("apply_input_missing"), Path + TEXT("/") + Field,
-				StringValue(TEXT("boolean")), Object ? Object->Values.FindRef(Field) : nullptr,
+				StringValue(TEXT("boolean")), Object ? UaiJson::FindRef(Object->Values, Field) : nullptr,
 				TEXT("contract"), TEXT("The contract field must contain a boolean."));
 			OutError.ActualValuePresent = Object && Object->HasField(Field);
 			return false;
@@ -159,7 +161,7 @@ namespace
 		{
 			OutError = MakeValueFailure(TEXT("apply_input_missing"), FieldPath,
 				StringValue(bAllowEmpty ? TEXT("array of strings") : TEXT("nonempty array of strings")),
-				Object ? Object->Values.FindRef(Field) : nullptr, TEXT("contract"), TEXT("The contract field must contain the required string array."));
+				Object ? UaiJson::FindRef(Object->Values, Field) : nullptr, TEXT("contract"), TEXT("The contract field must contain the required string array."));
 			OutError.ActualValuePresent = Object && Object->HasField(Field);
 			return false;
 		}
@@ -603,7 +605,7 @@ namespace UeAgentApplyInputContract
 		const TArray<TSharedPtr<FJsonValue>>* InputFields = nullptr;
 		if (!Object->TryGetArrayField(TEXT("input_fields"), InputFields) || !InputFields || InputFields->IsEmpty())
 		{
-			OutError = MakeValueFailure(TEXT("apply_input_contract_missing_input_fields"), TEXT("/input_fields"), StringValue(TEXT("nonempty array")), Object->Values.FindRef(TEXT("input_fields")), TEXT("contract"), TEXT("The contract requires a nonempty input_fields array."));
+			OutError = MakeValueFailure(TEXT("apply_input_contract_missing_input_fields"), TEXT("/input_fields"), StringValue(TEXT("nonempty array")), UaiJson::FindRef(Object->Values, TEXT("input_fields")), TEXT("contract"), TEXT("The contract requires a nonempty input_fields array."));
 			return false;
 		}
 		for (int32 Index = 0; Index < InputFields->Num(); ++Index)
@@ -639,7 +641,7 @@ namespace UeAgentApplyInputContract
 		const TArray<TSharedPtr<FJsonValue>>* Operations = nullptr;
 		if (!Object->TryGetArrayField(TEXT("operations"), Operations) || !Operations || Operations->IsEmpty())
 		{
-			OutError = MakeValueFailure(TEXT("apply_input_contract_missing_operations"), TEXT("/operations"), StringValue(TEXT("nonempty array")), Object->Values.FindRef(TEXT("operations")), TEXT("contract"), TEXT("The contract requires a nonempty operations array."));
+			OutError = MakeValueFailure(TEXT("apply_input_contract_missing_operations"), TEXT("/operations"), StringValue(TEXT("nonempty array")), UaiJson::FindRef(Object->Values, TEXT("operations")), TEXT("contract"), TEXT("The contract requires a nonempty operations array."));
 			return false;
 		}
 		for (int32 Index = 0; Index < Operations->Num(); ++Index)
@@ -666,7 +668,7 @@ namespace UeAgentApplyInputContract
 			const TArray<TSharedPtr<FJsonValue>>* IdentityGroups = nullptr;
 			if (!OperationObject->TryGetArrayField(TEXT("identity_one_of"), IdentityGroups) || !IdentityGroups || IdentityGroups->IsEmpty())
 			{
-				OutError = MakeValueFailure(TEXT("apply_input_identity_one_of_missing"), Path + TEXT("/identity_one_of"), StringValue(TEXT("nonempty array of identity groups")), OperationObject->Values.FindRef(TEXT("identity_one_of")), TEXT("contract"), TEXT("The operation requires at least one identity group."));
+				OutError = MakeValueFailure(TEXT("apply_input_identity_one_of_missing"), Path + TEXT("/identity_one_of"), StringValue(TEXT("nonempty array of identity groups")), UaiJson::FindRef(OperationObject->Values, TEXT("identity_one_of")), TEXT("contract"), TEXT("The operation requires at least one identity group."));
 				return false;
 			}
 			for (int32 GroupIndex = 0; GroupIndex < IdentityGroups->Num(); ++GroupIndex)
@@ -768,11 +770,12 @@ namespace UeAgentApplyInputContract
 		static const TSet<FString> RootFields = {
 			TEXT("operation"), TEXT("target"), TEXT("properties"), TEXT("children"), TEXT("provider_extension"), TEXT("ordering")
 		};
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Document->Values)
+		for (const auto& Pair : Document->Values)
 		{
-			if (!RootFields.Contains(Pair.Key))
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			if (!RootFields.Contains(PairName))
 			{
-				SetParseFailure(OutFailure, UE::UAI::Contract::FDiagnostic::Failure(TEXT("operation_input_unknown_field"), TEXT("The operation input contains an unknown field."), TEXT("operation_input"), Pair.Key), TEXT("/") + PointerField(Pair.Key));
+				SetParseFailure(OutFailure, UE::UAI::Contract::FDiagnostic::Failure(TEXT("operation_input_unknown_field"), TEXT("The operation input contains an unknown field."), TEXT("operation_input"), PairName), TEXT("/") + PointerField(PairName));
 				return false;
 			}
 		}
@@ -800,12 +803,13 @@ namespace UeAgentApplyInputContract
 				return false;
 			}
 			OutInput.Target = *Target;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Target)->Values)
+			for (const auto& Pair : (*Target)->Values)
 			{
-				const FInputFieldDescriptor* Field = Contract.FindInputField(Pair.Key);
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				const FInputFieldDescriptor* Field = Contract.FindInputField(PairName);
 				if (!Field || Field->Role == TEXT("intent") || Field->Role == TEXT("operation_control") || Field->Role == TEXT("provider_extension"))
 				{
-					SetParseFailure(OutFailure, UE::UAI::Contract::FDiagnostic::Failure(TEXT("operation_target_unknown_field"), TEXT("The target contains an unknown field."), TEXT("operation_input"), Pair.Key), TEXT("/target/") + PointerField(Pair.Key));
+					SetParseFailure(OutFailure, UE::UAI::Contract::FDiagnostic::Failure(TEXT("operation_target_unknown_field"), TEXT("The target contains an unknown field."), TEXT("operation_input"), PairName), TEXT("/target/") + PointerField(PairName));
 					return false;
 				}
 			}
@@ -833,12 +837,13 @@ namespace UeAgentApplyInputContract
 				return false;
 			}
 			OutInput.ProviderExtension = *ProviderExtension;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*ProviderExtension)->Values)
+			for (const auto& Pair : (*ProviderExtension)->Values)
 			{
-				const FInputFieldDescriptor* Field = Contract.FindInputField(Pair.Key);
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				const FInputFieldDescriptor* Field = Contract.FindInputField(PairName);
 				if (!Field || Field->Role != TEXT("provider_extension"))
 				{
-					SetParseFailure(OutFailure, UE::UAI::Contract::FDiagnostic::Failure(TEXT("operation_provider_extension_unknown_field"), TEXT("The provider extension contains an unknown field."), TEXT("operation_input"), Pair.Key), TEXT("/provider_extension/") + PointerField(Pair.Key));
+					SetParseFailure(OutFailure, UE::UAI::Contract::FDiagnostic::Failure(TEXT("operation_provider_extension_unknown_field"), TEXT("The provider extension contains an unknown field."), TEXT("operation_input"), PairName), TEXT("/provider_extension/") + PointerField(PairName));
 					return false;
 				}
 			}

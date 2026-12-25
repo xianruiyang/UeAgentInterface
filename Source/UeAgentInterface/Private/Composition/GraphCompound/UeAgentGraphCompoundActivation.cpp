@@ -1,4 +1,5 @@
 #include "Composition/GraphCompound/UeAgentGraphCompoundActivation.h"
+#include "UeAgentJsonFields.h"
 
 #include "Composition/GraphCompound/UeAgentGraphCompoundAudioMediaRoutes.h"
 #include "Composition/GraphCompound/UeAgentGraphCompoundBlueprintMaterialRoutes.h"
@@ -107,7 +108,7 @@ namespace UE::UAI::Composition::GraphCompound
 				}
 			}
 			TArray<FString> Names;
-			(*Properties)->Values.GetKeys(Names);
+			UaiJson::GetKeys((*Properties)->Values, Names);
 			Names.Sort();
 			for (const FString& Name : Names)
 			{

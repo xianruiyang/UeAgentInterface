@@ -21,6 +21,8 @@ namespace UE::UAI::AssetEdit
 		TSet<FString> ChangedSourcePackages;
 		/** Empty selects the provider's complete representation, including existing drafts. */
 		FString ProfileId;
+		/** Bound locally by ReadDraft. Not a user field or a native identity. */
+		FString DraftDirectory;
 	};
 
 	struct FIssue
@@ -45,6 +47,8 @@ namespace UE::UAI::AssetEdit
 		TSharedPtr<FJsonObject> Properties;
 		TSharedPtr<FJsonObject> Definitions;
 		TSharedPtr<FJsonObject> NativeBindings;
+		/** Editor-only reflected identity/units. Never part of editable HJSON. */
+		TSharedPtr<FJsonObject> FieldContracts = nullptr;
 	};
 
 	struct FWriteResult
@@ -109,6 +113,36 @@ namespace UE::UAI::AssetEdit
 		TArray<TArray<FString>> Replaced;
 	};
 
+	/** Named definitions in a business document. "*" traverses a declared map or array of owners.
+	 * Paths, labels and candidate support come from the domain, never from a guessed plural or a value. */
+	struct FDocumentCollection
+	{
+		FString File;
+		TArray<FString> Path;
+		FString Kind;
+		bool bAddable = false;
+		FString NameField;
+		/** The provider checks occupied keys directly on the live owner (e.g. a table row map). */
+		bool bNativeKeyLookup = false;
+		FString CategoryField;
+		/** Optional owning record's source asset, used as a lookup alias, never as a writable key. */
+		FString SourceAssetField;
+
+		static FDocumentCollection Sourced(const FString& FileName, TArray<FString> Prefix, const TCHAR* KindName, const TCHAR* AssetField)
+		{
+			FDocumentCollection Spec{FileName, MoveTemp(Prefix), KindName};
+			Spec.SourceAssetField=AssetField;
+			return Spec;
+		}
+
+		/** Reflected properties are grouped by category. Only index a provider's declared groups. */
+		static FDocumentCollection Properties(const FString& FileName, TArray<FString> Prefix = {TEXT("properties")})
+		{
+			Prefix.Add(TEXT("*"));
+			return {FileName, MoveTemp(Prefix), TEXT("field"), false, {}};
+		}
+	};
+
 	/** Native ownership of a root's reflected fields. The workspace owns files and publishing. */
 	class IRootProvider
 	{
@@ -125,6 +159,16 @@ namespace UE::UAI::AssetEdit
 		virtual TArray<FString> OptionalProfiles() const { return {}; }
 		virtual bool IsFallback() const { return false; }
 		virtual const TCHAR* ShardedEntry() const { return nullptr; }
+		/** Static collection routes share lookup and dispatch to the existing native addable query. */
+		virtual TArray<FDocumentCollection> Collections() const { return {}; }
+		/** A field lookup may also need routes owned by asset-specific child documents. */
+		virtual bool AppendFieldCollections(const FTarget&,TArray<FDocumentCollection>&,FIssue&) const {return true;}
+		/** Preserve native bulk relationship queries when the provider can collect a whole set at once. */
+		virtual bool CollectsRelations(const FJsonObject&, const TArray<FString>&) const { return false; }
+		/** New children can be authored alongside their declaring document. The provider
+		 * supplies a constrained relative filename and its semantic empty content. */
+		virtual bool DeclaredChildren(const FJsonObject&,const FJsonObject&,
+			TMap<FString,TSharedPtr<FJsonObject>>&,FIssue&) const {return true;}
 		/** Can observe and reconcile a named business file independently of its sibling documents. */
 		virtual bool SupportsDocumentSelection() const { return false; }
 		virtual bool ObserveShards(const FTarget&, IShardWriter&, FIssue&) const { return false; }
@@ -146,6 +190,9 @@ namespace UE::UAI::AssetEdit
 			Issue = {TEXT("field_observation_unavailable"), TEXT("The selected editor cannot verify these fields independently.")};
 			return false;
 		}
+		/** A provider may opt in to root searches over its document bindings.
+		 * For draft queries the document argument contains changed files by name. */
+		virtual bool QueryAcrossDocuments(const FJsonObject&) const { return false; }
 		virtual bool Query(const FTarget& Target, const FJsonObject& Request, const TArray<FString>& Key,
 			const FJsonObject* Draft, TSharedPtr<FJsonObject>& Result, FIssue& Issue) const = 0;
 		virtual bool Prepare(const FTarget& Target, const TSharedRef<FJsonObject>& Changes,

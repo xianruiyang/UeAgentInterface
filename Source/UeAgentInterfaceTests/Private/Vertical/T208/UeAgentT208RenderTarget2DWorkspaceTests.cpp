@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
@@ -27,7 +28,7 @@ TSharedPtr<FJsonObject> FindRenderTarget2DProperty(const TSharedPtr<FJsonObject>
 	{
 		if (Field.Value->Type != EJson::Object) continue;
 		const auto Child = Field.Value->AsObject();
-		if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+		if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 		if (auto Found = FindRenderTarget2DProperty(Child, Name)) return Found;
 	}
 	return nullptr;

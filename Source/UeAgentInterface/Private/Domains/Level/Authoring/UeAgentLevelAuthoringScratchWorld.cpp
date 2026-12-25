@@ -52,6 +52,11 @@ namespace UeAgentLevelAuthoring
 
 		FActorSpawnParameters Parameters;
 		Parameters.Template = const_cast<AActor*>(&Source);
+		// A CDO contributes native root defaults once. A placed template already
+		// has its final world transform, including any attachment and scaling.
+		const bool bClassDefault = Source.HasAnyFlags(RF_ClassDefaultObject);
+		if (!bClassDefault)
+			Parameters.TransformScaleMethod = ESpawnActorScaleMethod::OverrideRootScale;
 		Parameters.OverrideLevel = World->PersistentLevel;
 		Parameters.Name = MakeUniqueObjectName(
 			World->PersistentLevel,
@@ -69,7 +74,7 @@ namespace UeAgentLevelAuthoring
 		Parameters.bCreateActorPackage = false;
 #endif
 		AActor* Result = World->SpawnActor<AActor>(
-			Source.GetClass(), Source.GetActorTransform(), Parameters);
+			Source.GetClass(), bClassDefault ? FTransform::Identity : Source.GetActorTransform(), Parameters);
 		if (!Result)
 		{
 			OutError = ScratchFailure(TEXT("level_actor_scratch_spawn_failed"),

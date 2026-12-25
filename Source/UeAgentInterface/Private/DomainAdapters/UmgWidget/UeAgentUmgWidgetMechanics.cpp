@@ -1,4 +1,5 @@
 #include "DomainAdapters/UmgWidget/UeAgentUmgWidgetMechanics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -391,9 +392,10 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 					TSet<FString> NativeTargets;
 					for (const auto& Row : JsonValue->AsObject()->Values)
 					{
+						const FString& RowName = UaiJson::Name(Row.Key);
 						if (!Row.Value.IsValid() || Row.Value->Type != EJson::Object)
 							return Reject(WidgetInput(TEXT("umg_semantic_binding_invalid"), TEXT("Each binding row must be an object."),
-								FieldPath(TEXT("/bindings"), Row.Key), Row.Value, TEXT("object")), UnitId, FieldPath(TEXT("/bindings"), Row.Key), Row.Key);
+								FieldPath(TEXT("/bindings"), RowName), Row.Value, TEXT("object")), UnitId, FieldPath(TEXT("/bindings"), RowName), RowName);
 						auto Binding = MakeShared<FJsonObject>(*Row.Value->AsObject());
 						FString Operation, BoundId, WidgetName, PropertyName;
 						Binding->TryGetStringField(TEXT("operation"), Operation);
@@ -410,7 +412,7 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 								|| PropertyName != Read->TargetIdentity.GetSelector(TEXT("property_name")))
 							{
 								auto Error = WidgetFact(TEXT("umg_semantic_binding_identity_conflict"), FString(),
-									FieldPath(TEXT("/bindings"), Row.Key) + TEXT("/unit_id"),
+									FieldPath(TEXT("/bindings"), RowName) + TEXT("/unit_id"),
 									MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
 								if (!Bound) Error.PublicMessage = TEXT("The binding row refers to no current semantic binding unit.");
 								else if (Bound->GetOwnerRef() != UnitId) Error.PublicMessage = TEXT("The bound unit belongs to another binding collection.");
@@ -433,39 +435,39 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 										? TEXT("widget_name") : TEXT("property_name");
 									Error = WidgetFact(TEXT("umg_semantic_binding_identity_conflict"),
 										FString::Printf(TEXT("The binding row's %s does not match its captured binding."), Field),
-										FieldPath(FieldPath(TEXT("/bindings"), Row.Key), Field),
+										FieldPath(FieldPath(TEXT("/bindings"), RowName), Field),
 										MakeShared<FJsonValueString>(bWidgetMismatch ? WidgetName : PropertyName),
 										MakeShared<FJsonValueString>(Read->TargetIdentity.GetSelector(Field)));
 								}
 								Error.ActualEvidence = MakeShared<FJsonValueString>(BoundId);
 								if (Bound) Error.InternalContext = Bound->GetOwnerRef();
 								Error.ExpectedEvidence = MakeShared<FJsonValueString>(UnitId);
-								return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/bindings"), Row.Key), Row.Key);
+								return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/bindings"), RowName), RowName);
 							}
 						}
 						else if (Operation != TEXT("create") || !BoundId.IsEmpty())
 						{
 							auto Error = Operation != TEXT("create")
 								? WidgetFact(TEXT("umg_semantic_binding_operation_invalid"), TEXT("A new binding row requires operation 'create'."),
-									FieldPath(TEXT("/bindings"), Row.Key) + TEXT("/operation"),
+									FieldPath(TEXT("/bindings"), RowName) + TEXT("/operation"),
 									MakeShared<FJsonValueString>(Operation), MakeShared<FJsonValueString>(TEXT("create")))
 								: WidgetFact(TEXT("umg_semantic_binding_operation_invalid"), TEXT("A created binding row must not bind an existing unit_id."),
-									FieldPath(TEXT("/bindings"), Row.Key) + TEXT("/unit_id"),
+									FieldPath(TEXT("/bindings"), RowName) + TEXT("/unit_id"),
 									MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false));
 							Error.ActualEvidence = MakeShared<FJsonValueString>(BoundId);
-							return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/bindings"), Row.Key), Row.Key);
+							return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/bindings"), RowName), RowName);
 						}
 						const FString NativeTarget = FString::Printf(TEXT("%d:%s%s"), WidgetName.Len(), *WidgetName, *PropertyName);
 						if (WidgetName.IsEmpty() || PropertyName.IsEmpty() || NativeTargets.Contains(NativeTarget))
 						{
-							const FString Path = FieldPath(TEXT("/bindings"), Row.Key);
+							const FString Path = FieldPath(TEXT("/bindings"), RowName);
 							if (WidgetName.IsEmpty() || PropertyName.IsEmpty())
 							{
 								const TCHAR* Field = WidgetName.IsEmpty() ? TEXT("widget_name") : TEXT("property_name");
 								return Reject(WidgetFact(TEXT("umg_semantic_binding_target_conflict"),
 									FString::Printf(TEXT("The binding %s must not be empty."), Field), FieldPath(Path, Field),
 									MakeShared<FJsonValueString>(TEXT("")), MakeShared<FJsonValueString>(TEXT("non-empty string"))),
-									UnitId, FieldPath(Path, Field), Row.Key);
+									UnitId, FieldPath(Path, Field), RowName);
 							}
 							auto Actual = MakeShared<FJsonObject>();
 							Actual->SetStringField(TEXT("widget_name"), WidgetName);
@@ -473,12 +475,12 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 							return Reject(WidgetFact(TEXT("umg_semantic_binding_target_conflict"),
 								TEXT("More than one binding row targets the same widget and property."), Path,
 								MakeShared<FJsonValueObject>(Actual), MakeShared<FJsonValueString>(TEXT("unique widget/property pair"))),
-								UnitId, Path, Row.Key);
+								UnitId, Path, RowName);
 						}
 						NativeTargets.Add(NativeTarget);
 						Binding->RemoveField(TEXT("unit_id")); Binding->RemoveField(TEXT("id"));
 						Workspace.AttachInlinePropertySources(UnitId,
-							FieldPath(TEXT("/bindings"), Row.Key), *Binding, FString());
+							FieldPath(TEXT("/bindings"), RowName), *Binding, FString());
 						Bindings->SetObjectField(Row.Key, Binding);
 					}
 					OutExtension->SetObjectField(TEXT("bindings"), Bindings);
@@ -501,9 +503,10 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 					auto Animations = MakeShared<FJsonObject>();
 					for (const auto& Row : JsonValue->AsObject()->Values)
 					{
+						const FString& RowName = UaiJson::Name(Row.Key);
 						if (!Row.Value.IsValid() || Row.Value->Type != EJson::Object)
 							return Reject(WidgetInput(TEXT("umg_semantic_animation_invalid"), TEXT("Each animation row must be an object."),
-								FieldPath(TEXT("/animations"), Row.Key), Row.Value, TEXT("object")), UnitId, FieldPath(TEXT("/animations"), Row.Key), Row.Key);
+								FieldPath(TEXT("/animations"), RowName), Row.Value, TEXT("object")), UnitId, FieldPath(TEXT("/animations"), RowName), RowName);
 						auto Animation = MakeShared<FJsonObject>(*Row.Value->AsObject());
 						FString BoundId, Name, Operation;
 						Animation->TryGetStringField(TEXT("unit_id"), BoundId);
@@ -518,7 +521,7 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 								|| (!Name.IsEmpty() && Name != Read->TargetIdentity.GetSelector(TEXT("animation_name"))))
 							{
 								auto Error = WidgetFact(TEXT("umg_semantic_animation_identity_conflict"), FString(),
-									FieldPath(TEXT("/animations"), Row.Key) + TEXT("/unit_id"),
+									FieldPath(TEXT("/animations"), RowName) + TEXT("/unit_id"),
 									MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
 								if (!Bound) Error.PublicMessage = TEXT("The animation row refers to no current semantic animation unit.");
 								else if (Bound->GetOwnerRef() != UnitId) Error.PublicMessage = TEXT("The bound unit belongs to another animation collection.");
@@ -536,12 +539,12 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 								}
 								else Error = WidgetFact(TEXT("umg_semantic_animation_identity_conflict"),
 									TEXT("The animation name does not match its captured animation."),
-									FieldPath(TEXT("/animations"), Row.Key) + TEXT("/name"), MakeShared<FJsonValueString>(Name),
+									FieldPath(TEXT("/animations"), RowName) + TEXT("/name"), MakeShared<FJsonValueString>(Name),
 									MakeShared<FJsonValueString>(Read->TargetIdentity.GetSelector(TEXT("animation_name"))));
 								Error.ActualEvidence = MakeShared<FJsonValueString>(BoundId);
 								if (Bound) Error.InternalContext = Bound->GetOwnerRef();
 								Error.ExpectedEvidence = MakeShared<FJsonValueString>(UnitId);
-								return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/animations"), Row.Key), Row.Key);
+								return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/animations"), RowName), RowName);
 							}
 							Name = Read->TargetIdentity.GetSelector(TEXT("animation_name"));
 						}
@@ -549,25 +552,25 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 						{
 							auto Error = Operation != TEXT("create")
 								? WidgetFact(TEXT("umg_semantic_animation_operation_invalid"), TEXT("A new animation row requires operation 'create'."),
-									FieldPath(TEXT("/animations"), Row.Key) + TEXT("/operation"),
+									FieldPath(TEXT("/animations"), RowName) + TEXT("/operation"),
 									MakeShared<FJsonValueString>(Operation), MakeShared<FJsonValueString>(TEXT("create")))
 								: WidgetFact(TEXT("umg_semantic_animation_operation_invalid"), TEXT("A created animation row must not bind an existing unit_id."),
-									FieldPath(TEXT("/animations"), Row.Key) + TEXT("/unit_id"),
+									FieldPath(TEXT("/animations"), RowName) + TEXT("/unit_id"),
 									MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false));
 							Error.ActualEvidence = MakeShared<FJsonValueString>(BoundId);
-							return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/animations"), Row.Key), Row.Key);
+							return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/animations"), RowName), RowName);
 						}
-						else Name = Row.Key;
+						else Name = RowName;
 						if (Name.IsEmpty()) return Reject(WidgetFact(TEXT("umg_semantic_animation_identity_missing"),
 							Operation == TEXT("create") ? TEXT("A created animation requires a non-empty map key.")
-								: TEXT("The captured animation has no animation name."), FieldPath(TEXT("/animations"), Row.Key),
+								: TEXT("The captured animation has no animation name."), FieldPath(TEXT("/animations"), RowName),
 							MakeShared<FJsonValueString>(Name), MakeShared<FJsonValueString>(TEXT("non-empty animation name")),
 							FString(), Operation == TEXT("create") ? TEXT("") : TEXT("native_result")),
-							UnitId, FieldPath(TEXT("/animations"), Row.Key), Row.Key);
+							UnitId, FieldPath(TEXT("/animations"), RowName), RowName);
 						Animation->SetStringField(TEXT("name"), Name);
 						Animation->RemoveField(TEXT("unit_id")); Animation->RemoveField(TEXT("id"));
 						Workspace.AttachInlinePropertySources(UnitId,
-							TEXT("/animations/") + Row.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
+							TEXT("/animations/") + RowName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
 							*Animation, TEXT("name"));
 						Animations->SetObjectField(Name, Animation);
 					}
@@ -605,24 +608,25 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 						DesiredJson->Type != EJson::Object ? TEXT("") : TEXT("native_result")), UnitId, TEXT("/widgets"));
 				for (const auto& Row : DesiredJson->AsObject()->Values)
 				{
+					const FString& RowName = UaiJson::Name(Row.Key);
 					if (!Row.Value.IsValid() || Row.Value->Type != EJson::Object)
 						return Reject(WidgetInput(TEXT("umg_semantic_widget_invalid"), TEXT("Each widget row must be an object."),
-							FieldPath(TEXT("/widgets"), Row.Key), Row.Value, TEXT("object")), UnitId, FieldPath(TEXT("/widgets"), Row.Key), Row.Key);
-					const auto* Before = BeforeJson->AsObject()->Values.Find(Row.Key);
+							FieldPath(TEXT("/widgets"), RowName), Row.Value, TEXT("object")), UnitId, FieldPath(TEXT("/widgets"), RowName), RowName);
+					const auto* Before = UaiJson::Find(BeforeJson->AsObject()->Values, Row.Key);
 					FString BeforeText, DesiredText;
 					if (!Json::TryCanonicalize(Row.Value, DesiredText, ConversionError))
-						return Reject(MoveTemp(ConversionError), UnitId, FieldPath(TEXT("/widgets"), Row.Key), Row.Key);
+						return Reject(MoveTemp(ConversionError), UnitId, FieldPath(TEXT("/widgets"), RowName), RowName);
 					if (Before && !Json::TryCanonicalize(*Before, BeforeText, ConversionError))
 					{
 						if (ConversionError.SourceKind.IsEmpty()) ConversionError.SourceKind = TEXT("native_result");
-						return Reject(MoveTemp(ConversionError), UnitId, FieldPath(TEXT("/widgets"), Row.Key), Row.Key);
+						return Reject(MoveTemp(ConversionError), UnitId, FieldPath(TEXT("/widgets"), RowName), RowName);
 					}
 					if (Before && BeforeText == DesiredText) continue;
 					auto Widget = MakeShared<FJsonObject>(*Row.Value->AsObject());
 					FString Operation, Binding;
 					Widget->TryGetStringField(TEXT("operation"), Operation);
 					Widget->TryGetStringField(TEXT("unit_id"), Binding);
-					FString WidgetName = Row.Key;
+					FString WidgetName = RowName;
 					if (Operation == TEXT("update") || Operation == TEXT("remove"))
 					{
 						const FSemanticUnit* Bound = CurrentModel->FindUnit(Binding);
@@ -631,13 +635,13 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 							|| !Bound->GetSemanticTypeRef().EndsWith(TEXT(".umg.widget")))
 						{
 							auto Error = WidgetFact(TEXT("umg_semantic_widget_binding_missing"), FString(),
-								FieldPath(TEXT("/widgets"), Row.Key) + TEXT("/unit_id"),
+								FieldPath(TEXT("/widgets"), RowName) + TEXT("/unit_id"),
 								MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
 							if (!Before)
 							{
 								Error = WidgetFact(TEXT("umg_semantic_widget_binding_missing"),
 									TEXT("Update or remove requires a widget row present in the captured collection."),
-									FieldPath(TEXT("/widgets"), Row.Key) + TEXT("/operation"), MakeShared<FJsonValueString>(Operation),
+									FieldPath(TEXT("/widgets"), RowName) + TEXT("/operation"), MakeShared<FJsonValueString>(Operation),
 									MakeShared<FJsonValueString>(TEXT("create for an uncaptured row")));
 							}
 							else if (!Bound) Error.PublicMessage = TEXT("The widget row refers to no current semantic widget unit.");
@@ -657,7 +661,7 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 							Error.ActualEvidence = MakeShared<FJsonValueString>(Binding);
 							if (Bound) Error.InternalContext = Bound->GetOwnerRef();
 							Error.ExpectedEvidence = MakeShared<FJsonValueString>(UnitId);
-							return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/widgets"), Row.Key), Row.Key);
+							return Reject(MoveTemp(Error), UnitId, FieldPath(TEXT("/widgets"), RowName), RowName);
 						}
 						WidgetName = Read->TargetIdentity.GetSelector(TEXT("widget_name"));
 					}
@@ -666,9 +670,9 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 						return Reject(WidgetFact(TEXT("umg_semantic_widget_operation_invalid"), Operation != TEXT("create")
 							? TEXT("The widget row requires operation create, update, or remove.")
 							: TEXT("Create cannot replace a widget row already present in the captured collection."),
-							FieldPath(TEXT("/widgets"), Row.Key) + TEXT("/operation"),
+							FieldPath(TEXT("/widgets"), RowName) + TEXT("/operation"),
 							MakeShared<FJsonValueString>(Operation), MakeShared<FJsonValueString>(Before ? TEXT("update or remove") : TEXT("create"))),
-							UnitId, FieldPath(TEXT("/widgets"), Row.Key) + TEXT("/operation"), Row.Key);
+							UnitId, FieldPath(TEXT("/widgets"), RowName) + TEXT("/operation"), RowName);
 					}
 					Widget->RemoveField(TEXT("unit_id"));
 					Widget->RemoveField(TEXT("id"));
@@ -676,7 +680,7 @@ namespace UE::UAI::DomainAdapters::UmgWidget
 					// The authored map key is the instance name; a creation row's
 					// top-level name selects its class, not its generated member.
 					Workspace.AttachInlinePropertySources(UnitId,
-						TEXT("/widgets/") + Row.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
+						TEXT("/widgets/") + RowName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
 						*Widget, FString());
 					Widgets->SetObjectField(TEXT("widget:") + WidgetName, Widget);
 				}

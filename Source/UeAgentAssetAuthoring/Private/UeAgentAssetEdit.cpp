@@ -1,9 +1,12 @@
 #include "UeAgentAssetEdit.h"
+#include "UeAgentFieldEffects.h"
+#include "UeAgentJsonFields.h"
 #include "UeAgentAssetPreviewDraft.h"
 #include "UeAgentDraftBindings.h"
 
 #include "AssetEditDraft.h"
 #include "AssetEditChanges.h"
+#include "AssetEditCollections.h"
 #include "AssetEditMerge.h"
 #include "AssetEditDocuments.h"
 #include "AssetEditSearch.h"
@@ -20,6 +23,11 @@
 
 namespace UE::UAI::AssetEdit
 {
+	static thread_local TSet<FName>* ActiveFieldEffects=nullptr;
+	FFieldEffectScope::FFieldEffectScope(TSet<FName>& In) : Previous(ActiveFieldEffects) { ActiveFieldEffects=&In; }
+	FFieldEffectScope::~FFieldEffectScope() { ActiveFieldEffects=Previous; }
+	void FFieldEffectScope::Observe(FName Field) { if (ActiveFieldEffects) ActiveFieldEffects->Add(Field); }
+
 	namespace
 	{
 		TMap<FString, TSharedRef<IRootProvider>>& Providers()
@@ -113,8 +121,9 @@ namespace UE::UAI::AssetEdit
 			if (Issue.Current) Out->SetField(TEXT("current"),Issue.Current);
 			if (Issue.Desired) Out->SetField(TEXT("desired"),Issue.Desired);
 			if (Issue.ConstraintEvidence)
-				for (const TCHAR* Name:{TEXT("classification"),TEXT("window"),TEXT("expected"),TEXT("actual"),TEXT("unit"),TEXT("reference"),TEXT("control"),TEXT("missing"),TEXT("iterations")})
+				for (const TCHAR* Name:{TEXT("classification"),TEXT("window"),TEXT("expected"),TEXT("actual"),TEXT("unit"),TEXT("reference"),TEXT("control"),TEXT("missing"),TEXT("iterations"),TEXT("expected_type"),TEXT("actual_type"),TEXT("choices"),TEXT("fix")})
 					if (const auto Detail=Issue.ConstraintEvidence->TryGetField(Name)) Out->SetField(Name,Detail);
+			AppendRemedy(Issue, *Out);
 			return Out;
 		}
 
@@ -138,6 +147,41 @@ namespace UE::UAI::AssetEdit
 		IAssetRegistry& AssetRegistry()
 		{
 			return FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+		}
+
+		// A factory may load a package by its short reference, while the native
+		// document records the full object path. Use one identity for both the
+		// creation request and its saved draft. Never reinterpret arbitrary strings
+		// or drop the object name of an explicitly selected export.
+		TSharedPtr<FJsonObject> CanonicalCreation(const TSharedPtr<FJsonObject>& Create, const IRootProvider& Provider)
+		{
+			const TSharedPtr<FJsonObject>* Inputs = nullptr;
+			if (!Create || !Create->TryGetObjectField(TEXT("inputs"), Inputs)) return Create;
+			TSharedPtr<FJsonObject> Updated;
+			for (const auto& Spec : Provider.CreationInputs())
+			{
+				TArray<FString> Path;
+				FString Type, Package;
+				if (!Spec || Spec->Type != EJson::Object ||
+					!Spec->AsObject()->TryGetStringArrayField(TEXT("key"), Path) ||
+					Path.Num() != 2 || Path[0] != TEXT("inputs") ||
+					!Spec->AsObject()->TryGetStringField(TEXT("type"), Type) ||
+					!(*Inputs)->TryGetStringField(Path[1], Package) ||
+					!FPackageName::IsValidLongPackageName(Package)) continue;
+				const FString ObjectPath = Package + TEXT(".") + FPackageName::GetLongPackageAssetName(Package);
+				const FAssetData Data = AssetRegistry().GetAssetByObjectPath(FSoftObjectPath(ObjectPath));
+				const UClass* Class = Data.IsValid() ? Data.GetClass() : nullptr;
+				if (!Class)
+					if (const auto* Object = FindObject<UObject>(nullptr, *ObjectPath)) Class = Object->GetClass();
+				while (Class && Class->GetName() != Type) Class = Class->GetSuperClass();
+				if (!Class) continue;
+				if (!Updated) Updated = MakeShared<FJsonObject>(**Inputs);
+				Updated->SetStringField(Path[1], ObjectPath);
+			}
+			if (!Updated) return Create;
+			auto Result = MakeShared<FJsonObject>(*Create);
+			Result->SetObjectField(TEXT("inputs"), Updated);
+			return Result;
 		}
 
 		TSharedPtr<IRootProvider> Resolve(const FTarget& Target, FIssue& Issue)
@@ -189,6 +233,27 @@ namespace UE::UAI::AssetEdit
 					const FString Alternative=Directory+TEXT(".")+Profile;
 					if (IFileManager::Get().DirectoryExists(*Alternative)) Choices.AddUnique(Alternative);
 				}
+		}
+		// A persisted draft can be queried before asset.open in a new editor
+		// session. Resolve its address once, not once per hit or relation.
+		void RememberOpenedDraft(const FDraft& Draft, bool bExplicitOpen)
+		{
+			const FString& Package=Draft.Target.Package;
+			if (!bExplicitOpen)
+			{
+				if (const auto* Known=OpenDirectories.Find(Package); Known && Known->Contains(Draft.Directory)) return;
+				FString Canonical=DraftPath(Package);
+				if (!Draft.Target.ProfileId.IsEmpty()) Canonical+=TEXT(".")+Draft.Target.ProfileId;
+				if (!FPaths::IsSamePath(Draft.Directory,Canonical)) return;
+			}
+			OpenDirectories.FindOrAdd(Package).Add(Draft.Directory);
+			if (!Draft.Target.ProfileId.IsEmpty()) PackagesWithProfileDrafts.Add(Package);
+			else if (!PackagesWithProfileDrafts.Contains(Package))
+			{
+				TArray<FString> Alternatives;
+				ExistingProfileDrafts(Draft.Directory,Alternatives);
+				if (!Alternatives.IsEmpty()) PackagesWithProfileDrafts.Add(Package);
+			}
 		}
 		TSharedPtr<IDocumentProvider> PreviewProvider;
 
@@ -252,7 +317,8 @@ namespace UE::UAI::AssetEdit
 		}
 
 		bool SyncExisting(FDraft& Draft, const IRootProvider& Provider, const IDraftServices& Services,
-			TArray<FIssue>& Conflicts, FIssue& Issue, bool bPublish = true,const TSet<FString>& SelectedFiles = {})
+			TArray<FIssue>& Conflicts, FIssue& Issue, bool bPublish = true,const TSet<FString>& SelectedFiles = {},
+			FEditFeedback* Feedback = nullptr)
 		{
 			if (Draft.Target.Create) return true;
 			if (Provider.ShardedEntry()) return SyncDocuments(Draft,Provider,Services,Conflicts,Issue,bPublish,SelectedFiles);
@@ -260,20 +326,25 @@ namespace UE::UAI::AssetEdit
 			const uint64 Boundary = AssetEventBoundary();
 			if (Events.bRootReplaced)
 			{ Issue = {TEXT("target_replaced"),TEXT("The native object at this location was replaced. Re-select its current object.")}; return false; }
-			if (!Events.bObserveRoot && Events.Fields.IsEmpty() && !Draft.SavedIntent) return true;
+			if (!Draft.bEngineChanged && !Events.bObserveRoot && Events.Fields.IsEmpty() && !Draft.SavedIntent) return true;
 			TSharedPtr<FJsonObject> Authored;
 			if (!ReadProperties(Draft,Services,Authored,Issue)) return false;
 			auto Fields = Events.Fields;
 			if (Draft.SavedIntent) for (const auto& Group : Draft.SavedIntent->Values)
 				if (Group.Value->Type == EJson::Object) for (const auto& P : Group.Value->AsObject()->Values) Fields.Add(FName(*P.Key));
 			FObservation Current;
-			if (!ReadCurrent(Draft,Provider,Events.bObserveRoot ? nullptr : &Fields,Current,Issue)) return false;
+			if (!ReadCurrent(Draft,Provider,(Draft.bEngineChanged || Events.bObserveRoot) ? nullptr : &Fields,Current,Issue)) return false;
+			if (Feedback) Feedback->Observe(Current.Properties);
 			if (!Draft.SavedIntent && !CheckMembers(Draft,Current,Events,Issue))
 			{
 				Conflicts.Add(Issue);
 				return true;
 			}
+			const auto Original=Draft.Authored;
+			if (!RebaseFieldIdentities(Draft,Current,nullptr,Issue)) return false;
 			auto Merge = MergeFields(Draft,*Current.Properties,nullptr);
+			Draft.Authored=Original; // compare with bytes actually on disk
+			Draft.FieldContracts=Current.FieldContracts;
 			Current.Properties = Merge.Baseline;
 			Conflicts = MoveTemp(Merge.Issues);
 			if (bPublish && !RefreshFiles(Draft,Current,Merge.Authored,Services,Issue)) return false;
@@ -349,10 +420,11 @@ namespace UE::UAI::AssetEdit
 				if (!(*Create)->TryGetStringField(TEXT("type"), Type) || Type.IsEmpty())
 					return Reject({TEXT("missing_creation_input"), TEXT("Select a creation type returned by the content folder query.")}, At.Root);
 			}
-			if (IsAssetDraftDirectory(At.Root))
+			FString BoundRoot;
+			if (TryResolveDraftPath(At.Root, BoundRoot))
 			{
 				if (Create) return Reject({TEXT("invalid_location"), TEXT("New asset drafts require a target package path.")}, At.Root);
-				if (!ReadDraft(At.Root, Draft, Codec, Issue,true)) return MissingBaseline(At.Root,{},Issue,Codec);
+				if (!ReadDraft(BoundRoot, Draft, Codec, Issue,true)) return MissingBaseline(BoundRoot,{},Issue,Codec);
 				if (bSelectProfile && Profile != Draft.Target.ProfileId)
 					return Reject({TEXT("draft_profile_mismatch"),TEXT("Select the asset package to open a different profile.")},At.Root);
 			}
@@ -380,9 +452,14 @@ namespace UE::UAI::AssetEdit
 						return Reject({TEXT("draft_profile_mismatch"),TEXT("The existing draft is bound to another package or profile.")},BoundDirectory);
 					if (!Create && Draft.Target.Create && !Occupied(Draft.Target.Package))
 						return Reject({TEXT("not_found"), TEXT("The asset has not been created. Open its existing draft by directory.")}, At.Root);
-					if (Create && (!Draft.Target.Create || !FJsonValue::CompareEqual(
-						*MakeShared<FJsonValueObject>(*Create), *MakeShared<FJsonValueObject>(Draft.Target.Create))))
-						return Reject({TEXT("draft_exists"), TEXT("A draft for another creation selection occupies this location.")}, Draft.Directory);
+					if (Create)
+					{
+						const auto* Recorded = Providers().Find(Draft.Provider);
+						if (!Recorded || !Draft.Target.Create || !FJsonValue::CompareEqual(
+							FJsonValueObject(CanonicalCreation(*Create, **Recorded)),
+							FJsonValueObject(CanonicalCreation(Draft.Target.Create, **Recorded))))
+							return Reject({TEXT("draft_exists"), TEXT("A draft for another creation selection occupies this location.")}, Draft.Directory);
+					}
 				}
 				else
 				{
@@ -390,6 +467,7 @@ namespace UE::UAI::AssetEdit
 					const auto Provider = Resolve(Draft.Target, Issue);
 					if (!Provider) return Reject(Issue, At.Root);
 					Draft.Provider = Provider->TypeId();
+					Draft.Target.Create = CanonicalCreation(Draft.Target.Create, *Provider);
 					if (Provider->ShardedEntry())
 					{
 						if (!PublishShards(Draft, *Provider, Codec, Issue)) return Reject(Issue, At.Root);
@@ -460,14 +538,8 @@ namespace UE::UAI::AssetEdit
 					if (!RefreshEditedDocuments(Draft,Edited,Codec,Issue,Files,false)) return Reject(Issue,Draft.Directory,At.File);
 				}
 			}
-			OpenDirectories.FindOrAdd(Draft.Target.Package).Add(Draft.Directory);
-			if (!Draft.Target.ProfileId.IsEmpty()) PackagesWithProfileDrafts.Add(Draft.Target.Package);
-			else if (!PackagesWithProfileDrafts.Contains(Draft.Target.Package))
-			{
-				TArray<FString> Alternatives;
-				ExistingProfileDrafts(Draft.Directory,Alternatives);
-				if (!Alternatives.IsEmpty()) PackagesWithProfileDrafts.Add(Draft.Target.Package);
-			}
+			RememberDraftEntry(Draft.Directory, (*Provider)->ShardedEntry());
+			RememberOpenedDraft(Draft,true);
 			auto Out = Location(Draft.Directory,bPreview ? At.File : File,At.Key);
 			if (!Preview.Directory.IsEmpty()) Out->SetStringField(TEXT("preview"),TEXT("preview/index.hjson"));
 			if (!At.SourceKey.IsEmpty()) Out->SetArrayField(TEXT("key"), At.SourceKey);
@@ -482,7 +554,7 @@ namespace UE::UAI::AssetEdit
 			return Out;
 		}
 
-		TSharedRef<FJsonObject> Find(const FJsonObject& Request, const FLocation& At, const IDraftServices& Codec)
+		TSharedRef<FJsonObject> Find(const FJsonObject& Request, FLocation At, const IDraftServices& Codec)
 		{
 			FString Want = TEXT("existing"), Text, Source;
 			Request.TryGetStringField(TEXT("want"), Want);
@@ -563,12 +635,21 @@ namespace UE::UAI::AssetEdit
 						}
 					const TSharedPtr<FJsonObject>* Selected=nullptr;
 					Request.TryGetObjectField(TEXT("select"),Selected);
+					// Browsing exposes the native menu. A template is a recipe the
+					// draft provider can consume, including its required inputs.
+					TArray<TSharedPtr<FJsonValue>> Related;
+					FString RequestedKind;
+					Request.TryGetStringField(TEXT("_kind_filter"),RequestedKind);
+					bool bUnboundMatch=false;
+					FString Query=Text;
+					Query.RemoveSpacesInline();
 					for (const auto& Row : Menu)
 					{
 						const auto Choice=Row->GetObjectField(TEXT("create"));
 						const FString Label=Choice->GetStringField(TEXT("type"));
-						FString ClassName=Row->GetStringField(TEXT("_kind")),Query=Text; Query.RemoveSpacesInline();
+						const FString ClassName=Row->GetStringField(TEXT("_kind"));
 						if (!Label.Contains(Text) && !ClassName.Contains(Query)) continue;
+						if (bTemplate && !RequestedKind.IsEmpty() && !ClassName.Equals(RequestedKind,ESearchCase::IgnoreCase)) continue;
 						if (Selected)
 						{
 							const TSharedPtr<FJsonObject>* Pick=nullptr;
@@ -576,14 +657,20 @@ namespace UE::UAI::AssetEdit
 						}
 						const auto* Claimed=ActiveFactories.Find(Row->GetStringField(TEXT("_factory")));
 						Row->RemoveField(TEXT("_factory"));
+						if (bTemplate && !Claimed) { bUnboundMatch=true; continue; }
 						if (!Claimed) Row->SetStringField(TEXT("pending"),TEXT("The native menu offers this factory; its draft creation inputs have not been bound."));
 						else if (bTemplate)
 						{
 							auto Needs=(*Claimed)->CreationInputs();
 							if (!Needs.IsEmpty()) Row->SetArrayField(TEXT("needs"),MoveTemp(Needs));
 						}
-						Items.Add(MakeShared<FJsonValueObject>(Row));
+						const bool bExact=Query.IsEmpty() || Label.Equals(Text,ESearchCase::IgnoreCase) || ClassName.Equals(Query,ESearchCase::IgnoreCase);
+						if (bTemplate && !bExact) Related.Add(MakeShared<FJsonValueObject>(Row));
+						else Items.Add(MakeShared<FJsonValueObject>(Row));
 					}
+					Items.Append(MoveTemp(Related));
+					if (Items.IsEmpty() && bUnboundMatch)
+						Out->SetStringField(TEXT("pending"),TEXT("Matching native factories have no draft templates. Omit template to browse them."));
 				}
 				else return Reject({TEXT("unsupported_query"), TEXT("Select an asset field for relationships or filling rules.")}, Folder);
 				if (Items.IsEmpty())
@@ -598,10 +685,12 @@ namespace UE::UAI::AssetEdit
 			FDraft Draft;
 			FIssue Issue;
 			TSharedPtr<FJsonObject> Properties;
-			const bool bPath = IsAssetDraftDirectory(At.Root);
+			FString Dir;
+			const bool bPath = TryResolveDraftPath(At.Root, Dir);
 			if (!bPath && !ParsePackage(At.Root, Draft.Target.Package))
 				return Reject({TEXT("invalid_location"), TEXT("Choose a UE asset or draft.")}, At.Root);
-			FString Dir = bPath ? At.Root : DraftPath(Draft.Target.Package);
+			if (bPath) At.Root = Dir;
+			else Dir = DraftPath(Draft.Target.Package);
 			if (!bPath && Source!=TEXT("ue"))
 			{
 				TArray<FString> Choices;
@@ -622,11 +711,12 @@ namespace UE::UAI::AssetEdit
 			if (bPath || ((Source != TEXT("ue") || !At.File.IsEmpty()) && IFileManager::Get().DirectoryExists(*Dir)))
 			{
 				if (!ReadDraft(Dir, Draft, Codec, Issue)) return MissingSource(Issue, Dir);
+				RememberOpenedDraft(Draft,false);
 				if (Source == TEXT("ue")) Draft.Target.Create.Reset();
 			}
 			else if (Source == TEXT("draft")) return MissingSource({TEXT("draft_not_found"), TEXT("Open the asset to query its draft.")}, At.Root);
 			const bool bPreview=At.File.StartsWith(TEXT("preview/"));
-			const FString LocalFile=bPreview ? At.File.RightChop(8) : At.File;
+			FString LocalFile=bPreview ? At.File.RightChop(8) : At.File;
 			TSharedPtr<IRootProvider> Provider;
 			if (bPreview)
 			{
@@ -640,14 +730,86 @@ namespace UE::UAI::AssetEdit
 			}
 			else Provider=Resolve(Draft.Target,Issue);
 			if (!Provider) return MissingSource(Issue, At.Root);
+			const FString QueryRoot=!bPath && !Draft.Target.ProfileId.IsEmpty() ? Dir : At.Root;
+			const auto Routes=Want==TEXT("addable") && !bPreview ? Provider->Collections() : TArray<FDocumentCollection>{};
+			const auto* Creation=CreationScope(Routes,Request,LocalFile,At.Key);
+			if (Creation && At.Key.Num()<Creation->Path.Num())
+			{
+				At.File=LocalFile=Creation->File;
+				for (int32 I=At.Key.Num(); I<Creation->Path.Num(); ++I)
+				{
+					At.Key.Add(Creation->Path[I]);
+					At.SourceKey.Add(MakeShared<FJsonValueString>(Creation->Path[I]));
+				}
+			}
 			TSharedPtr<FJsonObject> Opened;
+			TSharedPtr<FJsonObject> Result;
 			const double FileStart=FPlatformTime::Seconds();
-			if (!Draft.Directory.IsEmpty())
+			// The entry document is also the index for a name or kind search.
+			// Explicit child files and selected keys stay scoped to that location.
+			const bool bIndexCollection=Provider->ShardedEntry() && LocalFile==Provider->ShardedEntry() &&
+				(Request.HasField(TEXT("_kind_filter")) || !Text.IsEmpty());
+			const bool bAcross=!bPreview && (LocalFile.IsEmpty() || bIndexCollection) && At.Key.IsEmpty() &&
+				Want==TEXT("existing") && Provider->QueryAcrossDocuments(Request);
+			if (!bPreview && !bAcross && Want==TEXT("existing") && Provider->ShardedEntry() &&
+				!FindCollections(Draft,*Provider,Codec,Request,QueryRoot,LocalFile,At.Key,Result,Issue))
+				return MissingSource(Issue,QueryRoot,Issue.File.IsEmpty() ? At.File : Issue.File);
+			if (!Result && !Draft.Directory.IsEmpty() && bAcross)
+			{
+				if (Source!=TEXT("ue"))
+				{
+					// File observations cover writes by other tools. Unchanged shards
+					// keep their compact bindings, even on a broad text search.
+					Properties=MakeShared<FJsonObject>();
+					TMap<FString,FEditedDocument> Edited;
+					if (!ReadEditedDocuments(Draft,Codec,Edited,Issue) ||
+						!GatherDeclaredChildren(Draft,*Provider,Codec,Edited,Issue)) return MissingSource(Issue,Dir,Issue.File);
+					if (!Edited.IsEmpty()) Opened=MakeShared<FJsonObject>();
+					for (const auto& File:Edited)
+					{
+						Properties->SetObjectField(File.Key,File.Value.Authored);
+						if (File.Value.Opened) Opened->SetObjectField(File.Key,File.Value.Opened);
+					}
+					const TSharedPtr<FJsonObject>* Files=nullptr;
+					if (!Draft.Baseline->TryGetObjectField(TEXT("documents"),Files))
+						return MissingSource({TEXT("baseline_invalid"),TEXT("The draft's document index is missing.")},Dir);
+					int32 Loaded=0;
+					const FString IndexFile=Provider->PreferredSearchFile(Request);
+					for (const auto& It:(*Files)->Values)
+					{
+						const FString& Name=UaiJson::Name(It.Key);
+						if (Properties->HasField(Name) || Name==DefinitionFile) continue;
+						if (Name!=IndexFile && (Name==Provider->ShardedEntry() ||
+							(!Draft.bEngineChanged && Draft.Target.Bindings && Draft.Target.Bindings->HasField(Name)))) continue;
+						TSharedPtr<FJsonObject> Document;
+						if (!ReadDocument(Draft,Name,Codec,Document,Issue)) return MissingSource(Issue,Dir,Name);
+						Properties->SetObjectField(Name,Document);
+						++Loaded;
+					}
+					UE_LOG(LogTemp,Display,TEXT("Asset edit index documents=%d edited=%d missing_or_old=%d"),(*Files)->Values.Num(),Edited.Num(),Loaded);
+				}
+			}
+			else if (!Result && !Draft.Directory.IsEmpty())
 			{
 				FString File;
 				const FString QueryFile = LocalFile.IsEmpty() ? Provider->PreferredSearchFile(Request) : LocalFile;
-				if (!SelectDocument(Draft, Provider->ShardedEntry(), QueryFile, File, Issue)) return Reject(Issue,Dir,At.File);
-				if (Source != TEXT("ue"))
+				if (!SelectDocument(Draft, Provider->ShardedEntry(), QueryFile, File, Issue))
+				{
+					if (Source==TEXT("ue") || !Provider->ShardedEntry() || QueryFile.IsEmpty() ||
+						Issue.Code!=TEXT("file_not_found")) return Reject(Issue,Dir,At.File);
+					TMap<FString,FEditedDocument> Pending;
+					FIssue ReadIssue;
+					const TSet<FString> RootOnly{FString(Provider->ShardedEntry())};
+					if (!ReadEditedDocuments(Draft,Codec,Pending,ReadIssue,&RootOnly) ||
+						!GatherDeclaredChildren(Draft,*Provider,Codec,Pending,ReadIssue,&QueryFile))
+						return Reject(ReadIssue,Dir,At.File);
+					const auto* Proposed=Pending.Find(QueryFile);
+					if (!Proposed || !Proposed->bNew) return Reject(Issue,Dir,At.File);
+					Issue={};
+					Properties=Proposed->Authored;
+					Opened=Proposed->Opened;
+				}
+				else if (Source != TEXT("ue"))
 				{
 				const bool bCompareLocal = Want == TEXT("existing") && Provider->ShardedEntry();
 				if (!ReadDocument(Draft, File, Codec, Properties, Issue, bCompareLocal ? &Opened : nullptr))
@@ -662,17 +824,79 @@ namespace UE::UAI::AssetEdit
 					if (Selected) Draft.Target.Bindings->SetObjectField(File,Selected);
 				}
 			}
+			// A candidate produced from live UE also needs the current member names.
+			// Capture just the selected document, only for template generation without a draft.
+			bool bTemplate=false;
+			Request.TryGetBoolField(TEXT("template"),bTemplate);
+			if (!Properties && Creation && !Creation->bNativeKeyLookup && !Draft.Target.Create &&
+				(bTemplate || Request.HasField(TEXT("select"))))
+			{
+				TArray<FDocumentEdit> Native{{Creation->File,{}}};
+				if (!Provider->ObserveEdits(Draft.Target,Native,Issue))
+					return MissingSource(Issue,QueryRoot,Creation->File);
+				if (Native[0].Current && Native[0].Current->Type==EJson::Object)
+					Properties=Native[0].Current->AsObject();
+			}
 			const double FileSeconds=FPlatformTime::Seconds()-FileStart;
-			TSharedPtr<FJsonObject> Result;
 			FJsonObject Query(Request);
-			const FString QueryRoot=!bPath && !Draft.Target.ProfileId.IsEmpty() ? Dir : At.Root;
-			if (bPreview || QueryRoot!=At.Root)
+			Query.RemoveField(TEXT("_across_documents"));
+			if (bAcross) Query.SetBoolField(TEXT("_across_documents"),true);
+			if (bPreview || Creation || QueryRoot!=At.Root)
 			{
 				auto Address=Location(QueryRoot,LocalFile,At.Key);
 				if (!At.SourceKey.IsEmpty()) Address->SetArrayField(TEXT("key"),At.SourceKey);
 				Query.SetObjectField(TEXT("at"),Address);
 			}
-			if (!Provider->Query(Draft.Target,Query,At.Key,Properties.Get(),Result,Issue)) return Reject(bPreview ? PreviewIssue(Issue) : Issue,At.Root,At.File);
+			if (!Result && !Provider->Query(Draft.Target,Query,At.Key,Properties.Get(),Result,Issue))
+			{
+				if (Issue.Key.IsEmpty() && Issue.File.IsEmpty()) Issue.Key=At.Key;
+				return Reject(bPreview ? PreviewIssue(Issue) : Issue,QueryRoot,At.File);
+			}
+			// Dynamic graphs declare the live files, including unsaved additions.
+			// Keep the list internal. Only expand the pin channels on demand.
+			TArray<FString> NodeFiles;
+			if (Result->TryGetStringArrayField(TEXT("_node_files"),NodeFiles))
+				Result->RemoveField(TEXT("_node_files"));
+			// A provider's compact binding index can omit reflected fields. On a name
+			// miss, search only the declared field groups, never every graph value.
+			const TArray<TSharedPtr<FJsonValue>>* Named=nullptr;
+			if (bAcross && !Request.HasField(TEXT("_kind_filter")) && !Request.HasField(TEXT("_include_relations")) &&
+				Request.HasField(TEXT("text")) && Result->TryGetArrayField(TEXT("items"),Named) && Named->IsEmpty() &&
+				!Result->HasField(TEXT("pending")) && !Result->HasField(TEXT("unexamined")) && !Result->HasField(TEXT("_paged")))
+			{
+				FJsonObject Fields(Request);
+				Fields.SetStringField(TEXT("_kind_filter"),TEXT("field"));
+				if (!FindCollections(Draft,*Provider,Codec,Fields,QueryRoot,LocalFile,At.Key,Result,Issue))
+					return MissingSource(Issue,QueryRoot,Issue.File.IsEmpty() ? At.File : Issue.File);
+			}
+			if (!NodeFiles.IsEmpty() && Result->TryGetArrayField(TEXT("items"),Named) && Named->IsEmpty() &&
+				!Result->HasField(TEXT("next_page")) && !Result->HasField(TEXT("miss")))
+			{
+				FJsonObject Pins(Request);
+				Pins.SetStringField(TEXT("_kind_filter"),TEXT("pin"));
+				const FJsonObject* Loaded=Properties.Get();
+				FJsonObject Single;
+				if (!bAcross && Properties)
+				{
+					Single.SetObjectField(LocalFile,Properties);
+					Loaded=&Single;
+				}
+				if (!FindCollections(Draft,*Provider,Codec,Pins,QueryRoot,LocalFile,At.Key,Result,Issue,NodeFiles,Loaded))
+					return MissingSource(Issue,QueryRoot,Issue.File.IsEmpty() ? At.File : Issue.File);
+			}
+			if (!Creation && !Routes.IsEmpty()) DescribeCreationOwners(Routes,Request,QueryRoot,LocalFile,At.Key,*Result);
+			if (Creation)
+			{
+				const TArray<TSharedPtr<FJsonValue>>* Candidates=nullptr;
+				if (Result->TryGetArrayField(TEXT("items"),Candidates)) for (const auto& Item:*Candidates)
+				{
+					if (!Item || Item->Type!=EJson::Object) continue;
+					const auto Row=Item->AsObject();
+					if (!Row->HasField(TEXT("_kind"))) Row->SetStringField(TEXT("_kind"),Creation->Kind);
+					if (Row->HasField(TEXT("entry")) && !Row->HasField(TEXT("into")))
+						Row->SetField(TEXT("into"),Query.TryGetField(TEXT("at")));
+				}
+			}
 			if (!Draft.Target.ProfileId.IsEmpty())
 			{
 				const TSharedPtr<FJsonObject>* Prior=nullptr;
@@ -694,7 +918,19 @@ namespace UE::UAI::AssetEdit
 					const TSharedPtr<FJsonObject>* Address=nullptr;
 					const TArray<TSharedPtr<FJsonValue>>* Key=nullptr;
 					if (!Item->AsObject()->TryGetObjectField(TEXT("at"),Address) || !(*Address)->TryGetArrayField(TEXT("key"),Key)) continue;
-					const auto Base=AtKey(Opened,*Key), Local=AtKey(Properties,*Key);
+					auto Before=Opened, After=Properties;
+					if (bAcross)
+					{
+						FString MemberFile;
+						const TSharedPtr<FJsonObject>* OldDoc=nullptr;
+						const TSharedPtr<FJsonObject>* NewDoc=nullptr;
+						if (!(*Address)->TryGetStringField(TEXT("file"),MemberFile) ||
+							!Opened->TryGetObjectField(MemberFile,OldDoc) ||
+							!Properties->TryGetObjectField(MemberFile,NewDoc)) continue;
+						Before=*OldDoc;
+						After=*NewDoc;
+					}
+					const auto Base=AtKey(Before,*Key), Local=AtKey(After,*Key);
 					if (!Local || (Base && SameDocumentValue(*Local,*Base))) continue;
 					bool bDeleted=false;
 					if (Local->Type==EJson::Object) Local->AsObject()->TryGetBoolField(TEXT("$delete"),bDeleted);
@@ -713,7 +949,82 @@ namespace UE::UAI::AssetEdit
 			TSharedPtr<FJsonObject> Effective;
 			TSet<FName> Fields;
 			FDocumentPlan Documents;
+			TSet<FName> EffectFields;
+			// Refresh can replace field edits with whole-actor observations.
+			// Keep just the selected field addresses, never a pre-commit value.
+			TArray<TPair<FString,TArray<FString>>> EffectLocations;
 		};
+
+		// Do not inspect unrelated fields or build a second asset projection.
+		// Hints are collected from the actual reflected preflight. A fresh
+		// query is bound to the same document after the native commit.
+		void AppendFieldEffects(FJsonObject& Reply,const TArray<FPending>& Plans,bool bSaved)
+		{
+			TArray<TSharedPtr<FJsonValue>> Effects;
+			for (const FPending& Plan : Plans)
+			{
+				if (Plan.EffectFields.IsEmpty() || !Plan.Provider) continue;
+				TSet<FString> Seen;
+				auto Read = [&](const FString& File,TArray<FString> Key,const FJsonObject* Author)
+				{
+					if (Key.Num()<2 || (!bSaved && !Author) || !Plan.EffectFields.Contains(FName(*Key.Last()))) return;
+					const FString Id=File+TEXT("\x1f")+FString::Join(Key,TEXT("\x1f"));
+					if (Seen.Contains(Id)) return;
+					Seen.Add(Id);
+					FJsonObject Query;
+					auto At=Location(Plan.Draft.Target.Package,File,Key);
+					Query.SetObjectField(TEXT("at"),At);
+					Query.SetStringField(TEXT("want"), TEXT("rules"));
+					Query.SetStringField(TEXT("source"), bSaved ? TEXT("ue") : TEXT("draft"));
+					FIssue Issue;
+					TSharedPtr<FJsonObject> Values;
+					const TSharedPtr<FJsonObject>* Rule=nullptr;
+					if (!Plan.Provider->Query(Plan.Draft.Target,Query,Key,bSaved ? nullptr : Author,Values,Issue)
+						|| !Values || !Values->TryGetObjectField(TEXT("rule"),Rule))
+					{
+						auto Missing=MakeShared<FJsonObject>();
+						Missing->SetObjectField(TEXT("at"),At);
+						Missing->SetStringField(TEXT("pending"),Issue.Code.IsEmpty() ? TEXT("rule_unavailable") : Issue.Code);
+						Effects.Add(MakeShared<FJsonValueObject>(Missing));
+						return;
+					}
+					if (!(*Rule)->HasField(TEXT("condition")) && !(*Rule)->HasField(TEXT("effective_source"))
+						&& !(*Rule)->HasField(TEXT("pending"))) return;
+					auto Effect=MakeShared<FJsonObject>();
+					Effect->SetObjectField(TEXT("at"),At);
+					Effect->SetStringField(TEXT("state"), bSaved ? TEXT("saved") : TEXT("expected"));
+					for (auto Name:{TEXT("enabled"),TEXT("pending"),TEXT("effective_value"),TEXT("effective_source"),TEXT("project_mode"),TEXT("compilation")})
+						if (auto V=(*Rule)->TryGetField(Name)) Effect->SetField(Name,V);
+					if (auto Stored=(*Rule)->TryGetField(TEXT("value")); Stored && (Stored->Type==EJson::Boolean ||
+						Stored->Type==EJson::Number || Stored->Type==EJson::Null || (Stored->Type==EJson::String && Stored->AsString().Len()<=128)))
+						Effect->SetField(TEXT("stored_value"),Stored);
+					bool bEnabled=true;
+					if ((!(*Rule)->TryGetBoolField(TEXT("enabled"),bEnabled) || !bEnabled) && (*Rule)->HasField(TEXT("condition")))
+					{
+						Effect->SetField(TEXT("condition"),(*Rule)->TryGetField(TEXT("condition")));
+						if (auto D=(*Rule)->TryGetField(TEXT("depends_on"))) Effect->SetField(TEXT("depends_on"),D);
+					}
+					Effects.Add(MakeShared<FJsonValueObject>(Effect));
+				};
+				if (Plan.Provider->ShardedEntry())
+				{
+					for (const auto& Loc:Plan.EffectLocations)
+					{
+						const auto* Doc=Plan.Documents.Documents.Find(Loc.Key);
+						Read(Loc.Key,Loc.Value,Doc ? Doc->Authored.Get() : nullptr);
+					}
+				}
+				else if (Plan.Effective)
+				{
+					for (const auto& Group:Plan.Effective->Values)
+						for (const auto& P:Group.Value->AsObject()->Values)
+							Read(PropertyFile,{UaiJson::Name(Group.Key),UaiJson::Name(P.Key)},Plan.Draft.Authored.Get());
+				}
+			}
+			if (!Effects.IsEmpty()) Reply.SetArrayField(TEXT("effects"),MoveTemp(Effects));
+		}
+
+
 
 		TSharedRef<FJsonObject> Apply(const FJsonObject& Request,const IDraftServices& Codec,bool bPreview=false,bool bSkipMissingPreview=false);
 		struct FApplyState : TSharedFromThis<FApplyState>
@@ -799,6 +1110,8 @@ namespace UE::UAI::AssetEdit
 				if (!Plan.Provider) return Reject(Issue, Dir);
 				if (Plan.Provider->TypeId() != Plan.Draft.Provider)
 					return Reject({TEXT("target_changed"), TEXT("The bound asset type has changed.")}, Dir);
+				// Existing creation drafts can predate object-path normalization.
+				Plan.Draft.Target.Create = CanonicalCreation(Plan.Draft.Target.Create, *Plan.Provider);
 				if (!File.IsEmpty())
 				{
 					FString Checked;
@@ -865,6 +1178,7 @@ namespace UE::UAI::AssetEdit
 			while(NextSelected<Selected.Num())
 			{
 				FPending& Plan=Selected[NextSelected++];
+				FFieldEffectScope FieldScope(Plan.EffectFields);
 				FIssue Issue;
 				const FString Dir=Plan.Draft.Directory;
 				Bindings.Select(Plan.Draft.Target.Package);
@@ -887,6 +1201,15 @@ namespace UE::UAI::AssetEdit
 					return PreparationIssue(Issue, Dir);
 					if (Plan.Write)
 					{
+						if (!Plan.EffectFields.IsEmpty()) for (const auto& Edit:Plan.Documents.Edits)
+						{
+							const int32 I=Edit.Key.Find(TEXT("properties"));
+							if (I==INDEX_NONE || !Edit.Key.IsValidIndex(I+2) ||
+								!Plan.EffectFields.Contains(FName(*Edit.Key[I+2]))) continue;
+							auto Key=Edit.Key;
+							Key.SetNum(I+3);
+							Plan.EffectLocations.Emplace(Edit.File,MoveTemp(Key));
+						}
 						Plan.Intent=DocumentIntent(Plan.Documents);
 						Plans.Add(MoveTemp(Plan));
 					}
@@ -908,7 +1231,7 @@ namespace UE::UAI::AssetEdit
 							{
 								const TSharedPtr<FJsonObject>* Registered=nullptr;
 								if(Upcoming.Draft.Baseline && Upcoming.Draft.Baseline->TryGetObjectField(TEXT("documents"),Registered))
-									(*Registered)->Values.GetKeys(Files);
+									UaiJson::GetKeys((*Registered)->Values, Files);
 								else Files.Add(Upcoming.Provider->ShardedEntry() ? Upcoming.Provider->ShardedEntry() : PropertyFile);
 							}
 							for(const FString& File:Files)
@@ -947,8 +1270,15 @@ namespace UE::UAI::AssetEdit
 				const auto Events = UnpublishedChanges(Plan.Draft.Target.Package,Dir);
 				if (Events.bRootReplaced) return Reject({TEXT("target_replaced"),TEXT("The selected native object has been replaced.")},Dir);
 				FObservation Native;
-				if (!ReadCurrent(Plan.Draft,*Plan.Provider,&Plan.Fields,Native,Issue)) return Reject(Issue,Dir,PropertyFile);
+				if (!ReadCurrent(Plan.Draft,*Plan.Provider,Plan.Draft.bEngineChanged ? nullptr : &Plan.Fields,Native,Issue)) return Reject(Issue,Dir,PropertyFile);
 				if (!CheckMembers(Plan.Draft,Native,Events,Issue)) return Reject(Issue,Dir,PropertyFile);
+				const auto Original=Plan.Draft.Authored;
+				if (!RebaseFieldIdentities(Plan.Draft,Native,&Request,Issue)) return Reject(Issue,Dir,PropertyFile);
+				if (Original!=Plan.Draft.Authored)
+				{
+					Plan.Fields.Reset();
+					if (!LocalIntents(Plan.Draft,Plan.Fields,Issue)) return Reject(Issue,Dir,PropertyFile);
+				}
 				auto Merge = MergeFields(Plan.Draft,*Native.Properties,&Request);
 				if (!Merge.Issues.IsEmpty()) return Reject(Merge.Issues[0],Dir,PropertyFile);
 				if (!Plan.Draft.Target.Create && Merge.Changes->Values.IsEmpty()) continue;
@@ -962,7 +1292,14 @@ namespace UE::UAI::AssetEdit
 				Plan.Draft.Target.Bindings = Native.NativeBindings;
 				Plan.Effective = Merge.Changes;
 				if (!Plan.Provider->Prepare(Plan.Draft.Target, Merge.Changes.ToSharedRef(), Plan.Write, Issue))
-				return PreparationIssue(Issue, Dir, PropertyFile);
+				{
+					if (!Issue.Key.IsEmpty() && Issue.Root.IsEmpty() && (Issue.File.IsEmpty() || Issue.File==PropertyFile))
+						DescribeInvalidField(Issue, ReadDraftValue(Plan.Draft.Authored, Issue.Key));
+					return PreparationIssue(Issue, Dir, PropertyFile);
+				}
+				for (const auto& Group : Plan.Effective->Values)
+					for (const auto& Field : Group.Value->AsObject()->Values)
+						Plan.Documents.Feedback.Select(PropertyFile, {UaiJson::Name(Group.Key), UaiJson::Name(Field.Key), TEXT("value")});
 				Plans.Add(MoveTemp(Plan));
 			}
 			// An explicitly named, already saved native product has no selected local draft.
@@ -1041,20 +1378,34 @@ namespace UE::UAI::AssetEdit
 			// The selected plans now own their native transaction objects. A held source package would prevent the
 			// existing publisher from unloading it for independent disk readback.
 			if(auto* Deferred=FDeferredDraftApply::Current())Deferred->ReleaseObservations();
-			if (Mode == TEXT("check")) return State(TEXT("checked"));
+			if (Mode == TEXT("check"))
+			{
+				auto Checked=State(TEXT("checked"));
+				AppendFieldEffects(*Checked, Plans, false);
+				return Checked;
+			}
 			TArray<FPending> Ordered;for (int32 I:Order) Ordered.Add(MoveTemp(Plans[I]));Plans=MoveTemp(Ordered);
 			Bindings.BeginCommit();
 			if (Plans.IsEmpty()) return State(TEXT("unchanged"));
 			TArray<TSharedPtr<FJsonValue>> Assets, Warnings;
-			TArray<TPair<FString,TFunction<TSharedPtr<FJsonObject>()>>> Reports;
+			struct FCommitReport
+			{
+				const FPending* Plan;
+				FString State;
+				TFunction<TSharedPtr<FJsonObject>()> Readback;
+			};
+			TArray<FCommitReport> Reports;
 			auto AppendReadback = [&](FJsonObject& Reply)
 			{
 				TArray<TSharedPtr<FJsonValue>> Rows;
-				for (auto& Report : Reports) if (auto Details = Report.Value())
+				for (auto& Report : Reports)
 				{
 					auto Row = MakeShared<FJsonObject>();
-					Row->SetStringField(TEXT("asset"), Report.Key);
-					Row->SetObjectField(TEXT("result"), MoveTemp(Details));
+					Row->SetStringField(TEXT("asset"), Report.Plan->Draft.Target.Package);
+					Row->SetStringField(TEXT("state"), Report.State);
+					Report.Plan->Documents.Feedback.Append(*Row, Report.Plan->Provider == PreviewProvider);
+					auto Details = Report.Readback ? Report.Readback() : nullptr;
+					Row->SetObjectField(TEXT("result"), Details ? Details : TSharedPtr<FJsonObject>(MakeShared<FJsonObject>()));
 					Rows.Add(MakeShared<FJsonValueObject>(Row));
 				}
 				if (!Rows.IsEmpty()) Reply.SetArrayField(TEXT("readback"), MoveTemp(Rows));
@@ -1092,6 +1443,7 @@ namespace UE::UAI::AssetEdit
 					auto Out = State(TEXT("incomplete"));
 					Out->SetArrayField(TEXT("assets"), MoveTemp(Assets));
 					AppendReadback(*Out);
+					if (!Warnings.IsEmpty()) Out->SetArrayField(TEXT("warnings"), MoveTemp(Warnings));
 			const auto* Failed=&Plan;
 			if (Grouped && !Applied.Issue.Root.IsEmpty())
 				for (const auto& Candidate : Plans)
@@ -1106,7 +1458,7 @@ namespace UE::UAI::AssetEdit
 			Out->SetArrayField(TEXT("issues"), {MakeShared<FJsonValueObject>(Diagnostic(Applied.Issue, Failed->Draft.Directory, File))});
 					return Out;
 				}
-				if (Applied.Readback) Reports.Emplace(Plan.Draft.Target.Package, MoveTemp(Applied.Readback));
+				Reports.Add({&Plan, Applied.State, MoveTemp(Applied.Readback)});
 				FIssue Issue;
 				if (Plan.Draft.Directory.IsEmpty()) continue;
 				if (Plan.Provider->ShardedEntry())
@@ -1138,7 +1490,7 @@ namespace UE::UAI::AssetEdit
 				RememberRemovedMembers(Plan.Draft,*Plan.Effective);
 				TArray<FIssue> Conflicts;
 				if (!RecordNativeSave(Plan.Draft,Plan.Intent.ToSharedRef(),Codec,Issue) ||
-					!SyncExisting(Plan.Draft,*Plan.Provider,Codec,Conflicts,Issue))
+					!SyncExisting(Plan.Draft,*Plan.Provider,Codec,Conflicts,Issue,true,{},&Plan.Documents.Feedback))
 				{
 					Issue.Code = TEXT("draft_refresh_pending");
 					Warnings.Add(MakeShared<FJsonValueObject>(Diagnostic(Issue, Plan.Draft.Directory)));
@@ -1146,6 +1498,7 @@ namespace UE::UAI::AssetEdit
 				for (const auto& C : Conflicts) Warnings.Add(MakeShared<FJsonValueObject>(Diagnostic(C,Plan.Draft.Directory)));
 			}
 			auto Out = State(TEXT("applied"));
+			AppendFieldEffects(*Out, Plans, true);
 			AppendReadback(*Out);
 			if (!Warnings.IsEmpty()) Out->SetArrayField(TEXT("warnings"), MoveTemp(Warnings));
 			return Out;

@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentCommittedWorkspaceDelta.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
 #include "Core/HjsonWorkspace/UeAgentSemanticWorkspaceResolver.h"
@@ -550,8 +551,8 @@ bool TryReadCommittedWorkspaceDelta(const FJsonObject& Delta,
         if (!Value || Value->Type != EJson::Object) return Fail(Error, TEXT("A committed change is invalid."));
         const auto Change = Value->AsObject();
         FCommittedUnitChange Item;
-        const auto* OldValue = Change->Values.Find(TEXT("before"));
-        const auto* NewValue = Change->Values.Find(TEXT("after"));
+        const auto* OldValue = UaiJson::Find(Change->Values, TEXT("before"));
+        const auto* NewValue = UaiJson::Find(Change->Values, TEXT("after"));
         if (!Change->TryGetStringField(TEXT("id"), Item.UnitId) || Seen.Contains(Item.UnitId)
             || !OldValue || !NewValue || !OldValue->IsValid() || !NewValue->IsValid())
             return Fail(Error, TEXT("A committed change has missing or duplicate identity."));

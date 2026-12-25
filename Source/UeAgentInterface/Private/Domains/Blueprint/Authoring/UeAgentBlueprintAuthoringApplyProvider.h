@@ -9,6 +9,7 @@
 class FJsonObject;
 class FJsonValue;
 class UObject;
+class UBlueprint;
 
 namespace UeAgentAuthoringWorkspaceTransaction
 {
@@ -33,6 +34,8 @@ namespace UeAgentBlueprintAuthoring
 		TSharedPtr<FJsonObject> ProviderExtension;
 		bool bCompactValues = false;
 		bool bPreflightOnly = false;
+		/** Synchronous inspection while the isolated validation object is still alive. */
+		TFunction<void(UBlueprint&,const TMap<const UEdGraphNode*,FString>&)> InspectProposed;
 		TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure&)> FinalReadback;
 		TSharedPtr<UeAgentAuthoringOperationApply::IDurablePackageStager> PackageStager;
 	};

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureSequenceFrameOptions.h"
+#include "UeAgentJsonFields.h"
 
 #include "Dom/JsonValue.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -106,7 +107,7 @@ namespace UeAgentCaptureSequenceFrameOptions
 			return false;
 		}
 
-		const TSharedPtr<FJsonValue>* SourceValue = Source->Values.Find(SourceKey);
+		const TSharedPtr<FJsonValue>* SourceValue = UaiJson::Find(Source->Values, SourceKey);
 		if (!SourceValue || !SourceValue->IsValid())
 		{
 			return false;
@@ -259,11 +260,12 @@ namespace UeAgentCaptureSequenceFrameOptions
 		{
 			return;
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Source->Values)
+		for (const auto& Pair : Source->Values)
 		{
-			if (!RecognizedKeys.Contains(NormalizeKey(Pair.Key)))
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			if (!RecognizedKeys.Contains(NormalizeKey(PairName)))
 			{
-				AddUniqueString(OutIgnored, Pair.Key);
+				AddUniqueString(OutIgnored, PairName);
 			}
 		}
 	}

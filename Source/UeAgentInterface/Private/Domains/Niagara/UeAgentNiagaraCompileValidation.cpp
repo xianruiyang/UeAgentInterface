@@ -153,6 +153,7 @@ namespace UeAgentNiagaraCompileValidation
 			}
 
 			const bool bScriptHasWarning = Script->GetLastCompileStatus() == ENiagaraScriptCompileStatus::NCS_UpToDateWithWarnings
+				|| Script->GetLastCompileStatus() == ENiagaraScriptCompileStatus::NCS_ComputeUpToDateWithWarnings
 				|| ExecutableData.LastCompileEvents.ContainsByPredicate([](const FNiagaraCompileEvent& Event) {
 					return Event.Severity == FNiagaraCompileEventSeverity::Warning;
 				});
@@ -224,5 +225,21 @@ namespace UeAgentNiagaraCompileValidation
 		FResult Result = InspectScripts(Scripts, bCompilationComplete, bIncludeDiagnostics);
 		Result.bStoredCompileStateApplicable = bStoredCompileStateApplicable;
 		return Result;
+	}
+
+	void AppendCompileReadback(FJsonObject& Out, UObject& Asset)
+	{
+		// Use the same executable-script scope as the native diagnostic query.
+		// In particular, a standalone emitter has no persisted system VM status.
+		const FResult State = InspectAsset(&Asset, true);
+		const TCHAR* Status = TEXT("unknown");
+		if (!State.bStoredCompileStateApplicable) Status = TEXT("not_applicable");
+		else if (!State.bCompilationComplete) Status = TEXT("pending");
+		else if (State.bHasError) Status = TEXT("error");
+		else if (!State.UncompiledTargets.IsEmpty()) Status = TEXT("stale");
+		else if (State.ScriptCount > 0)
+			Status = State.bHasWarning ? TEXT("up_to_date_with_warnings") : TEXT("up_to_date");
+		Out.SetStringField(TEXT("compile_status"), Status);
+		if (State.bStoredCompileStateApplicable) Out.SetNumberField(TEXT("compile_scripts"), State.ScriptCount);
 	}
 }

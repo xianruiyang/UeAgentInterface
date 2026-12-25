@@ -25,6 +25,7 @@ struct FGraph
 	bool Capture(UObject&,const FTarget&,bool bProperties,FIssue&);
 	bool Prepare(const TArray<FDocumentEdit>&,FObject& Graph,FIssue&);
 };
+bool ProjectLayerEdit(const FDocumentEdit&,int32 PathLength,FValue& Stack,FIssue&);
 bool CaptureEntry(UObject&,FObject&,FIssue&);
 bool CaptureFields(UObject&,FObject&,FIssue&);
 bool ProjectField(UObject&,const FDocumentEdit&,int32 Index,TArray<FValue>&,FIssue&);

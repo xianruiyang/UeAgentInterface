@@ -1,4 +1,5 @@
 #include "Core/FileSystem/UeAgentWindowsFileAccess.h"
+#include <bit>
 
 #if PLATFORM_WINDOWS
 namespace UE::UAI::FileSystem::Windows
@@ -18,7 +19,7 @@ namespace UE::UAI::FileSystem::Windows
         bool NativeStatus(LONG Status)
         {
             if (Status >= 0) return true;
-            static const auto Convert = reinterpret_cast<FStatusError>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
+            static const auto Convert = std::bit_cast<FStatusError>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
             SetLastError(Convert ? Convert(Status) : ERROR_NOT_SUPPORTED);
             return false;
         }
@@ -26,7 +27,7 @@ namespace UE::UAI::FileSystem::Windows
 
     HANDLE OpenRelative(HANDLE Parent, const FString& Name, DWORD Access, DWORD Share, ULONG Disposition, ULONG Options)
     {
-        static const auto Create = reinterpret_cast<FCreateRelative>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+        static const auto Create = std::bit_cast<FCreateRelative>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
         if (!Create || Name.IsEmpty() || Name.Len() > MAX_uint16 / sizeof(WCHAR) - 1) {
             SetLastError(ERROR_NOT_SUPPORTED); return INVALID_HANDLE_VALUE;
         }
@@ -44,7 +45,7 @@ namespace UE::UAI::FileSystem::Windows
 
     bool SetInformation(HANDLE File, void* Information, ULONG Size, ULONG Class)
     {
-        static const auto Set = reinterpret_cast<FSetRelative>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile"));
+        static const auto Set = std::bit_cast<FSetRelative>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile"));
         if (!Set) { SetLastError(ERROR_NOT_SUPPORTED); return false; }
         FNativeIoStatus Io{};
         return NativeStatus(Set(File, &Io, Information, Size, Class));

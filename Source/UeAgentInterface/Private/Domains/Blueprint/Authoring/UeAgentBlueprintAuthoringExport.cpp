@@ -37,7 +37,7 @@ TSharedPtr<FJsonValue> RewritePackagePath(const TSharedPtr<FJsonValue> &Value,
   }
   case EJson::Object: {
     TSharedRef<FJsonObject> Object = MakeShared<FJsonObject>();
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+    for (const auto& Pair :
          Value->AsObject()->Values)
       Object->SetField(Pair.Key, RewritePackagePath(Pair.Value, SourcePackage,
                                                     TargetPackage));

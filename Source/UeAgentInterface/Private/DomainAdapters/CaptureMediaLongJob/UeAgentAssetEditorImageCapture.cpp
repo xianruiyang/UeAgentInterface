@@ -1,4 +1,5 @@
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentAssetEditorImageCapture.h"
+#include "Runtime/Launch/Resources/Version.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaDiagnostics.h"
@@ -224,7 +225,11 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				FSlateApplication::Get().GetApplicationScale()
 				* Window->GetDPIScaleFactor();
 			Window->SlatePrepass(WindowScale);
+			#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
 			FSlateApplication::Get().InvalidateAllViewports();
+#else
+			Window->Invalidate(EInvalidateWidgetReason::Paint);
+#endif
 
 			const FVector2D DrawSize = ResolveDrawSize(Window);
 			FWidgetRenderer* WidgetRenderer = new FWidgetRenderer(true, true);

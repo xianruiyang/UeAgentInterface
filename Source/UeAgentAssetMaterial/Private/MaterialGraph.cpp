@@ -1,4 +1,6 @@
 #include "MaterialDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpression.h"
@@ -31,7 +33,7 @@ bool FGraph::Capture(UObject& Owner,const FTarget& Target,bool bProperties,FIssu
 {
 	FObject State;
 	Contract::FDiagnostic Error;
-	if (!BuildGraphState(Owner,State,Error)) return Fail(Issue,Error.Code,Error.PublicMessage);
+	if (!BuildGraphState(Owner,State,Error)) return AssetEdit::NativeDraftError(Issue, Error);
 	auto Nodes=MakeShared<FJsonObject>();
 	Doc->SetObjectField(TEXT("nodes"),Nodes);
 	const FObject* PreviousPtr=nullptr;
@@ -48,7 +50,7 @@ bool FGraph::Capture(UObject& Owner,const FTarget& Target,bool bProperties,FIssu
 		auto* E=NativeNodes.FindRef(Guid); if (!E) return Fail(Issue,TEXT("expression_missing"),TEXT("A graph expression is unavailable."));
 		FString Alias;
 		if (Previous) for (const auto& Pair:Previous->Values)
-			if (Pair.Value->Type==EJson::String && Pair.Value->AsString()==Id) {Alias=Pair.Key;break;}
+			if (Pair.Value->Type==EJson::String && Pair.Value->AsString()==Id) {Alias=UaiJson::Name(Pair.Key);break;}
 		const FString Base=NameFor(*E);
 		if (Alias.IsEmpty()) {Alias=Base;for (int32 N=2;Nodes->HasField(Alias) || (Previous && Previous->HasField(Alias)) || Alias==TEXT("Material");++N) Alias=Base+TEXT("#")+FString::FromInt(N);}
 		Ids->SetStringField(Alias,Id); Aliases.Add(Id,Alias); Expressions.Add(Alias,E);
@@ -126,11 +128,12 @@ bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Iss
 		const bool Found=Specs->TryGetObjectField(K[1],Existing);
 		if (K.Num()==2 && Edit.Desired && Edit.Desired->Type==EJson::Object)
 		{
-			const auto Row=Edit.Desired->AsObject();
+			auto Row=Edit.Desired->AsObject();
 			bool Remove=false;
 			if (Found && Row->TryGetBoolField(TEXT("$delete"),Remove) && Remove && K[1]!=TEXT("Material"))
 			{Specs->RemoveField(K[1]);Source->RemoveField(K[1]);continue;}
 			if (Found || !Row->HasField(TEXT("candidate"))) return Fail(Issue,TEXT("candidate_required"),TEXT("Choose a native expression or function from the action menu."));
+			if (!AssetEdit::NormalizeCandidateChoice(Row,Issue)) return false;
 			auto Spec=MakeShared<FJsonObject>();auto Model=MakeShared<FJsonObject>();
 			const FString Id=FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
 			Spec->SetStringField(TEXT("id"),Id);
@@ -138,7 +141,7 @@ bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Iss
 			for (const auto& F:Row->Values)
 			{
 				if (F.Key==TEXT("inputs")) Model->SetField(F.Key,F.Value);
-				else if (F.Key==TEXT("candidate") || F.Key==TEXT("x") || F.Key==TEXT("y") || F.Key==TEXT("custom_inputs")) Spec->SetField(F.Key,F.Value);
+				else if (F.Key==TEXT("candidate") || F.Key==TEXT("x") || F.Key==TEXT("y") || F.Key==TEXT("custom_inputs") || F.Key==TEXT("layer_stack")) Spec->SetField(F.Key,F.Value);
 				else return Fail(Issue,TEXT("invalid_expression_field"),TEXT("Use the native expression template and its input connections."));
 			}
 			Specs->SetObjectField(K[1],Spec);Source->SetObjectField(K[1],Model);
@@ -146,16 +149,35 @@ bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Iss
 		}
 		if (!Found) return Fail(Issue,TEXT("expression_missing"),TEXT("The material expression is unavailable."));
 		const auto Spec=*Existing;
-		if (K.Num()==3 && (K[2]==TEXT("x") || K[2]==TEXT("y") || K[2]==TEXT("custom_inputs") || K[2]==TEXT("layer_stack")))
+		if (K.Num()>=3 && K[2]==TEXT("layer_stack"))
+		{
+			FValue Stack=Spec->TryGetField(K[2]);
+			if (!ProjectLayerEdit(Edit,3,Stack,Issue)) return false;
+			Spec->SetField(K[2],Stack);
+		}
+		else if (K.Num()==3 && (K[2]==TEXT("x") || K[2]==TEXT("y") || K[2]==TEXT("custom_inputs")))
 			Spec->SetField(K[2],Edit.Desired);
 		else if (K.Num()==3 && K[2]==TEXT("function") && Context.ExpressionsByAlias.Contains(K[1]) && Edit.Desired->Type==EJson::String)
 			Context.ExpressionsByAlias[K[1]].FunctionPath=Edit.Desired->AsString();
-		else if (K.Num()==5 && K[2]==TEXT("inputs") && K[4]==TEXT("from"))
+		else if ((K.Num()==4 || (K.Num()==5 && K[4]==TEXT("from"))) && K[2]==TEXT("inputs"))
 		{
-			const FObject* Pin=nullptr;
-			if (!Source->GetObjectField(K[1])->GetObjectField(TEXT("inputs"))->TryGetObjectField(K[3],Pin))
-				return Fail(Issue,TEXT("pin_missing"),TEXT("Choose a declared native input."));
-			(*Pin)->SetField(TEXT("from"),Edit.Desired);
+			// A new port is diffed as a whole object. Resolve its name only after
+			// the native graph has applied the proposed interface and properties.
+			FValue From=Edit.Desired;
+			if (K.Num()==4)
+			{
+				const FObject* Row=nullptr;
+				if (!From || !From->TryGetObject(Row) || !Row || !Row->IsValid() ||
+					(*Row)->Values.Num()!=1 || !(*Row)->HasField(TEXT("from")))
+					return Fail(Issue,TEXT("invalid_input"),TEXT("Connect the input with a from endpoint."));
+				From=(*Row)->TryGetField(TEXT("from"));
+			}
+			const auto Ports=Source->GetObjectField(K[1])->GetObjectField(TEXT("inputs"));
+			if ((!From || From->IsNull()) && !Ports->HasField(K[3]))
+				return Fail(Issue,TEXT("pin_missing"),TEXT("Choose a declared native input to disconnect."));
+			auto Pin=MakeShared<FJsonObject>();
+			if (From) Pin->SetField(TEXT("from"),From);
+			Ports->SetObjectField(K[3],Pin);
 			ChangedInputs.FindOrAdd(K[1]).Add(K[3]);
 		}
 		else if (K.Num()>=3 && K[2]==TEXT("properties") && Expressions.Contains(K[1]))
@@ -170,9 +192,11 @@ bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Iss
 	TArray<FValue> Edges;
 	for (const auto& Item:Source->Values)
 	{
+		const FString& ItemName = UaiJson::Name(Item.Key);
 		const FObject* Inputs=nullptr;if (!Item.Value->AsObject()->TryGetObjectField(TEXT("inputs"),Inputs)) continue;
 		for (const auto& Input:(*Inputs)->Values)
 		{
+			const FString& InputName = UaiJson::Name(Input.Key);
 			const FObject* End=nullptr;
 			if (Input.Value->Type!=EJson::Object) return Fail(Issue,TEXT("invalid_input"),TEXT("Describe an input with a from endpoint."));
 			auto Value=Input.Value->AsObject()->TryGetField(TEXT("from"));if (!Value || Value->IsNull()) continue;
@@ -180,10 +204,10 @@ bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Iss
 			const auto From=Field(**End,TEXT("node")),Pin=Field(**End,TEXT("pin"));
 			if (!Specs->HasField(From)) return Fail(Issue,TEXT("source_node_missing"),TEXT("A connection still references a removed or unknown expression."));
 			auto Edge=MakeShared<FJsonObject>();
-			Edge->SetStringField(TEXT("from"),From+TEXT(".")+Pin);Edge->SetStringField(TEXT("to"),Item.Key+TEXT(".")+Input.Key);
+			Edge->SetStringField(TEXT("from"),From+TEXT(".")+Pin);Edge->SetStringField(TEXT("to"),ItemName+TEXT(".")+InputName);
 			Edges.Add(MakeShared<FJsonValueObject>(Edge));
-			if (Context.ExpressionsByAlias.Contains(From) && !ChangedInputs.FindRef(Item.Key).Contains(Input.Key))
-				Connections->RecordUnchanged(From,Pin,Item.Key,Input.Key);
+			if (Context.ExpressionsByAlias.Contains(From) && !ChangedInputs.FindRef(ItemName).Contains(InputName))
+				Connections->RecordUnchanged(From,Pin,ItemName,InputName);
 		}
 	}
 	Out=MakeShared<FJsonObject>();Out->SetObjectField(TEXT("nodes"),Specs);Out->SetArrayField(TEXT("connections"),MoveTemp(Edges));return true;

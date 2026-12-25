@@ -1,0 +1,18 @@
+--- a/Engine/Plugins/Editor/GeometryMode/Source/BspMode/Private/BspModeModule.cpp
++++ b/Engine/Plugins/Editor/GeometryMode/Source/BspMode/Private/BspModeModule.cpp
+@@ -2,6 +2,7 @@
+ // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+ 
+ #include "BspModeModule.h"
++#include "AssetRegistry/AssetData.h"
+ #include "Styling/AppStyle.h"
+ #include "Builders/ConeBuilder.h"
+ #include "Builders/CubeBuilder.h"
+@@ -81,6 +82,7 @@
+ 	static int32 SortOrder = 0;
+ 	
+ 	BuilderType->PlaceableItem =  MakeShared<FPlaceableItem>( Handler, SortOrder++, BuilderType->Text, Name );
++	BuilderType->PlaceableItem->AssetData = FAssetData(InBuilderClass);
+ 	BuilderType->PlacementModeID = IPlacementModeModule::Get().RegisterPlaceableItem( CategoryName, BuilderType->PlaceableItem.ToSharedRef() );
+ 
+ 	BspBuilderTypesToUnregisterOnShutdown.Add( BuilderType->BuilderClassName );

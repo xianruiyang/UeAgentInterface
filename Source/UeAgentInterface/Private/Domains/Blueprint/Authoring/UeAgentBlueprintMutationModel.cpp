@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintMutationModel.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringIdentity.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "Utilities/UeAgentPropertyValueCodec.h"
@@ -13,6 +14,7 @@
 #include "BlueprintActionDatabase.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "BlueprintEditorLibrary.h"
+#include "BlueprintTypePromotion.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringOps.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintNativeNormalization.h"
@@ -20,6 +22,7 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintGraphSignature.h"
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
+#include "Core/ContentDiscovery/UeAgentNativeNodeAction.h"
 #include "Components/ActorComponent.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -55,6 +58,7 @@
 #include "K2Node_MakeArray.h"
 #include "K2Node_MakeContainer.h"
 #include "K2Node_MacroInstance.h"
+#include "K2Node_PromotableOperator.h"
 #include "K2Node_BaseMCDelegate.h"
 #include "K2Node_Tunnel.h"
 #include "K2Node_Variable.h"
@@ -380,11 +384,11 @@ namespace UeAgentBlueprintAuthoring
 				return false;
 			}
 			TArray<FString> Keys;
-			(*Map)->Values.GenerateKeyArray(Keys);
+			UaiJson::GetKeys((*Map)->Values, Keys);
 			Keys.Sort();
 			for (const FString& Key : Keys)
 			{
-				const TSharedPtr<FJsonValue>* JsonValue = (*Map)->Values.Find(Key);
+				const TSharedPtr<FJsonValue>* JsonValue = UaiJson::Find((*Map)->Values, Key);
 				const TSharedPtr<FJsonObject>* Item = nullptr;
 				if (!JsonValue || !JsonValue->IsValid()
 					|| !(*JsonValue)->TryGetObject(Item) || !Item || !Item->IsValid())
@@ -917,6 +921,7 @@ namespace UeAgentBlueprintAuthoring
 			// owner ends this observation scope for the entire operation.
 			TOptional<TMap<FGuid, FName>> PreparingDefaultVariables;
 			TOptional<FComponentObservation> Components;
+			TMap<const UEdGraphNode*,FString> ProposedKeys;
 			TOptional<FMemberObservation> ObservedMembers;
 			TArray<UeAgentAuthoringGraphLinks::FIntent> Connections;
 			TOptional<FObservedGraphs> ObservedGraphs;
@@ -1538,7 +1543,7 @@ namespace UeAgentBlueprintAuthoring
 							Existing->VarName,
 							!bInstanceEditable);
 					}
-					if (const auto* DefaultProperty = Spec->Values.Find(TEXT("default_property")))
+					if (const auto* DefaultProperty = UaiJson::Find(Spec->Values, TEXT("default_property")))
 					{
 						// Preserve explicit malformed descriptors for the shared validator.
 						OutDefaultProperties.Add(*DefaultProperty);
@@ -1558,14 +1563,15 @@ namespace UeAgentBlueprintAuthoring
 			FDiagnostic& OutError, FMemberObservation* Observation)
 		{
 			if (!Members.IsValid()) return true;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Members->Values)
+			for (const auto& Field : Members->Values)
 			{
+				const FString& FieldName = UaiJson::Name(Field.Key);
 				if (Field.Key != TEXT("variables") && Field.Key != TEXT("delegates"))
 				{
 					OutError = MutationInputFailure(Blueprint, *Members, TEXT("blueprint_members_unknown_field"),
 						TEXT("The members object contains an unsupported collection."), TEXT("member_apply"),
-						FString(), Field.Key, MakeShared<FJsonValueString>(TEXT("variables or delegates")));
-					OutError.ActualValue = MakeShared<FJsonValueString>(Field.Key);
+						FString(), FieldName, MakeShared<FJsonValueString>(TEXT("variables or delegates")));
+					OutError.ActualValue = MakeShared<FJsonValueString>(FieldName);
 					OutError.ActualValuePresent = true;
 					return false;
 				}
@@ -1616,15 +1622,16 @@ namespace UeAgentBlueprintAuthoring
 						UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Spec, TEXT("interface_apply"),
 							UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
 				};
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Spec->Values)
+				for (const auto& Field : Spec->Values)
 				{
+					const FString& FieldName = UaiJson::Name(Field.Key);
 					if (Field.Key != TEXT("class_path")
 						&& Field.Key != TEXT("operation"))
 					{
 						OutError = MutationInputFailure(Blueprint, *Spec, TEXT("blueprint_interface_unknown_field"),
 							TEXT("The interface declaration contains an unsupported field."), TEXT("interface_apply"),
-							FString(), Field.Key, MakeShared<FJsonValueString>(TEXT("class_path or operation")));
-						OutError.ActualValue = MakeShared<FJsonValueString>(Field.Key);
+							FString(), FieldName, MakeShared<FJsonValueString>(TEXT("class_path or operation")));
+						OutError.ActualValue = MakeShared<FJsonValueString>(FieldName);
 						OutError.ActualValuePresent = true;
 						OutError.InternalContext = Entry.Key;
 						return false;
@@ -3098,6 +3105,15 @@ namespace UeAgentBlueprintAuthoring
 			TryGetString(Spec, TEXT("node_type"), OutKind);
 			OutKind.TrimStartAndEndInline();
 			OutKind.ToLowerInline();
+			if (OutKind == TEXT("factory_node"))
+			{
+				FString Reference;
+				TryGetString(Spec, TEXT("id"), Reference);
+				// Use the same unique lookup for edits/removal as for edges.
+				// Do not carry the synthetic selector into native node mutation.
+				OutKind.Reset();
+				return ResolveGraphNodeReference(Graph, {}, Reference, Input, OutError);
+			}
 			FGuid Guid;
 			bool bHasGuid = false;
 			if (!ParseGuidFields(
@@ -3765,6 +3781,46 @@ namespace UeAgentBlueprintAuthoring
 			int32 Occurrence,
 			FDiagnostic& OutError);
 
+		// Build the index once, and only if a menu really contains a tie.
+		// The normal pin/default and link validation still runs on the created node.
+		struct FDeclaredGraphInputs
+		{
+			TSharedPtr<const FJsonObject> Edges;
+			TMap<FString, TArray<FName>> Destinations;
+
+			TArray<FName> ForNode(const TSharedPtr<const FJsonObject>& Spec)
+			{
+				if (Edges)
+				{
+					for (const auto& Pair : Edges->Values)
+					{
+						const TSharedPtr<FJsonObject>* Edge = nullptr;
+						if (!Pair.Value->TryGetObject(Edge)) continue;
+						FString Op, Id, Pin;
+						if ((*Edge)->TryGetStringField(TEXT("operation"), Op) && Op != TEXT("create") && Op != TEXT("upsert")) continue;
+						const auto To = GetObject(*Edge, TEXT("to"));
+						if (TryGetString(To, TEXT("node"), Id) && TryGetString(To, TEXT("pin"), Pin) && !Pin.IsEmpty())
+							Destinations.FindOrAdd(Id).AddUnique(FName(*Pin));
+					}
+					Edges.Reset();
+				}
+				FString Id;
+				TryGetString(Spec, TEXT("id"), Id);
+				TArray<FName> Pins = Destinations.FindRef(Id);
+				if (const auto Defaults = GetObject(Spec, TEXT("pin_defaults")))
+				{
+					for (const auto& Pair : Defaults->Values)
+					{
+						const TSharedPtr<FJsonObject>* Value = nullptr;
+						FString Name;
+						if (Pair.Value->TryGetObject(Value) && (*Value)->TryGetStringField(TEXT("pin_name"), Name) && !Name.IsEmpty())
+							Pins.AddUnique(FName(*Name));
+					}
+				}
+				return Pins;
+			}
+		};
+
 		UEdGraphNode* CreateNode(
 			UBlueprint& Blueprint,
 			UEdGraph& Graph,
@@ -3773,7 +3829,7 @@ namespace UeAgentBlueprintAuthoring
 			const FString& Kind,
 			const TMap<FString, UEdGraphNode*>& NodeIds,
 			const bool bAllowScratchCandidateRebind,
-			FDiagnostic& OutError)
+			FDiagnostic& OutError, FDeclaredGraphInputs* DeclaredInputs = nullptr)
 		{
 			if (Kind == TEXT("macro_instance"))
 			{
@@ -3974,20 +4030,21 @@ namespace UeAgentBlueprintAuthoring
 							MakeShared<FJsonValueString>(TEXT("one or two selector fields")));
 						return nullptr;
 					}
-					for (const TPair<FString, TSharedPtr<FJsonValue>>& Selector :
+					for (const auto& Selector :
 						Select->Values)
 					{
+						const FString& SelectorName = UaiJson::Name(Selector.Key);
 						if (!Selector.Value.IsValid()
 							|| Selector.Value->Type != EJson::String
 							|| Selector.Value->AsString().IsEmpty())
 						{
 							OutError = CandidateInputFailure(TEXT("/candidate/select"), TEXT("candidate_selector_invalid"),
-								TEXT("Each candidate selector value must be a non-empty string."), Selector.Key, Selector.Value,
+								TEXT("Each candidate selector value must be a non-empty string."), SelectorName, Selector.Value,
 								MakeShared<FJsonValueString>(TEXT("a non-empty string")));
 							return nullptr;
 						}
 						Params.CandidateSelect.Add(
-							Selector.Key, Selector.Value->AsString());
+							SelectorName, Selector.Value->AsString());
 					}
 				}
 				for (const TCHAR* Field : {
@@ -4025,10 +4082,17 @@ namespace UeAgentBlueprintAuthoring
 							static_cast<float>(Y)),
 						Node,
 						ResolvedCandidate,
-						PerformError))
+						PerformError, [DeclaredInputs, &Spec]() {
+							return DeclaredInputs ? DeclaredInputs->ForNode(Spec) : TArray<FName>{};
+						}))
 				{
 					OutError = MoveTemp(PerformError);
 					if (OutError.CandidateName.IsEmpty()) OutError.CandidateName = Name;
+					FString NodeId;
+					TryGetString(Spec, TEXT("id"), NodeId);
+					NodeId.RemoveFromStart(TEXT("native_action:"));
+					OutError.PublicMessage = (NodeId.IsEmpty() ? Name : NodeId + TEXT(" (") + Name + TEXT(")"))
+						+ TEXT(": ") + OutError.PublicMessage;
 					if (OutError.Source.SourceFile.IsEmpty() && OutError.Source.SourceUnit.IsEmpty()
 						&& OutError.SourceKind == TEXT("native_result"))
 						LocateMutationInput(OutError, *Spec, TEXT("candidate"), TEXT("/candidate/name"));
@@ -4154,14 +4218,8 @@ namespace UeAgentBlueprintAuthoring
 					bDelegatePropertyFound = DelegateProperty != nullptr;
 					if (DelegateProperty)
 					{
-						// Use the native creation primitive without its interactive
-						// wrapper's last-edited-graph selection and BringKismet call.
-						Node = FEdGraphSchemaAction_K2NewNode::SpawnNode<UK2Node_ComponentBoundEvent>(
-							&Graph, Graph.GetGoodPlaceForNewNode(), EK2NewNodeFlags::None,
-							[ComponentProperty, DelegateProperty](UK2Node_ComponentBoundEvent* NewNode)
-							{
-								NewNode->InitializeComponentBoundEventParams(ComponentProperty, DelegateProperty);
-							});
+						Node = UE::UAI::ContentDiscovery::NativeNodeAction::SpawnBoundEvent(
+							Graph, Graph.GetGoodPlaceForNewNode(), ComponentProperty, DelegateProperty);
 					}
 				}
 				if (!Node || Node->GetGraph() != &Graph)
@@ -4737,7 +4795,7 @@ namespace UeAgentBlueprintAuthoring
 			const auto UnknownGroup = [&](const FString& ExpectedGroup)
 			{
 				TArray<TSharedPtr<FJsonValue>> Fields;
-				for (const auto& Pair : PinGroups->Values) Fields.Add(MakeShared<FJsonValueString>(Pair.Key));
+				for (const auto& Pair : PinGroups->Values) Fields.Add(MakeShared<FJsonValueString>(UaiJson::Name(Pair.Key)));
 				OutError = MutationDocumentFailure(*PinGroups, TEXT("blueprint_pin_group_unknown"),
 					TEXT("This node requires exactly the supported pin group field."), FString(),
 					MakeShared<FJsonValueArray>(MoveTemp(Fields)), MakeShared<FJsonValueString>(ExpectedGroup));
@@ -4922,6 +4980,31 @@ namespace UeAgentBlueprintAuthoring
 				LocateFailure();
 				return EPinDefaultApplyResult::Failed;
 			}
+			// A linked operand can specialize an unconnected wildcard to a struct.
+			// Preserve a numeric literal as a scalar only when K2 offers that
+			// promotion. ConvertPinType can break links, so never use it on a
+			// connected, split or container pin.
+			if (Pin->Direction == EGPD_Input && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Struct
+				&& PinSpec->HasTypedField<EJson::Number>(TEXT("default_value"))
+				&& Pin->LinkedTo.IsEmpty() && !Pin->ParentPin && Pin->SubPins.IsEmpty() && !Pin->PinType.IsContainer())
+			{
+				if (UK2Node_PromotableOperator* Op = Cast<UK2Node_PromotableOperator>(&Node))
+				{
+					FEdGraphPinType Scalar;
+					Scalar.PinCategory = UEdGraphSchema_K2::PC_Real;
+					Scalar.PinSubCategory = UEdGraphSchema_K2::PC_Double;
+					if (Op->CanConvertPinType(Pin) && FTypePromotion::IsValidPromotion(Scalar, Pin->PinType))
+					{
+						Op->ConvertPinType(Pin, Scalar);
+						Pin = ResolvePin(Node, PinName, PinOccurrence, PinGuid, Input, TEXT("pin_name"), OutError);
+						if (!Pin)
+						{
+							LocateFailure();
+							return EPinDefaultApplyResult::Failed;
+						}
+					}
+				}
+			}
 			if (!SetPinDefaultValue(Schema, *Pin, DefaultValue, OutError))
 			{
 				LocateMutationInput(OutError, Input, TEXT("default_value"));
@@ -4972,6 +5055,7 @@ namespace UeAgentBlueprintAuthoring
 			TMap<FString, UEdGraphNode*>& OutNodeIds,
 			FMutationCounters& OutCounters,
 			TArray<FPendingPinDefault>& OutPendingPinDefaults,
+			FDeclaredGraphInputs& DeclaredInputs,
 			const bool bAllowScratchCandidateRebind,
 			FDiagnostic& OutError,
 			FGraphAffectedNodes* AffectedNodes = nullptr, FPropertyIntents* Intents = nullptr)
@@ -5027,7 +5111,7 @@ namespace UeAgentBlueprintAuthoring
 					Kind,
 					OutNodeIds,
 					bAllowScratchCandidateRebind,
-					OutError);
+					OutError, &DeclaredInputs);
 				if (!Node) return false;
 				FGuid DesiredGuid;
 				bool bHasDesiredGuid = false;
@@ -5210,6 +5294,7 @@ namespace UeAgentBlueprintAuthoring
 					return false;
 				}
 				OutNodeIds.Add(Id, Node);
+				if (Intents && Operation==EOperation::Create) Intents->ProposedKeys.Add(Node,Id);
 			}
 			return true;
 		}
@@ -5228,10 +5313,13 @@ namespace UeAgentBlueprintAuthoring
 			{
 				for (UEdGraphNode* Node : Graph.Nodes) if (Node && Node->NodeGuid == Guid) return Node;
 			}
+			const bool bFactoryReference = Reference.StartsWith(TEXT("factory_node:"), ESearchCase::CaseSensitive);
 			TArray<UEdGraphNode*> NameMatches;
 			for (UEdGraphNode* Node : Graph.Nodes)
 			{
-				if (Node && Node->GetName().Equals(Reference, ESearchCase::IgnoreCase)) NameMatches.Add(Node);
+				if (!Node) continue;
+				const FString Identity = bFactoryReference ? FactoryNodeReference(*Node) : Node->GetName();
+				if (Identity.Equals(Reference, ESearchCase::IgnoreCase)) NameMatches.Add(Node);
 			}
 			if (NameMatches.Num() == 1) return NameMatches[0];
 			OutError = FDiagnostic::Failure(
@@ -5932,11 +6020,12 @@ namespace UeAgentBlueprintAuthoring
 						{NodeSpec, NodeEntry.Value, DependencyId, DependencyAlias});
 				}
 
+				FDeclaredGraphInputs DeclaredInputs{GetObject(Spec, TEXT("edges")), {}};
 				for (const FNodeMutationSpec& Record : IndependentNodes)
 				{
 					if (!ApplyNodeSpec(
 							Blueprint, *Graph, Record.Value, *Record.Input, NodeIds,
-							OutCounters, DeferredPinDefaults,
+							OutCounters, DeferredPinDefaults, DeclaredInputs,
 							bAllowScratchCandidateRebind,
 							OutError, &AffectedNodes, Intents))
 					{
@@ -5970,7 +6059,7 @@ namespace UeAgentBlueprintAuthoring
 						}
 						if (!ApplyNodeSpec(
 							Blueprint, *Graph, ContextNodes[Index].Spec, *ContextNodes[Index].Input,
-								NodeIds, OutCounters, DeferredPinDefaults,
+								NodeIds, OutCounters, DeferredPinDefaults, DeclaredInputs,
 								bAllowScratchCandidateRebind, OutError, &AffectedNodes, Intents))
 						{
 							LocateGraphItemFailure(Blueprint, *ContextNodes[Index].Input, OutError);
@@ -6477,7 +6566,7 @@ namespace UeAgentBlueprintAuthoring
 					EOperation Operation;
 					if (!ParseOperation(Spec, EOperation::Upsert, Operation, OutError)) return false;
 					if (Operation == EOperation::Remove) continue;
-					if (const auto* DefaultProperty = Spec->Values.Find(TEXT("default_property")))
+					if (const auto* DefaultProperty = UaiJson::Find(Spec->Values, TEXT("default_property")))
 					{
 						OutVariableDefaults.Add(*DefaultProperty);
 					}
@@ -6591,8 +6680,9 @@ namespace UeAgentBlueprintAuthoring
 				|| !FPreparedBlueprintMutation::ValidateMemberNames(Blueprint, Extension, OutError)
 				|| !FPreparedBlueprintMutation::ValidateCustomEventNames(Blueprint, Extension, OutError)
 				|| !FPreparedBlueprintMutation::ValidateRemovals(Blueprint, Extension, OutError, !bAllowScratchCandidateRebind)) return false;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Extension->Values)
+			for (const auto& Field : Extension->Values)
 			{
+				const FString& FieldName = UaiJson::Name(Field.Key);
 				if (Field.Key != TEXT("parent_class")
 					&& Field.Key != TEXT("compile")
 					&& Field.Key != TEXT("save")
@@ -6603,8 +6693,8 @@ namespace UeAgentBlueprintAuthoring
 					&& Field.Key != TEXT("graphs"))
 				{
 					OutError = MutationDocumentFailure(*Extension, TEXT("blueprint_provider_extension_unknown_field"),
-						TEXT("This field is not supported by the Blueprint provider extension."), Field.Key,
-						MakeShared<FJsonValueString>(Field.Key),
+						TEXT("This field is not supported by the Blueprint provider extension."), FieldName,
+						MakeShared<FJsonValueString>(FieldName),
 						MakeShared<FJsonValueString>(TEXT("parent_class, compile, save, interfaces, class_defaults, members, components or graphs")));
 					return false;
 				}
@@ -7510,7 +7600,7 @@ FPreparedBlueprintMutation::~FPreparedBlueprintMutation() = default;
 			const auto OnlyFields = [&](std::initializer_list<FString> Allowed) {
 				for (const auto& Field : ProviderExtension->Values)
 					if (Field.Key != TEXT("compile") && Field.Key != TEXT("save")
-						&& std::find(Allowed.begin(), Allowed.end(), Field.Key) == Allowed.end()) return false;
+						&& std::find(Allowed.begin(), Allowed.end(), UaiJson::Name(Field.Key)) == Allowed.end()) return false;
 				return true;
 			};
 		const bool bStructuralScope = OnlyFields({TEXT("members"), TEXT("interfaces"), TEXT("graphs"), TEXT("components")});
@@ -7630,6 +7720,11 @@ FPreparedBlueprintMutation::~FPreparedBlueprintMutation() = default;
 		return true;
 	}
 
+	const TMap<const UEdGraphNode*,FString>& FPreparedBlueprintMutation::GetProposedKeys() const
+	{
+		return Impl->ProposedIntents.ProposedKeys;
+	}
+
 	bool FPreparedBlueprintMutation::ApplyTo(
 		UBlueprint& Blueprint,
 		FMutationCounters& OutCounters,
@@ -7702,9 +7797,11 @@ FPreparedBlueprintMutation::~FPreparedBlueprintMutation() = default;
 				&(Impl->bAppliedToActual ? Impl->ActualIntents : Impl->ProposedIntents))) return false;
 		if (OutCounters.ClassDefaultsApplied > 0)
 		{
-			// Deferred CDO edits happen after compilation built the native-property
-			// initialization list. Refresh it (and derived classes) before new instances.
+			// Deferred class and inherited component defaults need the generated
+			// class. Notifying UE after those writes can dirty the Blueprint again.
+			// Finish compilation before verifying the resulting CDO and saving.
 			FBlueprintEditorUtils::MarkBlueprintAsModified(&Blueprint);
+			if (Blueprint.Status == BS_Dirty && !CompileBlueprint(Blueprint, OutError)) return false;
 		}
 		if (!VerifyIntent(Blueprint, OutError)) {
 			UeAgentAuthoringDiagnostics::ReportConsistencyWarning(TEXT("blueprint_intent_not_retained"), OutError, TEXT("blueprint_intent_observation"));

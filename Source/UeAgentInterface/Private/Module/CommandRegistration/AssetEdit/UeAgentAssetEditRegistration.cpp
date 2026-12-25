@@ -42,24 +42,37 @@ namespace UE::UAI::Module::CommandRegistration::AssetEditCommands
 				if (Code.IsEmpty()) Code = TEXT("asset_edit_issue");
 				if (Message.IsEmpty()) Message = TEXT("Asset application did not complete. Inspect the issue address and asset state in the receipt.");
 				Error = Contract::FDiagnostic::Failure(Code, Message);
-			First->TryGetBoolField(TEXT("retry_safe"), Error.bRetrySafe);
-			// SDK callers often use raise_for_error() without inspecting the
-			// full receipt. Carry the same first business address on both paths.
-			const TSharedPtr<FJsonObject>* At = nullptr;
-			if (First->TryGetObjectField(TEXT("at"), At))
-			{
-				(*At)->TryGetStringField(TEXT("file"), Error.Source.SourceFile);
-				const TArray<TSharedPtr<FJsonValue>>* Key = nullptr;
-				if ((*At)->TryGetArrayField(TEXT("key"), Key))
-					for (const auto& Part : *Key)
-					{
-						const FString Name = Part->Type == EJson::Number
-							? FString::FromInt(static_cast<int32>(Part->AsNumber())) : Part->AsString();
-						Error.Source.JsonPath += TEXT("/") + UE::Json::FJsonPointer::EscapePart(Name);
-					}
-			}
-			First->TryGetNumberField(TEXT("line"), Error.Source.Line);
-			First->TryGetNumberField(TEXT("column"), Error.Source.Column);
+				First->TryGetStringField(TEXT("fix"), Error.RecoveryAction);
+				const auto Fact = [&](const TCHAR* Name, const TCHAR* TypeName) -> TSharedPtr<FJsonValue>
+				{
+					if (const auto Value=First->TryGetField(Name)) return Value;
+					const auto TypeNameValue=First->TryGetField(TypeName);
+					if (!TypeNameValue) return nullptr;
+					auto Type=MakeShared<FJsonObject>();
+					Type->SetField(TEXT("type"),TypeNameValue);
+					return MakeShared<FJsonValueObject>(Type);
+				};
+				Error.ExpectedValue = Fact(TEXT("expected"), TEXT("expected_type"));
+				Error.ActualValue = Fact(TEXT("actual"), TEXT("actual_type"));
+				Error.CandidateChoices = First->TryGetField(TEXT("choices"));
+				First->TryGetBoolField(TEXT("retry_safe"), Error.bRetrySafe);
+				// SDK callers often use raise_for_error() without inspecting the
+				// full receipt. Carry the same first business address on both paths.
+				const TSharedPtr<FJsonObject>* At = nullptr;
+				if (First->TryGetObjectField(TEXT("at"), At))
+				{
+					(*At)->TryGetStringField(TEXT("file"), Error.Source.SourceFile);
+					const TArray<TSharedPtr<FJsonValue>>* Key = nullptr;
+					if ((*At)->TryGetArrayField(TEXT("key"), Key))
+						for (const auto& Part : *Key)
+						{
+							const FString Name = Part->Type == EJson::Number
+								? FString::FromInt(static_cast<int32>(Part->AsNumber())) : Part->AsString();
+							Error.Source.JsonPath += TEXT("/") + UE::Json::FJsonPointer::EscapePart(Name);
+						}
+				}
+				First->TryGetNumberField(TEXT("line"), Error.Source.Line);
+				First->TryGetNumberField(TEXT("column"), Error.Source.Column);
 			}
 			else Error = Contract::FDiagnostic::Failure(TEXT("asset_edit_incomplete"), TEXT("Check the recorded native status for each selected draft."));
 			Error.TerminalStatus = Status;
@@ -112,7 +125,8 @@ namespace UE::UAI::Module::CommandRegistration::AssetEditCommands
 					{TEXT("page"), TEXT("integer"), false, false, TEXT("Result page, starting at one.")}
 				});
 				Out.ResultFields = {{TEXT("items"), TEXT("array"), false, false, TEXT("Locations or reusable creation selections.")},
-					{TEXT("rule"), TEXT("object"), false, false, TEXT("Native field rule and allowed values.")}};
+					{TEXT("rule"), TEXT("object"), false, false, TEXT("Native field rule and allowed values.")},
+					{TEXT("miss"), TEXT("object"), false, false, TEXT("Why a result page is empty and available scope choices.")}};
 			}
 			else if (bOpen)
 			{
@@ -137,6 +151,9 @@ namespace UE::UAI::Module::CommandRegistration::AssetEditCommands
 					{TEXT("scope"), TEXT("string"), false, false, TEXT("content, preview or both.")},
 					{TEXT("resolve"), TEXT("array"), false, false, TEXT("Per-location acknowledged conflict values.")}};
 				Out.ResultFields = {{TEXT("status"), TEXT("string"), true, false, TEXT("checked, unchanged, applied, rejected or incomplete.")}};
+				Out.ResultFields.Add({TEXT("effects"), TEXT("array"), false, false, TEXT("Expected or saved field activation, value and source where conditional.")});
+				Out.ResultFields.Add({TEXT("readback"), TEXT("array"), false, false, TEXT("Saved asset state, observed edit samples and native status when available.")});
+				Out.ResultFields.Add({TEXT("warnings"), TEXT("array"), false, false, TEXT("Pending refresh and post-write issues.")});
 				Out.Purpose.Summary = TEXT("Check or commit the selected asset drafts through their native editors.");
 				Out.Purpose.ParameterGuidance = TEXT("Pass draft directories for the complete change. For scoped content edits on saved document assets, pass one or more business file paths. Set mode to check for preflight.");
 				Out.Purpose.ResultGuidance = TEXT("Read status and any issues, warnings or per-asset outcomes.");

@@ -17,6 +17,7 @@
 #include "Core/PlanningPreflight/UeAgentPlanningPreflight.h"
 #include "Core/StateSemantic/UeAgentStateSemantic.h"
 #include "DomainAdapters/ContentOperations/UeAgentDestructiveContentPlanningBoundary.h"
+#include "Engine/Blueprint.h"
 #include "Engine/World.h"
 #include "Editor.h"
 #include "Subsystems/AssetEditorSubsystem.h"
@@ -113,6 +114,32 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 			EObjectFlags Ownership;
 			bool bWasAsset;
 		};
+
+		// Native deletion can retire a Blueprint while its public generated class
+		// still counts as an asset in the same package. Only release that class
+		// after native reference checks and deletion of the original have succeeded.
+		void ReleaseDeletedBlueprintClasses(const FNativeDeleteIdentity& Before)
+		{
+			UBlueprint* Blueprint = Cast<UBlueprint>(Before.Object.Get());
+			if (!Blueprint || !Before.bWasAsset || Blueprint->GetPathName() != Before.Path
+				|| Blueprint->IsAsset() || Blueprint->HasAnyFlags(RF_Public | RF_Standalone))
+			{
+				return;
+			}
+
+			UClass* Generated = Blueprint->GeneratedClass.Get();
+			UClass* Skeleton = Blueprint->SkeletonGeneratedClass.Get();
+			UPackage* Package = Blueprint->GetOutermost();
+			if (!IsValid(Generated) || Generated->ClassGeneratedBy != Blueprint || Generated->GetOuter() != Package
+				|| !Generated->IsAsset() || (Skeleton && (!IsValid(Skeleton) || Skeleton->ClassGeneratedBy != Blueprint))
+				|| !UPackage::IsEmptyPackage(Package, Generated))
+			{
+				return;
+			}
+			UE_LOG(LogTemp, Display, TEXT("Asset deletion releasing remaining generated class %s of retired Blueprint %s"),
+				*Generated->GetPathName(), *Before.Path);
+			Blueprint->RemoveGeneratedClasses();
+		}
 
 		FDiagnostic DeleteFact(const FString& Code, const FString& Reason, const FString& Target,
 			const FString& Path, TSharedPtr<FJsonValue> Actual, TSharedPtr<FJsonValue> Expected,
@@ -973,7 +1000,14 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 				for (const FTargetWork& Target : Work) if (!Target.bBlocked) SelectedPaths.Add(Target.ObjectPath);
 				UE::UAI::Contract::FDiagnostic NativeLifecycleError;
 				const bool bReleased = SubmixLifecycle.Release(SelectedPaths, NativeLifecycleError);
-				if (bReleased && !NativeDeleteSet.IsEmpty()) CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+				if (bReleased && !NativeDeleteSet.IsEmpty())
+				{
+					for (const FNativeDeleteIdentity& Before : NativeObjectsBeforeDelete)
+					{
+						ReleaseDeletedBlueprintClasses(Before);
+					}
+					CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+				}
 				const bool bCancelledAfterRelease = bReleased && Cancellation->IsCancelled();
 				if (!bReleased || bCancelledAfterRelease)
 				{

@@ -1,4 +1,5 @@
 #include "Utilities/AuthoringOperationApply/UeAgentAuthoringPackageReadback.h"
+#include "InputAction.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Core/EditorWorld/UeAgentEditorWorldActivation.h"
@@ -71,7 +72,23 @@ bool TryReplaceResidentPackages(TArray<UPackage*> Packages, UE::UAI::Contract::F
     // FReload::Reinstance and FBlueprintCompileReinstancer::ReparentChild).
     const FDelegateHandle SchemaPreparation = FCoreUObjectDelegates::OnPackageReloaded.AddLambda(
         [](EPackageReloadPhase Phase, FPackageReloadedEvent* Event) {
-            if (Phase != EPackageReloadPhase::PrePackageFixup || !Event) return;
+            if (!Event) return;
+            // InputBlueprintNodes consumes raw action pointers on its next tick.
+            // Package reference fixup cannot repoint these non-UPROPERTY sets.
+            if (Phase == EPackageReloadPhase::OnPackageFixup) {
+                auto& Values = UInputAction::ActionsWithModifiedValueTypes;
+                auto& Triggers = UInputAction::ActionsWithModifiedTriggers;
+                if (Values.IsEmpty() && Triggers.IsEmpty()) return;
+                for (const auto& Pair : Event->GetRepointedObjects()) {
+                    const auto* OldAction = Cast<UInputAction>(Pair.Key);
+                    if (!OldAction) continue;
+                    const auto* Replacement = Cast<UInputAction>(Pair.Value);
+                    for (auto* Pending : {&Values, &Triggers})
+                        if (Pending->Remove(OldAction) && Replacement) Pending->Add(Replacement);
+                }
+                return;
+            }
+            if (Phase != EPackageReloadPhase::PrePackageFixup) return;
             for (const auto& Pair : Event->GetRepointedObjects())
                 if (UClass* Class = Cast<UClass>(Pair.Value)) Class->AssembleReferenceTokenStream();
         });

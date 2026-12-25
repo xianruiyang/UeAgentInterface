@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Level/Authoring/UeAgentLevelAuthoringState.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/AuthoringCore/UeAgentPropertyIdentityBinding.h"
 #include <type_traits>
@@ -91,7 +92,7 @@ void RememberSemanticFacts(const UeAgentAuthoringState::FReadRequest& Request,
     TSharedPtr<const FLevelSemanticFacts> Facts) {
   if (!ActiveSemanticFacts) return;
   const FString Key = SemanticFactsKey(Request);
-  if (const auto* Existing = ActiveSemanticFacts->Values.Find(Key))
+  if (const auto* Existing = UaiJson::Find(ActiveSemanticFacts->Values, Key))
     ActiveSemanticFacts->AllocatedBytes -= SemanticFactsSize(**Existing) + Key.GetAllocatedSize();
   ActiveSemanticFacts->Values.Remove(Key);
   const uint64 Bytes = SemanticFactsSize(*Facts) + Key.GetAllocatedSize();
@@ -650,7 +651,7 @@ bool FScopedLevelSemanticFacts::ObserveUnchanged(const UeAgentAuthoringState::FR
   if (!Baseline) return false;
   if (Request.SemanticId == ActorStateSemanticId && Baseline->ActorDefinitionKey != Facts->ActorDefinitionKey) return false;
   if (Request.SemanticId == ComponentStateSemanticId && Baseline->ComponentDefinitionKey != Facts->ComponentDefinitionKey) return false;
-  const auto* PreviousFacts = Baseline->Values.Find(SemanticFactsKey(Request));
+  const auto* PreviousFacts = UaiJson::Find(Baseline->Values, SemanticFactsKey(Request));
   if (!PreviousFacts) return false;
   const auto Current = ObserveSemanticFacts(Request);
   if (!Current || !SameSemanticFacts(**PreviousFacts, *Current)) return false;

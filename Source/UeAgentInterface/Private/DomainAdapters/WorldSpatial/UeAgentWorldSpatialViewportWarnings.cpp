@@ -20,7 +20,6 @@
 #include "SceneView.h"
 #include "Selection.h"
 #include "SubstrateVisualizationData.h"
-#include "VirtualShadowMapVisualizationData.h"
 
 namespace
 {

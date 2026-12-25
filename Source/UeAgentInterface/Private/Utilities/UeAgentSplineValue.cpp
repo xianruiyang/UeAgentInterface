@@ -1,4 +1,5 @@
 #include "Utilities/UeAgentSplineValue.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/UeAgentNativeNumberFormat.h"
 #include "Utilities/UeAgentPropertyValueCodec.h"
 #include "Utilities/UeAgentJsonDiagnostics.h"
@@ -101,7 +102,7 @@ bool Decode(const TSharedPtr<FJsonValue>& Value, FSplineCurves& Curves, FDiagnos
         Error = FDiagnostic::Failure(TEXT("spline_points_schema_required"), TEXT("The spline schema is missing or unsupported."), TEXT("spline_value_decode"));
         Error.PropertyPath = TEXT("schema"); Error.Source.JsonPath = TEXT("/schema");
         Error.ExpectedValue = MakeShared<FJsonValueString>(TEXT("uai.spline.points/1"));
-        Error.ActualValue = Object->Values.FindRef(TEXT("schema"));
+        Error.ActualValue = UaiJson::FindRef(Object->Values, TEXT("schema"));
         Error.ActualValuePresent = Object->HasField(TEXT("schema"));
         return false;
     }
@@ -110,7 +111,7 @@ bool Decode(const TSharedPtr<FJsonValue>& Value, FSplineCurves& Curves, FDiagnos
         Error = FDiagnostic::Failure(TEXT("spline_points_schema_required"), TEXT("Spline points must be an array."), TEXT("spline_value_decode"));
         Error.PropertyPath = TEXT("points"); Error.Source.JsonPath = TEXT("/points");
         Error.ExpectedValue = MakeShared<FJsonValueString>(TEXT("array"));
-        Error.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(Object->Values.FindRef(TEXT("points"))));
+        Error.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(UaiJson::FindRef(Object->Values, TEXT("points"))));
         return false;
     }
     FSplineCurves Desired = Curves;
@@ -140,7 +141,7 @@ bool Decode(const TSharedPtr<FJsonValue>& Value, FSplineCurves& Curves, FDiagnos
             Error = FDiagnostic::Failure(InvalidPointCode, TEXT("The spline input key must be a finite number representable as a native float."), TEXT("spline_value_decode"));
             Error.PropertyPath = TEXT("input_key"); Error.Source.JsonPath = TEXT("/input_key");
             Error.ExpectedValue = MakeShared<FJsonValueString>(TEXT("finite float"));
-            const auto Actual = Row->Values.FindRef(TEXT("input_key"));
+            const auto Actual = UaiJson::FindRef(Row->Values, TEXT("input_key"));
             if (Actual && Actual->Type == EJson::Number && FMath::IsFinite(Key)) Error.ActualValue = Actual;
             else Error.ActualValue = MakeShared<FJsonValueString>(Actual && Actual->Type == EJson::Number
                 ? TEXT("non-finite number") : UeAgentJsonDiagnostics::JsonValueTypeToString(Actual));
@@ -164,7 +165,7 @@ bool Decode(const TSharedPtr<FJsonValue>& Value, FSplineCurves& Curves, FDiagnos
             Error = FDiagnostic::Failure(InvalidPointCode, TEXT("The spline point type must be a string."), TEXT("spline_value_decode"));
             Error.PropertyPath = TEXT("type"); Error.Source.JsonPath = TEXT("/type");
             Error.ExpectedValue = MakeShared<FJsonValueString>(TEXT("string"));
-            Error.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(Row->Values.FindRef(TEXT("type"))));
+            Error.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(UaiJson::FindRef(Row->Values, TEXT("type"))));
             return false;
         }
         if (!ReadNumbers(*Row, TEXT("position"), 3, P, Error)

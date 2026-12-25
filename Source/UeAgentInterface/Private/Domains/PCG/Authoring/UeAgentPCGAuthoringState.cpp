@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/PCG/Authoring/UeAgentPCGAuthoringState.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
 
@@ -108,18 +109,19 @@ namespace UeAgentPCGAuthoring
 				const TSharedPtr<FJsonObject>* PinMap = nullptr;
 				if (!Node->TryGetObjectField(Field, PinMap) || !PinMap || !PinMap->IsValid()) continue;
 				const bool bInput = FCString::Strcmp(Field, TEXT("input_pins")) == 0;
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*PinMap)->Values)
+				for (const auto& Pair : (*PinMap)->Values)
 				{
+					const FString& PairName = UaiJson::Name(Pair.Key);
 					const TSharedPtr<FJsonObject> Pin = Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
 					if (!Pin.IsValid()) continue;
 					TSharedRef<FJsonObject> Copy = MakeShared<FJsonObject>();
-					Copy->SetStringField(TEXT("name"), Pair.Key);
+					Copy->SetStringField(TEXT("name"), PairName);
 					Copy->SetStringField(TEXT("direction"), bInput ? TEXT("input") : TEXT("output"));
-					for (const TPair<FString, TSharedPtr<FJsonValue>>& Value : Pin->Values)
+					for (const auto& Value : Pin->Values)
 					{
 						Copy->SetField(Value.Key, Value.Value);
 					}
-					const FString OccurrenceKey = Pair.Key + (bInput ? TEXT(":input") : TEXT(":output"));
+					const FString OccurrenceKey = PairName + (bInput ? TEXT(":input") : TEXT(":output"));
 					Copy->SetNumberField(TEXT("occurrence"), Occurrences.FindOrAdd(OccurrenceKey)++);
 					PinValues.Add(MakeShared<FJsonValueObject>(Copy));
 				}
@@ -464,24 +466,25 @@ namespace UeAgentPCGAuthoring
 				Document->TryGetField(TEXT("nodes")), TEXT("an object containing exported PCG nodes"), AssetPath);
 			return false;
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Nodes)->Values)
+		for (const auto& Pair : (*Nodes)->Values)
 		{
-			UPCGNode* const* NodePtr = NodesById.Find(Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			UPCGNode* const* NodePtr = NodesById.Find(PairName);
 			UPCGNode* Node = NodePtr ? *NodePtr : nullptr;
 			if (!Node)
 			{
 				OutError = NativeFailure(TEXT("pcg_export_native_node_missing"),
 					TEXT("An exported PCG node has no corresponding node in the native graph."),
-					TEXT("node_id"), MakeShared<FJsonValueString>(Pair.Key),
+					TEXT("node_id"), MakeShared<FJsonValueString>(PairName),
 					TEXT("a node identifier present in the native graph"), AssetPath);
-				OutError.SubjectId = Pair.Key;
+				OutError.SubjectId = PairName;
 				return false;
 			}
 			if (!AddReadRequest(ExportNodeSemanticId, NodeIdentityModelId, TEXT("pcg_node"),
-				{ { TEXT("asset_path"), AssetPath }, { TEXT("node_id"), Pair.Key } },
+				{ { TEXT("asset_path"), AssetPath }, { TEXT("node_id"), PairName } },
 				Node, {}, OutRequests, OutError)) return false;
 			auto AddPinRequests = [
-				&AssetPath, &OutRequests, &OutError, &Pair](
+				&AssetPath, &OutRequests, &OutError, &PairName](
 					const TArray<TObjectPtr<UPCGPin>>& Pins,
 					const FString& Direction)
 			{
@@ -490,7 +493,7 @@ namespace UeAgentPCGAuthoring
 					UPCGPin* Pin = PinPtr.Get();
 					if (!Pin || Pin->Properties.Label.IsNone()) continue;
 					if (!AddReadRequest(ExportPinSemanticId, PinIdentityModelId, TEXT("pcg_pin"),
-						{ { TEXT("asset_path"), AssetPath }, { TEXT("node_id"), Pair.Key },
+						{ { TEXT("asset_path"), AssetPath }, { TEXT("node_id"), PairName },
 							{ TEXT("direction"), Direction },
 							{ TEXT("pin_label"), Pin->Properties.Label.ToString() } },
 						Pin, {}, OutRequests, OutError)) return false;
@@ -503,8 +506,9 @@ namespace UeAgentPCGAuthoring
 		const TSharedPtr<FJsonObject>* Edges = nullptr;
 		if (Document->TryGetObjectField(TEXT("edges"), Edges) && Edges && Edges->IsValid())
 		{
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Edges)->Values)
+			for (const auto& Pair : (*Edges)->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				const TSharedPtr<FJsonObject> Edge = Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
 				const TSharedPtr<FJsonObject>* From = nullptr;
 				const TSharedPtr<FJsonObject>* To = nullptr;
@@ -516,10 +520,10 @@ namespace UeAgentPCGAuthoring
 						: (!From || !From->IsValid()) ? TEXT("from") : TEXT("to");
 					OutError = NativeFailure(TEXT("pcg_export_edge_invalid"),
 						TEXT("An exported PCG edge must contain object-valued from and to endpoints."),
-						TEXT("edges.") + Pair.Key + (Field.IsEmpty() ? FString() : TEXT(".") + Field),
+						TEXT("edges.") + PairName + (Field.IsEmpty() ? FString() : TEXT(".") + Field),
 						Field.IsEmpty() ? Pair.Value : Edge->TryGetField(Field),
 						TEXT("an object"), AssetPath);
-					OutError.SubjectId = Pair.Key;
+					OutError.SubjectId = PairName;
 					return false;
 				}
 				(*From)->TryGetStringField(TEXT("node"), Context.FindOrAdd(TEXT("from_node")));
@@ -527,7 +531,7 @@ namespace UeAgentPCGAuthoring
 				(*To)->TryGetStringField(TEXT("node"), Context.FindOrAdd(TEXT("to_node")));
 				(*To)->TryGetStringField(TEXT("pin"), Context.FindOrAdd(TEXT("to_pin")));
 				if (!AddReadRequest(ExportEdgeSemanticId, EdgeIdentityModelId, TEXT("pcg_edge"),
-					{ { TEXT("asset_path"), AssetPath }, { TEXT("edge_key"), Pair.Key } },
+					{ { TEXT("asset_path"), AssetPath }, { TEXT("edge_key"), PairName } },
 					&Graph, Context, OutRequests, OutError)) return false;
 			}
 		}

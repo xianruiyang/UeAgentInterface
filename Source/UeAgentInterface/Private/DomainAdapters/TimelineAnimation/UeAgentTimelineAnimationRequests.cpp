@@ -1,4 +1,5 @@
 #include "DomainAdapters/TimelineAnimation/UeAgentTimelineAnimationRequests.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -221,13 +222,13 @@ namespace UE::UAI::DomainAdapters::TimelineAnimation
 			{
 				TArray<TPair<FString, FUeAgentCanonicalValueRef>> Items;
 				TArray<FString> Keys;
-				JsonValue->AsObject()->Values.GetKeys(Keys);
+				UaiJson::GetKeys(JsonValue->AsObject()->Values, Keys);
 				Keys.Sort();
 				for (const FString& Key : Keys)
 				{
 					FUeAgentCanonicalValuePtr Canonical;
 					if (!ConvertCanonicalValue(
-							JsonValue->AsObject()->Values.FindChecked(Key),
+							UaiJson::FindChecked(JsonValue->AsObject()->Values, Key),
 							Resources, Canonical, Error))
 					{
 						return PrefixChildFailure(nullptr, TEXT("/") + Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")), Error);

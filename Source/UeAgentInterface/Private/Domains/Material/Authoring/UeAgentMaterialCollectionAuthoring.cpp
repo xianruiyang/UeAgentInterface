@@ -1,4 +1,5 @@
 #include "Domains/Material/Authoring/UeAgentMaterialCollectionAuthoring.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/HjsonWorkspace/UeAgentKeyedItemAuthoringProjection.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -67,7 +68,7 @@ bool PrepareParameters(UMaterialParameterCollection& Owner, const TArray<T>& Bef
     for (const auto& Parameter : Before)
         if (Items->HasField(Parameter.ParameterName.ToString())) Names.Add(Parameter.ParameterName.ToString());
     TArray<FString> Added;
-    for (const auto& Item : Items->Values) if (!Names.Contains(Item.Key)) Added.Add(Item.Key);
+    for (const auto& Item : Items->Values) if (!Names.Contains(UaiJson::Name(Item.Key))) Added.Add(UaiJson::Name(Item.Key));
     Added.Sort(); Names.Append(Added);
     for (const auto& Name : Names)
     {

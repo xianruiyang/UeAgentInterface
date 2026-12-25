@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentPhysicalBody.h"
+#include "UeAgentJsonFields.h"
 
 #include "PhysicsEngine/BodySetup.h"
 #include "Dom/JsonObject.h"
@@ -258,7 +259,7 @@ static bool ReadShape(const FJsonObject& O,FShape& S)
 	else return false;
 	for (const auto& KV:O.Values)
 	{
-		const auto& K=KV.Key;
+		const auto& K=UaiJson::Name(KV.Key);
 		if (K==TEXT("kind") || K==TEXT("center_cm") || K==TEXT("rotation") || K==TEXT("mass")) continue;
 		if ((S.Kind==EShape::Sphere || S.Kind==EShape::Capsule) && K==TEXT("radius_cm")) continue;
 		if (S.Kind==EShape::Capsule && K==TEXT("half_length_cm")) continue;
@@ -305,7 +306,7 @@ bool ApplyMaterialFields(const FJsonObject& O,FMaterial& M,FString& Why)
 			const auto& C=**Object;
 			for (const auto& Entry:C.Values)
 				if (Entry.Key!=TEXT("area_mm2") && Entry.Key!=TEXT("depth_mm") && Entry.Key!=TEXT("pressure_pa") && Entry.Key!=TEXT("exponent") && Entry.Key!=TEXT("dissipation_s_m"))
-				{ Why=TEXT("Unknown compression field: ")+Entry.Key;return false; }
+				{ Why=TEXT("Unknown compression field: ")+UaiJson::Name(Entry.Key);return false; }
 			FCompression Layer;
 			if (!BodyInput::Positive(C,TEXT("depth_mm"),Layer.Depth,false) ||
 				!BodyInput::Positive(C,TEXT("pressure_pa"),Layer.Pressure,false) ||
@@ -369,7 +370,7 @@ bool ReadBodyParameters(const FJsonObject& O,const UBodySetup* Native,bool Dynam
 		if (!O.TryGetObjectField(TEXT("shapes"),Map)) return Bad(TEXT("shapes"),TEXT("Expected a named shape map."));
 		B.Shapes.Reset();
 		TArray<FString> Names;
-		(*Map)->Values.GetKeys(Names);
+		UaiJson::GetKeys((*Map)->Values, Names);
 		Names.Sort();
 		for (const FString& Key:Names)
 		{

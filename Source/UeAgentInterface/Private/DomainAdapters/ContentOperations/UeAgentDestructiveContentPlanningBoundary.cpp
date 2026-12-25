@@ -1,4 +1,5 @@
 #include "DomainAdapters/ContentOperations/UeAgentDestructiveContentPlanningBoundary.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -97,7 +98,7 @@ namespace UE::UAI::DomainAdapters::ContentOperations
 				}
 				break;
 			case EJson::Object:
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+				for (const auto& Field
 					: Value->AsObject()->Values)
 				{
 					if (Field.Key != TEXT("destructive_authorization_id"))
@@ -133,7 +134,7 @@ namespace UE::UAI::DomainAdapters::ContentOperations
 				? TEXT("source_ref") : CommandId == TEXT("modeling.actor.mesh.replace")
 				? TEXT("mesh_ref") : FString();
 			TSet<FString> WritablePackageRefs;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Params->Values)
+			for (const auto& Field : Params->Values)
 			{
 				if (Field.Key == TEXT("destructive_authorization_id"))
 				{
@@ -149,7 +150,7 @@ namespace UE::UAI::DomainAdapters::ContentOperations
 				}
 				Sanitized->SetField(Field.Key, Field.Value);
 				CollectGameRefs(Field.Value, OutPackageRefs);
-				CollectGameRefs(Field.Value, Field.Key == ReadOnlyField
+				CollectGameRefs(Field.Value, UaiJson::Name(Field.Key) == ReadOnlyField
 					? OutReadOnlyPackageRefs : WritablePackageRefs);
 			}
 			for (const FString& Package : WritablePackageRefs)

@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/Families/EditorProject/UeAgentEditorProjectSimpleAuthoringStateMechanics.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -60,7 +61,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 			const FString& Expected, const FString& Path = FString(), const bool bInternal = false)
 		{
 			return JsonValueFailure(Path.IsEmpty() ? Field : Path,
-				Object.IsValid() ? Object->Values.FindRef(Field) : nullptr, Expected, bInternal);
+				Object.IsValid() ? UaiJson::FindRef(Object->Values, Field) : nullptr, Expected, bInternal);
 		}
 
 		FString PathKey(const FString& Value)
@@ -510,7 +511,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject::Private
 					OutError = !Value.IsValid() ? ValueError : JsonValueFailure(Path, Value, TEXT("object"));
 					return false;
 				}
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+				for (const auto& Pair
 					: Values->Values)
 				{
 					if (Presence == TEXT("remove"))

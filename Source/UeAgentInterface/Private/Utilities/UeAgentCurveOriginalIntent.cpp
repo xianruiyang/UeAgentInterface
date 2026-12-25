@@ -1,4 +1,5 @@
 #include "Utilities/UeAgentCurveOriginalIntent.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/UeAgentCurveJson.h"
 #include "Utilities/UeAgentPropertyValueCodec.h"
@@ -34,7 +35,7 @@ namespace UeAgentCurveJson
 				if (IsNativeCurve(Object)) return Visit(Object, Path);
 				for (const auto& Field : Object->Values)
 					if (Field.Value && (Field.Value->Type == EJson::Object || Field.Value->Type == EJson::Array)
-						&& !Walk(Field.Value, Child(Path, Field.Key), Visit, DeferredCollections)) return false;
+						&& !Walk(Field.Value, Child(Path, UaiJson::Name(Field.Key)), Visit, DeferredCollections)) return false;
 			}
 			else if (Value->Type == EJson::Array)
 				for (int32 Index = 0; Index < Value->AsArray().Num(); ++Index)
@@ -57,7 +58,7 @@ namespace UeAgentCurveJson
 			{
 				if (Channel.Value->Type != EJson::Object) continue;
 				const auto Object = Channel.Value->AsObject();
-				const FString ChannelPath = Child(Child(CurvePath, TEXT("channels")), Channel.Key);
+				const FString ChannelPath = Child(Child(CurvePath, TEXT("channels")), UaiJson::Name(Channel.Key));
 				Types.Add(ChannelPath + TEXT("/default_value/value"), TEXT("float"));
 				const TArray<TSharedPtr<FJsonValue>>* Keys = nullptr;
 				if (!Object->TryGetArrayField(TEXT("keys"), Keys)) continue;
@@ -88,7 +89,7 @@ namespace UeAgentCurveJson
 				if (!Channel.Value->AsObject()->TryGetArrayField(TEXT("keys"), Keys)) continue;
 				struct FKey { int32 Source; float Time; TSharedPtr<FJsonValue> Value; };
 				TArray<FKey> Sorted;
-				const FString KeyPath = Child(Child(CurvePath, TEXT("channels")), Channel.Key) + TEXT("/keys/");
+				const FString KeyPath = Child(Child(CurvePath, TEXT("channels")), UaiJson::Name(Channel.Key)) + TEXT("/keys/");
 				for (int32 Index = 0; Index < Keys->Num(); ++Index)
 				{
 					const auto Value = (*Keys)[Index];
@@ -116,7 +117,7 @@ namespace UeAgentCurveJson
 						auto Times = MakeShared<FJsonObject>();
 						for (const TCHAR* Field : {TEXT("time"), TEXT("time_seconds")})
 						{
-							if (const auto* InvalidTime = KeyObject->Values.Find(Field)) Times->SetField(Field, *InvalidTime);
+							if (const auto* InvalidTime = UaiJson::Find(KeyObject->Values, Field)) Times->SetField(Field, *InvalidTime);
 						}
 						Error.ActualValue = MakeShared<FJsonValueObject>(Times);
 						return false;

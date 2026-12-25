@@ -1,6 +1,13 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+#include "BlueprintEditorLibrary/BlueprintReferences.h"
+#endif
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "K2Node_VariableSet.h"
+#include "K2Node_VariableGet.h"
 #include "Core/ContentDiscovery/UeAgentNativeNodeAction.h"
 
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchNaming.h"
@@ -15,6 +22,7 @@
 #include "Utilities/AuthoringCore/UeAgentAuthoringAssetIdentity.h"
 #include "Utilities/UeAgentBlueprintInputBindings.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "AssetRegistry/ARFilter.h"
 #include "AssetRegistry/AssetData.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "BlueprintNamespaceHelper.h"
@@ -39,7 +47,9 @@
 #include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
 #include "K2Node.h"
+#include "K2Node_ComponentBoundEvent.h"
 #include "K2Node_MacroInstance.h"
+#include "K2Node_CallFunction.h"
 #include "K2Node_PromotableOperator.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
@@ -108,7 +118,9 @@ namespace
 		if (Database.GetAllActions().Contains(FObjectKey(&Blueprint))
 			&& Blueprint.OnChanged().IsBoundToObject(&Database)
 			&& Blueprint.OnCompiled().IsBoundToObject(&Database)) return;
+		const double Began=FPlatformTime::Seconds();
 		Database.RefreshAssetActions(&Blueprint);
+		UE_LOG(LogTemp,Verbose,TEXT("Asset edit action registration=%.6fs"),FPlatformTime::Seconds()-Began);
 	}
 
 	class FWorkingBlueprintActionScope final
@@ -138,7 +150,9 @@ namespace
             // validation package must borrow eligibility for this synchronous
             // registration only; never make the global transient package eligible.
             if (bRestoreTransientPackage) WorkingPackage->ClearFlags(RF_Transient);
+			const double Began=FPlatformTime::Seconds();
 			FBlueprintActionDatabase::Get().RefreshAssetActions(&InBlueprint);
+			UE_LOG(LogTemp,Verbose,TEXT("Asset edit action working_refresh=%.6fs"),FPlatformTime::Seconds()-Began);
 		}
 
 		~FWorkingBlueprintActionScope()
@@ -447,6 +461,10 @@ namespace
 	struct FBatchCatalog
 	{
 		FSearchParams Params;
+		// Empty means the actual full catalog. Never answer a broad search
+		// using the reduced static-library palette.
+		FString NarrowName;
+		TArray<FString> Warnings;
 		TArray<FBlueprintActionEntry> Entries;
 		TArray<TSharedPtr<FBatchProjection>> Projections;
 	};
@@ -503,13 +521,15 @@ namespace
 			const FString DeveloperPath = FPackageName::FilenameToLongPackageName(FPaths::GameDevelopersDir());
 			const FString UserDeveloperPath = FPackageName::FilenameToLongPackageName(FPaths::GameUserDeveloperDir());
 			FAssetRegistryModule& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
-			TArray<FAssetData> Assets;
-			Registry.Get().GetAssetsByClass(UBlueprint::StaticClass()->GetClassPathName(), Assets);
 			const FName BlueprintTypeName(GET_MEMBER_NAME_STRING_CHECKED(UBlueprint, BlueprintType));
+			FARFilter LibraryFilter;
+			LibraryFilter.ClassPaths.Add(UBlueprint::StaticClass()->GetClassPathName());
+			LibraryFilter.TagsAndValues.Add(BlueprintTypeName, FString(TEXT("BPTYPE_MacroLibrary")));
+			LibraryFilter.TagsAndValues.Add(BlueprintTypeName, FString(TEXT("BPTYPE_FunctionLibrary")));
+			TArray<FAssetData> Assets;
+			Registry.Get().GetAssets(LibraryFilter, Assets);
 			for (const FAssetData& Asset : Assets)
 			{
-				const FString Type = Asset.GetTagValueRef<FString>(BlueprintTypeName);
-				if (Type != TEXT("BPTYPE_MacroLibrary") && Type != TEXT("BPTYPE_FunctionLibrary")) continue;
 				if (!Namespaces.IsImportedAsset(Asset)) continue;
 				const FString Path = Asset.GetSoftObjectPath().ToString();
 				if (Path.StartsWith(DeveloperPath) && !Path.StartsWith(UserDeveloperPath)) continue;
@@ -995,11 +1015,137 @@ namespace
 			|| CatalogType.Equals(TEXT("blueprint_variable_node"));
 	}
 
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	// The ordinary background palette has no target classes or pin bindings.
+	// Use the native palette filter for exact static functions and native
+	// class/asset spawners. Other forms or uncertain collisions keep the
+	// full palette and context sections. Never retain a spawner across edits.
+	struct FExactBackgroundMenu final : FBlueprintActionMenuBuilder
+	{
+		FString DisplayName;
+
+		bool Build(const FString& Name, const FBlueprintActionContext& Context, UEdGraph& Graph,
+			bool bAllowJoinedDisplayName)
+		{
+			if (Name.IsEmpty() ||
+				Name.StartsWith(TEXT("Get ")) || Name.StartsWith(TEXT("Set "))) return false;
+			const int32 Suffix = Name.Find(TEXT(" ["));
+			if (Name.Contains(TEXT("[")) && (Suffix == INDEX_NONE || !Name.EndsWith(TEXT("]")))) return false;
+			const FString Base = Suffix == INDEX_NONE ? Name : Name.Left(Suffix);
+			const bool bJoined=Suffix == INDEX_NONE && bAllowJoinedDisplayName && !Name.Contains(TEXT(" "))
+				&& !Name.StartsWith(TEXT("Get")) && !Name.StartsWith(TEXT("Set"));
+			const auto MatchesName=[&](const FString& Candidate)
+			{
+				return Base.Equals(Candidate,ESearchCase::IgnoreCase) ||
+					(bJoined && Candidate.Len()>Name.Len() && Candidate.Contains(TEXT(" ")) &&
+					Name.Equals(Candidate.Replace(TEXT(" "),TEXT("")),ESearchCase::IgnoreCase));
+			};
+			const auto& Registry=FBlueprintActionDatabase::Get().GetAllActions();
+			TArray<FObjectKey> Keys;
+			Registry.GetKeys(Keys);
+			TArray<TPair<UObject*,UBlueprintNodeSpawner*>> Matches;
+			TMap<UClass*,bool> Generic;
+			for (const auto& Key:Keys)
+			{
+				UObject* Owner=Key.ResolveObjectPtr();
+				if (!Owner) continue;
+				for (int32 I=0;;++I)
+				{
+					const auto* List=Registry.Find(Key);
+					if (!List || !List->IsValidIndex(I)) break;
+					UBlueprintNodeSpawner* S=(*List)[I].Get();
+					if (!S || !S->NodeClass) continue;
+					if (S->NodeClass->IsChildOf(UK2Node_MacroInstance::StaticClass()))
+					{
+						const auto* Macro=Cast<UK2Node_MacroInstance>(S->GetTemplateNode(&Graph));
+						const UEdGraph* Source=Macro ? Macro->GetMacroGraph() : nullptr;
+						if (Source && MatchesName(FName::NameToDisplayString(Source->GetName(),false))) return false;
+					}
+					else if (S->NodeClass->IsChildOf(UK2Node_PromotableOperator::StaticClass()))
+					{
+						const auto* Op=Cast<UK2Node_PromotableOperator>(S->GetTemplateNode(&Graph));
+						if (Op && MatchesName(FName::NameToDisplayString(Op->GetOperationName().ToString(),false))) return false;
+					}
+					else if (auto* Fn=Cast<UBlueprintFunctionNodeSpawner>(S))
+					{
+						const UFunction* Function=Fn->GetFunction();
+						if (!Function) return false;
+						FString Public=Function->GetMetaData(FBlueprintMetadata::MD_DisplayName);
+						if (Public.IsEmpty()) Public=FName::NameToDisplayString(Function->GetName(),false);
+						Public.TrimStartAndEndInline();
+						if (!MatchesName(Public)) continue;
+						if (Suffix != INDEX_NONE) return false;
+						if (!DisplayName.IsEmpty() && !DisplayName.Equals(Public,ESearchCase::IgnoreCase)) return false;
+						DisplayName=Public;
+						if (!Function->HasAnyFunctionFlags(FUNC_Static) || !Function->GetOwnerClass()
+							|| !Function->GetOwnerClass()->IsChildOf(UBlueprintFunctionLibrary::StaticClass())
+							|| S->GetClass()!=UBlueprintFunctionNodeSpawner::StaticClass()) return false;
+						Matches.Emplace(Owner,S);
+					}
+					else if (auto* Event=Cast<UBlueprintEventNodeSpawner>(S))
+					{
+						const UFunction* Function=Event->GetEventFunction();
+						if (Function && MatchesName(BuildCandidateBaseName(TEXT("blueprint_event"),Function->GetName(),{}))) return false;
+						if (!Function && MatchesName(BuildCandidateBaseName(TEXT("blueprint_node"),S->NodeClass->GetName(),{}))) return false;
+					}
+					else if (const auto* Var=Cast<UBlueprintVariableNodeSpawner>(S))
+					{
+						if (!Var->GetVarProperty() && MatchesName(BuildCandidateBaseName(TEXT("blueprint_node"),S->NodeClass->GetName(),{}))) return false;
+					}
+					else
+					{
+						if (const auto* Field=Cast<UBlueprintFieldNodeSpawner>(S))
+						{
+							if (const auto* Raw=Field->GetField().ToField())
+							{
+								if (MatchesName(BuildCandidateBaseName(TEXT("blueprint_node"),Raw->GetName(),{}))) return false;
+								continue;
+							}
+						}
+						const bool* bMatched = Generic.Find(S->NodeClass.Get());
+						if (!bMatched)
+						{
+							const FString Public = BuildCandidateBaseName(TEXT("blueprint_node"),S->NodeClass->GetName(),{});
+							if (MatchesName(Public) && !Base.Equals(Public, ESearchCase::IgnoreCase)) return false;
+							bMatched = &Generic.Add(S->NodeClass.Get(), Base.Equals(Public, ESearchCase::IgnoreCase));
+						}
+						if (!*bMatched) continue;
+						if (S->GetClass() == UBlueprintAssetNodeSpawner::StaticClass())
+						{
+							const FAssetData& Asset = CastChecked<UBlueprintAssetNodeSpawner>(S)->GetAssetData();
+							if (!Asset.IsValid()) return false;
+							if (!Name.Equals(Base + TEXT(" [") + Asset.AssetName.ToString() + TEXT("]"),
+								ESearchCase::IgnoreCase)) continue;
+						}
+						else if (S->GetClass() != UBlueprintNodeSpawner::StaticClass()) return false;
+						if (!DisplayName.IsEmpty() && !Name.Equals(DisplayName, ESearchCase::IgnoreCase)) return false;
+						DisplayName = Name;
+						Matches.Emplace(Owner,S);
+					}
+				}
+			}
+			// A joined spelling never breaks ties between actions. Let full discovery
+			// expose the choices, just as it does for all other ambiguous aliases.
+			if (Matches.IsEmpty() || (Matches.Num()!=1 && !Name.Equals(DisplayName,ESearchCase::IgnoreCase))) return false;
+			FBlueprintActionFilter Filter;
+			Filter.Context=Context;
+			Filter.RejectedNodeTypes.Add(UK2Node_VariableGet::StaticClass());
+			Filter.RejectedNodeTypes.Add(UK2Node_VariableSet::StaticClass());
+			AddMenuSection(Filter,FText::GetEmpty(),0,FBlueprintActionMenuBuilder::ConsolidatePropertyActions);
+			for (const auto& Match:Matches)
+			{
+				FBlueprintActionInfo Action(Match.Key,Match.Value);
+				MakeMenuItems(Action);
+			}
+			return GetNumActions()>0;
+		}
+	};
+#endif
 	bool CollectBlueprintActionEntries(
 		const FSearchParams& Params,
 		TArray<FBlueprintActionEntry>& OutEntries,
 		TArray<FString>& OutWarnings,
-		FDiagnostic& OutError)
+		FDiagnostic& OutError, const FString& ExactName, FString& NarrowName)
 	{
 		OutEntries.Reset();
 		if (!IsBlueprintCatalogType(Params.CatalogType))
@@ -1090,12 +1236,16 @@ namespace
 		}
 
 		ObserveBlueprintActionChanges(*Blueprint);
+		const double StartedLibraries=FPlatformTime::Seconds();
 		const TSharedPtr<FBlueprintLibraries> Libraries = PrepareBlueprintLibraries(*Blueprint);
+		const double StartedRegistration=FPlatformTime::Seconds();
 		TSharedPtr<FWorkingBlueprintActionScope> WorkingActions;
 		if (Blueprint->HasAnyFlags(RF_Transient)
 			&& UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(*Blueprint) != Blueprint->GetPathName())
 			WorkingActions = MakeShared<FWorkingBlueprintActionScope>(*Blueprint);
 		EnsureBlueprintActionRegistration(*Blueprint);
+		const double StartedContext=FPlatformTime::Seconds();
+		double MenuBuilt=0.,FinishMenus=0.,ProjectActions=0.;
 		FBlueprintActionContext Context;
 		if (Blueprint)
 		{
@@ -1111,12 +1261,15 @@ namespace
 		}
 
 		auto AppendBuilder = [
-			&Params, &OutEntries, &OutError, Blueprint, Graph, Pin, Libraries, WorkingActions, &Context](
+			&Params, &OutEntries, &OutError, Blueprint, Graph, Pin, Libraries, WorkingActions, &Context, &FinishMenus, &ProjectActions](
 				FBlueprintActionMenuBuilder& Builder, bool bUnboundPalette) -> bool
 		{
+			const double StartedDrain=FPlatformTime::Seconds();
 			while (Builder.ProcessPendingActions())
 			{
 			}
+			const double Drained=FPlatformTime::Seconds();
+			FinishMenus+=Drained-StartedDrain;
 			for (int32 Index = 0; Index < Builder.GetNumActions(); ++Index)
 			{
 				const TSharedPtr<FEdGraphSchemaAction> Action =
@@ -1144,9 +1297,27 @@ namespace
 				Entry.Graph = Graph;
 				Entry.Pin = Pin;
 			}
+			ProjectActions+=FPlatformTime::Seconds()-Drained;
 			return true;
 		};
 
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+		if (Graph && !WorkingActions && FParse::Param(FCommandLine::Get(),TEXT("UAITraceBlueprintReferences")))
+		{
+			const double Started=FPlatformTime::Seconds();
+			const auto Matches=Pin ? UE::BlueprintReferences::FindNodeReferences(*Graph,Params.SearchText,MakeConstArrayView(&Pin,1))
+				: UE::BlueprintReferences::FindReferencesForPaletteEntry(*Graph,Params.SearchText);
+			UE_LOG(LogTemp,Display,TEXT("Asset edit native_refs pin=%d count=%d first=%.96s time=%.6fs"),
+				int32(Pin!=nullptr),Matches.Num(),Matches.IsEmpty()?TEXT(""):*Matches[0].Reference,FPlatformTime::Seconds()-Started);
+		}
+		FExactBackgroundMenu Exact;
+		if (!Pin && Graph && Exact.Build(ExactName,Context,*Graph,Params.bAllowJoinedDisplayName))
+		{
+			NarrowName=Exact.DisplayName;
+			if (!AppendBuilder(Exact,true)) return false;
+		}
+		else
+#endif
 		if (Pin)
 		{
 			FBlueprintActionMenuBuilder ContextBuilder;
@@ -1191,6 +1362,8 @@ namespace
 			}
 		}
 
+		const double EndMenus=FPlatformTime::Seconds();
+		MenuBuilt=EndMenus-StartedContext-FinishMenus-ProjectActions;
 		// Component-bound events are owned by the same reflection-based discovery
 		// used by blueprint.component.events.discover. Keep them out of the native
 		// menu's duplicate/opaque identity space.
@@ -1236,11 +1409,17 @@ namespace
 					FBlueprintActionEntry& Entry = OutEntries.AddDefaulted_GetRef();
 					Entry.Candidate = MoveTemp(Candidate);
 					Entry.bComponentBoundEvent = true;
+					Entry.Graph = Graph;
+					Entry.Blueprint = Blueprint;
+					Entry.Pin = Pin;
 					Entry.bCandidatePrepared = true;
 					Entry.bCandidateAvailable = true;
 				}
 			}
 		}
+		UE_LOG(LogTemp,Display,TEXT("Asset edit blueprint_menu library=%.6f registration=%.6f menu=%.6f drain=%.6f entries=%.6f events=%.6f total=%d"),
+			StartedRegistration-StartedLibraries,StartedContext-StartedRegistration,MenuBuilt,FinishMenus,ProjectActions,
+			FPlatformTime::Seconds()-EndMenus,OutEntries.Num());
 		return true;
 	}
 
@@ -1364,7 +1543,7 @@ namespace
 		return false;
 	}
 
-	bool CollectForBatch(const FSearchParams& Params,
+	bool CollectForBatch(const FSearchParams& Params, const FString& ExactName,
 		TSharedPtr<FBatchCatalog>& OutCatalog, FDiagnostic& OutError)
 	{
 		// Pin types can evolve during node creation and linking. Those requests
@@ -1376,7 +1555,7 @@ namespace
 			for (const TSharedPtr<FBatchCatalog>& Catalog : ActiveBatch->Catalogs)
 			{
 				const FSearchParams& P = Catalog->Params;
-				if (P.AssetPath == Params.AssetPath && P.GraphName == Params.GraphName
+				if ((Catalog->NarrowName.IsEmpty() || Catalog->NarrowName==ExactName) && P.AssetPath == Params.AssetPath && P.GraphName == Params.GraphName
 					&& P.CatalogType == Params.CatalogType && P.SearchText == Params.SearchText
 					&& P.bContextSensitive == Params.bContextSensitive)
 				{
@@ -1387,8 +1566,8 @@ namespace
 		}
 		auto Catalog = MakeShared<FBatchCatalog>();
 		Catalog->Params = Params;
-		TArray<FString> Warnings;
-		if (!CollectBlueprintActionEntries(Params, Catalog->Entries, Warnings, OutError)) return false;
+		if (!CollectBlueprintActionEntries(Params, Catalog->Entries, Catalog->Warnings,
+			OutError, ExactName, Catalog->NarrowName)) return false;
 		if (Cacheable) ActiveBatch->Catalogs.Add(Catalog);
 		OutCatalog = MoveTemp(Catalog);
 		return true;
@@ -1608,13 +1787,45 @@ namespace
 		return true;
 	}
 
+	// Only a creation request owns pin evidence. Never cache an inferred
+	// selection with the name projection, which is shared by other nodes.
+	static int32 UniqueInputMatch(const FBatchProjection& Projection,
+		const TArray<FBlueprintActionEntry>& Entries, const FString& Name, TConstArrayView<FName> Inputs)
+	{
+		if (Inputs.IsEmpty()) return INDEX_NONE;
+		int32 Match = INDEX_NONE;
+		for (int32 Index = 0; Index < Projection.Names.Num(); ++Index)
+		{
+			const auto& Choice = Projection.Names[Index];
+			if (!Name.Equals(Choice.Name, ESearchCase::IgnoreCase)) continue;
+			const auto& Entry = Entries[Projection.ScopedToEntry[Index]];
+			if (!Entry.Action || Entry.Action->GetTypeId() != FBlueprintActionMenuItem::StaticGetTypeId())
+				return INDEX_NONE;
+			const auto* Spawner = StaticCastSharedPtr<FBlueprintActionMenuItem>(Entry.Action)->GetRawAction();
+			// Arbitrary actions can add context-dependent pins when performed.
+			// Only inspect native function calls and promoted operator templates.
+			auto* Template = Spawner ? Spawner->GetTemplateNode(Entry.Graph) : nullptr;
+			if (!Template || !Template->IsA<UK2Node_CallFunction>()) return INDEX_NONE;
+			if (Template->Pins.IsEmpty()) Template->AllocateDefaultPins();
+			if (Template->Pins.IsEmpty()) return INDEX_NONE;
+			bool bMatches = true;
+			for (const FName Pin : Inputs)
+				if (!Template->FindPin(Pin, EGPD_Input)) { bMatches = false; break; }
+			if (!bMatches) continue;
+			if (Match != INDEX_NONE && Choice.Identity != Projection.Names[Match].Identity) return INDEX_NONE;
+			Match = Index;
+		}
+		return Match;
+	}
+
 	bool TryResolveBlueprintActionEntry(
 		const FSearchParams& Params,
 		const FString& Name,
 		const FString& Id,
 		FBlueprintActionEntry& OutEntry,
 		FDiagnostic& OutError,
-        bool bAllowRegistrationRecovery = true)
+		bool bAllowRegistrationRecovery = true,
+		const TFunction<TArray<FName>()>& DeclaredInputs = {})
 	{
 		OutEntry = {};
 		if (Name.TrimStartAndEnd().IsEmpty()
@@ -1625,11 +1836,11 @@ namespace
 			return false;
 		}
 		TSharedPtr<FBatchCatalog> Catalog;
-		if (!CollectForBatch(Params, Catalog, OutError)) return false;
+		if (!CollectForBatch(Params, Id.IsEmpty()?Name.TrimStartAndEnd():FString(), Catalog, OutError)) return false;
 		TArray<FBlueprintActionEntry>& Entries = Catalog->Entries;
 		if (!Name.TrimStartAndEnd().IsEmpty())
 		{
-			const FString QueryName = Name.TrimStartAndEnd();
+			const FString QueryName = Catalog->NarrowName.IsEmpty() ? Name.TrimStartAndEnd() : Catalog->NarrowName;
 			TSharedPtr<FBatchProjection> Projection;
 			for (const TSharedPtr<FBatchProjection>& Existing : Catalog->Projections)
 			{
@@ -1696,8 +1907,16 @@ namespace
 			const auto& ScopedToEntry = Projection->ScopedToEntry;
 			int32 ScopedIndex = INDEX_NONE;
 			FDiagnostic ScopedError;
-			if (!UE::UAI::ContentDiscovery::TryResolveNameSelection(Projection->Names,
-				QueryName, Params.CandidateSelect, ScopedIndex, ScopedError, UE::UAI::ContentDiscovery::ENameComparison::IgnoreCase))
+			bool bResolved = UE::UAI::ContentDiscovery::TryResolveNameSelection(Projection->Names,
+				QueryName, Params.CandidateSelect, ScopedIndex, ScopedError, UE::UAI::ContentDiscovery::ENameComparison::IgnoreCase);
+			if (!bResolved && DeclaredInputs && Id.IsEmpty() && Params.CandidateSelect.IsEmpty() &&
+				Params.RequiredAuthoringSelectors.IsEmpty() && ScopedError.Code == TEXT("candidate_ambiguous"))
+			{
+				const auto Inputs = DeclaredInputs();
+				ScopedIndex = UniqueInputMatch(*Projection, Entries, QueryName, Inputs);
+				bResolved = ScopedIndex != INDEX_NONE;
+			}
+			if (!bResolved)
 			{
 				if (ScopedError.IsEmpty()
 					|| ScopedError.Code == TEXT("candidate_name_not_found"))
@@ -1705,7 +1924,7 @@ namespace
 					FDiagnostic RegistrationError;
 					if (bAllowRegistrationRecovery
 						&& TryRegisterSelectedBlueprintCast(Params, QueryName, RegistrationError))
-                        return TryResolveBlueprintActionEntry(Params, Name, Id, OutEntry, OutError, false);
+						return TryResolveBlueprintActionEntry(Params, Name, Id, OutEntry, OutError, false, DeclaredInputs);
 					if (!RegistrationError.IsEmpty())
 					{
 						OutError = MoveTemp(RegistrationError);
@@ -1871,13 +2090,10 @@ bool CollectBlueprintCandidates(
 	FDiagnostic& OutError)
 {
 	OutCandidates.Reset();
-	TArray<FBlueprintActionEntry> Entries;
-	if (!CollectBlueprintActionEntries(
-			Params, Entries, OutWarnings, OutError))
-	{
-		return false;
-	}
-	for (FBlueprintActionEntry& Entry : Entries)
+	TSharedPtr<FBatchCatalog> Catalog;
+	if (!CollectForBatch(Params, FString(), Catalog, OutError)) return false;
+	OutWarnings.Append(Catalog->Warnings);
+	for (FBlueprintActionEntry& Entry : Catalog->Entries)
 	{
 		if (!PrepareCandidate(Params, Entry, OutCandidates.Num(), OutError))
 		{
@@ -1886,6 +2102,11 @@ bool CollectBlueprintCandidates(
 		}
 		Entry.Candidate.UiOrder = OutCandidates.Num();
 		OutCandidates.Add(MoveTemp(Entry.Candidate));
+		// The menu, not this moved projection, may be reused for the
+		// final selected candidate within this same request.
+		Entry.bCandidatePrepared = false;
+		Entry.bCandidateAvailable = false;
+		Entry.Candidate = FCandidate{};
 	}
 
 	if (OutCandidates.IsEmpty())
@@ -1922,12 +2143,13 @@ bool TryPerformBlueprintActionCandidate(
 	const FVector2f& Location,
 	UEdGraphNode*& OutNode,
 	FCandidate& OutCandidate,
-	FDiagnostic& OutError)
+	FDiagnostic& OutError,
+	const TFunction<TArray<FName>()>& DeclaredInputs)
 {
 	OutNode = nullptr;
 	FBlueprintActionEntry Entry;
 	if (!TryResolveBlueprintActionEntry(
-			Params, Name, Id, Entry, OutError))
+			Params, Name, Id, Entry, OutError, true, DeclaredInputs))
 	{
 		OutCandidate = {};
 		return false;
@@ -1940,15 +2162,15 @@ bool TryPerformBlueprintActionCandidate(
 			Entry.Candidate.SupportDiagnostic);
 		return false;
 	}
-	if (!Entry.Action.IsValid() || !Entry.Graph)
+	if ((!Entry.Action.IsValid() && !Entry.bComponentBoundEvent) || !Entry.Graph)
 	{
 		OutError = FDiagnostic::Failure(TEXT("blueprint_action_candidate_not_executable"),
-			!Entry.Action.IsValid() ? TEXT("The selected Blueprint candidate has no native action to execute.")
+			Entry.Graph ? TEXT("The selected Blueprint candidate has no native action to execute.")
 				: TEXT("The selected Blueprint action has no target graph."), TEXT("candidate_resolve"));
 		OutError.CandidateName = Name;
 		OutError.TargetPath = TargetPath;
 		OutError.SourceKind = TEXT("native_result");
-		OutError.PropertyPath = !Entry.Action.IsValid() ? TEXT("native_action_available") : TEXT("target_graph_available");
+		OutError.PropertyPath = Entry.Graph ? TEXT("native_action_available") : TEXT("target_graph_available");
 		OutError.ActualValue = MakeShared<FJsonValueBoolean>(false);
 		OutError.ActualValuePresent = true;
 		OutError.ExpectedValue = MakeShared<FJsonValueBoolean>(true);
@@ -1964,7 +2186,7 @@ bool TryPerformBlueprintActionCandidate(
 	}
 	const UBlueprintNodeSpawner* Spawner = nullptr;
 	IBlueprintNodeBinder::FBindingSet Bindings;
-	if (Entry.Action->GetTypeId() == FBlueprintActionMenuItem::StaticGetTypeId())
+	if (Entry.Action.IsValid() && Entry.Action->GetTypeId() == FBlueprintActionMenuItem::StaticGetTypeId())
 	{
 		const auto Item = StaticCastSharedPtr<FBlueprintActionMenuItem>(Entry.Action);
 		Spawner = Item->GetRawAction();
@@ -1976,9 +2198,42 @@ bool TryPerformBlueprintActionCandidate(
 		}
 	}
 	const FScopedTransaction Transaction(NSLOCTEXT("UeAgentInterface", "CreateBlueprintCandidate", "Create Blueprint Node"));
-	OutNode = Spawner
-		? UE::UAI::ContentDiscovery::NativeNodeAction::Invoke(*Spawner, *Entry.Graph, Entry.Pin, Location, Bindings)
-		: UE::UAI::ContentDiscovery::NativeNodeAction::InvokeSchemaAction(*Entry.Action, *Entry.Graph, Entry.Pin, Location);
+	if (Entry.bComponentBoundEvent)
+	{
+		// Rebind to the actual scratch/persistent class. Discovery may precede
+		// class regeneration and its property pointers cannot be retained.
+		const FString ComponentName = Entry.Candidate.AuthoringSelectors.FindRef(TEXT("component_name"));
+		const FString DelegateName = Entry.Candidate.AuthoringSelectors.FindRef(TEXT("delegate_property_name"));
+		UClass* Skeleton = Entry.Blueprint ? Entry.Blueprint->SkeletonGeneratedClass.Get() : nullptr;
+		FObjectProperty* Component = Skeleton ? FindFProperty<FObjectProperty>(Skeleton, FName(*ComponentName)) : nullptr;
+		FMulticastDelegateProperty* Delegate = Component && Component->PropertyClass
+			? FindFProperty<FMulticastDelegateProperty>(Component->PropertyClass, FName(*DelegateName)) : nullptr;
+		if (!Delegate)
+		{
+			OutError = FDiagnostic::Failure(Component ? TEXT("blueprint_component_event_delegate_not_found")
+				: TEXT("blueprint_component_event_property_not_found"),
+				FString::Printf(TEXT("Cannot bind %s.%s on the current Blueprint class."), *ComponentName, *DelegateName),
+				TEXT("candidate_apply"));
+			OutError.CandidateName = Name;
+			OutError.TargetPath = TargetPath;
+			OutError.SourceKind = TEXT("native_result");
+			OutError.PropertyPath = Component ? TEXT("delegate_property_name") : TEXT("component_name");
+			return false;
+		}
+		OutNode = const_cast<UK2Node_ComponentBoundEvent*>(FKismetEditorUtilities::FindBoundEventForComponent(
+			Entry.Blueprint, Delegate->GetFName(), Component->GetFName()));
+		if (!OutNode)
+		{
+			OutNode = UE::UAI::ContentDiscovery::NativeNodeAction::SpawnBoundEvent(
+				*Entry.Graph, FVector2D(Location), Component, Delegate);
+		}
+	}
+	else
+	{
+		OutNode = Spawner
+			? UE::UAI::ContentDiscovery::NativeNodeAction::Invoke(*Spawner, *Entry.Graph, Entry.Pin, Location, Bindings)
+			: UE::UAI::ContentDiscovery::NativeNodeAction::InvokeSchemaAction(*Entry.Action, *Entry.Graph, Entry.Pin, Location);
+	}
 	if (!OutNode)
 	{
 		OutError = FDiagnostic::Failure(TEXT("blueprint_action_candidate_create_failed"), TEXT("Executing the native Blueprint action returned no node."), TEXT("candidate_apply"));

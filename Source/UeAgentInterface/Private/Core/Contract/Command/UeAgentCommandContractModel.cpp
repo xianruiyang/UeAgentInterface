@@ -56,7 +56,7 @@ namespace UE::UAI::CommandContract
 				&& FieldDefinitions
 				&& FieldDefinitions->IsValid())
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Definition :
+				for (const auto& Definition :
 					(*FieldDefinitions)->Values)
 				{
 					if (Definitions->HasField(Definition.Key))

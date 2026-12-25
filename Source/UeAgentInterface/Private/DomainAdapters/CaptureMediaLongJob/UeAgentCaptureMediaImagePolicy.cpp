@@ -1,4 +1,5 @@
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaImagePolicy.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/Contract/UeAgentContractJson.h"
@@ -800,7 +801,7 @@ AttemptedPaths->SetField(Pointer, Facts({
 		{
 			if (Source.IsValid())
 			{
-				const TSharedPtr<FJsonValue>* Value = Source->Values.Find(Field);
+				const TSharedPtr<FJsonValue>* Value = UaiJson::Find(Source->Values, Field);
 				if (Value && Value->IsValid())
 				{
 					Receipt->SetField(Field, *Value);

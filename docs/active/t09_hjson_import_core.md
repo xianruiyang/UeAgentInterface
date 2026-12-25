@@ -320,6 +320,13 @@ No match returns `hjson_domain_provider_unresolved`, duplicate provider identity
 
 ## Resource and failure semantics
 
+When projecting edits, a typed property wrapper with a structured `value`
+remains one field. Each reflected field appends its own projected writes to
+the request. A later field cannot clear earlier edits. After a newly created
+package reaches durable storage, clear its newly-created flag so a subsequent
+failed edit can reload that checkpoint. Staged and unsaved packages keep
+their existing lifecycle.
+
 The planner records node, item, reference-edge, work, and memory usage for the whole request. These counters do not impose admission limits or reject work. Directory, individual-file and virtual-bundle workspace loading have no imposed file-count or byte budget. Structured HJSON parsing/writing does not stop at estimated memory, elapsed-time, or output-size thresholds. Owned-object property projection has no imposed property-count limit. The complete graph is processed rather than truncated to a budget.
 
 Other stable failures cover invalid request/change/node/edge/impact, target revision read or conflict, unsupported changes, invalid or changed candidates, ownership/dependency cycles, and failed exact-impact authorization. Provider-owned errors remain intact when supplied. Successful output records the source model fingerprint, exact target revision, explicit changes, deterministic creation order, deferred references, resolved exact candidates, impact scopes, and plan fingerprint.

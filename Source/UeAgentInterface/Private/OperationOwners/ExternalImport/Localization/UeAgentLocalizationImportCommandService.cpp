@@ -405,7 +405,7 @@ namespace UE::UAI::OperationOwners::ExternalImport::Localization
 					TEXT("terminal_status"),
 					LexToString(Receipt.GetStatus()));
 				const TSharedPtr<FJsonObject> Readback = ReadbackJson(Context->Readback);
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Readback->Values)
+				for (const auto& Field : Readback->Values)
 				{
 					Payload->SetField(Field.Key, Field.Value);
 				}

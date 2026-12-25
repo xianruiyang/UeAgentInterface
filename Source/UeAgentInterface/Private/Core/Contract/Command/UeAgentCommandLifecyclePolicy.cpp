@@ -132,7 +132,7 @@ namespace UE::UAI::CommandLifecycle
 			AppendDormantPolicies(Result,
 				{ TEXT("blueprint.component.candidates"), TEXT("blueprint.node.candidates") },
 				{ TEXT("asset.find") },
-				TEXT("Query addable at the component parent, graph or drag-from pin. The draft provider queries the same native candidate menu and supplies its authoring location."));
+				TEXT("Use want=addable and template=true at the component parent, graph nodes collection or drag-from pin. Use the returned entry or choose fields."));
 
 			AppendDormantPolicies(Result,
 				{ TEXT("niagara.emitter.asset.create"), TEXT("niagara.system.asset.create") },

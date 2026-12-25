@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Niagara/Authoring/UeAgentNiagaraStackApplyProvider.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
@@ -950,9 +951,9 @@ namespace UeAgentNiagaraAuthoring
 					TEXT("dynamic_input_script_path"), TEXT("dynamic_input_script_asset_path"),
 					TEXT("catalog_name"), TEXT("name")
 				};
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Request.ScriptReference->Values)
+				for (const auto& Pair : Request.ScriptReference->Values)
 				{
-					if (ScriptFields.Contains(Pair.Key)) Extension->SetField(Pair.Key, Pair.Value);
+					if (ScriptFields.Contains(UaiJson::Name(Pair.Key))) Extension->SetField(Pair.Key, Pair.Value);
 				}
 			}
 			if (Request.TargetIndex != INDEX_NONE) Extension->SetNumberField(TEXT("target_index"), Request.TargetIndex);

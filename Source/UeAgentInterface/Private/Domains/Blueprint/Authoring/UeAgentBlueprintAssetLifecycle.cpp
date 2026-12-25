@@ -661,8 +661,11 @@ namespace UeAgentBlueprintAssetLifecycle
 		if (!ValidateBlueprintStructure(*Blueprint, OutError)) return false;
 		FCompilerResultsLog CompilerLog;
 		CompilerLog.bLogInfoOnly = false;
+		const double CompileBegin = FPlatformTime::Seconds();
 		FKismetEditorUtilities::CompileBlueprint(
 			Blueprint, EBlueprintCompileOptions::None, &CompilerLog);
+		UE_LOG(LogTemp, Verbose, TEXT("Asset edit blueprint compile asset=%s elapsed_ms=%.3f"),
+			*Blueprint->GetPathName(), (FPlatformTime::Seconds()-CompileBegin)*1000.);
 		if (CompilerLog.NumErrors > 0 || Blueprint->Status == BS_Error)
 		{
 			OutError = UeAgentAuthoringDiagnostics::MakeCompileFailure(

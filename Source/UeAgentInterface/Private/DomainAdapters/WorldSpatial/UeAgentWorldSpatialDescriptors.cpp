@@ -1,4 +1,5 @@
 #include "DomainAdapters/WorldSpatial/UeAgentWorldSpatialDescriptors.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/WorldSpatial/UeAgentWorldSpatialViewportStateContract.h"
 
 #include "Core/Contract/UeAgentContract.h"
@@ -104,7 +105,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 							MakeShared<FJsonValueString>(ComponentName), MakeShared<FJsonValueString>(TEXT("non-empty component name")));
 						return nullptr;
 					}
-					const TSharedPtr<FJsonValue>* Definition = Components->Values.Find(ComponentName);
+					const TSharedPtr<FJsonValue>* Definition = UaiJson::Find(Components->Values, ComponentName);
 					if (!Definition || !Definition->IsValid())
 					{
 						OutError = RegistrationFact(TEXT("world_spatial_component_missing"),
@@ -127,7 +128,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				const auto Expanded = MakeShared<FJsonObject>();
 				for (const auto& Pair : Object->Values)
 				{
-					auto ExpandedField = ExpandSchemaValue(Pair.Value, Components, ExpansionStack, OutError, Path + TEXT("/") + PointerKey(Pair.Key));
+					auto ExpandedField = ExpandSchemaValue(Pair.Value, Components, ExpansionStack, OutError, Path + TEXT("/") + PointerKey(UaiJson::Name(Pair.Key)));
 					if (!ExpandedField.IsValid()) return nullptr;
 					Expanded->SetField(Pair.Key, MoveTemp(ExpandedField));
 				}

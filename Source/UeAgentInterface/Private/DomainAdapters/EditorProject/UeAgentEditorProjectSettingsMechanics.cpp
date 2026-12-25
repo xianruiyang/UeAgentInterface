@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DomainAdapters/EditorProject/UeAgentEditorProjectQueryMechanics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -581,7 +582,7 @@ namespace UeAgentProjectSettingsOps
 			return false;
 		}
 
-		const TSharedPtr<FJsonValue>* Value = Descriptor->Values.Find(TEXT("value"));
+		const TSharedPtr<FJsonValue>* Value = UaiJson::Find(Descriptor->Values, TEXT("value"));
 		if (!Value || !Value->IsValid())
 		{
 			return false;
@@ -1109,7 +1110,7 @@ namespace UeAgentProjectSettingsOps
 					TEXT("The settings property document requires its property schema identifier."),
 					Source.Get(), TEXT("property_schema"),
 					MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(
-						Source.IsValid() ? Source->Values.FindRef(TEXT("property_schema")) : nullptr)),
+						Source.IsValid() ? UaiJson::FindRef(Source->Values, TEXT("property_schema")) : nullptr)),
 					MakeShared<FJsonValueString>(TEXT("uai.uobject_properties.v2")));
 				return !bRequired;
 			}
@@ -1134,7 +1135,7 @@ namespace UeAgentProjectSettingsOps
 		OutError = SettingsInputFact(TEXT("missing_properties_array"),
 			TEXT("The settings input requires a properties array."), Source.Get(), TEXT("properties"),
 			MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(
-				Source.IsValid() ? Source->Values.FindRef(TEXT("properties")) : nullptr)),
+				Source.IsValid() ? UaiJson::FindRef(Source->Values, TEXT("properties")) : nullptr)),
 			MakeShared<FJsonValueString>(TEXT("array")));
 		return false;
 	}
@@ -1385,9 +1386,9 @@ namespace UeAgentProjectSettingsOps
 			SettingsObject->PostEditChangeProperty(ChangeEvent);
 		};
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : PatchObj->Values)
+		for (const auto& Pair : PatchObj->Values)
 		{
-			const FString FieldName = Pair.Key;
+			const FString FieldName = UaiJson::Name(Pair.Key);
 			const TSharedPtr<FJsonObject> Descriptor = Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
 			FProperty* Property = FindFProperty<FProperty>(Page.SettingsObject->GetClass(), *FieldName);
 			if (!Property)

@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
@@ -1377,7 +1378,7 @@ bool FUeAgentT85BehaviorTreeOwnedGraphWorkspaceTest::RunTest(const FString& Para
 			FString Logic;
 			if (Existing.Value->AsObject()->TryGetStringField(TEXT("logic"), Logic) && Logic == TEXT("Or"))
 			{
-				ExpandedAlias = Existing.Key;
+				ExpandedAlias = UaiJson::Name(Existing.Key);
 				const auto Groups = Existing.Value->AsObject()->GetObjectField(TEXT("pin_groups"));
 				if (!TestEqual(TEXT("ordinary graph exports the actual variable input count"), Groups->GetIntegerField(TEXT("inputs")), 2)) return false;
 				Groups->SetNumberField(TEXT("inputs"), 3);
@@ -1556,7 +1557,7 @@ bool FUeAgentT85BehaviorTreeAttachmentWorkspaceTest::RunTest(const FString& Para
 			&& Rows->GetObjectField(Parent)->GetStringField(TEXT("name")) == TEXT("Wait"));
 		TestEqual(TEXT("attachment classification is visible"), Spec->GetStringField(TEXT("attachment_kind")), FString(TEXT("decorator")));
 		const int32 Order = Spec->GetIntegerField(TEXT("order"));
-		if (Order == 3) RemovedAlias = Pair.Key;
+		if (Order == 3) RemovedAlias = UaiJson::Name(Pair.Key);
 		else Spec->SetNumberField(TEXT("order"), 2 - Order);
 	}
 	if (!TestEqual(TEXT("every attachment has an editable parent relationship"), Attachments, 4)

@@ -94,7 +94,7 @@ namespace UE::UAI::Tests::WorldSpatial
 					return;
 				}
 				const TSharedPtr<FJsonObject> Object = Value->AsObject();
-				for (TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+				for (auto& Field : Object->Values)
 				{
 					RewriteValue(Field.Value);
 				}
@@ -124,7 +124,7 @@ namespace UE::UAI::Tests::WorldSpatial
 			};
 			if (Root.IsValid())
 			{
-				for (TPair<FString, TSharedPtr<FJsonValue>>& Field : Root->Values)
+				for (auto& Field : Root->Values)
 				{
 					RewriteValue(Field.Value);
 				}
@@ -868,12 +868,12 @@ namespace UE::UAI::Tests::WorldSpatial
 				return;
 			}
 			const TSharedPtr<FJsonObject> Object = Value->AsObject();
-			for (TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+			for (auto& Field : Object->Values)
 			{
 				RewriteValue(Field.Value);
 			}
 		};
-		for (TPair<FString, TSharedPtr<FJsonValue>>& Field : RawInput->Values)
+		for (auto& Field : RawInput->Values)
 		{
 			RewriteValue(Field.Value);
 		}

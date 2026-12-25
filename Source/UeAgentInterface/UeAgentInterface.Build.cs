@@ -27,6 +27,12 @@ public class UeAgentInterface : ModuleRules
 			}
 		);
 
+		// Cascade became a separate plugin in UE 5.9.
+		if (System.IO.File.Exists(System.IO.Path.Combine(EngineDirectory, "Plugins/FX/Cascade/Source/CascadeRuntime/CascadeRuntime.Build.cs")))
+		{
+			PrivateDependencyModuleNames.Add("CascadeRuntime");
+		}
+
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
 			{
@@ -68,6 +74,7 @@ public class UeAgentInterface : ModuleRules
 				"GameplayTasks",
 				"RenderCore",
 				"Renderer",
+				"CommonMenuExtensions",
 				"RHI",
 				"Landscape",
 				"Foliage",

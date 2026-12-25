@@ -45,7 +45,11 @@ performs an additional unchecked recompile.
 ## Candidate-to-authoring chain
 
 `pcg.node.candidates` constructs the native PCG Editor graph context for the
-target `UPCGGraph` and enumerates its background right-click menu through
+target `UPCGGraph`. Discovery, settings description, resolution and creation
+use the same transient editor context. Its graph slot is identified by the
+unique reflected `UPCGGraph` object reference, including the weak reference
+in UE 5.9. The adapter verifies the bound object and schema before use.
+It enumerates the background right-click menu through
 `UEdGraphSchema::GetGraphContextActions`. The public result is the complete matching view of
 that complete native action owner, not a global `UPCGSettings` class catalog.
 The default model-facing result is `{"names":[...]}`, with deduplicated readable

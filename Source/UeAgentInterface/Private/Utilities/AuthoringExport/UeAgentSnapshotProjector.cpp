@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringExport/UeAgentSnapshotProjector.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -87,20 +88,20 @@ namespace
 		if (!Object.IsValid()) return;
 		if (!bInsideCanonicalValue && !Policy.PreservesValueText(ProfileId))
 		{
-			const TSharedPtr<FJsonValue>* StructuredValue = Object->Values.Find(TEXT("value"));
+			const TSharedPtr<FJsonValue>* StructuredValue = UaiJson::Find(Object->Values, TEXT("value"));
 			const bool bHasStructuredValue = StructuredValue && StructuredValue->IsValid()
 				&& (*StructuredValue)->Type != EJson::None
 				&& (*StructuredValue)->Type != EJson::Null;
 			if (bHasStructuredValue) Object->RemoveField(TEXT("value_text"));
 		}
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+		for (const auto& Pair : Object->Values)
 		{
 			ApplyProfiledEnvelopePolicy(
 				Pair.Value,
 				Policy,
 				ProfileId,
-				bInsideCanonicalValue || Pair.Key.Equals(TEXT("value"), ESearchCase::IgnoreCase));
+				bInsideCanonicalValue || UaiJson::Name(Pair.Key).Equals(TEXT("value"), ESearchCase::IgnoreCase));
 		}
 	}
 
@@ -244,7 +245,7 @@ namespace
 	{
 		if (!Object.IsValid()) return nullptr;
 		TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+		for (const auto& Pair : Object->Values)
 		{
 			Result->SetField(Pair.Key, CloneValue(Pair.Value));
 		}

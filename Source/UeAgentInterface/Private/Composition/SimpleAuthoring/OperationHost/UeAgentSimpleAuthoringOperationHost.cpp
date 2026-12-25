@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/OperationHost/UeAgentSimpleAuthoringOperationHost.h"
+#include "UeAgentJsonFields.h"
 
 #include "Composition/SimpleAuthoring/UeAgentSimpleAuthoringRuntime.h"
 #include "Core/BindingGateway/Ticket/UeAgentBindingTicket.h"
@@ -126,19 +127,19 @@ namespace UE::UAI::Composition::SimpleAuthoring::OperationHost
 				return false;
 			}
 			if (!Root->TryGetStringField(TEXT("operation_id"), OutOperationId) || OutOperationId.IsEmpty())
-				return FailField(TEXT("/operation_id"), Root->Values.FindRef(TEXT("operation_id")), TEXT("a non-empty string"));
+				return FailField(TEXT("/operation_id"), UaiJson::FindRef(Root->Values, TEXT("operation_id")), TEXT("a non-empty string"));
 			const TSharedPtr<FJsonObject>* Projection = nullptr;
 			if (!Root->TryGetObjectField(TEXT("projection"), Projection) || !Projection || !Projection->IsValid())
-				return FailField(TEXT("/projection"), Root->Values.FindRef(TEXT("projection")), TEXT("an object"));
+				return FailField(TEXT("/projection"), UaiJson::FindRef(Root->Values, TEXT("projection")), TEXT("an object"));
 			const TSharedPtr<FJsonObject>* Payload = nullptr;
 			if (!(*Projection)->TryGetObjectField(TEXT("payload"), Payload) || !Payload || !Payload->IsValid())
-				return FailField(TEXT("/projection/payload"), (*Projection)->Values.FindRef(TEXT("payload")), TEXT("an object"));
+				return FailField(TEXT("/projection/payload"), UaiJson::FindRef((*Projection)->Values, TEXT("payload")), TEXT("an object"));
 			FString Status;
 			if (!(*Payload)->TryGetStringField(TEXT("status"), Status))
-				return FailField(TEXT("/projection/payload/status"), (*Payload)->Values.FindRef(TEXT("status")), TEXT("a string"));
+				return FailField(TEXT("/projection/payload/status"), UaiJson::FindRef((*Payload)->Values, TEXT("status")), TEXT("a string"));
 			FString EffectOutcome;
 			if (!(*Payload)->TryGetStringField(TEXT("effect_outcome"), EffectOutcome))
-				return FailField(TEXT("/projection/payload/effect_outcome"), (*Payload)->Values.FindRef(TEXT("effect_outcome")), TEXT("a string"));
+				return FailField(TEXT("/projection/payload/effect_outcome"), UaiJson::FindRef((*Payload)->Values, TEXT("effect_outcome")), TEXT("a string"));
 			if (OutEquivalent) *OutEquivalent = Status == TEXT("verified") && EffectOutcome == TEXT("complete");
 			return true;
 		}

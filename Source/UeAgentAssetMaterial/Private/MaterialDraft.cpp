@@ -1,4 +1,6 @@
 #include "MaterialDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "Composition/GraphCompound/UeAgentCompileReadback.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Domains/Material/Authoring/UeAgentMaterialAuthoringApplyProvider.h"
 #include "Domains/Material/Authoring/UeAgentMaterialAuthoringDescriptors.h"
@@ -54,7 +56,7 @@ UeAgentDetailsAuthoringService::FCapturePolicy Policy(UObject& Object)
 UObject* Native(const FTarget& Target,const FString& Kind,UeAgentAuthoringNativeDefaults::FScratchScope& Scratch,FIssue& Issue)
 {
 	Contract::FDiagnostic Error;
-	if (!RegisterAuthoring(Error)) {Fail(Issue,Error.Code,Error.PublicMessage);return nullptr;}
+	if (!RegisterAuthoring(Error)) {AssetEdit::NativeDraftError(Issue, Error);return nullptr;}
 	if (!Target.Create)
 	{
 		auto* Object=LoadObject<UObject>(nullptr,*(Target.Package+TEXT(".")+FPackageName::GetShortName(Target.Package)));
@@ -66,14 +68,14 @@ UObject* Native(const FTarget& Target,const FString& Kind,UeAgentAuthoringNative
 	{Fail(Issue,TEXT("missing_creation_input"),TEXT("Choose the parent material in create.inputs.parent."));return nullptr;}
 	auto* P=Scratch.CreateScratchPackage(Error);
 	auto* Object=P ? CreateFactorySeed(OperationKind(Kind),P,NAME_None,RF_Transactional,Error,Kind,Parent) : nullptr;
-	if (!Object || !Scratch.AdoptObjectFromScratchPackage(Object,Error)) {Fail(Issue,Error.Code,Error.PublicMessage);return nullptr;}
+	if (!Object || !Scratch.AdoptObjectFromScratchPackage(Object,Error)) {AssetEdit::NativeDraftError(Issue, Error);return nullptr;}
 	return Object;
 }
 bool CaptureFields(UObject& Owner,FObject& Out,FIssue& Issue)
 {
 	FObject Values,Definitions;Contract::FDiagnostic Error;
 	if (!Composition::HjsonImport::CaptureReflectedObjectRecord(Owner,Policy(Owner),Values,Definitions,Error))
-		return Fail(Issue,Error.Code,Error.PublicMessage);
+		return AssetEdit::NativeDraftError(Issue, Error);
 	Out=PropertyRows(*Values,TEXT("type"),TEXT("kind"));return true;
 }
 bool ProjectField(UObject& Owner,const FDocumentEdit& Edit,int32 Index,TArray<FValue>& Out,FIssue& Issue)
@@ -82,8 +84,25 @@ bool ProjectField(UObject& Owner,const FDocumentEdit& Edit,int32 Index,TArray<FV
 	Contract::FDiagnostic Error;
 	TArray<FValue> Changes;
 	if (!Composition::HjsonImport::ProjectObjectFieldEdit(Owner,Edit.Key[Index+2],Edit.Key[Index+1],Edit.Desired,Policy(Owner),Changes,Error))
-		return Fail(Issue,Error.Code,Error.PublicMessage);
+		return AssetEdit::NativeDraftError(Issue, Error);
 	Out.Append(MoveTemp(Changes));return true;
+}
+bool ProjectLayerEdit(const FDocumentEdit& Edit,int32 PathLength,FValue& Stack,FIssue& Issue)
+{
+	// The document differ returns the changed array under the stack, not
+	// necessarily the entire stack. Preserve its sibling override and metadata.
+	if (Edit.Key.Num()==PathLength)
+	{
+		Stack=Edit.Desired;
+		return true;
+	}
+	if (!Stack || Stack->Type!=EJson::Object || Edit.Key.Num()!=PathLength+1
+		|| !Stack->AsObject()->HasField(Edit.Key.Last()))
+		return Fail(Issue,TEXT("invalid_layer_location"),TEXT("Edit the declared material layer collection or its override."));
+	const auto Updated=MakeShared<FJsonObject>(*Stack->AsObject());
+	Updated->SetField(Edit.Key.Last(),Edit.Desired);
+	Stack=MakeShared<FJsonValueObject>(Updated);
+	return true;
 }
 bool CaptureEntry(UObject& Object,FObject& Out,FIssue& Issue)
 {
@@ -94,7 +113,7 @@ bool CaptureEntry(UObject& Object,FObject& Out,FIssue& Issue)
 	if (!Instance) {Out->SetStringField(TEXT("graph"),Graph);return true;}
 	TArray<FValue> Parameters;
 	Contract::FDiagnostic Error;
-	if (!CaptureInstanceParameters(*Instance,Parameters,Error)) return Fail(Issue,Error.Code,Error.PublicMessage);
+	if (!CaptureInstanceParameters(*Instance,Parameters,Error)) return AssetEdit::NativeDraftError(Issue, Error);
 	auto Rows=MakeShared<FJsonObject>();
 	for (const auto& V:Parameters)
 	{
@@ -105,7 +124,7 @@ bool CaptureEntry(UObject& Object,FObject& Out,FIssue& Issue)
 		Rows->SetObjectField(Key,Row);
 	}
 	Out->SetObjectField(TEXT("parameters"),Rows);FValue Layers;
-	if (!CaptureInstanceLayers(*Instance,Layers,Error)) return Fail(Issue,Error.Code,Error.PublicMessage);
+	if (!CaptureInstanceLayers(*Instance,Layers,Error)) return AssetEdit::NativeDraftError(Issue, Error);
 	if (Layers) Out->SetField(TEXT("layers"),Layers);
 	return true;
 }
@@ -123,10 +142,22 @@ public:
 		{
 			Out.State=Result.bRollbackSucceeded ? TEXT("restored") :
 				(Result.bRollbackAttempted || Result.Diagnostic.MutationStarted.Get(false)) ? TEXT("unknown") : TEXT("not_started");
-			Out.Issue={Result.Diagnostic.Code,Result.Diagnostic.PublicMessage};
+			AssetEdit::NativeDraftError(Out.Issue,Result.Diagnostic);
 			return Out;
 		}
 		Out.State=TEXT("saved");Out.bSaved=true;
+		if (Request.bCompile) Out.Readback=UeAgentCompileReadback::AfterBatch(Request.AssetPath);
+		FString Preview = RefreshPublishedGraph(Result.Asset);
+		if (!Preview.IsEmpty())
+		{
+			Out.Readback = [Read = MoveTemp(Out.Readback), Status = MoveTemp(Preview)]()
+			{
+				TSharedPtr<FJsonObject> Details = Read ? Read() : nullptr;
+				if (!Details) Details = MakeShared<FJsonObject>();
+				Details->SetStringField(TEXT("editor_preview"), Status);
+				return Details;
+			};
+		}
 		if (Result.Asset) Out.PackageIdentity=Result.Asset->GetOutermost()->GetPersistentGuid();
 		if (Expressions) Out.DocumentBindings.Add(Graph,Expressions);
 		return Out;
@@ -165,22 +196,20 @@ bool PrepareMaterial(const FString& Kind,const FTarget& Target,const TArray<FDoc
 		else if (E.Key[0]==TEXT("layers"))
 		{
 			if (!EntryState && !CaptureEntry(*Owner,EntryState,Issue)) return false;
-			auto Value=EntryState->TryGetField(TEXT("layers"));
-			if (E.Key.Num()==1) Value=E.Desired;
-			else
-			{
-				auto Item=Value;
-				for (int32 I=1;I<E.Key.Num()-1 && Item && Item->Type==EJson::Object;++I) Item=Item->AsObject()->TryGetField(E.Key[I]);
-				if (!Item || Item->Type!=EJson::Object) return Fail(Issue,TEXT("invalid_layer_location"),TEXT("Edit the material layer or blend collection."));
-				Item->AsObject()->SetField(E.Key.Last(),E.Desired);
-			}
-			R.InstanceLayers=Value;
+			if (!R.InstanceLayers) R.InstanceLayers=EntryState->TryGetField(TEXT("layers"));
+			if (!ProjectLayerEdit(E,1,R.InstanceLayers,Issue)) return false;
 		}
 		else return Fail(Issue,TEXT("immutable_material_field"),TEXT("Choose a native property, layer collection or parameter override."));
 	}
 	for (const auto& P:ChangedParameters) R.InstanceParameters.Add(MakeShared<FJsonValueObject>(P.Value));
 	FAssetApplyResult Checked;
-	if (!ApplyAsset(R,Checked)) return Fail(Issue,Checked.Diagnostic.Code,Checked.Diagnostic.PublicMessage);
+	if (!ApplyAsset(R,Checked))
+	{
+		// The native batch may reject any field. The previous loop's last edit
+		// is not evidence for its location.
+		if (Edits.Num() != 1) { Issue.File.Reset(); Issue.Key.Reset(); }
+		return AssetEdit::NativeDraftError(Issue, Checked.Diagnostic);
+	}
 	Out=MoveTemp(Write);return true;
 }
 class FProvider final : public IDocumentProvider
@@ -191,6 +220,15 @@ public:
 	FProvider(FString K,FString Label,UFactory* F):Kind(MoveTemp(K)),English(MoveTemp(Label)),Factory(F){}
 	FString TypeId() const override{return Kind;}
 	const TCHAR* ShardedEntry() const override{return Entry;}
+	TArray<FDocumentCollection> Collections() const override
+	{
+		if (Kind==TEXT("material_instance"))
+			return {{Entry,{TEXT("parameters")},TEXT("parameter"),false,TEXT("parameter_name")},
+				FDocumentCollection::Properties(Entry)};
+		return {{Graph,{TEXT("nodes")},TEXT("node"),true,TEXT("name")},
+			FDocumentCollection::Properties(Entry),
+			FDocumentCollection::Properties(Graph,{TEXT("nodes"),TEXT("*"),TEXT("properties")})};
+	}
 	bool Supports(const UClass& Class) const override{return &Class==Factory->GetSupportedClass();}
 	void RefreshSourcePackages(FTarget& T) const override
 	{

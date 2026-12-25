@@ -2,7 +2,7 @@
 #include "Core/ContentDiscovery/UeAgentReadOnlyCandidateBatch.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -92,7 +92,7 @@ namespace UE::UAI::DomainAdapters::AnimationRigGraph
 			{
 				return false;
 			}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+			for (const auto& Field
 				: Candidate->Values)
 			{
 				if (Field.Key != TEXT("name") && Field.Key != TEXT("select"))

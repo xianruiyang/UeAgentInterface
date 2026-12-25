@@ -1,4 +1,5 @@
 #include "DomainAdapters/DataTableCurveTable/UeAgentDataTableCurveTableDomainMechanics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -743,7 +744,7 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 			if (!Params->TryGetStringField(TEXT("workspace_path"), WorkspacePath)
 				|| WorkspacePath.IsEmpty())
 			{
-				return Fail(OutError, TableCommandFact(TEXT("datatable_curvetable_export_path_required"), TEXT("workspace_path must be a non-empty string for table export."), Target, TEXT("/params/workspace_path"), Params->Values.FindRef(TEXT("workspace_path")), MakeShared<FJsonValueString>(TEXT("non-empty workspace path"))));
+				return Fail(OutError, TableCommandFact(TEXT("datatable_curvetable_export_path_required"), TEXT("workspace_path must be a non-empty string for table export."), Target, TEXT("/params/workspace_path"), UaiJson::FindRef(Params->Values, TEXT("workspace_path")), MakeShared<FJsonValueString>(TEXT("non-empty workspace path"))));
 			}
 			UObject* Asset = LoadTarget(Target, RootType, OutError);
 			if (!Asset) return false;
@@ -819,7 +820,7 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 		if (!Params->TryGetStringField(TEXT("target"), Target)
 			|| Target != TargetIdentity)
 		{
-			return Fail(OutError, TableCommandFact(TEXT("datatable_curvetable_target_identity_mismatch"), TEXT("The command target must be a string matching the routed target."), TargetIdentity, TEXT("/params/target"), Params->Values.FindRef(TEXT("target")), MakeShared<FJsonValueString>(TargetIdentity)));
+			return Fail(OutError, TableCommandFact(TEXT("datatable_curvetable_target_identity_mismatch"), TEXT("The command target must be a string matching the routed target."), TargetIdentity, TEXT("/params/target"), UaiJson::FindRef(Params->Values, TEXT("target")), MakeShared<FJsonValueString>(TargetIdentity)));
 		}
 		if (RootTypeIdentity != DataTableType
 			&& RootTypeIdentity != CurveTableType)

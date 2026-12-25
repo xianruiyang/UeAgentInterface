@@ -1,4 +1,5 @@
 #include "Composition/LongRunningSession/UeAgentLongRunningSessionProduction.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "DomainAdapters/EditorSessionOperation/UeAgentPieLaunchPolicy.h"
@@ -232,7 +233,7 @@ namespace UE::UAI::Composition::LongRunningSession
 		TSharedPtr<FJsonValue> FieldNames(const FJsonObject& Value)
 		{
 			TArray<FString> Names;
-			Value.Values.GetKeys(Names);
+			UaiJson::GetKeys(Value.Values, Names);
 			Names.Sort();
 			return StringValues(Names);
 		}
@@ -1257,7 +1258,7 @@ namespace UE::UAI::Composition::LongRunningSession
 						TEXT("object")));
 					}
 					TArray<TSharedPtr<FJsonValue>> Diffs;
-					for (const TPair<FString, TSharedPtr<FJsonValue>>& Field :
+					for (const auto& Field :
 						(*Profile)->Values)
 					{
 						if (Field.Key != TEXT("schema")
@@ -2572,7 +2573,20 @@ namespace UE::UAI::Composition::LongRunningSession
 				OutNativeResourceId = NativeResourceId;
 				const TSharedRef<FEditorNativeSession, ESPMode::ThreadSafe> Self =
 					StaticCastSharedRef<FEditorNativeSession>(AsShared());
-				AsyncTask(ENamedThreads::GameThread, [Self]() { Self->StartOnGameThread(); });
+				if (Request.GetFamily() == EditorSessionOperation::EUeAgentEditorSessionOperationFamily::AssetEditor)
+				{
+					// A graph task on the game thread may execute inside UWorld::Tick.
+					// Construct preview worlds between world ticks, like their teardown.
+					FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Self](float)
+					{
+						Self->StartOnGameThread();
+						return false;
+					}));
+				}
+				else
+				{
+					AsyncTask(ENamedThreads::GameThread, [Self]() { Self->StartOnGameThread(); });
+				}
 				return true;
 			}
 
@@ -3404,18 +3418,30 @@ namespace UE::UAI::Composition::LongRunningSession
 				return Observation.bFinished;
 			}
 
-			bool PollAssetEditorClose(bool bRequestClose)
+			bool PollAssetEditorClose()
 			{
+				bool bRequestClose = false;
+				{
+					FScopeLock Lock(&Mutex);
+					bRequestClose = bAssetEditorCloseRequested;
+					bAssetEditorCloseRequested = false;
+				}
 				UE::UAI::Contract::FDiagnostic Diagnostic;
 				TSharedPtr<FJsonObject> CloseDetails;
 				const bool bClosed = !AssetEditorLease || AssetEditorLease->Close(bRequestClose, Diagnostic, CloseDetails);
 				FScopeLock Lock(&Mutex);
 				StateDiagnostic = MoveTemp(Diagnostic);
+				// CloseWindow may synchronously unregister the toolkit before Slate
+				// has finished disposing of its preview scene. Observe again on the
+				// next core tick. Only an explicit retry can request another close.
+				if (bClosed && bRequestClose) return false;
 				Details = MoveTemp(CloseDetails);
-				bAssetEditorCleanupComplete = bClosed;
-				bAssetEditorCleanupPending = !bClosed;
-				State = bClosed ? EEditorNativeState::ExitedSuccess : EEditorNativeState::Running;
-				return bClosed;
+				if (!bClosed) return false;
+				bAssetEditorCleanupComplete = true;
+				bAssetEditorCleanupPending = false;
+				State = EEditorNativeState::ExitedSuccess;
+				StopPollTicker.Reset();
+				return true;
 			}
 
 			static void SetTemporaryDataLayerState(UDataLayerInstance& Layer, bool Loaded, bool Visible)
@@ -3456,21 +3482,21 @@ namespace UE::UAI::Composition::LongRunningSession
 				else if (Family == EditorSessionOperation::
 					EUeAgentEditorSessionOperationFamily::AssetEditor)
 				{
-					if (PollAssetEditorClose(true)) return;
 					FScopeLock Lock(&Mutex);
+					if (bAssetEditorCleanupComplete) return;
+					bAssetEditorCloseRequested = true;
+					bAssetEditorCleanupPending = true;
 					if (!StopPollTicker.IsValid())
 					{
+						// Do not destroy a toolkit from an AsyncTask: the task graph
+						// also drains between tick groups with tick functions queued.
 						const TWeakPtr<FEditorNativeSession, ESPMode::ThreadSafe> WeakSelf = AsShared();
 						StopPollTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
 							[WeakSelf](float)
 							{
 								const auto Self = WeakSelf.Pin();
-								if (!Self) return false;
-								if (!Self->PollAssetEditorClose(false)) return true;
-								FScopeLock StateLock(&Self->Mutex);
-								Self->StopPollTicker.Reset();
-								return false;
-							}), 0.1f);
+								return Self.IsValid() && !Self->PollAssetEditorClose();
+							}), 0.0f);
 					}
 					return;
 				}
@@ -3581,6 +3607,7 @@ namespace UE::UAI::Composition::LongRunningSession
 			bool bStarted = false;
 			bool bStopRequested = false;
 			bool bAssetEditorCleanupPending = false;
+			bool bAssetEditorCloseRequested = false;
 			bool bAssetEditorCleanupComplete = false;
 			bool bReleased = false;
 			bool bCulturePreviewActive = false;
@@ -3926,6 +3953,7 @@ namespace UE::UAI::Composition::LongRunningSession
 						== CaptureMediaLongJob::EUeAgentCaptureMediaLongJobFamily::ImageCapture)
 					{
 						FString EvidenceId;
+						const double ImagePublishStart = FPlatformTime::Seconds();
 						if (!StagedImage.IsSet())
 						{
 							return Fail(OutError, NativeFailure(TEXT("capture_staged_image_missing"), TEXT("The ready image capture has no staged image to publish."), TEXT("staged_image_present"), Request.GetSubjectRef(), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), TEXT("capture_publish")));
@@ -3978,6 +4006,8 @@ namespace UE::UAI::Composition::LongRunningSession
 								MoveTemp(AdditionalPublished));
 						}
 						AdditionalArtifacts = MoveTemp(PublishedAdditional);
+						UE_LOG(LogTemp, Display, TEXT("UAI capture publish images=%d elapsed_ms=%.3f"),
+							1 + AdditionalArtifacts.Num(), 1000. * (FPlatformTime::Seconds() - ImagePublishStart));
 						if (!DiagnosticProducedPath.IsEmpty())
 						{
 							FFileArtifactReference Report;

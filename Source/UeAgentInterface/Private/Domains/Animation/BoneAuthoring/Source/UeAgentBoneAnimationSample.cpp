@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationInput.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Input/UeAgentBoneGoalRelation.h"
 #include "Domains/Animation/BoneAuthoring/Constraints/UeAgentRuleCompiler.h"
 #include "Domains/Animation/BoneAuthoring/Collision/UeAgentContactSurfaceReadback.h"
@@ -119,7 +120,7 @@ bool ReadKeep(FSourceValidator& V, const FNode& Row, FName Bone, FInputSnapshot&
 		return true;
 	for (const auto& Pair : B.Object()->Values)
 	{
-		auto Keep = B.At(Pair.Key).At(TEXT("keep_native"));
+		auto Keep = B.At(UaiJson::Name(Pair.Key)).At(TEXT("keep_native"));
 		if (!Keep.Value)
 			continue;
 		if (Keep.Value->Type != EJson::Array)

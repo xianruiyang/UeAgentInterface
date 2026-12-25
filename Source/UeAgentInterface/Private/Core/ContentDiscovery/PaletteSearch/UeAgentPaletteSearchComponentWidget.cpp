@@ -32,6 +32,14 @@
 #include "UObject/UObjectIterator.h"
 #include "WidgetBlueprint.h"
 #include "WidgetBlueprintEditorUtils.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+#include "Interfaces/IPluginManager.h"
+#include "Misc/PathViews.h"
+#include "ObjectEditorUtils.h"
+#include "UMGEditorProjectSettings.h"
+#include "WidgetEditingProjectSettings.h"
+#endif
 
 namespace UeAgentPaletteSearch
 {
@@ -544,12 +552,130 @@ namespace
 		ensureAlwaysMsgf(SetCandidateIdentity(TEXT("umg_widget"), FullName, Name, OutCandidate, IdentityError), TEXT("Widget catalog identity failed: %s"), *IdentityError.ToPublicDetail());
 	}
 
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+	template <typename T>
+	static auto UsableWidget(const T& Item, UWidgetBlueprint* Target)
+	{
+		return FWidgetBlueprintEditorUtils::IsUsableWidgetClass(Item, Target);
+	}
+#else
+	// UMG's editor overload needs a live toolkit. Class discovery must not
+	// construct a preview world or load every widget just to evaluate the menu.
+	class FWidgetClassInfo final : public IUnloadedBlueprintData
+	{
+		TSharedPtr<FString> Name;
+		FTopLevelAssetPath Path;
+		TArray<FString> Interfaces;
+		const UClass* Parent;
+		uint32 Flags;
+		bool Normal = true;
+
+	public:
+		FWidgetClassInfo(const FAssetData& Asset, const UClass* InParent)
+			: Name(MakeShared<FString>(Asset.AssetName.ToString()))
+			, Path(FEditorClassUtils::GetClassPathNameFromAssetTag(Asset))
+			, Parent(InParent), Flags(Asset.GetTagValueRef<uint32>(FBlueprintTags::ClassFlags))
+		{
+			if (!Path.IsValid()) Path = Asset.GetSoftObjectPath().GetAssetPath();
+			FEditorClassUtils::GetImplementedInterfaceClassPathsFromAsset(Asset, Interfaces);
+		}
+		bool HasAnyClassFlags(uint32 Mask) const override { return (Flags & Mask) != 0; }
+		bool HasAllClassFlags(uint32 Mask) const override { return (Flags & Mask) == Mask; }
+		void SetClassFlags(uint32 In) override { Flags = In; }
+		bool ImplementsInterface(const UClass* Type) const override { return Type && Interfaces.Contains(Type->GetPathName()); }
+		bool IsChildOf(const UClass* Type) const override { return Type && Parent && Parent->IsChildOf(Type); }
+		bool IsA(const UClass* Type) const override { return UBlueprintGeneratedClass::StaticClass()->UObject::IsA(Type); }
+		const UClass* GetClassWithin() const override { return Parent ? Parent->ClassWithin.Get() : nullptr; }
+		const UClass* GetNativeParent() const override { return Parent; }
+		void SetNormalBlueprintType(bool In) override { Normal = In; }
+		bool IsNormalBlueprintType() const override { return Normal; }
+		TSharedPtr<FString> GetClassName() const override { return Name; }
+		FTopLevelAssetPath GetClassPathName() const override { return Path; }
+	};
+
+	static bool PassesWidgetPolicy(UWidgetBlueprint* Target, UClass* Type, const FAssetData* Asset)
+	{
+		const auto* Settings = Target ? Target->GetRelevantSettings() : GetDefault<UUMGEditorProjectSettings>();
+		const FString Path = Asset ? Asset->GetObjectPathString() : Type->GetPathName();
+		if ((!Settings->bShowWidgetsFromEngineContent && Path.StartsWith(TEXT("/Engine")))
+			|| (!Settings->bShowWidgetsFromDeveloperContent && Path.StartsWith(TEXT("/Game/Developers")))) return false;
+		if (!Target || !Target->AllowEditorWidget())
+		{
+			const UClass* Object = Asset ? Asset->GetClass(EResolveClass::No) : Type;
+			if (Object && IsEditorOnlyObject(Object)) return false;
+		}
+		if (!Settings->bUseEditorConfigPaletteFiltering)
+		{
+			for (const auto& Hidden : Settings->WidgetClassesToHide)
+				if (Path.StartsWith(Hidden.ToString())) return false;
+			return true;
+		}
+		auto* Viewer = FModuleManager::GetModulePtr<FClassViewerModule>("ClassViewer");
+		auto Filter = Viewer ? Viewer->GetGlobalClassViewerFilter() : TSharedPtr<IClassViewerFilter>();
+		if (Filter)
+		{
+			const FText Category = Asset ? FWidgetBlueprintEditorUtils::GetPaletteCategory(*Asset, Type)
+				: Type->GetDefaultObject<UWidget>()->GetPaletteCategory();
+			if (Settings->GetAllowedPaletteCategories().PassesFilter(FName(*Category.ToString())))
+			{
+				if (Asset) return Filter->IsUnloadedClassAllowed(FClassViewerInitializationOptions(),
+					MakeShared<FWidgetClassInfo>(*Asset, Type), Viewer->CreateFilterFuncs());
+				return Filter->IsClassAllowed(FClassViewerInitializationOptions(), Type, Viewer->CreateFilterFuncs());
+			}
+		}
+		if (Settings->GetAllowedPaletteWidgets().PassesFilter(Path)) return true;
+		if (FPackageName::IsScriptPackage(Path)) return false;
+		const auto& BuiltIn = IPluginManager::Get().GetBuiltInPluginNames();
+		if (BuiltIn.IsEmpty()) return true;
+		const FStringView Mount = FPathViews::GetMountPointNameFromPath(Path);
+		return !Mount.Equals(TEXT("Engine"), ESearchCase::IgnoreCase)
+			&& !Mount.Equals(TEXT("Game"), ESearchCase::IgnoreCase)
+			&& !BuiltIn.ContainsByHash(GetTypeHash(Mount), Mount);
+	}
+
+	static bool UsableWidget(UClass* Type, UWidgetBlueprint* Target)
+	{
+		if (!Type || !Type->IsChildOf(UWidget::StaticClass())
+			|| Type->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)
+			|| (Type->HasAnyFlags(RF_Transient) && Type->HasAnyClassFlags(CLASS_CompiledFromBlueprint))) return false;
+		bool Experimental = false, EarlyAccess = false;
+		FString Owner;
+		FObjectEditorUtils::GetClassDevelopmentStatus(Type, Experimental, EarlyAccess, Owner);
+		return !Experimental && !EarlyAccess && PassesWidgetPolicy(Target, Type, nullptr);
+	}
+
+	static TValueOrError<FWidgetBlueprintEditorUtils::FUsableWidgetClassResult, void> UsableWidget(
+		const FAssetData& Asset, UWidgetBlueprint* Target)
+	{
+		FWidgetBlueprintEditorUtils::FUsableWidgetClassResult Result;
+		if (auto* Type = Asset.GetClass(EResolveClass::No); Type && UsableWidget(Type, Target))
+		{
+			Result.NativeParentClass = Type;
+			Result.AssetClassFlags = Type->GetClassFlags();
+			return MakeValue(Result);
+		}
+		FString Tag;
+		if (!Asset.GetTagValue(FBlueprintTags::NativeParentClassPath, Tag) || Tag.IsEmpty()) return MakeError();
+		const FString Path = FPackageName::ExportTextPathToObjectPath(Tag);
+		if (!Path.StartsWith(TEXT("/"))) return MakeError();
+		const auto Resolved = FCoreRedirects::GetRedirectedName(ECoreRedirectFlags::Type_Class, FCoreRedirectObjectName(Path));
+		UClass* Parent = UClass::TryFindTypeSlow<UClass>(Resolved.ToString());
+		const auto Flags = static_cast<EClassFlags>(Asset.GetTagValueRef<uint32>(FBlueprintTags::ClassFlags));
+		if (!Parent || !Parent->IsChildOf(UWidget::StaticClass())
+			|| (Flags & (CLASS_Deprecated | CLASS_Abstract | CLASS_NewerVersionExists)) != 0
+			|| !PassesWidgetPolicy(Target, Parent, &Asset)) return MakeError();
+		Result.NativeParentClass = Parent;
+		Result.AssetClassFlags = Flags;
+		return MakeValue(Result);
+	}
+#endif
+
 	static void AddLoadedWidgetCandidates(UWidgetBlueprint* Target, const FSearchParams& Params, TArray<FCandidate>& OutCandidates, TSet<FString>& SeenFullNames, int32& InOutUiOrder)
 	{
 		for (TObjectIterator<UClass> ClassIt; ClassIt; ++ClassIt)
 		{
 			UClass* WidgetClass = *ClassIt;
-			if (!FWidgetBlueprintEditorUtils::IsUsableWidgetClass(WidgetClass, Target)
+			if (!UsableWidget(WidgetClass, Target)
 				|| WidgetClass->HasAnyClassFlags(CLASS_HideDropDown | CLASS_Hidden)
 				|| (Target && WidgetClass == Target->GeneratedClass))
 			{
@@ -599,7 +725,7 @@ namespace
 					|| (Target->GeneratedClass && FullName == Target->GeneratedClass->GetPathName())))) continue;
 			// Loaded classes have already been evaluated with the same native policy.
 			if (FindObject<UClass>(nullptr, *FullName)) continue;
-			auto Usable = FWidgetBlueprintEditorUtils::IsUsableWidgetClass(Asset, Target);
+			auto Usable = UsableWidget(Asset, Target);
 			if (Usable.HasError() || (Usable.GetValue().AssetClassFlags & (CLASS_Hidden | CLASS_HideDropDown)) != 0) continue;
 			const FString SourceOrigin = SourceOriginFromPath(FullName);
 			if (!IsSourceAllowed(SourceOrigin, Params.SourceFilters)) continue;

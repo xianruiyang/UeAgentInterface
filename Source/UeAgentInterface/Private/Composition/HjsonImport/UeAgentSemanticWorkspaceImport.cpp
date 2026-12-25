@@ -1,4 +1,5 @@
 #include "Composition/HjsonImport/UeAgentSemanticWorkspaceImport.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/StateSemantic/UeAgentStateSemanticEvidence.h"
 
@@ -375,7 +376,7 @@ namespace UE::UAI::Composition::HjsonImport
 								if (ProjectObservedGraphNodeFields && Operation != TEXT("remove")
 									&& !ProjectObservedGraphNodeFields(*DesiredNodes->GetObjectField(Node.Key), NativeNode,
 										NativeAfter, CurrentReadRequests, FailureDetail)) {
-									DifferencePath = TEXT("/nodes/") + EscapeJsonPointerSegment(Node.Key) + FailureDetail.Source.JsonPath;
+									DifferencePath = TEXT("/nodes/") + EscapeJsonPointerSegment(UaiJson::Name(Node.Key)) + FailureDetail.Source.JsonPath;
 									ValueError = ImportFailure(TEXT("hjson_import_intent_check_failed"), FailureDetail,
 										TEXT("The authored node field could not be bound to its final native readback."));
 									break;
@@ -412,22 +413,23 @@ namespace UE::UAI::Composition::HjsonImport
 					const auto IntentFields = Desired->AsObject()->Values;
 					for (const auto& Field : IntentFields)
 					{
+						const FString& FieldName = UaiJson::Name(Field.Key);
 						FKeyedItemProjectionContract Contract;
-						if (!TryGetKeyedItemProjectionContract(Field.Key, Contract) || Contract.AggregatedItemSemanticSuffix.IsEmpty()) continue;
+						if (!TryGetKeyedItemProjectionContract(FieldName, Contract) || Contract.AggregatedItemSemanticSuffix.IsEmpty()) continue;
 						const FSemanticUnit* EditedRoot = nullptr;
 						for (const auto& Unit : Prepared.GetWorkspace()->GetModel()->GetUnits())
 							if (Unit.GetUnitKind() == ESemanticUnitKind::StructureState && Unit.GetSemanticTypeRef() == Actual.SemanticId
 								&& (Unit.GetTargetIdentityKey() == NativeKey || Unit.GetTargetIdentityKey() == Change.GetIdentity().GetCanonicalKey())
-								&& Unit.GetValues().Contains(Field.Key)) { EditedRoot = &Unit; break; }
+								&& Unit.GetValues().Contains(FieldName)) { EditedRoot = &Unit; break; }
 						if (!EditedRoot) continue;
 						const FSemanticUnit* BaselineRoot = BeforeModel ? BeforeModel->FindUnit(EditedRoot->GetUnitId()) : nullptr;
 						TSharedPtr<FJsonValue> BeforeRows, DesiredRows = Field.Value, ActualRows;
 						TMap<FString, FString> NativeAliases;
 						const auto CapturedRows = MakeShared<FJsonObject>();
 						TMap<FString, UeAgentAuthoringState::FStateEntry> CapturedEntries;
-						const auto* Creation = NativeNormalization ? NativeNormalization->FindKeyedArguments(Field.Key, DesiredRows, NativeKey) : nullptr;
-						if (!BaselineRoot || !CanonicalJson::TryToJsonValue(*BaselineRoot->GetValues().FindChecked(Field.Key), BeforeRows, FailureDetail))
-						{ ValueError = ImportFailure(TEXT("hjson_import_intent_input_binding_missing"), ValueError.IsValid() ? ValueError : FailureDetail, TEXT("The captured input binding needed to verify this edited value is missing.")); DifferencePath = TEXT("/") + EscapeJsonPointerSegment(Field.Key); break; }
+						const auto* Creation = NativeNormalization ? NativeNormalization->FindKeyedArguments(FieldName, DesiredRows, NativeKey) : nullptr;
+						if (!BaselineRoot || !CanonicalJson::TryToJsonValue(*BaselineRoot->GetValues().FindChecked(FieldName), BeforeRows, FailureDetail))
+						{ ValueError = ImportFailure(TEXT("hjson_import_intent_input_binding_missing"), ValueError.IsValid() ? ValueError : FailureDetail, TEXT("The captured input binding needed to verify this edited value is missing.")); DifferencePath = TEXT("/") + EscapeJsonPointerSegment(FieldName); break; }
 						const auto NativeEntries = NativeAfter.ReadEntries();
 						for (int32 Index = 0; Index < NativeEntries.Num(); ++Index)
 						{
@@ -459,7 +461,7 @@ namespace UE::UAI::Composition::HjsonImport
 						}
 						ActualRows = MakeShared<FJsonValueObject>(CapturedRows);
 						if (!TryProjectKeyedItemOriginalIntent(Contract, BeforeRows, DesiredRows, ActualRows, IntentSourcePaths, FailureDetail, Creation ? *Creation : nullptr, &NativeAliases))
-						{ ValueError = ImportFailure(TEXT("hjson_import_intent_normalization_failed"), ValueError.IsValid() ? ValueError : FailureDetail, TEXT("The original edit could not be reconciled with the native normalized value.")); DifferencePath = TEXT("/") + EscapeJsonPointerSegment(Field.Key); break; }
+						{ ValueError = ImportFailure(TEXT("hjson_import_intent_normalization_failed"), ValueError.IsValid() ? ValueError : FailureDetail, TEXT("The original edit could not be reconciled with the native normalized value.")); DifferencePath = TEXT("/") + EscapeJsonPointerSegment(FieldName); break; }
 						// The collection is composed from native child captures, not from
 						// the parent's accessor. Preserve their declared types through the
 						// same identity/alias projection as the values, without exporting
@@ -467,16 +469,17 @@ namespace UE::UAI::Composition::HjsonImport
 						const auto RowTypes = MakeShared<FJsonObject>();
 						for (const auto& Row : CapturedRows->Values)
 						{
+							const FString& RowName = UaiJson::Name(Row.Key);
 							FString UnitId;
 							Row.Value->AsObject()->TryGetStringField(TEXT("unit_id"), UnitId);
-							const auto* Alias = NativeAliases.Find(Row.Key);
-							const auto* CapturedEntry = CapturedEntries.Find(Row.Key);
+							const auto* Alias = NativeAliases.Find(RowName);
+							const auto* CapturedEntry = CapturedEntries.Find(RowName);
 							if (!Alias || !CapturedEntry) continue;
 							const auto& Captured = *CapturedEntry;
 							// Native child proofs follow the same immutable identity/alias
 							// correspondence as values and types. Collection aggregation must
 							// not discard a child's accepted input normalization.
-							AppendValueProofs(Captured, TEXT("/") + EscapeJsonPointerSegment(Field.Key)
+							AppendValueProofs(Captured, TEXT("/") + EscapeJsonPointerSegment(FieldName)
 								+ TEXT("/") + EscapeJsonPointerSegment(*Alias));
 							const auto Descriptor = TypeDescriptor(Captured);
 							auto RowDefinition = Descriptor->TryGetField(TEXT("value_definition"));
@@ -493,19 +496,19 @@ namespace UE::UAI::Composition::HjsonImport
 							if (RowDefinition) Descriptor->SetField(TEXT("value_definition"), RowDefinition);
 							RowTypes->SetObjectField(*Alias, Descriptor);
 						}
-						BindComparisonObjectRows(Actual, Field.Key, RowTypes);
+						BindComparisonObjectRows(Actual, FieldName, RowTypes);
 						// Aggregated rows have their own original parser tree even when
 						// they were synthesized after ordinary document bindings.
 						FDocumentValueSourceBinding Binding;
 						Binding.DocumentIdentity = Change.GetIdentity().GetCanonicalKey();
 						Binding.UnitId = EditedRoot->GetUnitId();
-						Binding.DocumentPointer = TEXT("/") + EscapeJsonPointerSegment(Field.Key);
+						Binding.DocumentPointer = TEXT("/") + EscapeJsonPointerSegment(FieldName);
 						Binding.UnitValuePointer = Binding.DocumentPointer;
 						IntentDocumentSources.Add(MoveTemp(Binding));
-						Before->AsObject()->SetField(Field.Key, BeforeRows);
-						Desired->AsObject()->SetField(Field.Key, DesiredRows);
+						Before->AsObject()->SetField(FieldName, BeforeRows);
+						Desired->AsObject()->SetField(FieldName, DesiredRows);
 						Actual.Value = UeAgentAuthoringState::CloneCanonicalValue(Actual.Value);
-						Actual.Value->AsObject()->SetField(Field.Key, ActualRows);
+						Actual.Value->AsObject()->SetField(FieldName, ActualRows);
 					}
 				}
 				UeAgentAuthoringSemanticRegistry::FSemanticDescriptor Semantic;
@@ -1644,18 +1647,19 @@ namespace UE::UAI::Composition::HjsonImport
 				TEXT("kind"), TEXT("struct_path"), TEXT("enum_path"),
 				TEXT("element_type"), TEXT("key_type"), TEXT("mapped_type"),
 				TEXT("inner_type"), TEXT("fixed_length"), TEXT("allowed_class"), TEXT("hash_source")};
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : TypeJson->AsObject()->Values)
+			for (const auto& Field : TypeJson->AsObject()->Values)
 			{
+				const FString& FieldName = UaiJson::Name(Field.Key);
 				// Exported explanations are owned by the native type descriptor.
 				// Keep them in the workspace, without promoting them to assertions.
-				if (UeAgentAuthoringTypeDescriptors::IsReadOnlyTypeMetadataField(Field.Key)) continue;
-				if (!AssertionFields.Contains(Field.Key))
+				if (UeAgentAuthoringTypeDescriptors::IsReadOnlyTypeMetadataField(FieldName)) continue;
+				if (!AssertionFields.Contains(FieldName))
 				{
 					auto Diagnostic = Contract::FDiagnostic::Failure(TEXT("hjson_import_property_type_invalid"),
 						TEXT("The type definition contains an unsupported assertion field."), TEXT("preflight"));
-					Diagnostic.ActualValue = MakeShared<FJsonValueString>(Field.Key);
+					Diagnostic.ActualValue = MakeShared<FJsonValueString>(FieldName);
 					return FailType(MoveTemp(Diagnostic), Definition,
-						TEXT("/type/") + Field.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
+						TEXT("/type/") + FieldName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
 				}
 				Descriptor->SetField(Field.Key, Field.Value);
 			}
@@ -1720,7 +1724,7 @@ namespace UE::UAI::Composition::HjsonImport
 			for (const auto& Field : (*NewFields)->Values)
 			{
 				const auto Old = (*OldFields)->TryGetField(Field.Key);
-				const auto* Member = DefinitionField(DefinitionField(Definition, TEXT("fields")), Field.Key);
+				const auto* Member = DefinitionField(DefinitionField(Definition, TEXT("fields")), UaiJson::Name(Field.Key));
 				CanonicalJson::FValueComparison Compared;
 				if (Old && !TryCompareWorkspaceValues(Model, nullptr, Member, Old, Field.Value, Compared, OutError)) return nullptr;
 				if (Old && Compared.bEquivalent) continue;

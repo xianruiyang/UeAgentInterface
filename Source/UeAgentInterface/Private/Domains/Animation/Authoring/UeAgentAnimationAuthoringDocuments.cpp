@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringDocuments.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentNativeNormalizationIntent.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
@@ -148,16 +149,17 @@ bool ValidateFields(const TSharedPtr<const FJsonObject> &Object,
                     UE::UAI::Contract::FDiagnostic& OutError) {
   if (!Object.IsValid())
     return true;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : Object->Values) {
-    if (!Allowed.Contains(Pair.Key)) {
+  for (const auto& Pair : Object->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
+    if (!Allowed.Contains(PairName)) {
       TArray<FString> Names = Allowed.Array();
       Names.Sort();
       OutError = DocumentInputFailure(Prefix + TEXT("_unknown_field"),
           FString::Printf(TEXT("Unknown field: %s."), *Pair.Key),
-          TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
-          MakeShared<FJsonValueString>(Pair.Key),
+          TEXT("/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
+          MakeShared<FJsonValueString>(PairName),
           TEXT("field from: ") + FString::Join(Names, TEXT(", ")));
-      UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Object, Pair.Key);
+      UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Object, PairName);
       return false;
     }
   }

@@ -24,7 +24,9 @@ namespace UE::UAI::EditorCapture
 		FAsyncCaptureFrame();
 		~FAsyncCaptureFrame();
 		void Poll();
-		bool Take(TArray<FColor>& Pixels, FIntPoint& Size, UE::UAI::Contract::FDiagnostic& Error);
+		// Optional CPU cost of mapping and copying a ready GPU surface. This
+		// excludes the queue and the latency until Poll sees the fence signal.
+		bool Take(TArray<FColor>& Pixels, FIntPoint& Size, UE::UAI::Contract::FDiagnostic& Error, double* CopySeconds = nullptr);
 	private:
 		friend class FCaptureSurface;
 		struct FState;

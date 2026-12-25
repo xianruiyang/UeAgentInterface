@@ -1,4 +1,5 @@
 #include "Core/GraphLayout/UeAgentUnifiedGraphLayoutService.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/EditorResources/UeAgentEditorResourcePersistence.h"
 
 #include "Animation/AnimBlueprint.h"
@@ -168,12 +169,13 @@ namespace UE::UAI::Core::GraphLayout
 			const TSet<FString> Supported = {
 				TEXT("horizontal_spacing"), TEXT("vertical_spacing"),
 				TEXT("node_padding"), TEXT("origin_x"), TEXT("origin_y")};
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+			for (const auto& Pair
 				: (*Parameters)->Values)
 			{
-				if (!Supported.Contains(Pair.Key))
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				if (!Supported.Contains(PairName))
 				{
-					OutError = ParameterFailure(TEXT("unified_graph_layout_parameter_unsupported"), TEXT("parameters.") + Pair.Key,
+					OutError = ParameterFailure(TEXT("unified_graph_layout_parameter_unsupported"), TEXT("parameters.") + PairName,
 						TEXT("Unknown layout parameter. Use horizontal_spacing, vertical_spacing, node_padding, origin_x or origin_y."));
 					OutError.ActualValue = Pair.Value;
 					return false;

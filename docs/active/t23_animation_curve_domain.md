@@ -135,9 +135,14 @@ without a false-success readback.
 
 Property and AnimSequence structure imports use one shared semantic workspace
 coordinator and Animation provider transaction for mutation, saving, package reload,
-and final readback. Bone/curve mutations use the native DataModel Controller;
-bracket completion is followed by `WaitOnExistingCompression` before scratch release
-or persistence. Frame/key indices use the model frame rate; rich-curve time is seconds.
+and final readback. Bone and curve mutations use the native DataModel Controller.
+For a direct FK bone track, Sequencer may round a near-vertical pitch to exactly
+90 or −90 degrees during quaternion conversion. If readback fails and reproduces
+that conversion, the writer restores the rotation from its basis matrix on the
+affected sample inside the same controller bracket. It preserves adjacent samples
+on constant channels and reads the written span again with the original tolerance.
+Bracket completion is followed by `WaitOnExistingCompression` before scratch release
+or persistence. Frame and key indices use the model frame rate. Rich-curve time is in seconds.
 Late readback rejection restores the prior dirty in-memory state and original
 package bytes independently. Skeleton reassignment remains outside the ordinary root
 edit. AnimSequence exports its current `skeleton` as read context for valid bone names.

@@ -1,4 +1,5 @@
 #include "DomainAdapters/RigSimulationSpatial/UeAgentRigSimulationSpatialRequests.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -126,14 +127,15 @@ namespace UE::UAI::DomainAdapters::RigSimulationSpatial
 			TSet<FString> Allowed;
 			for (const FString& Field : Required) Allowed.Add(Field);
 			for (const FString& Field : Optional) Allowed.Add(Field);
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+			for (const auto& Pair : Object->Values)
 			{
-				if (!Allowed.Contains(Pair.Key))
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				if (!Allowed.Contains(PairName))
 				{
 					auto Diagnostic = UE::UAI::Contract::FDiagnostic::Failure(TEXT("rig_simulation_spatial_unknown_field"),
 						TEXT("This field is not supported by the input schema."), TEXT("native_execution"));
-					Diagnostic.PropertyPath = Pair.Key;
-					Diagnostic.ActualValue = MakeShared<FJsonValueString>(Pair.Key);
+					Diagnostic.PropertyPath = PairName;
+					Diagnostic.ActualValue = MakeShared<FJsonValueString>(PairName);
 					Diagnostic.ActualValuePresent = true;
 					TArray<TSharedPtr<FJsonValue>> Expected;
 					for (const FString& Field : Required) Expected.Add(MakeShared<FJsonValueString>(Field));
@@ -833,14 +835,14 @@ namespace UE::UAI::DomainAdapters::RigSimulationSpatial
 			case EJson::Object:
 			{
 				TArray<FString> Keys;
-				JsonValue->AsObject()->Values.GetKeys(Keys);
+				UaiJson::GetKeys(JsonValue->AsObject()->Values, Keys);
 				Keys.Sort();
 				TArray<TPair<FString, FUeAgentCanonicalValueRef>> Items;
 				for (const FString& Key : Keys)
 				{
 					FUeAgentCanonicalValuePtr Canonical;
 					if (!ConvertCanonicalValue(
-							JsonValue->AsObject()->Values.FindChecked(Key), Resources,
+							UaiJson::FindChecked(JsonValue->AsObject()->Values, Key), Resources,
 							Canonical, Error, InputPointer + TEXT("/") + InputPointerToken(Key))) return false;
 					Items.Emplace(Key, Canonical.ToSharedRef());
 				}

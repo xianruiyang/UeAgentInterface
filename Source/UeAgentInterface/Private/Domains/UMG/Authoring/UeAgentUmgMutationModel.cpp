@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/UMG/Authoring/UeAgentUmgMutationModel.h"
+#include "UeAgentJsonFields.h"
 #include "Core/ContentDiscovery/UeAgentReadOnlyCandidateBatch.h"
 #include "MovieScenePossessable.h"
 #include "Tracks/MovieScenePropertyTrack.h"
@@ -111,11 +112,11 @@ bool GetObjectMap(const TSharedPtr<const FJsonObject>& Object,
 		return false;
 	}
 	TArray<FString> Keys;
-	Map->Values.GenerateKeyArray(Keys);
+	UaiJson::GetKeys(Map->Values, Keys);
 	Keys.Sort();
 	for (const FString& Key : Keys)
 	{
-		const TSharedPtr<FJsonValue> Value = Map->Values.FindRef(Key);
+		const TSharedPtr<FJsonValue> Value = UaiJson::FindRef(Map->Values, Key);
 		const TSharedPtr<FJsonObject>* Spec = nullptr;
 		if (!Value.IsValid() || !Value->TryGetObject(Spec) || !Spec || !Spec->IsValid())
 		{
@@ -166,18 +167,19 @@ bool ValidateKnownFields(const TSharedPtr<const FJsonObject>& Object,
 	UE::UAI::Contract::FDiagnostic& OutError)
 {
 	if (!Object.IsValid()) return true;
-	for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+	for (const auto& Field : Object->Values)
 	{
-		if (!Allowed.Contains(Field.Key))
+		const FString& FieldName = UaiJson::Name(Field.Key);
+		if (!Allowed.Contains(FieldName))
 		{
-			SetError(OutError, ErrorCode, TEXT("This field is not supported in the widget authoring entry."), Field.Key);
-			OutError.ActualValue = MakeShared<FJsonValueString>(Field.Key);
+			SetError(OutError, ErrorCode, TEXT("This field is not supported in the widget authoring entry."), FieldName);
+			OutError.ActualValue = MakeShared<FJsonValueString>(FieldName);
 			TArray<FString> Names = Allowed.Array();
 			Names.Sort();
 			TArray<TSharedPtr<FJsonValue>> Expected;
 			for (const FString& Name : Names) Expected.Add(MakeShared<FJsonValueString>(Name));
 			OutError.ExpectedValue = MakeShared<FJsonValueArray>(Expected);
-			UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Object, TEXT("input_decode"), FString(), Field.Key);
+			UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Object, TEXT("input_decode"), FString(), FieldName);
 			return false;
 		}
 	}
@@ -1575,7 +1577,7 @@ TSharedPtr<FJsonObject> BuildBlueprintExtension(const TSharedPtr<const FJsonObje
 	for (const TCHAR* Field :
 		{TEXT("parent_class"), TEXT("class_defaults"), TEXT("members"), TEXT("graphs")})
 	{
-		if (const TSharedPtr<FJsonValue>* Value = Extension->Values.Find(Field))
+		if (const TSharedPtr<FJsonValue>* Value = UaiJson::Find(Extension->Values, Field))
 		{
 			Result->SetField(Field, UeAgentAuthoringState::CloneCanonicalValue(*Value));
 		}

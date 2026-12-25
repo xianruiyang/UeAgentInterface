@@ -60,12 +60,11 @@ namespace UE::UAI::Module::CommandRegistration::Query
 					EmptyInput, EmptyInputError);
 			FString MinimumInput;
 			Contract::FUeAgentContractValue CanonicalMinimum{FString()};
-			if (bInputRequired
-				&& !Contract::TryBuildMinimalContractExample(
-					InputContract,
-					CanonicalMinimum,
-					MinimumInput,
-					OutError))
+		const bool bDomainExample = bInputRequired && Route.ExampleInputJson;
+		if (bInputRequired && !(bDomainExample
+			? Contract::TryFormatContractExample(InputContract,
+				Contract::FUeAgentContractValue(Route.ExampleInputJson), CanonicalMinimum, MinimumInput, OutError)
+			: Contract::TryBuildMinimalContractExample(InputContract, CanonicalMinimum, MinimumInput, OutError)))
 			{
 				// A discovery example is not an additional command-availability gate.
 				// Keep the required named argument when its value needs caller data.
@@ -186,7 +185,11 @@ namespace UE::UAI::Module::CommandRegistration::Query
 				Result.Purpose.ResultGuidance += TEXT(" Explicit editor_project_capability requests return observation instead of the ordinary query fields; native values remain structured and SDK Result removes protocol custody from model output.");
 			Result.Purpose.FailureGuidance = TEXT("Missing targets, unsupported mechanics, provider errors, cancellation and stale context remain distinct typed failures.");
 			Result.Purpose.SideEffectGuidance = TEXT("Strictly read-only; a provider that cannot attest this is rejected.");
-			TArray<FString> ExampleArguments{TEXT("client")};
+		TArray<FString> ExampleArguments;
+		if (!bDomainExample)
+		{
+			ExampleArguments.Add(TEXT("client"));
+		}
 			if (Route.bUsesObjectPath)
 			{
 				ExampleArguments.Add(TEXT("object_path"));
@@ -199,10 +202,9 @@ namespace UE::UAI::Module::CommandRegistration::Query
 			{
 				ExampleArguments.Add(TEXT("input=") + MinimumInput);
 			}
-			Result.Purpose.MinimumExample = FString::Printf(
-				TEXT("%s(%s)"),
-				*Route.PythonFunction,
-				*FString::Join(ExampleArguments, TEXT(", ")));
+		const FString Callable = bDomainExample ? TEXT("client.") + Route.CommandId : Route.PythonFunction;
+		Result.Purpose.MinimumExample = FString::Printf(
+			TEXT("%s(%s)"), *Callable, *FString::Join(ExampleArguments, TEXT(", ")));
 			Result.Purpose.RelatedFlows = {
 				TEXT("query.command.search"),
 				TEXT("query.command.usage"),

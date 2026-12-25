@@ -1,4 +1,5 @@
 #include "Utilities/AuthoringCore/UeAgentNativeGraphDraftLayout.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 
@@ -60,7 +61,7 @@ bool ProjectPins(const TSharedRef<FJsonObject>& Draft,const FObject& Interfaces,
 		auto Node=Pair.Value->AsObject();const FObject* Defaults=nullptr;
 		if (!Node->TryGetObjectField(TEXT("pin_defaults"),Defaults)) continue;
 		auto Inputs=Member(*Node,TEXT("inputs"));
-		for (const auto& Entry:(*Defaults)->Values) Member(*Inputs,Entry.Key)->SetField(TEXT("default"),Entry.Value);
+		for (const auto& Entry:(*Defaults)->Values) Member(*Inputs,UaiJson::Name(Entry.Key))->SetField(TEXT("default"),Entry.Value);
 		Node->RemoveField(TEXT("pin_defaults"));
 	}
 	for (const auto& Link:Draft->GetArrayField(TEXT("connections")))
@@ -115,7 +116,7 @@ bool ResolvePins(const TSharedRef<FJsonObject>& Edited,const TArray<FDocumentEdi
 				if (Source->Type!=EJson::Object || !Source->AsObject()->TryGetStringField(TEXT("node"),Owner) ||
 					!Source->AsObject()->TryGetStringField(TEXT("pin"),Output)) return Invalid(Issue,TEXT("A source needs a node and an output pin."));
 				auto Link=MakeShared<FJsonObject>();Link->SetStringField(TEXT("from"),Owner+TEXT(".")+Output);
-				Link->SetStringField(TEXT("to"),It.Key()+TEXT(".")+Pair.Key);Links.Add(MakeShared<FJsonValueObject>(Link));
+				Link->SetStringField(TEXT("to"),UaiJson::Name(It.Key())+TEXT(".")+UaiJson::Name(Pair.Key));Links.Add(MakeShared<FJsonValueObject>(Link));
 			}
 		}
 		Node->RemoveField(TEXT("inputs"));Node->RemoveField(TEXT("outputs"));

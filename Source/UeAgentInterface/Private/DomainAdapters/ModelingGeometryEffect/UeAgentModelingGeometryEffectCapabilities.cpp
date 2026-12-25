@@ -1,4 +1,5 @@
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingGeometryEffectCapabilities.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentContractJson.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -921,12 +922,13 @@ namespace UE::UAI::DomainAdapters::ModelingGeometryEffect
 			case EJson::Object:
 				{
 					TArray<TPair<FString, FUeAgentCanonicalValueRef>> Items;
-					for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : JsonValue->AsObject()->Values)
+					for (const auto& Pair : JsonValue->AsObject()->Values)
 					{
+						const FString& PairName = UaiJson::Name(Pair.Key);
 						FUeAgentCanonicalValuePtr Canonical;
-						const FString Key = Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+						const FString Key = PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 						if (!TryCanonicalValue(Pair.Value, Resources, Canonical, OutError, Path + TEXT("/") + Key)) return false;
-						Items.Emplace(Pair.Key, Canonical.ToSharedRef());
+						Items.Emplace(PairName, Canonical.ToSharedRef());
 					}
 					bConverted = FUeAgentCanonicalValue::TryObject(Items, Resources, OutValue, Error);
 					break;
@@ -1590,7 +1592,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometryEffect
 
 		const TSharedPtr<FJsonObject> TypedParameters =
 			MakeShared<FJsonObject>();
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+		for (const auto& Pair
 			: Payload->Values)
 		{
 			if (Pair.Key != TEXT("target_ref")

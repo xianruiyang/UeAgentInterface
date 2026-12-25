@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "Misc/EngineVersionComparison.h"
 
 #include "CoreMinimal.h"
 
@@ -8,6 +9,7 @@ namespace UE::UAI::ContentDiscovery { class FReadOnlyCandidateBatch; }
 
 class UObject;
 class UControlRigBlueprint;
+class UControlRigEditorAsset;
 class URigVMNode;
 class URigVMUnitNode;
 
@@ -76,4 +78,15 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 		FAnimationRigGraphCandidate& OutCandidate,
 		FAnimationRigGraphCandidateQueryError& OutError,
 		const TMap<FString, FString>& Select = {});
+
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	UEAGENTINTERFACE_API bool TryPerformAnimationRigGraphCandidate(
+		UControlRigEditorAsset& Target,
+		const FString& Name,
+		const FVector2f& Location,
+		URigVMNode*& OutNode,
+		FAnimationRigGraphCandidate& OutCandidate,
+		FAnimationRigGraphCandidateQueryError& OutError,
+		const TMap<FString, FString>& Select = {});
+#endif
 }

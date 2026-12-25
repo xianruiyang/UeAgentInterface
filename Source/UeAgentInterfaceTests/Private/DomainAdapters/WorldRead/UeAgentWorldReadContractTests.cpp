@@ -186,7 +186,7 @@ namespace
 			&& Properties
 			&& Properties->IsValid())
 		{
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+			for (const auto& Pair
 				: (*Properties)->Values)
 			{
 				if (IsForbiddenInputField(Pair.Key))

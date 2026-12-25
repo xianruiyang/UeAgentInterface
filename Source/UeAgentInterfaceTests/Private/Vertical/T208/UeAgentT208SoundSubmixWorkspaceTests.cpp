@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "AudioDeviceManager.h"
 #include "AudioMixerDevice.h"
@@ -33,7 +34,7 @@ int32 EditSubmixField(const TSharedPtr<FJsonObject>& Object, const FString& Name
 	int32 Count = 0;
 	for (auto& Field : Object->Values)
 	{
-		if (Field.Key == Name)
+		if (UaiJson::Name(Field.Key) == Name)
 		{
 			if (Field.Value->Type == EJson::Object && Field.Value->AsObject()->HasField(TEXT("value"))) Field.Value->AsObject()->SetField(TEXT("value"), Value);
 			else Field.Value = Value;

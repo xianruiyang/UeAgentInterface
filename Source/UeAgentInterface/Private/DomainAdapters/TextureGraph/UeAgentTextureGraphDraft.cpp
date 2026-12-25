@@ -1,4 +1,7 @@
 #include "DomainAdapters/TextureGraph/UeAgentTextureGraphDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "UeAgentEditDiscovery.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/TextureGraph/UeAgentTextureGraphAuthoringApply.h"
 #include "DomainAdapters/TextureGraph/UeAgentTextureGraphDomainMechanics.h"
 #include "DomainAdapters/ContentGraphRead/UeAgentContentGraphReadProductionEnvironment.h"
@@ -33,9 +36,7 @@ FObject Group(const FObject& Owner, const FString& Key)
 }
 bool Fail(FIssue& Issue, const Contract::FDiagnostic& Error)
 {
-	Issue.Code = Error.Code;
-	Issue.Message = Error.PublicMessage;
-	return false;
+	return NativeDraftError(Issue, Error);
 }
 bool Fail(FIssue& Issue, const TCHAR* Message)
 {
@@ -173,6 +174,10 @@ class FTextureDraft final : public FNativeDocumentDraft
 {
 public:
 	FTextureDraft() : FNativeDocumentDraft(TEXT("texture_graph"),TEXT("Texture Graph"),TEXT("graph.hjson"),UTextureGraph::StaticClass()) {}
+	TArray<FDocumentCollection> Collections() const override
+	{
+		return {{ShardedEntry(),{TEXT("nodes")},TEXT("node"),true,TEXT("name")}};
+	}
 	bool Read(UObject& Asset,const FTarget&,FObject& Document, FIssue& Issue) const override
 	{
 		FLayout Layout;
@@ -205,11 +210,11 @@ bool FTextureDraft::Query(const FTarget& Target,const FJsonObject& Request,const
 		auto Row = MakeShared<FJsonObject>(); Row->SetStringField(TEXT("name"),Candidate.Key);
 		if (bTemplate)
 		{
-			auto Entry = MakeShared<FJsonObject>(), Node = MakeShared<FJsonObject>();
+			auto Node = MakeShared<FJsonObject>();
 			Node->SetStringField(TEXT("type"),Candidate.Value);
-			Entry->SetObjectField(Existing ? Unique(*Existing,Candidate.Key) : Candidate.Key,Node);
-			Row->SetObjectField(TEXT("entry"),Entry);
-			if (auto At = Request.TryGetField(TEXT("at"))) Row->SetField(TEXT("into"),At);
+			const FObject* At=nullptr;
+			Request.TryGetObjectField(TEXT("at"),At);
+			SetCandidateEntry(*Row,At ? *At : nullptr,Existing ? Unique(*Existing,Candidate.Key) : Candidate.Key,Node);
 		}
 		Rows.Add(MakeShared<FJsonValueObject>(Row));
 	}
@@ -272,11 +277,12 @@ bool FTextureDraft::Plan(UObject& Asset,const FTarget& Target,const TSharedRef<F
 		TArray<FValue> Properties;
 		if (Settings) for (const auto& Field : Settings->Values)
 		{
-			auto Setting=Child(Settings,Field.Key), Prior=Child(PriorSettings,Field.Key);
+			const FString& FieldName = UaiJson::Name(Field.Key);
+			auto Setting=Child(Settings,FieldName), Prior=Child(PriorSettings,FieldName);
 			if (!Setting || !Setting->HasField(TEXT("value"))) return Fail(Issue,TEXT("Texture settings require a value."));
 			if (Prior && Same(Prior->TryGetField(TEXT("value")),Setting->TryGetField(TEXT("value")))) continue;
 			auto Property=MakeShared<FJsonObject>();
-			Property->SetStringField(TEXT("property_path"),Field.Key);
+			Property->SetStringField(TEXT("property_path"),FieldName);
 			Property->SetField(TEXT("value"),Setting->TryGetField(TEXT("value")));
 			Properties.Add(MakeShared<FJsonValueObject>(Property));
 		}
@@ -285,7 +291,8 @@ bool FTextureDraft::Plan(UObject& Asset,const FTarget& Target,const TSharedRef<F
 		if (!Inputs) continue;
 		for (const auto& Field : Inputs->Values)
 		{
-			auto Pin=Child(Inputs,Field.Key), Prior=Child(PriorInputs,Field.Key);
+			const FString& FieldName = UaiJson::Name(Field.Key);
+			auto Pin=Child(Inputs,FieldName), Prior=Child(PriorInputs,FieldName);
 			if (!Pin) return Fail(Issue,TEXT("Each input must be an object."));
 			for (const auto& Attr : Pin->Values)
 				if (Attr.Key!=TEXT("value") && Attr.Key!=TEXT("alias") && Attr.Key!=TEXT("from") &&
@@ -299,7 +306,7 @@ bool FTextureDraft::Plan(UObject& Asset,const FTarget& Target,const TSharedRef<F
 					const auto Source=Endpoint(Reference);
 					if (!Source) return Fail(Issue,TEXT("A connection must name a source node and output pin."));
 					const auto Link=MakeShared<FJsonObject>(), To=MakeShared<FJsonObject>();
-					To->SetStringField(TEXT("element_id"),Name); To->SetStringField(TEXT("pin_name"),Field.Key);
+					To->SetStringField(TEXT("element_id"),Name); To->SetStringField(TEXT("pin_name"),FieldName);
 					Link->SetStringField(TEXT("intent"),Reference==OldFrom ? TEXT("delete") : TEXT("create"));
 					Link->SetObjectField(TEXT("from"),Source); Link->SetObjectField(TEXT("to"),To); Links.Add(Link);
 				}
@@ -308,8 +315,8 @@ bool FTextureDraft::Plan(UObject& Asset,const FTarget& Target,const TSharedRef<F
 				Same(Prior ? Prior->TryGetField(TEXT("alias")) : nullptr,Pin->TryGetField(TEXT("alias")))) continue;
 			const auto Parameter=MakeShared<FJsonObject>();
 			Parameter->SetStringField(TEXT("element_id"),Name);
-			Parameter->SetStringField(TEXT("pin_name"),Field.Key);
-			FString Alias=Field.Key; Pin->TryGetStringField(TEXT("alias"),Alias);
+			Parameter->SetStringField(TEXT("pin_name"),FieldName);
+			FString Alias=FieldName; Pin->TryGetStringField(TEXT("alias"),Alias);
 			Parameter->SetStringField(TEXT("alias"),Alias);
 			Parameter->SetStringField(TEXT("intent"),TEXT("update"));
 			if (auto Value=Pin->TryGetField(TEXT("value"))) Parameter->SetField(TEXT("value"),Value);

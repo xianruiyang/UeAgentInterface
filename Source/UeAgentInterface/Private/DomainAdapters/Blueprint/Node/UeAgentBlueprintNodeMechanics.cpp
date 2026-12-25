@@ -620,6 +620,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 		}
 		SearchParams.bContextSensitive = true;
 		if (ResolvedContext) *ResolvedContext=SearchParams;
+		if (ResolvedContext && Query.bContextOnly) return true;
 		SearchParams.bIncludeNameContext = true;
 		UeAgentPaletteSearch::FSearchResult SearchResult;
 		UE::UAI::Contract::FDiagnostic SearchError;

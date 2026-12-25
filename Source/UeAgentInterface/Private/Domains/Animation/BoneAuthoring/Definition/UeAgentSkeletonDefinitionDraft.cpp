@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentSkeletonDefinitionDraft.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneSelectedSource.h"
 #include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
 
@@ -81,7 +82,7 @@ bool ReadSource(const FTarget& Target, FDefinitionSource& Source, FIssue& Issue)
 			return Invalid(Issue, {TEXT("inputs"), TEXT("skeleton")}, TEXT("Choose the source Skeleton."));
 		for (const auto& Input : Inputs->Values)
 			if (Input.Key != TEXT("skeleton") && Input.Key != TEXT("target_mesh"))
-				return Invalid(Issue, {TEXT("inputs"), Input.Key}, TEXT("Unknown SkeletonDefinition creation input."));
+				return Invalid(Issue, {TEXT("inputs"), UaiJson::Name(Input.Key)}, TEXT("Unknown SkeletonDefinition creation input."));
 		if (!ResolveReference(Skeleton, TEXT("skeleton"), Source.Skeleton, Issue)) return false;
 		if (Inputs->HasField(TEXT("target_mesh")))
 		{
@@ -151,8 +152,9 @@ bool ValidateBone(const FString& Name, const FObject& Row, FIssue& Issue)
 		TEXT("zero_pose"), TEXT("limits"), TEXT("derived"), TEXT("rest"), TEXT("stiffness"), TEXT("margin")};
 	for (const auto& Field : Row->Values)
 	{
-		const TArray<FString> Key = {TEXT("bones"), Name, Field.Key};
-		if (!Fields.Contains(Field.Key)) return Invalid(Issue, Key, TEXT("Unknown bone definition field."));
+		const FString& FieldName = UaiJson::Name(Field.Key);
+		const TArray<FString> Key = {TEXT("bones"), Name, FieldName};
+		if (!Fields.Contains(FieldName)) return Invalid(Issue, Key, TEXT("Unknown bone definition field."));
 		if (Field.Key == TEXT("rotation") || Field.Key == TEXT("translation") || Field.Key == TEXT("scale") ||
 			Field.Key == TEXT("joint_basis") || Field.Key == TEXT("zero_pose")) continue; // Compiled against the actual native reference.
 		if (Field.Key == TEXT("stiffness"))
@@ -470,7 +472,7 @@ bool FDefinitionDraft::PrepareEdits(const FTarget& Target, const TArray<FDocumen
 	{
 		for (const auto& Row : BoneOverrides->Values)
 			if (Ref.FindRawBoneIndex(FName(*Row.Key)) == INDEX_NONE)
-				return Invalid(Issue, {TEXT("bones"), Row.Key}, TEXT("The replacement skeleton lacks an authored bone."));
+				return Invalid(Issue, {TEXT("bones"), UaiJson::Name(Row.Key)}, TEXT("The replacement skeleton lacks an authored bone."));
 	}
 	if (BoneOverrides->Values.IsEmpty()) Fields->RemoveField(TEXT("bones"));
 	else Fields->SetObjectField(TEXT("bones"), BoneOverrides);

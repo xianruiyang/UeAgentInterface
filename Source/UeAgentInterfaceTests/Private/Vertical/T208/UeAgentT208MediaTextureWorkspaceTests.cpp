@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "MediaPlayer.h"
 #include "MediaTexture.h"
 #include "IMediaModule.h"
@@ -27,7 +28,7 @@ TSharedPtr<FJsonObject> FindMediaTextureRow(const TSharedPtr<FJsonObject>& Objec
 {
     for (const auto& Field : Object->Values) if (Field.Value->Type == EJson::Object) {
         const auto Child = Field.Value->AsObject();
-        if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+        if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
         if (auto Found = FindMediaTextureRow(Child, Name)) return Found;
     }
     return nullptr;

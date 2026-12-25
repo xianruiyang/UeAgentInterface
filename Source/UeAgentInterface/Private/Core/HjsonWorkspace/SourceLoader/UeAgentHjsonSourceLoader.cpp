@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/SourceLoader/UeAgentHjsonSourceLoader.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentWorkspacePublication.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonDiagnostic.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonValidatedHeader.h"
@@ -127,7 +128,7 @@ namespace UE::UAI::HjsonWorkspace
 			Diagnostic.SourceKind = TEXT("command_input");
 			Diagnostic.Source.JsonPath = TEXT("/source");
 			TArray<TSharedPtr<FJsonValue>> ActualFields;
-			for (const auto& Field : Source.Values) ActualFields.Add(MakeShared<FJsonValueString>(Field.Key));
+			for (const auto& Field : Source.Values) ActualFields.Add(MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)));
 			Diagnostic.ActualValue = MakeShared<FJsonValueArray>(MoveTemp(ActualFields));
 			Diagnostic.ExpectedValue = MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>{
 				MakeShared<FJsonValueString>(TEXT("kind")), MakeShared<FJsonValueString>(ValueField)});

@@ -7,6 +7,7 @@
 #include "CoreMinimal.h"
 #include "NiagaraCommon.h"
 
+class FJsonObject;
 class UObject;
 class UNiagaraScript;
 struct FNiagaraCompileEvent;
@@ -38,4 +39,6 @@ namespace UeAgentNiagaraCompileValidation
 
 	UEAGENTINTERFACE_API FResult InspectScripts(const TArray<UNiagaraScript*>& Scripts, bool bCompilationComplete = true, bool bIncludeDiagnostics = false);
 	UEAGENTINTERFACE_API FResult InspectAsset(UObject* Asset, bool bIncludeDiagnostics = false);
+	// Native VM state of the saved target, never a compile request or a wait.
+	void AppendCompileReadback(FJsonObject& Out, UObject& Asset);
 }

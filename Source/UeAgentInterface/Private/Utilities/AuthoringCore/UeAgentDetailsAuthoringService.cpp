@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentDetailsAuthoringService.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/UeAgentPropertyValueCodec.h"
@@ -225,7 +226,7 @@ namespace UeAgentDetailsAuthoringService
 		}
 		if (TSharedPtr<FJsonObject> Type = Entry.Type.ToJsonObject(); Type.IsValid())
 		{
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Type->Values)
+			for (const auto& Pair : Type->Values)
 			{
 				Descriptor->SetField(Pair.Key, CloneValue(Pair.Value));
 			}
@@ -403,11 +404,12 @@ namespace UeAgentDetailsAuthoringService
 					if (!Category.Value.IsValid() || Category.Value->Type != EJson::Object) continue;
 					for (const auto& Row : Category.Value->AsObject()->Values)
 					{
-						if (Property != Row.Key && !Property.StartsWith(Row.Key + TEXT("."))
-							&& !Property.StartsWith(Row.Key + TEXT("["))) continue;
+						const FString& RowName = UaiJson::Name(Row.Key);
+						if (Property != RowName && !Property.StartsWith(RowName + TEXT("."))
+							&& !Property.StartsWith(RowName + TEXT("["))) continue;
 					const FString Base = DocumentPointer + TEXT("/")
-							+ Category.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))
-							+ TEXT("/") + Row.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")) + TEXT("/value");
+							+ UaiJson::Name(Category.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))
+							+ TEXT("/") + RowName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")) + TEXT("/value");
 						const TSharedPtr<FJsonValue> Value = Row.Value && Row.Value->Type == EJson::Object
 							? Row.Value->AsObject()->TryGetField(TEXT("value")) : nullptr;
 						bool bExact = false;
@@ -658,7 +660,7 @@ namespace UeAgentDetailsAuthoringService
 			Diagnostic.Stage = TEXT("decode");
 			Diagnostic.Source.JsonPath = TEXT("/schema");
 			Diagnostic.PublicMessage = TEXT("Expected uai.uobject_properties.v2.");
-			Diagnostic.ActualValue = Document ? Document->Values.FindRef(TEXT("schema")) : nullptr;
+			Diagnostic.ActualValue = Document ? UaiJson::FindRef(Document->Values, TEXT("schema")) : nullptr;
 			Diagnostic.ActualValuePresent = Document && Document->HasField(TEXT("schema"));
 			Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(TEXT("uai.uobject_properties.v2"));
 			OutError = MoveTemp(Diagnostic);
@@ -672,7 +674,7 @@ namespace UeAgentDetailsAuthoringService
 			Diagnostic.Stage = TEXT("decode");
 			Diagnostic.Source.JsonPath = TEXT("/properties");
 			Diagnostic.PublicMessage = TEXT("Expected a properties descriptor array.");
-			Diagnostic.ActualValue = Document->Values.FindRef(TEXT("properties"));
+			Diagnostic.ActualValue = UaiJson::FindRef(Document->Values, TEXT("properties"));
 			Diagnostic.ActualValuePresent = Document->HasField(TEXT("properties"));
 			Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(TEXT("array"));
 			OutError = MoveTemp(Diagnostic);
@@ -708,7 +710,7 @@ namespace UeAgentDetailsAuthoringService
 				else if (PropertyPath.TrimStartAndEnd().IsEmpty())
 				{
 					Item.PublicMessage = TEXT("A property descriptor requires a non-empty property_path string.");
-					Item.ActualValue = Descriptor->Values.FindRef(TEXT("property_path"));
+					Item.ActualValue = UaiJson::FindRef(Descriptor->Values, TEXT("property_path"));
 					Item.ActualValuePresent = Descriptor->HasField(TEXT("property_path"));
 					Item.ExpectedValue = MakeShared<FJsonValueString>(TEXT("non-empty string"));
 				}
@@ -731,6 +733,29 @@ namespace UeAgentDetailsAuthoringService
 		}
 		OutError.Reset();
 		return true;
+	}
+
+	// A reflected struct can contain observed members alongside writable ones.
+	// ObjectApply completes omitted members from the native value. Keep other
+	// codecs, containers and type-changing values atomic.
+	static void ProjectChangedMembers(const TSharedPtr<FJsonValue>& Before, const TSharedPtr<FJsonValue>& After)
+	{
+		const TSharedPtr<FJsonObject> *Prior = nullptr, *Edited = nullptr;
+		if (!Before || !After || Before->Type != EJson::Object || After->Type != EJson::Object
+			|| Before->AsObject()->Values.Num() != 1 || After->AsObject()->Values.Num() != 1
+			|| !Before->AsObject()->TryGetObjectField(TEXT("fields"), Prior)
+			|| !After->AsObject()->TryGetObjectField(TEXT("fields"), Edited)) return;
+
+		// After is the private, deep-copied descriptor from DecodePropertiesDocument.
+		for (const auto& Pair : (*Prior)->Values)
+		{
+			const auto Member = (*Edited)->TryGetField(Pair.Key);
+			if (!Member) continue;
+			if (UE::UAI::StateSemantic::CanonicalJson::AreJsonValuesEquivalent(Pair.Value, Member))
+				(*Edited)->RemoveField(Pair.Key);
+			else
+				ProjectChangedMembers(Pair.Value, Member);
+		}
 	}
 
 	bool ProjectPropertyDocumentChanges(const TSharedPtr<FJsonObject>& Captured,
@@ -772,6 +797,7 @@ namespace UeAgentDetailsAuthoringService
 					return false;
 				}
 				if (Comparison.IsEquivalent()) continue;
+				ProjectChangedMembers(Before[*OldIndex]->AsObject()->TryGetField(TEXT("value")), Object->TryGetField(TEXT("value")));
 			}
 			Changes.Add(Descriptor);
 		}
@@ -896,6 +922,33 @@ namespace UeAgentDetailsAuthoringService
 			Diagnostic.SourceKind = Diagnostic.Source.SourceFile.IsEmpty() ? TEXT("command_input")
 				: Diagnostic.Source.InternalJsonPath == Diagnostic.Source.JsonPath ? TEXT("authored_value") : TEXT("related_input");
 		}
+	}
+
+	bool ApplyObjectPropertySnapshot(UObject* Object, const TSharedPtr<FJsonObject>& Document,
+		const UeAgentAuthoringObjectApply::FOptions& Options, UeAgentAuthoringDirectApply::FResult& OutResult,
+		TSharedPtr<FJsonObject> Captured)
+	{
+		FDiagnostic Error;
+		if (!Captured)
+		{
+			FCapturePolicy Policy;
+			Policy.bShowDefaultsOnly = Options.bShowDefaultsOnly;
+			Policy.bUseInstanceEditability = Options.bUseInstanceEditability;
+			UeAgentAuthoringState::FStateSnapshot Snapshot;
+			if (!CaptureObjectProperties(Object, Policy, Snapshot, Captured, Error))
+			{
+				SetApplyFailure(MoveTemp(Error), OutResult);
+				return false;
+			}
+			Snapshot.ReleaseNativeValues();
+		}
+		TSharedPtr<FJsonObject> Changed;
+		if (!ProjectPropertyDocumentChanges(Captured, Document, Changed, Error))
+		{
+			SetApplyFailure(MoveTemp(Error), OutResult);
+			return false;
+		}
+		return ApplyObjectProperties(Object, Changed, Options, OutResult);
 	}
 
 	bool ApplyObjectProperties(

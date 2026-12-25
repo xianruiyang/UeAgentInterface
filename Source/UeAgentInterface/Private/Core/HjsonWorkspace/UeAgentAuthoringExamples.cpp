@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentAuthoringExamples.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/HjsonWorkspace/UeAgentAuthoringContentLayout.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
@@ -344,7 +345,7 @@ namespace UE::UAI::HjsonWorkspace
 				const auto Templates = GetObject(Contract ? Contract : Schema, TEXT("value_templates"));
 				if (Templates && !Templates->Values.IsEmpty())
 				{
-					TArray<FString> Names; Templates->Values.GetKeys(Names); Names.Sort();
+					TArray<FString> Names; UaiJson::GetKeys(Templates->Values, Names); Names.Sort();
 					auto Example = Clone(Templates->TryGetField(Names.Contains(TEXT("embedded")) ? TEXT("embedded") : Names[0]));
 					if (Example && Example->Type == EJson::Object)
 						if (const auto Channels = GetObject(Example->AsObject(), TEXT("channels")))
@@ -385,7 +386,7 @@ namespace UE::UAI::HjsonWorkspace
 				}
 				if (Fields)
 				{
-					TArray<FString> Names; Fields->Values.GetKeys(Names); Names.Sort();
+					TArray<FString> Names; UaiJson::GetKeys(Fields->Values, Names); Names.Sort();
 					const auto Members = MakeShared<FJsonObject>();
 					// Sparse native structs retain native defaults. One member demonstrates
 					// the recursive shape without expanding hundreds of unrelated settings.
@@ -552,7 +553,7 @@ namespace UE::UAI::HjsonWorkspace
 		const auto FileIndex = MakeShared<FJsonObject>();
 		if (PreviousIndex) if (const auto Before = GetObject(PreviousIndex, TEXT("files")))
 			for (const auto& File : Before->Values)
-				if (!ReplacedDocuments || !ReplacedDocuments->Contains(File.Key)) FileIndex->SetField(File.Key, File.Value);
+				if (!ReplacedDocuments || !ReplacedDocuments->Contains(UaiJson::Name(File.Key))) FileIndex->SetField(File.Key, File.Value);
 		auto Resources = MakeSemanticWorkspaceResourceTracker();
 		using FGuideEntries = TArray<TPair<FString, FUeAgentCanonicalValueRef>>;
 		TMap<FString, FGuideEntries> Guides;

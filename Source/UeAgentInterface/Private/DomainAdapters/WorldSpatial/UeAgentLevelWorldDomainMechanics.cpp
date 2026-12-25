@@ -1,4 +1,5 @@
 #include "DomainAdapters/WorldSpatial/UeAgentLevelWorldDomainMechanics.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/WorldSpatial/UeAgentReadEditorWorld.h"
 #include "DomainAdapters/WorldRead/SceneAnalysis/UeAgentSceneAnalysis.h"
 #include "Core/HjsonWorkspace/UeAgentWorkspaceRefresh.h"
@@ -268,7 +269,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			TSharedRef<FJsonObject> Result = MakeShared<FJsonObject>();
 			if (Source.IsValid())
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Source->Values)
+				for (const auto& Pair : Source->Values)
 				{
 					Result->SetField(Pair.Key, Pair.Value);
 				}
@@ -318,18 +319,18 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 		{
 			OutPackage.Reset();
 			OutObject.Reset();
-			if (!Target.Split(TEXT("."), &OutPackage, &OutObject))
-				return Fail(OutError, LevelCommandFact(TEXT("level_world_domain_target_invalid"), TEXT("The world target must contain a package path and object name separated by a dot."),
-					TEXT("/params/target"), MakeShared<FJsonValueString>(Target), MakeShared<FJsonValueString>(TEXT("/Package/Path/Name.Name")), Target));
+			const bool bObjectPath = Target.Split(TEXT("."), &OutPackage, &OutObject);
+			if (!bObjectPath) OutPackage = Target;
 			if (!FPackageName::IsValidLongPackageName(OutPackage))
 				return Fail(OutError, LevelCommandFact(TEXT("level_world_domain_target_invalid"), TEXT("The world target has an invalid long package name."),
 					TEXT("/params/target"), MakeShared<FJsonValueString>(OutPackage), MakeShared<FJsonValueString>(TEXT("valid long package name")), Target));
+			// This domain has one canonical top-level object per map package.
+			// Only infer an omitted name. Explicit suffixes are assertions.
+			const FString AssetName = FPackageName::GetLongPackageAssetName(OutPackage);
+			if (!bObjectPath) OutObject = AssetName;
 			if (OutObject.IsEmpty())
 				return Fail(OutError, LevelCommandFact(TEXT("level_world_domain_target_invalid"), TEXT("The world target has an empty object name."),
 					TEXT("/params/target"), MakeShared<FJsonValueString>(Target), MakeShared<FJsonValueString>(TEXT("non-empty object name")), Target));
-			FString AssetName;
-			OutPackage.Split(TEXT("/"), nullptr, &AssetName,
-				ESearchCase::CaseSensitive, ESearchDir::FromEnd);
 			if (AssetName != OutObject)
 			{
 				return Fail(OutError, LevelCommandFact(TEXT("level_world_domain_target_object_mismatch"),
@@ -1598,7 +1599,7 @@ LevelField(Extension, TEXT("data_layers")), MakeShared<FJsonValueString>(TEXT("a
 							{
 								FString Expected;
 								if (!Selector.Value || !Selector.Value->TryGetString(Expected)
-									|| !(*Actual)->GetIdentity().GetSelector(Selector.Key).Equals(Expected, ESearchCase::CaseSensitive))
+									|| !(*Actual)->GetIdentity().GetSelector(UaiJson::Name(Selector.Key)).Equals(Expected, ESearchCase::CaseSensitive))
 								{ bSameTarget = false; break; }
 							}
 							TSharedPtr<FJsonValue> CurrentValue;
@@ -3922,14 +3923,14 @@ static bool IsLevelScalarPropertyValue(const UeAgentAuthoringState::FStateEntry&
                   }
                   FString PackageName;
                   FString ObjectName;
-                  if (!SplitTarget(Target, PackageName, ObjectName, OutError) ||
-                      !FPackageName::DoesPackageExist(PackageName)) {
-                    if (OutError.GetCode().IsEmpty()) {
-                      return Fail(OutError, LevelNativeFact(TEXT("world_actor_candidate_target_unresolved"),
-                          TEXT("The actor-candidate target package does not exist."), TEXT("/target/package/exists"),
-                          MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), Target));
-                    }
-                    return false;
+                  if (!SplitTarget(Target, PackageName, ObjectName, OutError)) return false;
+                  Target = PackageName + TEXT(".") + ObjectName;
+                  FString Filename;
+                  if (!FPackageName::DoesPackageExist(PackageName, &Filename) ||
+                      !Filename.EndsWith(FPackageName::GetMapPackageExtension())) {
+                    return Fail(OutError, LevelNativeFact(TEXT("world_actor_candidate_target_unresolved"),
+                        TEXT("The actor-candidate target must be a saved map."), TEXT("/target/package/exists"),
+                        MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), Target));
                   }
 
                   UeAgentPaletteSearch::FSearchParams Params;

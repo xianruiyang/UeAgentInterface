@@ -1189,11 +1189,13 @@ bool FOperationTransactionBackend::ApplyUnit(
 }
 
 bool FOperationTransactionBackend::Compile(FOperationFailure &OutFailure) {
-  // Persistent operations already discard this recording before native unload.
-  // End it after authored mutations, before native settle: PCG deliberately
-  // pauses while an Editor transaction is active. Workspace checkpoints, not
-  // the discarded Undo record, remain responsible for atomic failure recovery.
-  if (RequiresPersistentReadback() && EditorTransaction.IsValid()) {
+  // Level drafts install their published-package observer even when the client
+  // reads the result outside this backend (no FinalReadback callback). End our
+  // recording before native settle in both persistent paths. PCG pauses during
+  // editor transactions. The workspace still owns rollback and publication.
+  if (EditorTransaction.IsValid() && (RequiresPersistentReadback() || Options.ObservePublishedReadback)) {
+    UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=operation_end_recording outstanding=%d final_reader=%d package_observer=%d"),
+        int32(EditorTransaction->IsOutstanding()), int32(!!Options.FinalReadback), int32(!!Options.ObservePublishedReadback));
     EditorTransaction->Cancel();
     EditorTransaction.Reset();
   }
@@ -1623,8 +1625,15 @@ bool FOperationTransactionBackend::FinalizeDurableCommit(bool bCommitted, FOpera
   if (bCommitted) {
     for (const FPackageDurablePlan &Plan : DurablePackagePlans) {
       if (Plan.Intent == EPackageDurableIntent::Save) {
-        if (UPackage *Package = Plan.Package.Get())
+        if (UPackage *Package = Plan.Package.Get()) {
+          // Staging uses SAVE_FromAutosave. A successful durable commit is
+          // the first real save, even when readback kept this object alive.
+          // Leaving NewlyCreated here blocks the next native checkpoint reload.
+          if (Package->HasAnyPackageFlags(PKG_NewlyCreated) &&
+              FPackageName::DoesPackageExist(Plan.PackageName))
+            Package->ClearPackageFlags(PKG_NewlyCreated);
           Package->SetDirtyFlag(false);
+        }
       }
     }
   } else {

@@ -1,4 +1,5 @@
 #include "Domains/Niagara/Authoring/UeAgentNiagaraDraftRenderers.h"
+#include "UeAgentEditDiscovery.h"
 #include "Domains/Niagara/Authoring/UeAgentNiagaraAuthoringApplyProvider.h"
 #include "Domains/Niagara/UeAgentNiagaraRendererBindings.h"
 #include "NiagaraEmitter.h"
@@ -24,7 +25,7 @@ FObject Group(FJsonObject& Parent,const FString& Name)
 	return Value;
 }
 }
-void FindRendererTypes(const FJsonObject& Request,TSharedPtr<FJsonObject>& Out)
+void FindRendererTypes(const FJsonObject& Request,TSharedPtr<FJsonObject>& Out,const FJsonObject* Existing)
 {
 	FString Text;
 	bool bTemplate=false;
@@ -42,9 +43,12 @@ void FindRendererTypes(const FJsonObject& Request,TSharedPtr<FJsonObject>& Out)
 		{
 			FString Stem=Class;
 			Stem.RemoveFromStart(TEXT("Niagara"));Stem.RemoveFromEnd(TEXT("Properties"));
-			auto Entry=MakeShared<FJsonObject>();Group(*Entry,Stem)->SetStringField(TEXT("type"),Class);
-			Row->SetObjectField(TEXT("entry"),Entry);
-			if (auto At=Request.TryGetField(TEXT("at"))) Row->SetField(TEXT("into"),At);
+			const auto NameKey=AvailableKey(Stem,{},[&](const FString& Id){return Existing && Existing->HasField(Id);});
+			auto Renderer=MakeShared<FJsonObject>();
+			Renderer->SetStringField(TEXT("type"),Class);
+			const FObject* At=nullptr;
+			Request.TryGetObjectField(TEXT("at"),At);
+			SetCandidateEntry(*Row,At ? *At : nullptr,NameKey,Renderer);
 		}
 		Rows.Add(MakeShared<FJsonValueObject>(Row));
 	}

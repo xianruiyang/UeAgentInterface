@@ -1,4 +1,5 @@
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
+#include "UeAgentDraftProperties.h"
 
 #include "Composition/HjsonImport/UeAgentSemanticWorkspaceImport.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
@@ -63,8 +64,16 @@ bool ProjectObjectFieldEdit(const UObject& Owner,const FString& Field,const FStr
 		Error=Contract::FDiagnostic::Failure(TEXT("property_missing"),TEXT("The selected property is unavailable at this location."));
 		return false;
 	}
-	(*Row)->SetField(TEXT("value"),Value);
-	return ProjectRecordChanges(Snapshot,Owner,Native,Changes,Error);
+	// Snapshot supplies the outer type. Inline properties inside the edited
+	// value still carry the public row spelling emitted by PropertyRows.
+	(*Row)->SetField(TEXT("value"),AssetEdit::NativePropertyValue(Value));
+	// The record projector replaces its output. A caller editing an owner
+	// accumulates many fields, even when their native descriptors differ.
+	TArray<TSharedPtr<FJsonValue>> FieldChanges;
+	if (!ProjectRecordChanges(Snapshot,Owner,Native,FieldChanges,Error)) return false;
+	if (Changes.IsEmpty()) Changes = MoveTemp(FieldChanges);
+	else Changes.Append(MoveTemp(FieldChanges));
+	return true;
 }
 
 bool CaptureReflectedObjectRecord(const UObject& Object,

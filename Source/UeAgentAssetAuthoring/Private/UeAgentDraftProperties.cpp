@@ -1,4 +1,5 @@
 #include "UeAgentDraftProperties.h"
+#include "UeAgentJsonFields.h"
 
 namespace UE::UAI::AssetEdit
 {
@@ -19,7 +20,7 @@ namespace UE::UAI::AssetEdit
 				for (const auto& Member : Field.Value->AsObject()->Values)
 				{
 					if (Member.Key == TEXT("definition") && FCString::Strcmp(To, TEXT("kind")) == 0) continue;
-					Row->SetField(Member.Key == From ? FString(To) : Member.Key,
+					Row->SetField(Member.Key == From ? FString(To) : UaiJson::Name(Member.Key),
 						Member.Key == TEXT("value") ? OwnedValue(Member.Value, From, To) : Member.Value);
 				}
 				Rows->SetObjectField(Field.Key, Row);
@@ -31,6 +32,7 @@ namespace UE::UAI::AssetEdit
 
 	TSharedPtr<FJsonValue> OwnedValue(const TSharedPtr<FJsonValue>& Value, const TCHAR* From, const TCHAR* To)
 	{
+		if (!Value) return Value;
 		if (Value->Type == EJson::Array)
 		{
 			TArray<TSharedPtr<FJsonValue>> Items;
@@ -46,5 +48,10 @@ namespace UE::UAI::AssetEdit
 		auto Result = MakeShared<FJsonObject>(*Value->AsObject());
 		Result->SetObjectField(TEXT("owned_object"), Member);
 		return MakeShared<FJsonValueObject>(Result);
+	}
+
+	TSharedPtr<FJsonValue> NativePropertyValue(const TSharedPtr<FJsonValue>& Value)
+	{
+		return OwnedValue(Value, TEXT("kind"), TEXT("type"));
 	}
 }

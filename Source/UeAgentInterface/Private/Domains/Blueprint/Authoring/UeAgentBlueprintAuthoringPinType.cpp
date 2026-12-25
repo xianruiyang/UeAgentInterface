@@ -1,5 +1,7 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringOps.h"
+#include "Utilities/UeAgentCascadeTypes.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
+#include "Core/StateSemantic/UeAgentStateSemantic.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -981,7 +983,7 @@ namespace UeAgentBlueprintAuthoringOps
 			{ TEXT("springarmcomponent"), TEXT("/Script/Engine.SpringArmComponent") },
 			{ TEXT("audiocomponent"), TEXT("/Script/Engine.AudioComponent") },
 			{ TEXT("timelinecomponent"), TEXT("/Script/Engine.TimelineComponent") },
-			{ TEXT("particlesystemcomponent"), TEXT("/Script/Engine.ParticleSystemComponent") },
+			{ TEXT("particlesystemcomponent"), UeAgentCascade::ParticleSystemComponent },
 			{ TEXT("widgetcomponent"), TEXT("/Script/UMG.WidgetComponent") },
 			{ TEXT("niagaracomponent"), TEXT("/Script/Niagara.NiagaraComponent") },
 			{ TEXT("staticmesh"), TEXT("/Script/Engine.StaticMesh") },
@@ -1627,6 +1629,30 @@ if (!BuildPinTypePrimaryFromJsonObject(*ValueTypeObj, ValuePinType, OutError, Bl
 
 	}
 
+	// K2 stores pin text verbatim. Values such as ".3" and "+01." are valid
+	// editor inputs but cannot be emitted as unquoted JSON number tokens.
+	// Preserve the source digits (including long decimals) on both readback
+	// and expected-state paths. The actual pin string is never rewritten.
+	static bool TryPinDecimalToken(const FString& Text, FString& Token)
+	{
+		Token = Text.TrimStartAndEnd();
+		Token.RemoveFromStart(TEXT("+"));
+		const int32 First = Token.StartsWith(TEXT("-")) ? 1 : 0;
+		int32 Significant = First;
+		while (Significant + 1 < Token.Len() && Token[Significant] == TEXT('0')
+			&& FChar::IsDigit(Token[Significant + 1])) ++Significant;
+		if (Significant > First) Token.RemoveAt(First, Significant - First, EAllowShrinking::No);
+		if (Token.IsValidIndex(First) && Token[First] == TEXT('.') &&
+			Token.IsValidIndex(First + 1) && FChar::IsDigit(Token[First + 1]))
+			Token.InsertAt(First, TEXT('0'));
+		int32 Dot;
+		if (Token.FindChar(TEXT('.'), Dot) && Dot > First &&
+			(Dot + 1 == Token.Len() || Token[Dot + 1] == TEXT('e') || Token[Dot + 1] == TEXT('E')))
+			Token.InsertAt(Dot + 1, TEXT('0'));
+		FString Normalized;
+		return UE::UAI::StateSemantic::TryNormalizeNumberLexeme(Token, Normalized);
+	}
+
 	bool TryDescribePinDefault(
 		const FEdGraphPinType& PinType,
 		const FString& DefaultValue,
@@ -1683,20 +1709,22 @@ if (!BuildPinTypePrimaryFromJsonObject(*ValueTypeObj, ValuePinType, OutError, Bl
 			OutType.Kind = Category == UEdGraphSchema_K2::PC_Int64
 				? TEXT("int64")
 				: Category == UEdGraphSchema_K2::PC_Byte ? TEXT("uint8") : TEXT("int32");
-			OutValue = MakeShared<FJsonValueNumberString>(DefaultValue.IsEmpty() ? TEXT("0") : DefaultValue);
+			OutValue = MakeShared<FJsonValueNumberString>(LexToString(Parsed));
 			return true;
 		}
 		if (Category == UEdGraphSchema_K2::PC_Real)
 		{
 			double Parsed = 0.0;
-			if (!DefaultValue.IsEmpty() && !LexTryParseString(Parsed, *DefaultValue))
+			FString Token(TEXT("0.0"));
+			if (!DefaultValue.IsEmpty() && (!LexTryParseString(Parsed, *DefaultValue)
+				|| !TryPinDecimalToken(DefaultValue, Token)))
 			{
 				return FailDefault(TEXT("pin_default_decimal_invalid"), PinType.PinSubCategory.ToString(),
 					TEXT("The pin default is not a decimal number."));
 			}
 			OutType.Kind = PinType.PinSubCategory == UEdGraphSchema_K2::PC_Double
 				? TEXT("double") : TEXT("float");
-			OutValue = MakeShared<FJsonValueNumberString>(DefaultValue.IsEmpty() ? TEXT("0.0") : DefaultValue);
+			OutValue = MakeShared<FJsonValueNumberString>(MoveTemp(Token));
 			return true;
 		}
 		if (Category == UEdGraphSchema_K2::PC_String

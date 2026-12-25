@@ -1,4 +1,5 @@
 #include "DomainAdapters/TextureGraph/UeAgentTextureGraphDomainMechanics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -480,15 +481,16 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 					});
 			}
 			ContentDiscovery::FReadOnlyCandidateBatch CandidateBatch;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+			for (const auto& Pair
 				: NodesObject->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				const TSharedPtr<FJsonObject> Node = Pair.Value->AsObject();
 				if (!Node.IsValid())
 				{
 					{
 						auto Diagnostic = TextureDomainFact(TEXT("texture_graph_domain_semantic_node_invalid"),
-							TEXT("Each TextureGraph node entry must be an object."), TEXT("/nodes/") + EscapeJsonPointerSegment(Pair.Key), TextureDomainValue(Pair.Value), MakeShared<FJsonValueString>(TEXT("object")));
+							TEXT("Each TextureGraph node entry must be an object."), TEXT("/nodes/") + EscapeJsonPointerSegment(PairName), TextureDomainValue(Pair.Value), MakeShared<FJsonValueString>(TEXT("object")));
 						return Fail(OutError, MoveTemp(Diagnostic));
 					}
 				}
@@ -497,13 +499,13 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 					|| NodeId.IsEmpty())
 				{
 					return Fail(OutError, TextureRequiredString(TEXT("texture_graph_domain_semantic_node_identity_missing"),
-						TEXT("The semantic TextureGraph node requires a non-empty id."), Node.Get(), {TEXT("id")}, TEXT("/nodes/") + EscapeJsonPointerSegment(Pair.Key), true));
+						TEXT("The semantic TextureGraph node requires a non-empty id."), Node.Get(), {TEXT("id")}, TEXT("/nodes/") + EscapeJsonPointerSegment(PairName), true));
 				}
 				FString Operation;
 				Node->TryGetStringField(TEXT("operation"), Operation);
 				if (Operation.IsEmpty()) Operation = TEXT("update");
-				OperationByAlias.Add(Pair.Key, Operation);
-				const FString ElementId = Pair.Key;
+				OperationByAlias.Add(PairName, Operation);
+				const FString ElementId = PairName;
 				ElementByNodeId.Add(NodeId, ElementId);
 				if (const int32* Index = IndexByNodeId.Find(NodeId))
 					OutBindings.NodeIndices.Add(ElementId, *Index);
@@ -515,7 +517,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 						ExpressionClass, bClassChanged, OutError, CandidateBatch, CurrentAsset))
 				{
 					auto Diagnostic = OutError.GetDiagnostic();
-					UeAgentAuthoringDiagnostics::PrefixDocumentFailure(Diagnostic, TEXT("/nodes/") + EscapeJsonPointerSegment(Pair.Key));
+					UeAgentAuthoringDiagnostics::PrefixDocumentFailure(Diagnostic, TEXT("/nodes/") + EscapeJsonPointerSegment(PairName));
 					OutError.SetFailure(MoveTemp(Diagnostic));
 					return false;
 				}
@@ -531,21 +533,22 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				Mutation->SetStringField(
 					TEXT("intent"), Operation == TEXT("remove") ? TEXT("delete") : Operation);
 				if (Workspace) Workspace->AttachInlinePropertySources(GraphUnit->GetUnitId(),
-					TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key), *Node);
+					TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(PairName), *Node);
 				if (const auto Properties = Node->TryGetField(TEXT("properties")))
 					Mutation->SetField(TEXT("properties"), Properties);
 				OutNodes.Add(Mutation);
 			}
 
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+			for (const auto& Pair
 				: EdgesObject->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				const TSharedPtr<FJsonObject> Edge = Pair.Value->AsObject();
 				if (!Edge.IsValid())
 				{
 					{
 						auto Diagnostic = TextureDomainFact(TEXT("texture_graph_domain_semantic_edge_invalid"),
-							TEXT("Each TextureGraph edge entry must be an object."), TEXT("/edges/") + EscapeJsonPointerSegment(Pair.Key), TextureDomainValue(Pair.Value), MakeShared<FJsonValueString>(TEXT("object")));
+							TEXT("Each TextureGraph edge entry must be an object."), TEXT("/edges/") + EscapeJsonPointerSegment(PairName), TextureDomainValue(Pair.Value), MakeShared<FJsonValueString>(TEXT("object")));
 						return Fail(OutError, MoveTemp(Diagnostic));
 					}
 				}
@@ -558,7 +561,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				{
 					{
 						auto Diagnostic = TextureDomainFact(TEXT("texture_graph_domain_semantic_edge_endpoint_invalid"),
-							TEXT("The TextureGraph edge requires from and to endpoint objects."), TEXT("/edges/") + EscapeJsonPointerSegment(Pair.Key) + (!From || !From->IsValid() ? TEXT("/from") : TEXT("/to")), TextureDomainValue(Edge->TryGetField(!From || !From->IsValid() ? TEXT("from") : TEXT("to"))), MakeShared<FJsonValueString>(TEXT("object")));
+							TEXT("The TextureGraph edge requires from and to endpoint objects."), TEXT("/edges/") + EscapeJsonPointerSegment(PairName) + (!From || !From->IsValid() ? TEXT("/from") : TEXT("/to")), TextureDomainValue(Edge->TryGetField(!From || !From->IsValid() ? TEXT("from") : TEXT("to"))), MakeShared<FJsonValueString>(TEXT("object")));
 						return Fail(OutError, MoveTemp(Diagnostic));
 					}
 				}
@@ -570,17 +573,17 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				{
 					auto Diagnostic = TextureRequiredString(TEXT("texture_graph_domain_semantic_edge_endpoint_missing"),
 						TEXT("The TextureGraph edge endpoint requires string node and pin fields."), From->Get(),
-						{TEXT("node"), TEXT("pin")}, TEXT("/edges/") + EscapeJsonPointerSegment(Pair.Key) + TEXT("/from"));
+						{TEXT("node"), TEXT("pin")}, TEXT("/edges/") + EscapeJsonPointerSegment(PairName) + TEXT("/from"));
 					if (Diagnostic.IsEmpty()) Diagnostic = TextureRequiredString(TEXT("texture_graph_domain_semantic_edge_endpoint_missing"),
 						TEXT("The TextureGraph edge endpoint requires string node and pin fields."), To->Get(),
-						{TEXT("node"), TEXT("pin")}, TEXT("/edges/") + EscapeJsonPointerSegment(Pair.Key) + TEXT("/to"));
+						{TEXT("node"), TEXT("pin")}, TEXT("/edges/") + EscapeJsonPointerSegment(PairName) + TEXT("/to"));
 					return Fail(OutError, MoveTemp(Diagnostic));
 				}
 				if (!ElementByNodeId.Contains(FromId) || !ElementByNodeId.Contains(ToId))
 				{
 					{
 						auto Diagnostic = TextureDomainFact(TEXT("texture_graph_domain_semantic_edge_node_unresolved"),
-							TEXT("The TextureGraph edge endpoint does not identify a node in this graph."), TEXT("/edges/") + EscapeJsonPointerSegment(Pair.Key) + (!ElementByNodeId.Contains(FromId) ? TEXT("/from/node") : TEXT("/to/node")), MakeShared<FJsonValueString>(!ElementByNodeId.Contains(FromId) ? FromId : ToId), MakeShared<FJsonValueString>(TEXT("existing node id")));
+							TEXT("The TextureGraph edge endpoint does not identify a node in this graph."), TEXT("/edges/") + EscapeJsonPointerSegment(PairName) + (!ElementByNodeId.Contains(FromId) ? TEXT("/from/node") : TEXT("/to/node")), MakeShared<FJsonValueString>(!ElementByNodeId.Contains(FromId) ? FromId : ToId), MakeShared<FJsonValueString>(TEXT("existing node id")));
 						return Fail(OutError, MoveTemp(Diagnostic));
 					}
 				}
@@ -610,24 +613,25 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				OutLinks.Add(Mutation);
 			}
 
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& NodePair
+			for (const auto& NodePair
 				: NodesObject->Values)
 			{
+				const FString& NodePairName = UaiJson::Name(NodePair.Key);
 				const TSharedPtr<FJsonObject> Node = NodePair.Value->AsObject();
 				UE::UAI::Contract::FDiagnostic FieldError;
 				if (Node && !UeAgentAuthoringJsonFields::ValidateOptionalFields(*Node,
 					{{TEXT("inputs"), EJson::Object}}, FieldError))
 				{
-					UeAgentAuthoringDiagnostics::PrefixDocumentFailure(FieldError, TEXT("/nodes/") + EscapeJsonPointerSegment(NodePair.Key));
+					UeAgentAuthoringDiagnostics::PrefixDocumentFailure(FieldError, TEXT("/nodes/") + EscapeJsonPointerSegment(NodePairName));
 					return Fail(OutError, MoveTemp(FieldError));
 				}
 				const TSharedPtr<FJsonValue>* InputsValue = Node.IsValid()
-					? Node->Values.Find(TEXT("inputs")) : nullptr;
+					? UaiJson::Find(Node->Values, TEXT("inputs")) : nullptr;
 				if (!InputsValue || !InputsValue->IsValid()
 					|| (*InputsValue)->Type != EJson::Object) continue;
 				const TSharedPtr<FJsonObject> Inputs = (*InputsValue)->AsObject();
 				if (!Inputs.IsValid()) continue;
-				const FString Operation = OperationByAlias.FindRef(NodePair.Key);
+				const FString Operation = OperationByAlias.FindRef(NodePairName);
 				if (Operation == TEXT("remove")) continue;
 				FString NodeId;
 				if (!Node->TryGetStringField(TEXT("id"), NodeId)
@@ -635,12 +639,13 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				{
 					{
 						auto Diagnostic = TextureDomainFact(TEXT("texture_graph_domain_semantic_node_identity_missing"),
-							TEXT("The TextureGraph parameter owner must identify a node in this graph."), TEXT("/nodes/") + EscapeJsonPointerSegment(NodePair.Key) + TEXT("/id"), TextureDomainValue(Node->TryGetField(TEXT("id"))), MakeShared<FJsonValueString>(TEXT("existing node id")));
+							TEXT("The TextureGraph parameter owner must identify a node in this graph."), TEXT("/nodes/") + EscapeJsonPointerSegment(NodePairName) + TEXT("/id"), TextureDomainValue(Node->TryGetField(TEXT("id"))), MakeShared<FJsonValueString>(TEXT("existing node id")));
 						return Fail(OutError, MoveTemp(Diagnostic));
 					}
 				}
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& InputPair : Inputs->Values)
+				for (const auto& InputPair : Inputs->Values)
 				{
+					const FString& InputPairName = UaiJson::Name(InputPair.Key);
 					bool bUnchangedInput = false;
 					if (Operation == TEXT("update") && !ReplacedElements.Contains(ElementByNodeId.FindChecked(NodeId))) {
 						const auto* Existing = ExistingNodes.FindRef(NodeId);
@@ -648,7 +653,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 						if (Existing && Existing->State) for (const auto& Field : Existing->State->GetObjectItems())
 							if (Field.Key == TEXT("inputs")) { OldInputs = &Field.Value.Get(); break; }
 						if (OldInputs && OldInputs->GetKind() == StateSemantic::EUeAgentValueKind::Object)
-							for (const auto& Old : OldInputs->GetObjectItems()) if (Old.Key == InputPair.Key) {
+							for (const auto& Old : OldInputs->GetObjectItems()) if (Old.Key == InputPairName) {
 								TSharedPtr<FJsonValue> OldValue;
 								if (!TryCanonicalValueToJson(Old.Value, OldValue, OutError)) return false;
 								bUnchangedInput = StateSemantic::CanonicalJson::AreJsonValuesEquivalent(OldValue, InputPair.Value);
@@ -659,39 +664,39 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 					if (!InputPair.Value.IsValid() || InputPair.Value->Type != EJson::Object)
 						{
 							auto Diagnostic = TextureDomainFact(TEXT("texture_graph_domain_semantic_parameter_invalid"),
-								TEXT("Each TextureGraph input entry must be an object."), TEXT("/nodes/") + EscapeJsonPointerSegment(NodePair.Key) + TEXT("/inputs/") + EscapeJsonPointerSegment(InputPair.Key), TextureDomainValue(InputPair.Value), MakeShared<FJsonValueString>(TEXT("object")));
+								TEXT("Each TextureGraph input entry must be an object."), TEXT("/nodes/") + EscapeJsonPointerSegment(NodePairName) + TEXT("/inputs/") + EscapeJsonPointerSegment(InputPairName), TextureDomainValue(InputPair.Value), MakeShared<FJsonValueString>(TEXT("object")));
 							return Fail(OutError, MoveTemp(Diagnostic));
 						}
 					const TSharedPtr<FJsonObject> Input = InputPair.Value->AsObject();
 					const TSharedPtr<FJsonValue>* Value = Input.IsValid()
-						? Input->Values.Find(TEXT("value")) : nullptr;
+						? UaiJson::Find(Input->Values, TEXT("value")) : nullptr;
 					if (!Input.IsValid() || !UeAgentAuthoringJsonFields::ValidateOptionalFields(*Input,
 						{{TEXT("alias"), EJson::String}}, FieldError))
 					{
 						if (FieldError.IsEmpty()) FieldError = TextureDomainFact(TEXT("texture_graph_domain_semantic_parameter_invalid"),
 							TEXT("The TextureGraph input entry must be an object."), FString(), TextureDomainValue(InputPair.Value), MakeShared<FJsonValueString>(TEXT("object")));
 						UeAgentAuthoringDiagnostics::PrefixDocumentFailure(FieldError,
-							TEXT("/nodes/") + EscapeJsonPointerSegment(NodePair.Key) + TEXT("/inputs/") + EscapeJsonPointerSegment(InputPair.Key));
+							TEXT("/nodes/") + EscapeJsonPointerSegment(NodePairName) + TEXT("/inputs/") + EscapeJsonPointerSegment(InputPairName));
 						return Fail(OutError, MoveTemp(FieldError));
 					}
 					if (!Value && !Input->HasField(TEXT("alias")))
 						return Fail(OutError, TextureDomainFact(TEXT("texture_graph_domain_semantic_parameter_invalid"),
 							TEXT("The TextureGraph input entry requires a value or alias."),
-							TEXT("/nodes/") + EscapeJsonPointerSegment(NodePair.Key) + TEXT("/inputs/") + EscapeJsonPointerSegment(InputPair.Key),
+							TEXT("/nodes/") + EscapeJsonPointerSegment(NodePairName) + TEXT("/inputs/") + EscapeJsonPointerSegment(InputPairName),
 							MakeShared<FJsonValueString>(TEXT("value and alias missing")), MakeShared<FJsonValueString>(TEXT("value or alias"))));
 					const TSharedRef<FJsonObject> Mutation = MakeShared<FJsonObject>();
 					Mutation->SetStringField(
 						TEXT("element_id"), ElementByNodeId.FindChecked(NodeId));
-					Mutation->SetStringField(TEXT("pin_name"), InputPair.Key);
+					Mutation->SetStringField(TEXT("pin_name"), InputPairName);
 					FString Alias;
 					Input->TryGetStringField(TEXT("alias"), Alias);
-					Mutation->SetStringField(TEXT("alias"), Alias.IsEmpty() ? InputPair.Key : Alias);
+					Mutation->SetStringField(TEXT("alias"), Alias.IsEmpty() ? InputPairName : Alias);
 					Mutation->SetStringField(TEXT("intent"), TEXT("update"));
 					if (Value) Mutation->SetField(TEXT("value"), *Value);
 					if (Workspace)
 					{
 						auto Escape = [](const FString& Text) { return Text.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")); };
-						const FString Pointer = TEXT("/nodes/") + Escape(NodePair.Key) + TEXT("/inputs/") + Escape(InputPair.Key);
+						const FString Pointer = TEXT("/nodes/") + Escape(NodePairName) + TEXT("/inputs/") + Escape(InputPairName);
 						const FSourceProvenance* Source = Workspace->FindValueSource(GraphUnit->GetUnitId(), Pointer + (Value ? TEXT("/value") : TEXT("/alias")));
 						if (!Source) Source = Workspace->FindValueSource(GraphUnit->GetUnitId(), Pointer);
 						if (Source)
@@ -842,7 +847,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 			{
 				FString ElementId, PinName, Alias, Intent;
 				const TSharedPtr<FJsonValue>* Value = Parameter.IsValid()
-					? Parameter->Values.Find(TEXT("value")) : nullptr;
+					? UaiJson::Find(Parameter->Values, TEXT("value")) : nullptr;
 				if (!Parameter.IsValid()
 					|| !Parameter->TryGetStringField(TEXT("element_id"), ElementId)
 					|| !Parameter->TryGetStringField(TEXT("pin_name"), PinName)
@@ -1162,7 +1167,7 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 				if (Field.Key != TEXT("candidate") && Field.Key != TEXT("graph"))
 					{
 						auto Diagnostic = TextureDomainFact(TEXT("texture_graph_initial_root_field_unsupported"),
-							TEXT("TextureGraph initialization root accepts only candidate and graph fields."), TEXT("/root/") + EscapeJsonPointerSegment(Field.Key), MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueString>(TEXT("candidate or graph")));
+							TEXT("TextureGraph initialization root accepts only candidate and graph fields."), TEXT("/root/") + EscapeJsonPointerSegment(UaiJson::Name(Field.Key)), MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)), MakeShared<FJsonValueString>(TEXT("candidate or graph")));
 						return Fail(OutError, MoveTemp(Diagnostic));
 					}
 			const TSharedPtr<FJsonObject>* Candidate = nullptr;

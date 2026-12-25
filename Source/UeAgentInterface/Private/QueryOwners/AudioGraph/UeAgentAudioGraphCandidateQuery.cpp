@@ -17,7 +17,20 @@
 #include "Metasound.h"
 #include "Sound/SoundCue.h"
 #include "Sound/SoundNode.h"
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 #include "SoundCuePalette.h"
+#else
+#include "Editor.h"
+#include "SoundCueEditorSubsystem.h"
+#include "MetasoundAssetBase.h"
+#include "MetasoundAssetManager.h"
+#include "MetasoundEditorSubsystem.h"
+#include "MetasoundFrontendNodeClassRegistry.h"
+#include "MetasoundFrontendQuery.h"
+#include "MetasoundFrontendSearchEngine.h"
+#include "MetasoundUObjectRegistry.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#endif
 #include "Utilities/AuthoringCore/UeAgentAuthoringTargetLocator.h"
 
 #include <openssl/sha.h>
@@ -25,6 +38,60 @@
 namespace UE::UAI::QueryOwners::AudioGraph
 {
 	using namespace DomainAdapters::ContentGraphRead;
+
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	// The 5.9 editor's private schema wrapper no longer exposes the selected
+	// class. Use the same frontend index, retaining tags until actual selection.
+	struct FMetaSoundDeclaration
+	{
+		Metasound::Frontend::FMetaSoundClassInfo Info;
+		FTopLevelAssetPath AssetPath;
+		TUniquePtr<FMetasoundFrontendClass> Resolved;
+
+		explicit FMetaSoundDeclaration(Metasound::Frontend::FMetaSoundClassInfo&& In)
+			: Info(MoveTemp(In))
+		{
+			if (FMetaSoundAssetKey::IsValidType(Info.ClassType))
+				AssetPath = Metasound::Frontend::IMetaSoundAssetManager::GetChecked().FindAssetPath(GetAssetKey());
+		}
+		FMetaSoundAssetKey GetAssetKey() const { return FMetaSoundAssetKey(Info.ToRegistryKey()); }
+		FTopLevelAssetPath GetAssetPath() const { return AssetPath; }
+		EMetasoundFrontendClassType GetRegistryClassType() const { return Info.ClassType; }
+		const TArray<FText>& GetCategoryHierarchy() const { return Info.InterfaceInfo.SearchInfo.Hierarchy; }
+		FText GetTooltip() const { return Info.InterfaceInfo.SearchInfo.ClassDescription; }
+		FText GetDisplayName() const
+		{
+			const auto& Label = Info.InterfaceInfo.SearchInfo.ClassDisplayName;
+			if (!Label.IsEmptyOrWhitespace()) return Label;
+			if (AssetPath.IsValid()) return FText::FromName(AssetPath.GetAssetName());
+			Metasound::Frontend::FMetaSoundClassInfo Latest;
+			if (Metasound::Frontend::ISearchEngine::Get().FindClassWithHighestVersion(Info.ClassName, Latest))
+				return Latest.InterfaceInfo.SearchInfo.ClassDisplayName;
+			return FText::GetEmpty();
+		}
+
+		const FMetasoundFrontendClass* FindClass()
+		{
+			using namespace Metasound::Frontend;
+			auto& Assets = IMetaSoundAssetManager::GetChecked();
+			if (AssetPath.IsValid())
+			{
+				// Recheck the resolved declaration: a rename or replacement must not rebind the selection.
+				auto* Asset = Assets.TryLoadAsset(FSoftObjectPath(AssetPath));
+				if (!Asset || !Asset->GetOwningAsset()) return nullptr;
+				const FMetaSoundAssetClassInfo Current{FAssetData(Asset->GetOwningAsset())};
+				if (!Current.bIsValid || Current.AssetPath != AssetPath ||
+					FMetaSoundAssetKey(Current.ToRegistryKey()) != GetAssetKey()) return nullptr;
+				auto* Editor = GEditor ? GEditor->GetEditorSubsystem<UMetaSoundEditorSubsystem>() : nullptr;
+				if (!Asset || !Asset->GetOwningAsset() || !Editor) return nullptr;
+				Editor->RegisterGraphWithFrontend(*Asset->GetOwningAsset());
+			}
+			Resolved = MakeUnique<FMetasoundFrontendClass>();
+			return INodeClassRegistry::GetChecked().FindFrontendClassFromRegistered(Info.ToRegistryKey(), *Resolved)
+				? Resolved.Get() : nullptr;
+		}
+	};
+#endif
 
 	namespace
 	{
@@ -291,7 +358,8 @@ namespace UE::UAI::QueryOwners::AudioGraph
 			OutCandidates.Reset();
 #if WITH_EDITORONLY_DATA
 			if (!ContentDiscovery::TryEnsureAssetDiscovery(OutError)) return false;
-			TArray<TSharedPtr<Metasound::Editor::ISchemaQueryResult>> Classes;
+			TArray<TSharedPtr<FMetaSoundDeclaration>> Classes;
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			GetDefault<UMetasoundEditorGraphSchema>()->QueryNodeClasses(
 				[&](TUniquePtr<Metasound::Editor::ISchemaQueryResult>&& Result)
 				{
@@ -301,6 +369,47 @@ namespace UE::UAI::QueryOwners::AudioGraph
 					if (Type == EMetasoundFrontendClassType::External || Type == EMetasoundFrontendClassType::Graph)
 						Classes.Add(MakeShareable(Result.Release()));
 				}, true, true);
+#else
+			using namespace Metasound::Frontend;
+			auto Infos = ISearchEngine::Get().FindAllClasses(ISearchEngine::EResultVersion::All, true);
+			Classes.Reserve(Infos.Num());
+			// The editor search view is incremental. Merge valid package tags
+			// before version selection and retain the path for lazy binding.
+			TSet<FMetaSoundAssetKey> Tagged;
+			FARFilter Filter;
+			Metasound::IMetasoundUObjectRegistry::Get().IterateRegisteredUClasses(
+				[&Filter](UClass& Type) { Filter.ClassPaths.AddUnique(Type.GetClassPathName()); });
+			Filter.bRecursiveClasses=true;
+			if (!Filter.ClassPaths.IsEmpty())
+				FAssetRegistryModule::GetRegistry().EnumerateAssets(Filter, [&](const FAssetData& Data)
+				{
+					if (!Data.IsValid() || Data.IsRedirector()) return true;
+					FMetaSoundAssetClassInfo Entry(Data);
+					if (!Entry.bIsValid || !Entry.AssetPath.IsValid() ||
+						!FMetaSoundAssetKey::IsValidType(Entry.ClassType)) return true;
+					const FMetaSoundAssetKey Key(Entry.ToRegistryKey());
+					if (!Key.IsValid() || Tagged.Contains(Key)) return true;
+					Tagged.Add(Key);
+					if (!bForCreation || (IsNodeClassOffered(Entry.AccessFlags) && Entry.AssetPath.ToString()!=TargetRef))
+					{
+						const auto Path=Entry.AssetPath;
+						auto Decl=MakeShared<FMetaSoundDeclaration>(MoveTemp(Entry));
+						Decl->AssetPath=Path;
+						Classes.Add(MoveTemp(Decl));
+					}
+					return true;
+				});
+			for (auto& Info : Infos)
+			{
+				if (Info.ClassType != EMetasoundFrontendClassType::External && Info.ClassType != EMetasoundFrontendClassType::Graph)
+					continue;
+				if (bForCreation && !IsNodeClassOffered(Info.AccessFlags)) continue;
+				if (Tagged.Contains(FMetaSoundAssetKey(Info.ToRegistryKey()))) continue;
+				auto Decl=MakeShared<FMetaSoundDeclaration>(MoveTemp(Info));
+				if (bForCreation && Decl->AssetPath.IsValid() && Decl->AssetPath.ToString()==TargetRef) continue;
+				Classes.Add(MoveTemp(Decl));
+			}
+#endif
 			// The Builder creates the highest minor within a selected major. Include
 			// asset tags in that decision without loading every candidate graph.
 			TMap<FString, int32> HighestMinors;
@@ -499,8 +608,16 @@ namespace UE::UAI::QueryOwners::AudioGraph
 
 			if (Target.GetClass() == USoundCue::StaticClass())
 			{
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 				TArray<UClass*> NativeClasses;
 				AudioEditor::GetSoundCueNodeClasses(NativeClasses);
+#else
+				auto* Editor = GEditor ? GEditor->GetEditorSubsystem<USoundCueEditorSubsystem>() : nullptr;
+				if (!Editor)
+					return ForwardDiagnostic(OutError, CandidateDiagnostic(TEXT("sound_cue_palette_unavailable"),
+						Target.GetPathName(), TEXT("The SoundCue editor subsystem is unavailable.")), Target.GetPathName());
+				const auto NativeClasses = Editor->GetSoundNodeClasses();
+#endif
 				for (UClass* Class : NativeClasses)
 				{
 					const FString ClassPath = Class->GetPathName();

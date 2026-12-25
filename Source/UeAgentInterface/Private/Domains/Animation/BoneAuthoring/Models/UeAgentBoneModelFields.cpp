@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Models/UeAgentBoneModelData.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Models/UeAgentBoneModelSource.h"
 #include "Animation/Skeleton.h"
 #include "Engine/SkeletalMesh.h"
@@ -295,9 +296,10 @@ bool PrepareOperation(Source::FSourceValidator &V, const Source::FNode &Row, con
 			bool Last = true;
 			for (const auto &Pair : Actions.Object()->Values)
 			{
-				if (Pair.Key == Key[8]) continue;
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				if (PairName == Key[8]) continue;
 				Source::FWindow Sibling;
-				if (!V.Range(Actions.At(Pair.Key).At(TEXT("range")), &Window, Sibling)) return false;
+				if (!V.Range(Actions.At(PairName).At(TEXT("range")), &Window, Sibling)) return false;
 				if (Sibling.Begin >= Op.Use.Range.End) { Last = false; break; }
 			}
 			if (Last) Op.Use.Range.End = Window.End;

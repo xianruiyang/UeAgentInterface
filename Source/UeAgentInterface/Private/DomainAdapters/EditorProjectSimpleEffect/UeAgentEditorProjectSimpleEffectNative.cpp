@@ -1,4 +1,5 @@
 #include "DomainAdapters/EditorProjectSimpleEffect/UeAgentEditorProjectSimpleEffectCapabilities.h"
+#include "Misc/EngineVersionComparison.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -481,6 +482,9 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 		{
 			FString Namespace;
 			TMap<FString, FString> Sources;
+#if !UE_VERSION_OLDER_THAN(5, 9, 0) && WITH_EDITORONLY_DATA
+			TMap<FString, FString> DevNotes;
+#endif
 			TMap<FString, TMap<FName, FString>> Metadata;
 		};
 
@@ -490,9 +494,16 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 		{
 			OutSnapshot.Namespace = Table.GetNamespace();
 			Table.EnumerateSourceStrings(
+#if UE_VERSION_OLDER_THAN(5, 9, 0) || !WITH_EDITORONLY_DATA
 				[&](const FString& Key, const FString& Source)
+#else
+				[&](const FString& Key, const FString& Source, const FString& DevNotes)
+#endif
 				{
 					OutSnapshot.Sources.Add(Key, Source);
+#if !UE_VERSION_OLDER_THAN(5, 9, 0) && WITH_EDITORONLY_DATA
+				OutSnapshot.DevNotes.Add(Key, DevNotes);
+#endif
 					TMap<FName, FString>& Metadata =
 						OutSnapshot.Metadata.FindOrAdd(Key);
 					Table.EnumerateMetaData(
@@ -520,7 +531,11 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 			for (const TPair<FString, FString>& Source
 				: Snapshot.Sources)
 			{
+#if UE_VERSION_OLDER_THAN(5, 9, 0) || !WITH_EDITORONLY_DATA
 				Table.SetSourceString(Source.Key, Source.Value);
+#else
+				Table.SetSourceString(Source.Key, Source.Value, Snapshot.DevNotes.FindRef(Source.Key));
+#endif
 				if (const TMap<FName, FString>* Metadata =
 					Snapshot.Metadata.Find(Source.Key))
 				{
@@ -1210,7 +1225,11 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 					Table.RemoveSourceString(Row.Key);
 					continue;
 				}
+#if UE_VERSION_OLDER_THAN(5, 9, 0) || !WITH_EDITORONLY_DATA
 				Table.SetSourceString(Row.Key, Row.Source);
+#else
+				Table.SetSourceString(Row.Key, Row.Source, Action.BeforeStringTable.DevNotes.FindRef(Row.Key));
+#endif
 				Table.ClearMetaData(Row.Key);
 				for (const TPair<FName, FString>& Metadata
 					: Row.Metadata)

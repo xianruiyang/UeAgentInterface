@@ -1,4 +1,5 @@
 #include "Composition/GraphCompound/UeAgentGraphCompoundAudioMediaRoutes.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Composition/GraphCompound/UeAgentGraphCompoundAudioMediaIdentity.h"
@@ -552,9 +553,9 @@ namespace UE::UAI::Composition::GraphCompound
 			const TSet<FString>& Excluded)
 		{
 			const TSharedRef<FJsonObject> Copy = MakeShared<FJsonObject>();
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object.Values)
+			for (const auto& Pair : Object.Values)
 			{
-				if (!Excluded.Contains(Pair.Key))
+				if (!Excluded.Contains(UaiJson::Name(Pair.Key)))
 				{
 					Copy->SetField(Pair.Key, Pair.Value);
 				}
@@ -973,7 +974,7 @@ namespace UE::UAI::Composition::GraphCompound
 			FString ValuePointer = InputPointer;
 			if (ValuePointer.IsEmpty())
 				for (const auto& Field : Object->Values)
-					if (Field.Value == JsonValue) { ValuePointer = TEXT("/") + Field.Key; break; }
+					if (Field.Value == JsonValue) { ValuePointer = TEXT("/") + UaiJson::Name(Field.Key); break; }
 			InputPointers.Add(SemanticId, ValuePointer.IsEmpty() ? TEXT("/") : ValuePointer);
 			FUeAgentCanonicalValuePtr Proposed;
 			if (Intent != EChangeIntent::Delete
@@ -1082,7 +1083,7 @@ namespace UE::UAI::Composition::GraphCompound
 					return FailInput(TEXT("audio_media_graph_link_invalid"),
 						!Link.IsValid() ? TEXT("A graph link must be an object.") : TEXT("A graph link endpoint must be an object."),
 						Field, !Link.IsValid() ? InputPointer : InputPointer + TEXT("/") + Field,
-						!Link.IsValid() ? Value : Link->Values.FindRef(Field),
+						!Link.IsValid() ? Value : UaiJson::FindRef(Link->Values, Field),
 						MakeShared<FJsonValueString>(TEXT("object")), InputIndex);
 				}
 				if (!ReadIntent(Link, Value, TEXT("audio_media_graph_link_invalid"), TEXT("links"), InputIndex, Intent))
@@ -1285,7 +1286,7 @@ namespace UE::UAI::Composition::GraphCompound
 					return FailInput(TEXT("audio_media_graph_link_invalid"),
 						!Link.IsValid() ? TEXT("A graph link must be an object.") : TEXT("A graph link endpoint must be an object."),
 						Field, !Link.IsValid() ? InputPointer : InputPointer + TEXT("/") + Field,
-						!Link.IsValid() ? Value : Link->Values.FindRef(Field),
+						!Link.IsValid() ? Value : UaiJson::FindRef(Link->Values, Field),
 						MakeShared<FJsonValueString>(TEXT("object")), InputIndex);
 				}
 				if (!ReadIntent(Link, Value, TEXT("audio_media_graph_link_invalid"), TEXT("links"), InputIndex, Intent))

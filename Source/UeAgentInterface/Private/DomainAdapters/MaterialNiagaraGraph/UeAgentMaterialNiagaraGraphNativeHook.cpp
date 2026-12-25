@@ -17,6 +17,7 @@
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialFunction.h"
 #include "Materials/MaterialInterface.h"
+#include "Compatibility/UeAgentMaterialResource.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "NiagaraEmitter.h"
 #include "NiagaraGraph.h"
@@ -434,7 +435,7 @@ namespace UE::UAI::DomainAdapters::MaterialNiagaraGraph
 			UMaterialInterface::IterateOverActiveFeatureLevels(
 				[&](const ERHIFeatureLevel::Type FeatureLevel)
 				{
-					FMaterialResource* Resource = Material.GetMaterialResource(FeatureLevel);
+					FMaterialResource* Resource = UeAgentMaterialResource::Find(Material, FeatureLevel);
 					if (Resource && !Seen.Contains(Resource))
 					{
 						Seen.Add(Resource);
@@ -1296,7 +1297,8 @@ namespace UE::UAI::DomainAdapters::MaterialNiagaraGraph
 		if (OutReceipt.CompileErrorCount != 0)
 		{
 			OutError = NativeValueFailure(TEXT("material_niagara_graph_compile_incomplete"),
-				TEXT("The native material compiler reported errors."), TEXT("/compile_error_count"),
+				CompileErrors.IsEmpty() ? FString(TEXT("The native material compiler reported errors."))
+					: CompileErrors[0].PublicMessage, TEXT("/compile_error_count"),
 				MakeShared<FJsonValueNumber>(OutReceipt.CompileErrorCount), MakeShared<FJsonValueNumber>(0), &Owner);
 			OutError.Diagnostics = MoveTemp(CompileErrors);
 			return false;

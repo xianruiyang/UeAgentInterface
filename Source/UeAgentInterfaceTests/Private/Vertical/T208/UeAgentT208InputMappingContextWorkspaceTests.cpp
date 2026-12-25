@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "InputAction.h"
 #include "InputMappingContext.h"
 #include "InputTriggers.h"
@@ -27,7 +28,7 @@ TSharedPtr<FJsonObject> FindMappingProperty(const TSharedPtr<FJsonObject>& Objec
 	{
 		if (Field.Value->Type != EJson::Object) continue;
 		const auto Child = Field.Value->AsObject();
-		if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+		if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 		if (auto Found = FindMappingProperty(Child, Name)) return Found;
 	}
 	return nullptr;
@@ -46,7 +47,7 @@ int32 SetMappingField(const TSharedPtr<FJsonValue>& Value, const FString& Name, 
 		auto Object = Value->AsObject();
 		for (auto& Field : Object->Values)
 		{
-			if (Field.Key == Name)
+			if (UaiJson::Name(Field.Key) == Name)
 			{
 				if (Field.Value->Type == EJson::Object && Field.Value->AsObject()->HasField(TEXT("value")))
 					Field.Value->AsObject()->SetField(TEXT("value"), Replacement);

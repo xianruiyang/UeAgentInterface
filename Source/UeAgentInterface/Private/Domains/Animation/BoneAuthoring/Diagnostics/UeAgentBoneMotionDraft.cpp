@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Diagnostics/UeAgentBoneMotionSummary.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Models/UeAgentBoneFollowProfile.h"
 #include "Domains/Animation/BoneAuthoring/Motion/UeAgentActiveMotion.h"
 #include "Domains/Animation/BoneAuthoring/Solve/UeAgentHardDomain.h"
@@ -13,7 +14,7 @@ namespace
 TArray<FString> Children(const Source::FNode& N)
 {
 	TArray<FString> Result;
-	if (const auto O = N.Object()) O->Values.GenerateKeyArray(Result);
+	if (const auto O = N.Object()) UaiJson::GetKeys(O->Values, Result);
 	Result.Sort();
 	return Result;
 }

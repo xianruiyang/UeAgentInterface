@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/PCG/Authoring/UeAgentPCGGraphAuthoring.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/UeAgentJsonDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
@@ -225,20 +226,21 @@ namespace UeAgentPCGAuthoring
 				return Result;
 			}
 			TArray<TSharedPtr<FJsonValue>> Values;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Pins)->Values)
+			for (const auto& Pair : (*Pins)->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				const TSharedPtr<FJsonObject> Pin = Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
 				if (!Pin.IsValid() || Pair.Key.IsEmpty())
 				{
 					OutError = GraphAuthoringFailure(TEXT("pcg_field_entry_invalid"), !Pin.IsValid() ? TEXT("The pin map entry must be an object.") : TEXT("The pin map key must be a non-empty pin name."),
-						Pair.Key, !Pin.IsValid() ? Pair.Value : TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(Pair.Key)),
+						PairName, !Pin.IsValid() ? Pair.Value : TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(PairName)),
 						MakeShared<FJsonValueString>(!Pin.IsValid() ? TEXT("a pin descriptor object") : TEXT("a non-empty pin name")));
-					OutError.Source.JsonPath = FString(TEXT("/")) + Field + TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+					OutError.Source.JsonPath = FString(TEXT("/")) + Field + TEXT("/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 					UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, Source, Field);
 					return Result;
 				}
 				TSharedRef<FJsonObject> Copy = CloneObject(Pin);
-				Copy->SetStringField(TEXT("label"), Pair.Key);
+				Copy->SetStringField(TEXT("label"), PairName);
 				Values.Add(MakeShared<FJsonValueObject>(Copy));
 			}
 			Result->SetArrayField(Field, Values);
@@ -427,8 +429,9 @@ namespace UeAgentPCGAuthoring
 				OutError.CandidateName = NodeId;
 				return false;
 			}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Source->Values)
+			for (const auto& Field : Source->Values)
 			{
+				const FString& FieldName = UaiJson::Name(Field.Key);
 				if (Field.Key != TEXT("role")
 					&& Field.Key != TEXT("settings_class")
 					&& Field.Key != TEXT("candidate")
@@ -441,9 +444,9 @@ namespace UeAgentPCGAuthoring
 					&& Field.Key != TEXT("output_pins"))
 				{
 					OutError = GraphAuthoringFailure(TEXT("pcg_node_unknown_field"), TEXT("The node declaration contains an unsupported field."),
-						Field.Key, MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueString>(TEXT("role, settings_class, candidate, authored_title, position, properties, pin_interface, input_pins, output_pins or authoring_source")));
+						FieldName, MakeShared<FJsonValueString>(FieldName), MakeShared<FJsonValueString>(TEXT("role, settings_class, candidate, authored_title, position, properties, pin_interface, input_pins, output_pins or authoring_source")));
 					OutError.CandidateName = NodeId;
-					UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Source, Field.Key);
+					UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Source, FieldName);
 					return false;
 				}
 			}
@@ -597,21 +600,22 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 				return false;
 			}
 
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Nodes)->Values)
+			for (const auto& Pair : (*Nodes)->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				const TSharedPtr<FJsonObject> NodeDocument = Pair.Value.IsValid()
 					? Pair.Value->AsObject()
 					: nullptr;
 				TSharedPtr<FJsonObject> Properties;
 				if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(NodeDocument, TEXT("properties"), Properties, OutError)) return false;
 				if (!Properties) continue;
-				UPCGNode* const* NodePtr = NodeById.Find(Pair.Key);
+				UPCGNode* const* NodePtr = NodeById.Find(PairName);
 				UPCGSettings* Settings = NodePtr && *NodePtr ? (*NodePtr)->GetSettings() : nullptr;
 				if (!Settings)
 				{
 					OutError = GraphAuthoringFailure(TEXT("pcg_node_properties_target_missing"), TEXT("The node and its settings must exist before applying its properties."),
 						!NodePtr || !*NodePtr ? TEXT("node_available") : TEXT("settings_available"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), true);
-					OutError.CandidateName = Pair.Key;
+					OutError.CandidateName = PairName;
 					OutError.TargetPath = Intent.TargetPath;
 					if (OutError.TargetPath.IsEmpty() && Graph.IsAsset()) OutError.TargetPath = Graph.GetPathName();
 					return false;
@@ -627,7 +631,7 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 				}
 				OutApplied += ApplyResult.PropertiesSeen;
 				Intent.Nodes.Add((*NodePtr)->GetFName(), MoveTemp(ApplyResult.PropertyIntents));
-				Intent.AuthoredNodeIds.Add((*NodePtr)->GetFName(), Pair.Key);
+				Intent.AuthoredNodeIds.Add((*NodePtr)->GetFName(), PairName);
 				(*NodePtr)->UpdateAfterSettingsChangeDuringCreation();
 			}
 			return true;
@@ -762,13 +766,14 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 				FString(), nullptr, MakeShared<FJsonValueString>(TEXT("a graph document object")));
 			return false;
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : CanonicalDocument->Values)
+		for (const auto& Field : CanonicalDocument->Values)
 		{
+			const FString& FieldName = UaiJson::Name(Field.Key);
 			if (Field.Key != TEXT("nodes") && Field.Key != TEXT("edges") && Field.Key != TEXT("parameters"))
 			{
 				OutError = GraphAuthoringFailure(TEXT("pcg_graph_unknown_field"), TEXT("The graph document contains an unsupported field."),
-					Field.Key, MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueString>(TEXT("nodes, edges or parameters")));
-				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *CanonicalDocument, Field.Key);
+					FieldName, MakeShared<FJsonValueString>(FieldName), MakeShared<FJsonValueString>(TEXT("nodes, edges or parameters")));
+				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *CanonicalDocument, FieldName);
 				return false;
 			}
 		}
@@ -780,21 +785,22 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 			return false;
 		}
 		TArray<TSharedPtr<FJsonValue>> Nodes;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*NodeMap)->Values)
+		for (const auto& Pair : (*NodeMap)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			TSharedPtr<FJsonObject> Converted;
-			if (!ConvertNode(Pair.Key, Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr, Converted, OutError))
+			if (!ConvertNode(PairName, Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr, Converted, OutError))
 			{
 				if (Pair.Value.IsValid() && Pair.Value->Type == EJson::Object)
 					UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Pair.Value->AsObject(), TEXT("node_prepare"));
 				else
 				{
-					if (IsValidIdentityKey(Pair.Key))
+					if (IsValidIdentityKey(PairName))
 					{
 						OutError.ActualValue = Pair.Value;
 						OutError.ActualValuePresent = Pair.Value.IsValid();
 					}
-					OutError.Source.JsonPath = TEXT("/nodes/") + PointerToken(Pair.Key);
+					OutError.Source.JsonPath = TEXT("/nodes/") + PointerToken(PairName);
 					UeAgentAuthoringDiagnostics::LocateFailure(OutError, *CanonicalDocument, TEXT("node_prepare"), FString(), TEXT("nodes"));
 				}
 				return false;
@@ -809,8 +815,9 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 			return false;
 		}
 		TArray<TSharedPtr<FJsonValue>> Edges;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*EdgeMap)->Values)
+		for (const auto& Pair : (*EdgeMap)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const TSharedPtr<FJsonObject> Edge = Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
 			const TSharedPtr<FJsonObject>* From = nullptr;
 			const TSharedPtr<FJsonObject>* To = nullptr;
@@ -821,24 +828,24 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 			if (!Edge.IsValid())
 			{
 				OutError = GraphAuthoringFailure(TEXT("pcg_edge_invalid"), TEXT("The graph edge declaration must be an object."),
-					TEXT("/edges/") + PointerToken(Pair.Key), Pair.Value, MakeShared<FJsonValueString>(TEXT("an edge object")));
-				OutError.CandidateName = Pair.Key;
+					TEXT("/edges/") + PointerToken(PairName), Pair.Value, MakeShared<FJsonValueString>(TEXT("an edge object")));
+				OutError.CandidateName = PairName;
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *CanonicalDocument, TEXT("edges"));
 				return false;
 			}
-			if (!ReadEdgeEndpoints(*Edge, TEXT("pcg_edge_invalid"), Pair.Key, From, To, FromNode, FromPin, ToNode, ToPin, OutError)) return false;
+			if (!ReadEdgeEndpoints(*Edge, TEXT("pcg_edge_invalid"), PairName, From, To, FromNode, FromPin, ToNode, ToPin, OutError)) return false;
 			const bool bFromMissing = !(*NodeMap)->HasField(FromNode) && FromNode != UeAgentPCG::InputNodeId && FromNode != UeAgentPCG::OutputNodeId;
 			const bool bToMissing = !(*NodeMap)->HasField(ToNode) && ToNode != UeAgentPCG::InputNodeId && ToNode != UeAgentPCG::OutputNodeId;
 			const FString ExpectedKey = MakeEdgeKey(FromNode, FromPin, ToNode, ToPin);
-			if (bFromMissing || bToMissing || Pair.Key != ExpectedKey)
+			if (bFromMissing || bToMissing || PairName != ExpectedKey)
 			{
 				const FString Side = bFromMissing ? TEXT("from") : TEXT("to");
 				OutError = GraphAuthoringFailure(TEXT("pcg_edge_invalid"), bFromMissing || bToMissing
 					? TEXT("The edge endpoint references a node absent from the graph.") : TEXT("The edge key does not match its declared endpoints."),
 					bFromMissing || bToMissing ? TEXT("/") + Side + TEXT("/node") : FString(),
-					MakeShared<FJsonValueString>(bFromMissing ? FromNode : bToMissing ? ToNode : Pair.Key),
+					MakeShared<FJsonValueString>(bFromMissing ? FromNode : bToMissing ? ToNode : PairName),
 					MakeShared<FJsonValueString>(bFromMissing || bToMissing ? TEXT("an existing graph node key") : ExpectedKey));
-				OutError.CandidateName = Pair.Key;
+				OutError.CandidateName = PairName;
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Edge, bFromMissing || bToMissing ? Side : FString());
 				return false;
 			}
@@ -922,7 +929,7 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 			int32 Index = 0;
 			for (const auto& Pair : Entries)
 			{
-				const FString Pointer = FString(TEXT("/")) + Field + TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+				const FString Pointer = FString(TEXT("/")) + Field + TEXT("/") + UaiJson::Name(Pair.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 				const auto Source = UeAgentAuthoringDiagnostics::FScopedSourceLocations::ResolveProjection(CanonicalSources, Pointer);
 				if (!Source.SourceFile.IsEmpty() || Source.bCommandInput)
 					BackendSources.Add(FString(TEXT("/")) + Field + TEXT("/") + LexToString(Index), Source);
@@ -1044,38 +1051,39 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 		TSharedRef<FJsonObject> Nodes = MakeShared<FJsonObject>();
 		TSharedRef<FJsonObject> Edges = MakeShared<FJsonObject>();
 		TMap<FString, FString> NativeNodeByResolvedRef;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*SemanticNodes)->Values)
+		for (const auto& Pair : (*SemanticNodes)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const TSharedPtr<FJsonObject> Source = Pair.Value.IsValid()
 				&& Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
 			if (!Source.IsValid())
 			{
 				OutError = GraphAuthoringFailure(TEXT("pcg_semantic_node_invalid"), TEXT("The semantic node declaration must be an object."),
-					TEXT("/nodes/") + PointerToken(Pair.Key), Pair.Value, MakeShared<FJsonValueString>(TEXT("a node object")));
-				OutError.CandidateName = Pair.Key;
+					TEXT("/nodes/") + PointerToken(PairName), Pair.Value, MakeShared<FJsonValueString>(TEXT("a node object")));
+				OutError.CandidateName = PairName;
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *GraphState, TEXT("nodes"));
 				return false;
 			}
 			FString Operation;
 			Source->TryGetStringField(TEXT("operation"), Operation);
 			if (Operation == TEXT("remove")) continue;
-			FString NativeNodeId = Pair.Key;
+			FString NativeNodeId = PairName;
 			Source->TryGetStringField(TEXT("id"), NativeNodeId);
 			if (!IsValidIdentityKey(NativeNodeId))
 			{
 				OutError = GraphAuthoringFailure(TEXT("pcg_semantic_node_id_invalid"), TEXT("The resolved native node id must contain only letters, digits, underscores, hyphens or dots and must not be empty."),
-					TEXT("/nodes/") + PointerToken(Pair.Key) + (Source->HasField(TEXT("id")) ? TEXT("/id") : TEXT("")),
+					TEXT("/nodes/") + PointerToken(PairName) + (Source->HasField(TEXT("id")) ? TEXT("/id") : TEXT("")),
 					MakeShared<FJsonValueString>(NativeNodeId), MakeShared<FJsonValueString>(TEXT("a non-empty alphanumeric, _, - or . node id")));
-				OutError.CandidateName = Pair.Key;
+				OutError.CandidateName = PairName;
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *GraphState, TEXT("nodes"));
 				return false;
 			}
-			NativeNodeByResolvedRef.Add(Pair.Key, NativeNodeId);
+			NativeNodeByResolvedRef.Add(PairName, NativeNodeId);
 			NativeNodeByResolvedRef.Add(NativeNodeId, NativeNodeId);
 			TSharedRef<FJsonObject> Node = CloneObject(Source);
 			if (Workspace)
 			{
-				FString Token = Pair.Key;
+				FString Token = PairName;
 				Token.ReplaceInline(TEXT("~"), TEXT("~0"));
 				Token.ReplaceInline(TEXT("/"), TEXT("~1"));
 				Workspace->AttachInlinePropertySources(GraphUnit->GetUnitId(), TEXT("/nodes/") + Token, *Node);
@@ -1097,7 +1105,7 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 const TCHAR* Field = !(*Position)->TryGetNumberField(TEXT("x"), X) ? TEXT("x") : TEXT("y");
 					OutError = GraphAuthoringFailure(TEXT("pcg_semantic_node_position_invalid"), TEXT("The semantic node position requires numeric x and y coordinates."),
 						FString(TEXT("/pos/")) + Field, (*Position)->TryGetField(Field), MakeShared<FJsonValueString>(TEXT("a number")));
-					OutError.CandidateName = Pair.Key;
+					OutError.CandidateName = PairName;
 					UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Node, TEXT("pos"));
 					return false;
 				}
@@ -1114,22 +1122,23 @@ const TCHAR* Field = !(*Position)->TryGetNumberField(TEXT("x"), X) ? TEXT("x") :
 			Nodes->SetObjectField(NativeNodeId, Node);
 		}
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*SemanticEdges)->Values)
+		for (const auto& Pair : (*SemanticEdges)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const TSharedPtr<FJsonObject> Source = Pair.Value.IsValid()
 				&& Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
 			FString Operation;
 			if (!Source.IsValid())
 			{
 				OutError = GraphAuthoringFailure(TEXT("pcg_semantic_edge_invalid"), TEXT("The semantic edge declaration must be an object."),
-					TEXT("/edges/") + PointerToken(Pair.Key), Pair.Value, MakeShared<FJsonValueString>(TEXT("an edge object")));
-				OutError.CandidateName = Pair.Key;
+					TEXT("/edges/") + PointerToken(PairName), Pair.Value, MakeShared<FJsonValueString>(TEXT("an edge object")));
+				OutError.CandidateName = PairName;
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *GraphState, TEXT("edges"));
 				return false;
 			}
 			if (Workspace)
 			{
-				FString Token = Pair.Key;
+				FString Token = PairName;
 				Token.ReplaceInline(TEXT("~"), TEXT("~0"));
 				Token.ReplaceInline(TEXT("/"), TEXT("~1"));
 				Workspace->AttachInlinePropertySources(GraphUnit->GetUnitId(), TEXT("/edges/") + Token, *Source);
@@ -1139,7 +1148,7 @@ const TCHAR* Field = !(*Position)->TryGetNumberField(TEXT("x"), X) ? TEXT("x") :
 			const TSharedPtr<FJsonObject>* From = nullptr;
 			const TSharedPtr<FJsonObject>* To = nullptr;
 			FString FromRef, FromPin, ToRef, ToPin;
-			if (!ReadEdgeEndpoints(*Source, TEXT("pcg_semantic_edge_endpoint_invalid"), Pair.Key, From, To, FromRef, FromPin, ToRef, ToPin, OutError)) return false;
+			if (!ReadEdgeEndpoints(*Source, TEXT("pcg_semantic_edge_endpoint_invalid"), PairName, From, To, FromRef, FromPin, ToRef, ToPin, OutError)) return false;
 			const FString FromNode = NativeNodeByResolvedRef.FindRef(FromRef);
 			const FString ToNode = NativeNodeByResolvedRef.FindRef(ToRef);
 			if (FromNode.IsEmpty() || ToNode.IsEmpty())
@@ -1148,7 +1157,7 @@ const TCHAR* Field = !(*Position)->TryGetNumberField(TEXT("x"), X) ? TEXT("x") :
 				OutError = GraphAuthoringFailure(TEXT("pcg_semantic_edge_node_unresolved"), TEXT("The semantic edge references a node that did not resolve to an active native node."),
 					FString(TEXT("/")) + Side + TEXT("/node"), MakeShared<FJsonValueString>(FromNode.IsEmpty() ? FromRef : ToRef),
 					MakeShared<FJsonValueString>(TEXT("an active resolved node reference")));
-				OutError.CandidateName = Pair.Key;
+				OutError.CandidateName = PairName;
 				UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Source, TEXT("edge_prepare"), FString(), Side);
 				return false;
 			}

@@ -4547,7 +4547,7 @@ namespace UE::UAI::DomainAdapters::AssetDataSimpleEffect
 			if (Kind == ECoreAssetKind::SoundConcurrency
 				&& FieldId == TEXT("concurrency"))
 			{
-				FSoundConcurrencySettings Settings;
+				FSoundConcurrencySettings Settings = GetDefault<USoundConcurrency>()->Concurrency;
 				return TryParseConcurrencySettings(
 						Requested,
 						Settings, FieldId, OutError)
@@ -4915,8 +4915,8 @@ namespace UE::UAI::DomainAdapters::AssetDataSimpleEffect
 		TArray<TWeakObjectPtr<USoundClass>> NewSoundClassChildren;
 		TArray<FSoundClassNodeSnapshot> SoundClassSnapshots;
 
-		FSoundConcurrencySettings OriginalConcurrency;
-		FSoundConcurrencySettings NewConcurrency;
+		TOptional<FSoundConcurrencySettings> OriginalConcurrency;
+		TOptional<FSoundConcurrencySettings> NewConcurrency;
 
 		TArray<FSoundClassAdjuster> OriginalSoundMixModifiers;
 		TArray<FSoundClassAdjuster> NewSoundMixModifiers;
@@ -5227,7 +5227,7 @@ namespace UE::UAI::DomainAdapters::AssetDataSimpleEffect
 				|| !TryRequireChangeValue(*Settings, OutError)
 				|| !TryParseConcurrencySettings(
 					*Settings->CanonicalValue,
-					Data->NewConcurrency, Settings->FieldId, OutError))
+					Data->NewConcurrency.GetValue(), Settings->FieldId, OutError))
 			{
 				return false;
 			}
@@ -5891,7 +5891,7 @@ namespace UE::UAI::DomainAdapters::AssetDataSimpleEffect
                         TEXT("The apply target does not have the prepared asset type."), TEXT("target"),
                         ObjectClassValue(Target), MakeShared<FJsonValueString>(USoundConcurrency::StaticClass()->GetPathName())));
 				Concurrency->Modify();
-				Concurrency->Concurrency = Data.NewConcurrency;
+				Concurrency->Concurrency = Data.NewConcurrency.GetValue();
 				Concurrency->PostEditChange();
 				break;
 			}
@@ -6139,7 +6139,7 @@ namespace UE::UAI::DomainAdapters::AssetDataSimpleEffect
                     return false;
                 }
 				Concurrency->Concurrency =
-					Data.OriginalConcurrency;
+					Data.OriginalConcurrency.GetValue();
 				Concurrency->PostEditChange();
 				break;
 			}

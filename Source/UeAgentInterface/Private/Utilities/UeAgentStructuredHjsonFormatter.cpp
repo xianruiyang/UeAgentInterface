@@ -1,4 +1,5 @@
 #include "Utilities/UeAgentStructuredHjsonFormatter.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/UeAgentNativeNumberFormat.h"
 
 #include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
@@ -211,7 +212,31 @@ namespace
 		return FString::ChrN(FMath::Max(0, Level * 2), TEXT(' '));
 	}
 
-	static int64 EscapedQuotedStringLength(const FString& Value, int64 StopAt = MAX_int64)
+	static bool IsHjsonBareKey(FStringView Key)
+	{
+		if (Key.IsEmpty())
+		{
+			return false;
+		}
+
+		const TCHAR First = Key[0];
+		if (!IsAsciiAlpha(First) && First != TEXT('_'))
+		{
+			return false;
+		}
+
+		for (int32 Index = 1; Index < Key.Len(); ++Index)
+		{
+			const TCHAR Ch = Key[Index];
+			if (!IsAsciiAlpha(Ch) && !IsAsciiDigit(Ch) && Ch != TEXT('_'))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	static int64 EscapedQuotedStringLength(FStringView Value, int64 StopAt = MAX_int64)
 	{
 		int64 Length = 2;
 		for (const TCHAR Ch : Value)
@@ -280,11 +305,11 @@ namespace
 	};
 
 	using FOrderedObjectKeys = TArray<FOrderedObjectKey, TInlineAllocator<16>>;
-	struct FJsonKeyRefs : DefaultKeyFuncs<const FString*>
+	struct FJsonKeyRefs : DefaultKeyFuncs<FStringView>
 	{
-		// Keep TSet<FString>'s original comparison/hash, borrowing only storage.
-		static bool Matches(const FString* A, const FString* B) { return *A == *B; }
-		static uint32 GetKeyHash(const FString* Key) { return GetTypeHash(*Key); }
+		// FString keys compare without case. Borrow the native name storage, including shared strings.
+		static bool Matches(FStringView A, FStringView B) { return A.Equals(B, ESearchCase::IgnoreCase); }
+		static uint32 GetKeyHash(FStringView Key) { return GetTypeHash(Key); }
 	};
 
 	// A borrowed view keeps both supported inputs on the same writer and accounting path.
@@ -365,13 +390,23 @@ namespace
 		bool TryGetString(FString& Out) const { if (Canonical) { Out = Canonical->GetLexeme(); return Type == EJson::Number; } return Json && Json->TryGetString(Out); }
 		SIZE_T GetMemoryFootprint() const { return BorrowedKind == EBorrowed::Text ? sizeof(FString) + static_cast<const FString*>(Borrowed)->GetAllocatedSize() : Canonical ? sizeof(FCanonical) + Canonical->GetText().GetAllocatedSize() + Canonical->GetLexeme().GetAllocatedSize() : Json->GetMemoryFootprint(); }
 		int32 NumFields() const { return BorrowedKind == EBorrowed::Object ? BorrowedObject().Fields.Num() : BorrowedKind == EBorrowed::Entries ? BorrowedEntries().Num() : BorrowedKind == EBorrowed::Values ? BorrowedValues().Num() : Canonical ? Canonical->GetObjectItems().Num() : JsonObject->Values.Num(); }
-		void GetKeys(FOrderedObjectKeys& Out) const
+		void GetKeys(FOrderedObjectKeys& Out, TArray<FString>& SharedNames) const
 		{
 			if (BorrowedKind == EBorrowed::Object) { for (const auto& Field : BorrowedObject().Fields) Out.Emplace(Field.Key, &Field); }
 			else if (BorrowedKind == EBorrowed::Entries) { for (const auto& Field : BorrowedEntries()) { Out.Emplace(&Field.Key); Out.Last().Entry = &Field; } }
 			else if (BorrowedKind == EBorrowed::Values) { for (const auto& Field : BorrowedValues()) Out.Add(&Field.Key); }
 			else if (Canonical) { for (const auto& Field : Canonical->GetObjectItems()) { Out.Add(&Field.Key); } }
-			else { for (const auto& Field : JsonObject->Values) { Out.Add(&Field.Key); } }
+			else
+			{
+#if defined(UE_JSONOBJECT_LEGACY_STRING_KEYS) && !UE_JSONOBJECT_LEGACY_STRING_KEYS
+				// Keep converted names alive for all queued writer tasks. Reserve first so pointers stay stable.
+				SharedNames.Reset(JsonObject->Values.Num());
+				for (const auto& Field : JsonObject->Values)
+					Out.Add(&SharedNames.Add_GetRef(UaiJson::Name(Field.Key)));
+#else
+				for (const auto& Field : JsonObject->Values) Out.Add(&Field.Key);
+#endif
+			}
 		}
 		FWriterNodeView FindField(const FString& Key) const
 		{
@@ -402,7 +437,7 @@ namespace
 				return Begin < Fields.Num() && Fields[Begin].Key.Equals(Key, ESearchCase::CaseSensitive)
 					? FWriterNodeView(Fields[Begin].Value.Get()) : FWriterNodeView();
 			}
-			return FWriterNodeView(JsonObject->Values.FindRef(Key).Get(), Subtrees);
+			return FWriterNodeView(UaiJson::FindRef(JsonObject->Values, Key).Get(), Subtrees);
 		}
 		FWriterNodeView FindField(const FOrderedObjectKey& Key) const
 		{
@@ -430,12 +465,12 @@ namespace
 	struct FWriterNodeView::FFields
 	{
 		FWriterNodeView Object;
-		struct FField { const FString& Key; FWriterNodeView Value; };
+		struct FField { FStringView Key; FWriterNodeView Value; };
 		struct FIterator
 		{
 			FWriterNodeView Object;
 			int32 Index;
-			TOptional<TMap<FString, TSharedPtr<FJsonValue>>::TConstIterator> JsonIterator;
+			TOptional<UaiJson::FFields::TConstIterator> JsonIterator;
 			TOptional<FBorrowedValues::TConstIterator> ValuesIterator;
 			FIterator(FWriterNodeView InObject, int32 InIndex) : Object(InObject), Index(InIndex)
 			{
@@ -597,6 +632,7 @@ namespace
 		struct FObjectAnalysis : FContainerAnalysis
 		{
 			FOrderedObjectKeys Keys;
+			TArray<FString> SharedNames;
 		};
 		struct FArrayAnalysis : FContainerAnalysis
 		{
@@ -1350,14 +1386,14 @@ namespace
 				return false;
 			}
 			int64 KeyChars = 0;
-			TSet<const FString*, FJsonKeyRefs, TInlineSetAllocator<16>> JsonKeys;
+			TSet<FStringView, FJsonKeyRefs, TInlineSetAllocator<16>> JsonKeys;
 			if (ResourceTracker.Tracker || (Options && Options->bRequireJsonCompatibleObjectKeys))
 			for (const auto& Field : Object->Fields())
 			{
 				if (Options && Options->bRequireJsonCompatibleObjectKeys) {
-					bool bDuplicate = false; JsonKeys.Add(&Field.Key, &bDuplicate);
+					bool bDuplicate = false; JsonKeys.Add(Field.Key, &bDuplicate);
 					if (bDuplicate) {
-						SetWriteError(TEXT("canonical_json_object_key_collision"), AppendJsonPointer(JsonPointer, Field.Key),
+						SetWriteError(TEXT("canonical_json_object_key_collision"), AppendJsonPointer(JsonPointer, FString(Field.Key)),
 							TEXT("The projected JSON object contains a duplicate member key."));
 						return false;
 					}
@@ -1391,7 +1427,7 @@ namespace
 			if (ResourceTracker.Tracker) for (const auto& Field : Object->Fields())
 			{
 				const int64 CanonicalKeyChars =
-					FUeAgentStructuredHjsonFormatter::IsBareKey(Field.Key)
+					IsHjsonBareKey(Field.Key)
 					? Field.Key.Len()
 					: EscapedQuotedStringLength(Field.Key);
 				if (!ChargeCanonicalTextResources(
@@ -1413,7 +1449,7 @@ namespace
 			auto& Summary = ObjectAnalysis.FindOrAdd(Identity);
 			auto& Keys = Summary.Keys;
 			Keys.Reset();
-			Object->GetKeys(Keys);
+			Object->GetKeys(Keys, Summary.SharedNames);
 			bool bSorted = Object.Canonical != nullptr;
 			if (Object.BorrowedKind == FWriterNodeView::EBorrowed::Object
 				|| Object.BorrowedKind == FWriterNodeView::EBorrowed::Entries) {
@@ -1509,7 +1545,7 @@ namespace
 				{
 					const int32 KeyLength = static_cast<int32>(FMath::Min<int64>(
 						InlineContainerCharacterLimit + 1,
-						FUeAgentStructuredHjsonFormatter::IsBareKey(Field.Key)
+						IsHjsonBareKey(Field.Key)
 						? Field.Key.Len()
 						: EscapedQuotedStringLength(Field.Key, InlineContainerCharacterLimit + 1)));
 					Length = static_cast<int32>(FMath::Min<int64>(
@@ -2787,26 +2823,7 @@ bool FUeAgentStructuredHjsonFormatter::TryWriteValue(
 
 bool FUeAgentStructuredHjsonFormatter::IsBareKey(const FString& Key)
 {
-	if (Key.IsEmpty())
-	{
-		return false;
-	}
-
-	const TCHAR First = Key[0];
-	if (!IsAsciiAlpha(First) && First != TEXT('_'))
-	{
-		return false;
-	}
-
-	for (int32 Index = 1; Index < Key.Len(); ++Index)
-	{
-		const TCHAR Ch = Key[Index];
-		if (!IsAsciiAlpha(Ch) && !IsAsciiDigit(Ch) && Ch != TEXT('_'))
-		{
-			return false;
-		}
-	}
-	return true;
+	return IsHjsonBareKey(Key);
 }
 
 bool FUeAgentStructuredHjsonFormatter::IsBareString(const FString& Value)

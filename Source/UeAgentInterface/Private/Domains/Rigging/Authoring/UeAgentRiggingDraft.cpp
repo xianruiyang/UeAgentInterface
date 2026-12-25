@@ -1,5 +1,10 @@
 #include "Domains/Rigging/Authoring/UeAgentRiggingDraft.h"
-#include "ControlRigBlueprint.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "UeAgentEditDiscovery.h"
+#include "Domains/Rigging/UeAgentControlRigAssetAccess.h"
+#include "Composition/GraphCompound/UeAgentCompileReadback.h"
+#include "UeAgentJsonFields.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "Domains/Rigging/Authoring/UeAgentRiggingAuthoringApplyProvider.h"
 #include "Domains/Rigging/Authoring/UeAgentRiggingAuthoringRegistration.h"
 #include "Domains/Rigging/Authoring/UeAgentRiggingAuthoringState.h"
@@ -22,9 +27,7 @@ using FObject = TSharedPtr<FJsonObject>;
 using FValue = TSharedPtr<FJsonValue>;
 bool Fail(FIssue& Issue, const Contract::FDiagnostic& Error)
 {
-	Issue.Code = Error.Code;
-	Issue.Message = Error.PublicMessage;
-	return false;
+	return NativeDraftError(Issue, Error);
 }
 
 // RigVM's capture already provides stable node names and escaped pin aliases.
@@ -107,7 +110,7 @@ bool ResolveGraphs(FJsonObject& Document, const FJsonObject& Before, const TArra
 		TArray<FDocumentEdit> Local;
 		for (const auto& Edit : Edits)
 		{
-			if (Edit.Key.Num() < 4 || Edit.Key[0] != TEXT("graphs") || Edit.Key[1] != TEXT("graphs") || Edit.Key[2] != Pair.Key) continue;
+			if (Edit.Key.Num() < 4 || Edit.Key[0] != TEXT("graphs") || Edit.Key[1] != TEXT("graphs") || Edit.Key[2] != UaiJson::Name(Pair.Key)) continue;
 			auto Change = Edit;
 			Change.Key.RemoveAt(0, 3);
 			Local.Add(MoveTemp(Change));
@@ -147,6 +150,8 @@ public:
 		{
 			Result.State = TEXT("saved");
 			Result.PackageIdentity = Actual.Asset->GetOutermost()->GetPersistentGuid();
+			if (Request.Kind == EAssetKind::ControlRig)
+				Result.Readback = UeAgentCompileReadback::AfterBatch(Request.AssetPath);
 		}
 		else
 		{
@@ -163,6 +168,15 @@ class FRigDraft final : public FNativeDocumentDraft
 public:
 	FRigDraft(const TCHAR* Type, const TCHAR* Label, UClass* Class, EAssetKind InKind)
 		: FNativeDocumentDraft(Type, Label, TEXT("rig.hjson"), Class), Kind(InKind) {}
+	TArray<FDocumentCollection> Collections() const override
+	{
+		if (Kind!=EAssetKind::ControlRig) return {FDocumentCollection::Properties(ShardedEntry())};
+		return {
+			FDocumentCollection::Properties(ShardedEntry()),
+			{ShardedEntry(),{TEXT("graphs"),TEXT("graphs")},TEXT("graph"),false,TEXT("name")},
+			{ShardedEntry(),{TEXT("graphs"),TEXT("graphs"),TEXT("*"),TEXT("nodes")},TEXT("node"),true,TEXT("name")}
+		};
+	}
 private:
 	EAssetKind Kind;
 	UeAgentDetailsAuthoringService::FCapturePolicy PropertyPolicy() const
@@ -190,11 +204,12 @@ bool Query(const FTarget& Target, const FJsonObject& Request, const TArray<FStri
 		Key[0]!=TEXT("graphs") || Key[1]!=TEXT("graphs") || Key[3]!=TEXT("nodes"))
 		return QueryWithRootProperties(Target, Request, Key, Draft, Out, Issue, PropertyPolicy());
 	TSharedPtr<IDraftDeclaration> Declaration;
-	auto* Rig=Cast<UControlRigBlueprint>(Native(Target,Declaration,Issue));
+	auto* Rig=Native(Target,Declaration,Issue);
 	if (!Rig) return false;
 	Out=MakeShared<FJsonObject>();
 	TArray<FValue> Rows;
-	if (!Rig->GetDefaultModel() || Rig->GetDefaultModel()->GetNodePath()!=Key[2])
+	auto* Model=UeAgentRigAccess::DefaultModel(Rig);
+		if (!Model || Model->GetNodePath()!=Key[2])
 	{
 		Out->SetStringField(TEXT("pending"),TEXT("The native RigVM creation menu requires the default model."));
 		Out->SetArrayField(TEXT("items"),Rows);
@@ -232,11 +247,10 @@ bool Query(const FTarget& Target, const FJsonObject& Request, const TArray<FStri
 				const FObject* Next=nullptr;
 				Existing=Existing && Existing->TryGetObjectField(Part,Next) ? Next->Get() : nullptr;
 			}
-			FString Name=Candidate.Name;
-			for (int32 N=2; Existing && Existing->HasField(Name); ++N) Name=Candidate.Name+FString::FromInt(N);
-			auto Entry=MakeShared<FJsonObject>(); Entry->SetObjectField(Name,Node);
-			Row->SetObjectField(TEXT("entry"),Entry);
-			if (auto At=Request.TryGetField(TEXT("at"))) Row->SetField(TEXT("into"),At);
+			const FString Name=AvailableKey(Candidate.Name,{},[&](const FString& Id){return Existing && Existing->HasField(Id);});
+			const FObject* At=nullptr;
+			Request.TryGetObjectField(TEXT("at"),At);
+			SetCandidateEntry(*Row,At ? *At : nullptr,Name,Node);
 		}
 		Rows.Add(MakeShared<FJsonValueObject>(Row));
 	}
@@ -278,6 +292,9 @@ bool Query(const FTarget& Target, const FJsonObject& Request, const TArray<FStri
 void RegisterRigDrafts()
 {
 	RegisterProvider(MakeShared<FRigDraft>(TEXT("control_rig"), TEXT("Control Rig"), UControlRigBlueprint::StaticClass(), EAssetKind::ControlRig));
+	#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	RegisterProvider(MakeShared<FRigDraft>(TEXT("control_rig_runtime"), TEXT("Control Rig"), UControlRigRuntimeAsset::StaticClass(), EAssetKind::ControlRig));
+#endif
 	RegisterProvider(MakeShared<FRigDraft>(TEXT("ik_rig"), TEXT("IK Rig"), UIKRigDefinition::StaticClass(), EAssetKind::IKRig));
 	RegisterProvider(MakeShared<FRigDraft>(TEXT("ik_retargeter"), TEXT("IK Retargeter"), UIKRetargeter::StaticClass(), EAssetKind::IKRetargeter));
 }

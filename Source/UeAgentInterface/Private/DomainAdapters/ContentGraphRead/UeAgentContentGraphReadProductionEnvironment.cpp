@@ -1,4 +1,6 @@
 #include "DomainAdapters/ContentGraphRead/UeAgentContentGraphReadProductionEnvironment.h"
+#include "Utilities/UeAgentCascadeTypes.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "DomainAdapters/EditorProject/UeAgentSettingsAuthoring.h"
@@ -49,7 +51,7 @@
 #include "BehaviorTreeGraphNode_Root.h"
 #include "Blueprint/WidgetTree.h"
 #include "Components/Widget.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "Core/Contract/UeAgentCommandJson.h"
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
@@ -225,7 +227,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 			if (Owner.GetClass()->GetPathName() == TEXT("/Script/Engine.TextureRenderTarget2D")) return TEXT("render_target");
 			if (Owner.GetClass()->GetPathName() == TEXT("/Script/Engine.RuntimeVirtualTexture")) return TEXT("runtime_virtual_texture");
 			if (Owner.IsA<UStreamableSparseVolumeTexture>()) return TEXT("sparse_volume_texture");
-			if (Owner.GetClass()->GetPathName() == TEXT("/Script/Engine.SubUVAnimation")) return TEXT("subuv_animation");
+			if (Owner.GetClass()->GetPathName() == UeAgentCascade::SubUVAnimation) return TEXT("subuv_animation");
 			if (Owner.GetClass()->GetPathName() == TEXT("/Script/Engine.TextureCollection")) return TEXT("texture_collection");
 			if (Owner.GetClass()->GetPathName() == TEXT("/Script/Engine.Texture2D")) return TEXT("texture_2d");
 			if (Owner.GetClass()->GetPathName() == TEXT("/Script/Engine.SoundWave")) return TEXT("sound_wave");
@@ -424,7 +426,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 						return Fail(OutError, CaptureFact(TEXT("content_graph_read_json_object_missing"), TEXT("Captured JSON value declares an object but has no object payload."), TEXT("/"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)));
 					}
 					TArray<FString> Keys;
-					Object->Values.GetKeys(Keys);
+					UaiJson::GetKeys(Object->Values, Keys);
 					Keys.Sort();
 					TArray<TPair<
 						FString,
@@ -433,7 +435,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					{
 						FUeAgentCanonicalValuePtr Canonical;
 						if (!TryCanonicalValue(
-							Object->Values.FindChecked(Key),
+							UaiJson::FindChecked(Object->Values, Key),
 							Resources,
 							Canonical,
 							OutError))
@@ -1099,15 +1101,16 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				if (Interfaces) Interfaces->TryGetObjectField(TEXT("nodes"), InterfaceNodes);
 				for (const auto& Entry : VisibleNodes->Values)
 				{
-					ON_SCOPE_EXIT { SupplementCaptureOwner(OutError, Graph.GetPathName(), TEXT("/nodes"), Entry.Key); };
+					const FString& EntryFieldKey = UaiJson::Name(Entry.Key);
+					ON_SCOPE_EXIT { SupplementCaptureOwner(OutError, Graph.GetPathName(), TEXT("/nodes"), EntryFieldKey); };
 					const TSharedPtr<FJsonObject> Source = SourceNodes->GetObjectField(Entry.Key);
 					FString SourceId;
 					Source->TryGetStringField(TEXT("id"), SourceId);
 					UPCGNode* Node = NativeNodes.FindRef(SourceId);
-					if (!Node) return Fail(OutError, CaptureFact(TEXT("content_graph_read_pcg_node_missing"), TEXT("Projected PCG node has no matching native node."), TEXT("/nodes/") + Entry.Key, MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), SourceId));
+					if (!Node) return Fail(OutError, CaptureFact(TEXT("content_graph_read_pcg_node_missing"), TEXT("Projected PCG node has no matching native node."), TEXT("/nodes/") + EntryFieldKey, MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), SourceId));
 					CapturedNodes.Add(SourceId);
 					const TSharedRef<FJsonObject> State = Entry.Value->AsObject().ToSharedRef();
-					State->SetStringField(TEXT("name"), Entry.Key);
+					State->SetStringField(TEXT("name"), EntryFieldKey);
 					if (UPCGSettings* Settings = Node->GetSettings())
 					{
 						const FText Title = Settings->GetDefaultNodeTitle();
@@ -1125,7 +1128,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					}
 					Item->ItemKind = TEXT("pcg_node");
 					Item->SemanticIdentity = SemanticIdentity(TEXT("uai.semantic.pcg.node"),
-						{{TEXT("public_name"), Entry.Key}, {TEXT("node_id"), SourceId}}, TEXT("item"));
+						{{TEXT("public_name"), EntryFieldKey}, {TEXT("node_id"), SourceId}}, TEXT("item"));
 					if (!TryCanonicalObject(State, Resources, Item->State, OutError)) return false;
 				}
 			}
@@ -1273,7 +1276,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					const TSharedPtr<FJsonObject>* Interface = nullptr;
 					if (Node.Value.IsValid() && Node.Value->Type == EJson::Object
 						&& Node.Value->AsObject()->TryGetObjectField(TEXT("pin_interface"), Interface))
-						InterfacesById.Add(Node.Key, *Interface);
+						InterfacesById.Add(UaiJson::Name(Node.Key), *Interface);
 				}
 			}
 			TMap<FString, TSharedPtr<FJsonObject>> StatesById;
@@ -1472,7 +1475,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					auto State = MakeShared<FJsonObject>();
 					State->Values = Node.Value->AsObject()->Values;
 					State->RemoveField(TEXT("id"));
-					State->SetStringField(TEXT("name"), Node.Key);
+					State->SetStringField(TEXT("name"), UaiJson::Name(Node.Key));
 					NodeStates.Add(SourceId, MoveTemp(State));
 				}
 			}
@@ -2491,20 +2494,21 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				OutCapture.Containers.Add(MoveTemp(Container));
 				const auto Rows = VisibleJson->AsObject(), Sources = SourceJson->AsObject();
 				TMap<FString, FString> IdByName;
-				for (const auto& Row : Rows->Values) IdByName.Add(Row.Key, Sources->GetObjectField(Row.Key)->GetStringField(TEXT("id")));
+				for (const auto& Row : Rows->Values) IdByName.Add(UaiJson::Name(Row.Key), Sources->GetObjectField(Row.Key)->GetStringField(TEXT("id")));
 				for (const auto& Row : Rows->Values)
 				{
+					const FString& RowName = UaiJson::Name(Row.Key);
 					const auto State = Row.Value->AsObject().ToSharedRef();
 					const auto Native = Sources->GetObjectField(Row.Key);
-					const FString Id = IdByName.FindChecked(Row.Key);
+					const FString Id = IdByName.FindChecked(RowName);
 					FString Parent; State->TryGetStringField(TEXT("parent"), Parent);
 					FUeAgentContentGraphItem Item;
 					Item.ItemId = Id; Item.OwnerId = Parent.IsEmpty() ? ContainerId : IdByName.FindRef(Parent); Item.ContainerId = ContainerId;
 					Item.ItemKind = TEXT("smart_object_") + Native->GetStringField(TEXT("kind"));
 					Native->TryGetStringField(TEXT("class_path"), Item.ClassPath); Item.Order = Native->GetIntegerField(TEXT("index"));
 					Item.SemanticIdentity = SemanticIdentity(UeAgentSmartObjectAuthoring::ItemSemanticId,
-						{{TEXT("asset_path"), OwnerId}, {TEXT("graph_name"), TEXT("main")}, {TEXT("node_id"), Id}, {TEXT("public_name"), Row.Key}}, TEXT("item"));
-					State->SetStringField(TEXT("name"), Row.Key);
+						{{TEXT("asset_path"), OwnerId}, {TEXT("graph_name"), TEXT("main")}, {TEXT("node_id"), Id}, {TEXT("public_name"), RowName}}, TEXT("item"));
+					State->SetStringField(TEXT("name"), RowName);
 					if (!TryCanonicalObject(State, Resources, Item.State, OutError)) return false;
 					ItemIds.Add(Id); OutCapture.Items.Add(MoveTemp(Item));
 				}
@@ -2701,7 +2705,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				OutCapture.Containers.Add(MoveTemp(Container));
 				const auto Sources = SourceJson->AsObject(), Rows = VisibleJson->AsObject();
 				TMap<FString, FString> IdByName;
-				for (const auto& Row : Rows->Values) IdByName.Add(Row.Key, Sources->GetObjectField(Row.Key)->GetStringField(TEXT("id")));
+				for (const auto& Row : Rows->Values) IdByName.Add(UaiJson::Name(Row.Key), Sources->GetObjectField(Row.Key)->GetStringField(TEXT("id")));
 				auto AddReference = [&](const FString& Id, const FString& Kind, const FString& From, const FString& To,
 					const TSharedRef<FJsonObject>& State) {
 					FUeAgentContentGraphRelation Relation;
@@ -2714,10 +2718,11 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				};
 				for (const auto& Row : Rows->Values)
 				{
+					const FString& RowName = UaiJson::Name(Row.Key);
 					const auto State = Row.Value->AsObject().ToSharedRef();
 					const auto Native = Sources->GetObjectField(Row.Key);
-					State->SetStringField(TEXT("name"), Row.Key);
-					const FString Id = IdByName.FindChecked(Row.Key);
+					State->SetStringField(TEXT("name"), RowName);
+					const FString Id = IdByName.FindChecked(RowName);
 					FString Parent; State->TryGetStringField(TEXT("parent"), Parent);
 					FUeAgentContentGraphItem Item;
 					Item.ItemId = Id; Item.ContainerId = TreeId; Item.OwnerId = Parent.IsEmpty() ? TreeId : IdByName.FindChecked(Parent);
@@ -2727,18 +2732,18 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					if (Native->TryGetStringField(TEXT("node_type"), NodeType) && !NodeType.IsEmpty()) Item.ClassPath = NodeType;
 					Item.Order = Native->GetIntegerField(TEXT("index"));
 					Item.SemanticIdentity = SemanticIdentity(UeAgentStateTreeAuthoring::ItemSemanticId,
-						{{TEXT("asset_path"), OwnerId}, {TEXT("graph_name"), TEXT("main")}, {TEXT("node_id"), Id}, {TEXT("public_name"), Row.Key}}, TEXT("item"));
+						{{TEXT("asset_path"), OwnerId}, {TEXT("graph_name"), TEXT("main")}, {TEXT("node_id"), Id}, {TEXT("public_name"), RowName}}, TEXT("item"));
 					if (!TryCanonicalObject(State, Resources, Item.State, OutError)) return false;
 					ItemIds.Add(Id); OutCapture.Items.Add(MoveTemp(Item));
 					if (!Parent.IsEmpty())
 					{
 						const auto Reference = MakeShared<FJsonObject>();
-						Reference->SetStringField(TEXT("from"), Parent); Reference->SetStringField(TEXT("to"), Row.Key);
+						Reference->SetStringField(TEXT("from"), Parent); Reference->SetStringField(TEXT("to"), RowName);
 						if (!AddReference(TEXT("parent:") + Id, TEXT("state_tree_parent"), IdByName.FindChecked(Parent), Id, Reference)) return false;
 					}
 					for (const TCHAR* Field : {TEXT("target"), TEXT("linked_state")})
 					{
-						FString To, From = Row.Key;
+						FString To, From = RowName;
 						if (!State->TryGetStringField(Field, To) || To.IsEmpty()) continue;
 						if (State->HasField(TEXT("source"))) From = State->GetStringField(TEXT("source"));
 						if (!AddReference(FString(Field) + TEXT(":") + Id, TEXT("state_tree_reference"), IdByName.FindChecked(From), IdByName.FindChecked(To), State)) return false;
@@ -2892,16 +2897,17 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				TMap<FString, FString> IdByName;
 				for (const auto& Entry : Rows->Values)
 				{
+					const FString& EntryFieldKey = UaiJson::Name(Entry.Key);
 					const TSharedPtr<FJsonObject>* Source = nullptr;
 					FString Id;
 					if (!Sources->TryGetObjectField(Entry.Key, Source))
-						return Fail(OutError, CaptureFact(TEXT("ai_graph_read_node_binding_missing"), TEXT("Projected graph node has no captured source record."), TEXT("/nodes"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), Entry.Key));
+						return Fail(OutError, CaptureFact(TEXT("ai_graph_read_node_binding_missing"), TEXT("Projected graph node has no captured source record."), TEXT("/nodes"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), EntryFieldKey));
 					if (!(*Source)->TryGetStringField(TEXT("id"), Id))
-						return Fail(OutError, CaptureFact(TEXT("ai_graph_read_node_binding_missing"), TEXT("Captured graph node requires a string id."), TEXT("/nodes/") + Entry.Key + TEXT("/id"), (*Source)->TryGetField(TEXT("id")), MakeShared<FJsonValueString>(TEXT("string id"))));
+						return Fail(OutError, CaptureFact(TEXT("ai_graph_read_node_binding_missing"), TEXT("Captured graph node requires a string id."), TEXT("/nodes/") + EntryFieldKey + TEXT("/id"), (*Source)->TryGetField(TEXT("id")), MakeShared<FJsonValueString>(TEXT("string id"))));
 					const FAiGraphQueryNode* Binding = NativeById->Find(Id);
 					if (!Binding || Binding->QueryItemId.IsEmpty())
 						return Fail(OutError, CaptureFact(TEXT("ai_graph_read_node_binding_missing"), TEXT("Projected graph node id has no matching native node."), TEXT("/nodes"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), Id));
-					IdByName.Add(Entry.Key, Id);
+					IdByName.Add(EntryFieldKey, Id);
 				}
 				const auto QueryIdByName = [&](const FString& Name) -> const FString& {
 					return NativeById->FindChecked(IdByName.FindChecked(Name)).QueryItemId;
@@ -2918,9 +2924,10 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				};
 				for (const auto& Entry : Rows->Values)
 				{
-					const FString Id = IdByName.FindChecked(Entry.Key);
+					const FString& EntryFieldKey = UaiJson::Name(Entry.Key);
+					const FString Id = IdByName.FindChecked(EntryFieldKey);
 					const auto State = Entry.Value->AsObject().ToSharedRef();
-					State->SetStringField(TEXT("name"), Entry.Key);
+					State->SetStringField(TEXT("name"), EntryFieldKey);
 					if (Interfaces)
 					{
 						const TSharedPtr<FJsonObject>* Interface = nullptr;
@@ -2930,7 +2937,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					State->TryGetStringField(TEXT("parent"), Parent);
 					if (!Parent.IsEmpty() && !IdByName.Contains(Parent))
 						return Fail(OutError, CaptureFact(TEXT("ai_graph_read_parent_missing"), TEXT("The node parent is absent from its projected graph."),
-							TEXT("/nodes/") + Entry.Key + TEXT("/parent"), MakeShared<FJsonValueString>(Parent), MakeShared<FJsonValueString>(TEXT("existing node name"))));
+							TEXT("/nodes/") + EntryFieldKey + TEXT("/parent"), MakeShared<FJsonValueString>(Parent), MakeShared<FJsonValueString>(TEXT("existing node name"))));
 					const auto& Binding = NativeById->FindChecked(Id);
 					const UObject* Payload = Binding.PropertyObject;
 					FUeAgentContentGraphItem Item;
@@ -2940,7 +2947,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					Item.ClassPath = (Payload ? Payload : Binding.Node)->GetClass()->GetPathName();
 					Item.Order = OutCapture.Items.Num();
 					Item.SemanticIdentity = SemanticIdentity(Domain.NodeSemanticId,
-						{{TEXT("asset_path"), OwnerId}, {TEXT("graph_name"), GraphName}, {TEXT("public_name"), Entry.Key}, {TEXT("node_id"), Id}}, TEXT("item"));
+						{{TEXT("asset_path"), OwnerId}, {TEXT("graph_name"), GraphName}, {TEXT("public_name"), EntryFieldKey}, {TEXT("node_id"), Id}}, TEXT("item"));
 					if (!TryCanonicalObject(State, Resources, Item.State, OutError)) return false;
 					OutCapture.Items.Add(MoveTemp(Item));
 					if (Payload)
@@ -2952,7 +2959,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 					if (!Parent.IsEmpty())
 					{
 						const auto Relation = MakeShared<FJsonObject>();
-						Relation->SetStringField(TEXT("from"), Parent); Relation->SetStringField(TEXT("to"), Entry.Key);
+						Relation->SetStringField(TEXT("from"), Parent); Relation->SetStringField(TEXT("to"), EntryFieldKey);
 						if (!AddRelationState(TEXT("attachment:") + Binding.QueryItemId, Domain.AttachmentKind, QueryIdByName(Parent), Binding.QueryItemId, Relation)) return false;
 					}
 				}
@@ -3073,7 +3080,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				OutCapture.Containers.Add(Container);
 				const auto Rows = State->GetObjectField(TEXT("rows"));
 				TArray<FString> Names;
-				Rows->Values.GetKeys(Names);
+				UaiJson::GetKeys(Rows->Values, Names);
 				Names.Sort();
 				for (const FString& Name : Names)
 				{

@@ -1,4 +1,5 @@
 #include "DomainAdapters/DataTableCurveTable/UeAgentCurveTableAuthoringApply.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
@@ -151,7 +152,8 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 			int32 ReusedRows = 0;
 			for (const auto& Pair : (*Rows)->Values)
 			{
-				const FString RowPath = TEXT("/rows/") + HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key);
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				const FString RowPath = TEXT("/rows/") + HjsonWorkspace::EscapeJsonPointerSegment(PairName);
 				const FName Name(*Pair.Key);
 				if (Name.IsNone() || Names.Contains(Name) || !Pair.Value.IsValid() || Pair.Value->Type != EJson::Object)
 				{
@@ -159,7 +161,7 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 						return Invalid(TEXT("curve_table_row_invalid"),
 							Name.IsNone() ? TEXT("The CurveTable row key resolves to the reserved None name.")
 								: TEXT("Two CurveTable row keys resolve to the same case-insensitive native name."),
-							RowPath, MakeShared<FJsonValueString>(Pair.Key), TEXT("a unique non-None row name"));
+							RowPath, MakeShared<FJsonValueString>(PairName), TEXT("a unique non-None row name"));
 					return Invalid(TEXT("curve_table_row_invalid"), TEXT("The CurveTable row must be an object."),
 						RowPath, Pair.Value, TEXT("object"));
 				}
@@ -188,7 +190,7 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 					return Invalid(TEXT("curve_table_curve_value_invalid"), TEXT("The Curve property requires an object value."),
 						RowPath + TEXT("/properties/Curve/value"), (*Property)->TryGetField(TEXT("value")), TEXT("object"));
 				const FString CurvePointer = TEXT("/rows/")
-					+ HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key)
+					+ HjsonWorkspace::EscapeJsonPointerSegment(PairName)
 					+ TEXT("/properties/Curve/value");
 				TArray<UE::UAI::Contract::FDiagnostic> Issues;
 				bool bApplied;
@@ -358,7 +360,7 @@ namespace UE::UAI::DomainAdapters::DataTableCurveTable
 				const bool bCreate = Request.Input->RequestedOperation == EOperation::Create;
 				FString Path;
 				if (!Request.Input->Target.IsValid() || !Request.Input->Target->TryGetStringField(TEXT("asset_path"), Path))
-					return Fail(Failure, CurveInputFailure(TEXT("curve_table_target_invalid"), TEXT("The CurveTable target requires a string asset_path."), FString(), TEXT("/target/asset_path"), Request.Input->Target.IsValid() ? Request.Input->Target->Values.FindRef(TEXT("asset_path")) : nullptr, MakeShared<FJsonValueString>(TEXT("asset object path"))));
+					return Fail(Failure, CurveInputFailure(TEXT("curve_table_target_invalid"), TEXT("The CurveTable target requires a string asset_path."), FString(), TEXT("/target/asset_path"), Request.Input->Target.IsValid() ? UaiJson::FindRef(Request.Input->Target->Values, TEXT("asset_path")) : nullptr, MakeShared<FJsonValueString>(TEXT("asset object path"))));
 				if (bCreate)
 				{
 					const FString PackageName = FPackageName::ObjectPathToPackageName(Path);

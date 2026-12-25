@@ -1,4 +1,5 @@
 #include "DomainAdapters/WorldRead/UeAgentWorldReadNative.h"
+#include "Misc/EngineVersionComparison.h"
 #include "DomainAdapters/WorldRead/SceneAnalysis/UeAgentSceneAnalysis.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -2183,6 +2184,20 @@ namespace UE::UAI::DomainAdapters::WorldRead
 						ActorName(Actor), ActorName(Reference));
 				}
 
+				#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+				void OnUnsupportedHLODLayer(const IWorldPartitionActorDescInstanceView& Actor,
+					const UHLODLayer* Layer, EHLODLayerUnsupportedReason Reason) override
+				{
+					Add(TEXT("unsupported_hlod_layer"), ActorName(Actor), GetPathNameSafe(Layer));
+				}
+				void OnRejectedActorDescViewMutator(const IWorldPartitionActorDescInstanceView& Actor,
+					const FActorDescViewMutator&, EActorDescViewMutatorRejectedReason Reason) override
+				{
+					Add(TEXT("rejected_actor_desc_override"), ActorName(Actor),
+						Reason == EActorDescViewMutatorRejectedReason::DivergesClusterRuntimeGrid
+							? TEXT("runtime_grid") : TEXT("is_spatially_loaded"));
+				}
+#endif
 				void OnInvalidHLODLayer(
 					const IWorldPartitionActorDescInstanceView& Actor) override
 				{

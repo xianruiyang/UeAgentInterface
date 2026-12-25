@@ -1,4 +1,5 @@
 #include "Domains/Fab/UeAgentFabCatalog.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
 #include "GenericPlatform/GenericPlatformHttp.h"
@@ -192,7 +193,7 @@ FCatalogRequest::EStep FCatalogRequest::Fail(const TCHAR* Code, const FString& R
     if (!Property.IsEmpty())
     {
         Error.Source.JsonPath = TEXT("/") + Property;
-        if (const auto* Actual = Params->Values.Find(Property)) Error.ActualValue = *Actual;
+        if (const auto* Actual = UaiJson::Find(Params->Values, Property)) Error.ActualValue = *Actual;
     }
     Error.SuggestedFix = TEXT("Use fab.categories for native filters and fab.search for exact names/selectors; retry the same query after resolving any Fab access error.");
     return EStep::Failed;
@@ -232,7 +233,7 @@ FCatalogRequest::EStep FCatalogRequest::BeginSearch()
     {
         FString CategoryType;
         for (const auto& Root : Cache.CategoryTree->Values)
-            if (Root.Value->Type == EJson::Array && FindCategory(Root.Value->AsArray(), Category)) CategoryType = Root.Key;
+            if (Root.Value->Type == EJson::Array && FindCategory(Root.Value->AsArray(), Category)) CategoryType = UaiJson::Name(Root.Key);
         if (CategoryType.IsEmpty()) return Fail(TEXT("fab_category_not_found"), TEXT("Unknown Fab category: ") + Category, TEXT("category"));
         if (!Type.IsEmpty() && Type != CategoryType)
             return Fail(TEXT("fab_category_type_mismatch"), TEXT("The selected category belongs to product type ") + CategoryType + TEXT(", not ") + Type, TEXT("category"));
@@ -355,9 +356,10 @@ FCatalogRequest::EStep FCatalogRequest::ResolveAsset()
     if (const auto Fields = Object(Params, TEXT("select")))
         for (const auto& Field : Fields->Values)
         {
+            const FString& FieldName = UaiJson::Name(Field.Key);
             FString Value;
-            if (!Field.Value->TryGetString(Value)) return Fail(TEXT("fab_selector_invalid"), TEXT("select values must be strings."), TEXT("select." ) + Field.Key);
-            Select.Add(Field.Key, Value);
+            if (!Field.Value->TryGetString(Value)) return Fail(TEXT("fab_selector_invalid"), TEXT("select values must be strings."), TEXT("select." ) + FieldName);
+            Select.Add(FieldName, Value);
         }
     int32 Index = INDEX_NONE;
     const ContentDiscovery::FNameSelectionInputContext Input{TEXT(""), TEXT("command_input")};
@@ -578,9 +580,10 @@ FCatalogRequest::EStep FCatalogRequest::SelectDownload(const TArray<TSharedPtr<F
     if (const auto Fields = Object(Params, TEXT("file_select")))
         for (const auto& Field : Fields->Values)
         {
+            const FString& FieldName = UaiJson::Name(Field.Key);
             FString Value;
-            if (!Field.Value->TryGetString(Value)) return Fail(TEXT("fab_selector_invalid"), TEXT("file_select values must be strings."), TEXT("file_select.") + Field.Key);
-            FileSelect.Add(Field.Key, Value);
+            if (!Field.Value->TryGetString(Value)) return Fail(TEXT("fab_selector_invalid"), TEXT("file_select values must be strings."), TEXT("file_select.") + FieldName);
+            FileSelect.Add(FieldName, Value);
         }
     const ContentDiscovery::FNameSelectionInputContext FileInput{TEXT(""), TEXT("command_input"), TEXT("file"), TEXT("file_select")};
     if (!ContentDiscovery::TryResolveNameSelection(Entries, FileName, FileSelect, Index, Error,
@@ -651,7 +654,7 @@ FCatalogRequest::EStep FCatalogRequest::Accept(const TSharedPtr<FJsonValue>& Val
         if (!Tree) return Fail(TEXT("fab_response_changed"), TEXT("Fab category tree lacks its native root groups."));
         for (const auto& Group : Tree->Values)
             if (Group.Value->Type != EJson::Array || !ValidCategories(Group.Value->AsArray()))
-                return Fail(TEXT("fab_response_changed"), TEXT("A native category group has an invalid name, slug or children array: ") + Group.Key);
+                return Fail(TEXT("fab_response_changed"), TEXT("A native category group has an invalid name, slug or children array: ") + UaiJson::Name(Group.Key));
         Cache.CategoryTree = Tree;
         Cache.TaxonomyCreated = FPlatformTime::Seconds();
         return AfterTaxonomy();
@@ -677,9 +680,10 @@ FCatalogRequest::EStep FCatalogRequest::Accept(const TSharedPtr<FJsonValue>& Val
             if (const auto Fields = Object(Params, TEXT("select")))
                 for (const auto& Field : Fields->Values)
                 {
+                    const FString& FieldName = UaiJson::Name(Field.Key);
                     FString FieldValue;
-                    if (!Field.Value->TryGetString(FieldValue)) return Fail(TEXT("fab_selector_invalid"), TEXT("select values must be strings."), TEXT("select.") + Field.Key);
-                    Select.Add(Field.Key, FieldValue);
+                    if (!Field.Value->TryGetString(FieldValue)) return Fail(TEXT("fab_selector_invalid"), TEXT("select values must be strings."), TEXT("select.") + FieldName);
+                    Select.Add(FieldName, FieldValue);
                 }
             int32 Index = INDEX_NONE;
             const ContentDiscovery::FNameSelectionInputContext Input{TEXT(""), TEXT("command_input")};

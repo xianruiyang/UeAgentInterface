@@ -1,4 +1,5 @@
 #include "Core/StateSemantic/UeAgentSemanticSurface.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/Contract/UeAgentContractJson.h"
@@ -256,13 +257,13 @@ namespace UE::UAI::StateSemantic
 					Object ? Object->TryGetField(TEXT("values")) : nullptr);
 			}
 			TArray<FString> Keys;
-			(*Values)->Values.GetKeys(Keys);
+			UaiJson::GetKeys((*Values)->Values, Keys);
 			Keys.Sort();
 			for (const FString& Key : Keys)
 			{
 				FUeAgentCanonicalValuePtr Canonical;
 				if (!CanonicalJson::TryFromJsonValue(
-						(*Values)->Values.FindChecked(Key),
+						UaiJson::FindChecked((*Values)->Values, Key),
 						Resources,
 						Canonical,
 						OutError)

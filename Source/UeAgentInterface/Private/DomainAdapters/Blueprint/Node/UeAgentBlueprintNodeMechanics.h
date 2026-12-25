@@ -22,6 +22,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Node
 		TOptional<int32> PinOccurrence;
 		FGuid BoundNode;
 		FGuid BoundPin;
+		bool bContextOnly = false;
 	};
 
 	UEAGENTINTERFACE_API bool TryGetFirstEditableGraphIdentity(

@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/Families/EditorProject/UeAgentEditorProjectSimpleAuthoringProduction.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentContractJson.h"
 
 #include "Composition/SimpleAuthoring/Families/EditorProject/UeAgentEditorProjectSimpleAuthoringStateMechanics.h"
@@ -155,7 +156,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject
 			const FString& Expected, const FString& Path = FString(), const bool bInternal = false)
 		{
 			return JsonValueFailure(Path.IsEmpty() ? Field : Path,
-				Object.IsValid() ? Object->Values.FindRef(Field) : nullptr, Expected, bInternal);
+				Object.IsValid() ? UaiJson::FindRef(Object->Values, Field) : nullptr, Expected, bInternal);
 		}
 
 		FDiagnostic MissingProfile(const FUeAgentDescriptorIdentity& Identity)
@@ -380,9 +381,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject
 						TPair<
 							FString,
 							FUeAgentCanonicalValueRef>> Items;
-					for (const TPair<
-						FString,
-						TSharedPtr<FJsonValue>>& Pair
+					for (const auto& Pair
 						: JsonValue->AsObject()->Values)
 					{
 						FUeAgentCanonicalValuePtr CanonicalItem;
@@ -391,12 +390,12 @@ namespace UE::UAI::Composition::SimpleAuthoring::EditorProject
 								Resources,
 								CanonicalItem,
 								OutError,
-								Path + TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))))
+								Path + TEXT("/") + UaiJson::Name(Pair.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))))
 						{
 							return false;
 						}
 						Items.Emplace(
-							Pair.Key,
+							UaiJson::Name(Pair.Key),
 							CanonicalItem.ToSharedRef());
 					}
 					return Complete(FUeAgentCanonicalValue::TryObject(

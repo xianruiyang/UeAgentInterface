@@ -150,7 +150,7 @@ namespace UE::UAI::ContentDiscovery
 			}
 
 			OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("candidate_ambiguous"),
-				FString::Printf(TEXT("More than one candidate matches '%s'. Choose one of the supplied alternatives."), *Name), TEXT("candidate_selection"));
+			FString::Printf(TEXT("Multiple matches for '%s'. Pass one choice as select."), *Name), TEXT("candidate_selection"));
 			OutError.CandidateName = Name;
 			FString CommonSingleKey;
 			if (Selections[0].Num() == 1)

@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationInput.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentPhysicalDefinition.h"
 #include "Domains/Animation/BoneAuthoring/Input/UeAgentBoneInputSnapshot.h"
 
@@ -93,7 +94,7 @@ struct FExpansion
 		auto Actions=MakeShared<FJsonObject>();
 		for (const auto& P:A.Object()->Values)
 		{
-			auto Action=A.At(P.Key), Key=Action.At(TEXT("keys"));
+			auto Action=A.At(UaiJson::Name(P.Key)), Key=Action.At(TEXT("keys"));
 			if (!Action.Object() || !Key.Value || Key.Value->Type!=EJson::Array) return V.Fail(Key,TEXT("Provide ordered scalar keys."));
 			auto Copy=MakeShared<FJsonObject>(*Action.Object());
 			TArray<FValue> Values;
@@ -133,7 +134,7 @@ struct FExpansion
 			else
 			{
 				FObject Span;
-				if (!ScalarCurve(A.At(P.Key),Span,Spec.Kind==EPhysicalKind::MotorFraction)) return false;
+				if (!ScalarCurve(A.At(UaiJson::Name(P.Key)),Span,Spec.Kind==EPhysicalKind::MotorFraction)) return false;
 				Spans->SetObjectField(P.Key,Span);
 			}
 		}
@@ -250,8 +251,8 @@ struct FExpansion
 		if (!Motor && int(Set.Value.IsValid())+int(N.At(TEXT("site")).Value.IsValid())+int(N.At(TEXT("region")).Value.IsValid())+
 			int(N.At(TEXT("bone")).Value.IsValid())!=1) return V.Fail(N,TEXT("Use one bone, site, region or set."));
 		if (Exceptions.Object()) for (const auto& E:Exceptions.Object()->Values)
-			if (!Group || !Group->Members.ContainsByPredicate([&](const auto& M){return M.Id==E.Key;}))
-				return V.Fail(Exceptions.At(E.Key),TEXT("Not a member of this set."));
+			if (!Group || !Group->Members.ContainsByPredicate([&](const auto& M){return M.Id==UaiJson::Name(E.Key);}))
+				return V.Fail(Exceptions.At(UaiJson::Name(E.Key)),TEXT("Not a member of this set."));
 		TArray<TSharedPtr<FPhysicalChannel>> Shared;
 		bool Explicit=false;
 		double Total=0.;
@@ -389,13 +390,13 @@ bool FSourceValidator::ExpandTargets(FNode& Row,FExpanded& Expanded)
 	if (!TargetsNode.Object()) return true;
 	auto Fields=MakeShared<FJsonObject>();
 	Intent::FExpansion Builder{*this,Expanded,Row,Fields};
-	for (const auto& P:TargetsNode.Object()->Values) if (!Builder.Add(TargetsNode.At(P.Key))) return false;
+	for (const auto& P:TargetsNode.Object()->Values) if (!Builder.Add(TargetsNode.At(UaiJson::Name(P.Key)))) return false;
 	// The IK layer consumes two residuals. Both projections point at the same
 	// authored actions. Never split the spatial knots or their passage times.
 	bool HasTransform = false;
 	for (auto& Pair : Fields->Values)
 	{
-		const FNode Target{Pair.Value, TargetsNode.At(Pair.Key).Key};
+		const FNode Target{Pair.Value, TargetsNode.At(UaiJson::Name(Pair.Key)).Key};
 		const auto Rigid = Target.At(TEXT("transform"));
 		if (!Rigid.Value) continue;
 		if (Target.At(TEXT("position")).Value || Target.At(TEXT("orientation")).Value)

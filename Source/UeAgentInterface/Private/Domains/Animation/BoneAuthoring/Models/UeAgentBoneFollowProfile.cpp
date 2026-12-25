@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Models/UeAgentBoneFollowProfile.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Models/UeAgentBoneModelData.h"
 #include "Domains/Animation/BoneAuthoring/Constraints/UeAgentRuleCompiler.h"
 namespace UE::UAI::BoneAuthoring::Models
@@ -177,7 +178,7 @@ bool FFollowProfile::Compile(Source::FSourceValidator &V, const Source::FNode &R
 			TArray<FTimeWindow> Authored;
 			for (const auto &Pair : SpanMap.Object()->Values)
 			{
-				const auto N = SpanMap.At(Pair.Key);
+				const auto N = SpanMap.At(UaiJson::Name(Pair.Key));
 				auto &S = Spans.AddDefaulted_GetRef();
 				S.Field = Field;
 				S.Authored = true;

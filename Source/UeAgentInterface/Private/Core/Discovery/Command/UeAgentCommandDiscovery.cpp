@@ -218,6 +218,22 @@ namespace UE::UAI::Discovery::Command
 				TEXT("No command is registered with this exact name."), TEXT("command_discovery"));
 			OutError.CandidateName = CommandId;
 			OutError.SuggestedFix = TEXT("Use query.command.search to find a registered command name.");
+			// A Python spelling flattened with underscores loses namespace
+			// boundaries. Suggest a unique active spelling, never dispatch it.
+			if (CommandId.Contains(TEXT("_")))
+			{
+				FString Suggested;
+				for (const auto& Entry : Registry->GetContracts())
+				{
+					if (Entry.GetAvailability() != EUeAgentCommandAvailability::Enabled) continue;
+					const FString Name = Entry.GetCommandId();
+					if (!Name.Replace(TEXT("."), TEXT("_")).Equals(CommandId, ESearchCase::CaseSensitive)) continue;
+					if (!Suggested.IsEmpty()) { Suggested.Reset(); break; }
+					Suggested = Name;
+				}
+				if (!Suggested.IsEmpty())
+					OutError.SuggestedFix = FString::Printf(TEXT("Use the registered name '%s' in query.command.usage."), *Suggested);
+			}
 			return false;
 		}
 		if (Contract->GetAvailability()

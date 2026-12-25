@@ -107,11 +107,29 @@ state, positions and Custom input names; resolved connections are applied after
 property and interface updates. Native identity and type bindings stay inside
 the request and do not become fields callers must copy into the workspace.
 
-Custom expression inputs belong to the graph interface. In an ordinary graph,
-edit `nodes.<alias>.custom_inputs` with input names, or connect an edge to
-`<CustomAlias>.<InputName>`; the Material provider creates that named input before
-applying connections. The reflected `Inputs` property is managed by this graph
-path, so its property descriptor reports it as unavailable.
+Custom inputs belong to the graph interface. Set `nodes.<alias>.custom_inputs`
+and wire each `inputs.<InputName>.from` in the same draft. An added port and an
+existing port resolve against the proposed interface before the native edges
+are connected. The native Custom provider can also infer a named input from its
+edge. The graph manages reflected `Inputs`.
+
+Preflight reports shader errors already observed on the proposed material as
+`material_preview_shader_error` warnings. It does not wait for a full shader build.
+Commit performs the native compile and settlement. Compilation failure returns
+the compiler message. A durable first save clears the package's editor-only
+newly-created flag after publication so a later checkpoint can reload it.
+
+Material apply and native diagnostics read the same shader state per resource.
+When compilation was requested, a durable publish can load a new resource
+with deferred work. Submit and finish that material's outstanding jobs before
+reporting its saved state. Preflight and staged copies skip this wait.
+An unfinished map alone is not a compiler error. UE 5.9 may publish a rendering
+clone without setting global finalization flags. In that case the resource must
+have finished compilation without errors, have its full shader set, and hold a
+renderable map with no active compiling ID to confirm readiness.
+The 5.9 graph editor renders a separate working copy. After HJSON publication
+only the edited asset's clean open graph is refreshed from the original.
+The Apply action guards unapplied native edits. Dependent editors are left alone.
 
 Semantic graph updates perform persisted native package replacement and final readback before
 the shared transaction commits. The domain supplies native release/rebinding

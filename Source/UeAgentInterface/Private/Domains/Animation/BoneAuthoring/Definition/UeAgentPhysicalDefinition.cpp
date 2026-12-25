@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentPhysicalDefinition.h"
+#include "UeAgentJsonFields.h"
 
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentCompiledSkeletonDefinition.h"
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentPhysicalBody.h"
@@ -73,7 +74,7 @@ struct FReader
 		for (const auto& KV : O.Values)
 		{
 			bool Known = false;
-			for (const TCHAR* Key : Names) if (KV.Key == Key) { Known=true; break; }
+			for (const TCHAR* Key : Names) if (UaiJson::Name(KV.Key) == Key) { Known=true; break; }
 			if (!Known) return Bad(*KV.Key, TEXT("Unknown physical definition field."));
 		}
 		return true;
@@ -288,7 +289,7 @@ struct FReader
 		Path.Add(TEXT("transmission"));
 		for (const auto& KV:Column->Values)
 		{
-			const int32* Index=Def.Index.Find(KV.Key);
+			const int32* Index=Def.Index.Find(UaiJson::Name(KV.Key));
 			double Ratio=0.;
 			if (!Index || !Number(*Column,*KV.Key,Ratio) || !Ratio)
 				return Bad(*KV.Key,TEXT("Reference a declared coordinate with a finite nonzero ratio in SI."));
@@ -529,7 +530,7 @@ struct FReader
 						if (Component!=EJointComponent::Orientation && (Frame.IsOpen(Component)||Tangent) && Field==ComponentName(Component).ToString()) Found=true;
 					}
 					if (!Found) return Bad(*KV.Key,FString::Printf(TEXT("No such open axis on %s."),*Frame.Name.ToString()));
-					M.Axes.Add(KV.Key,FPhysicalMember::FAxisMap{Field,Label[0]=='+'?1.:-1.});
+					M.Axes.Add(UaiJson::Name(KV.Key),FPhysicalMember::FAxisMap{Field,Label[0]=='+'?1.:-1.});
 				}
 				Path.Pop();
 			}
@@ -639,7 +640,7 @@ struct FReader
 			Path.Add(TEXT("pose"));
 			for (const auto& KV:Map->Values)
 			{
-				const auto* I=Def.Index.Find(KV.Key);
+				const auto* I=Def.Index.Find(UaiJson::Name(KV.Key));
 				double Q=0.;
 				if (!I || !Number(*Map,*KV.Key,Q)) return Bad(*KV.Key,TEXT("Choose a declared coordinate and a finite sample value."));
 				Case.Coordinates.Add(*I,Q*Def.Coordinates[*I].ToSI());
@@ -652,7 +653,7 @@ struct FReader
 			if (!Map) return Bad(TEXT("payloads"),TEXT("Use one named entry per additional load."));
 			Path.Add(TEXT("payloads"));
 			TArray<FString> Names;
-			Map->Values.GetKeys(Names);
+			UaiJson::GetKeys(Map->Values, Names);
 			Names.Sort();
 			for (const auto& Name:Names)
 			{
@@ -702,7 +703,7 @@ struct FReader
 			auto Entries=Child(*Block,Key);
 			if (!Entries) return Bad(Key,TEXT("Expected a named map."));
 			TArray<FString> Keys;
-			Entries->Values.GetKeys(Keys);
+			UaiJson::GetKeys(Entries->Values, Keys);
 			Keys.Sort();
 			for (const FString& Id : Keys)
 			{

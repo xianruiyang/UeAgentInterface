@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentCommittedWorkspaceExport.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/ArtifactPublisher/UeAgentArtifactPublisher.h"
 #include "Core/HjsonWorkspace/UeAgentCommittedWorkspaceDelta.h"
@@ -644,7 +645,7 @@ bool TryResolveUnconsumedAuthoring(const FString& Root, const FResolvedSemanticW
         for (const auto& Value : *Units) {
             if (!Value || Value->Type != EJson::Object) return Fail(Error, TEXT("workspace_committed_record_invalid"), TEXT("An accepted unit record is invalid."));
             const auto Item = Value->AsObject();
-            const auto* Desired = Item->Values.Find(TEXT("desired"));
+            const auto* Desired = UaiJson::Find(Item->Values, TEXT("desired"));
             TOptional<FSemanticUnit> Unit;
             if (!Desired || !TryDecodeCommittedWorkspaceUnit(**Desired, Resources, Unit, Error) || !Unit.IsSet()) return false;
             const TArray<TSharedPtr<FJsonValue>>* Keyed = nullptr;
@@ -655,7 +656,7 @@ bool TryResolveUnconsumedAuthoring(const FString& Root, const FResolvedSemanticW
                 KeyedRoots.Add(MoveTemp(Name));
             }
             FAcceptedFact Incoming; Incoming.Desired = MoveTemp(Unit); Incoming.KeyedRoots = MoveTemp(KeyedRoots);
-            if (const auto* Before = Item->Values.Find(TEXT("published_before"))) Incoming.PublishedBefore = *Before;
+            if (const auto* Before = UaiJson::Find(Item->Values, TEXT("published_before"))) Incoming.PublishedBefore = *Before;
             Item->TryGetStringField(TEXT("source_unit"), Incoming.SourceUnit);
             Item->TryGetStringField(TEXT("source_pointer"), Incoming.SourcePointer);
             if (const auto* Observed = Actual.Find(Incoming.Desired->GetUnitId())) Incoming.Actual = *Observed;
@@ -1076,7 +1077,7 @@ void FCommittedWorkspaceTransaction::Initialize(const FString& TargetKind, const
                 Item->SetStringField(TEXT("source_pointer"), Source->GetJsonPointer());
             }
             auto& Fact = AcceptedInputs->FindOrAdd(Desired->GetUnitId()); Fact.Desired = *Desired;
-            if (const auto* Before = Item->Values.Find(TEXT("published_before"))) Fact.PublishedBefore = *Before;
+            if (const auto* Before = UaiJson::Find(Item->Values, TEXT("published_before"))) Fact.PublishedBefore = *Before;
             Item->TryGetStringField(TEXT("source_unit"), Fact.SourceUnit); Item->TryGetStringField(TEXT("source_pointer"), Fact.SourcePointer);
             const TArray<TSharedPtr<FJsonValue>>* SavedRoots = nullptr;
             if (Item->TryGetArrayField(TEXT("keyed_operation_roots"), SavedRoots)) for (const auto& Saved : *SavedRoots) Fact.KeyedRoots.Add(Saved->AsString());

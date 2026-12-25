@@ -1,4 +1,5 @@
 #include "DomainAdapters/PcgAiNodeGraph/UeAgentPcgAiNodeGraphNativeHook.h"
+#include "Misc/EngineVersionComparison.h"
 
 #include "AIGraphNode.h"
 #include "BehaviorTree/BehaviorTree.h"
@@ -81,7 +82,11 @@ namespace UE::UAI::DomainAdapters::PcgAiNodeGraph
 			for (const FStateTreeCompilerLogMessage& SourceMessage : Log.GetMessages())
 			{
 				auto Diagnostic = NativeGraphFact(TEXT("pcg_ai_node_graph_state_tree_compiler_message"),
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 					SourceMessage.Message.IsEmpty() ? TEXT("The StateTree compiler recorded an empty message.") : SourceMessage.Message,
+#else
+					SourceMessage.Message.IsEmpty() ? TEXT("The StateTree compiler recorded an empty message.") : SourceMessage.Message.ToString(),
+#endif
 					FString::Printf(TEXT("/state_tree/compiler/messages/%d"), MessageIndex++), nullptr, nullptr, Target);
 				if (SourceMessage.Severity == EMessageSeverity::Warning
 					|| SourceMessage.Severity == EMessageSeverity::PerformanceWarning)

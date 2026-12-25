@@ -1,4 +1,5 @@
 #include "DomainAdapters/EditorProject/UeAgentSettingsAuthoring.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -177,7 +178,7 @@ public:
             auto Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("settings_properties_missing"),
                 TEXT("The settings document requires a properties array."), TEXT("settings_apply"));
             Error.PropertyPath = TEXT("/properties");
-            const auto Actual = Unit.Document ? Unit.Document->Values.FindRef(TEXT("properties")) : nullptr;
+            const auto Actual = Unit.Document ? UaiJson::FindRef(Unit.Document->Values, TEXT("properties")) : nullptr;
             Error.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(Actual));
             Error.ExpectedValue = MakeShared<FJsonValueString>(TEXT("array"));
             Error.ActualValuePresent = Actual.IsValid();

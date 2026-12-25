@@ -1,6 +1,9 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringReflectionDescriptors.h"
+#include "PropertyCustomizationHelpers.h"
+#include "HAL/IConsoleManager.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/UeAgentPropertyValueCodec.h"
 
@@ -100,7 +103,43 @@ namespace UeAgentAuthoringReflection
 			return &Result.Get();
 		}
 
-		bool HasNativeEditDeclaration(const FProperty* Property, const UStruct* Scope,
+		// A checkbox declaration is not an evaluation of the full edit condition.
+// Prefer a native parser when the engine exposes it (including patched 5.6).
+template <typename TModule>
+const FBoolProperty* FindEditToggle(const TModule& Module, const FProperty* Controlled)
+{
+	if constexpr (requires { Module.GetEditConditionToggleProperty(Controlled); })
+		return Module.GetEditConditionToggleProperty(Controlled);
+	if (!Controlled || Controlled->HasMetaData(TEXT("HideEditConditionToggle"))) return nullptr;
+	bool Negated = false;
+	const FBoolProperty* Toggle = PropertyCustomizationHelpers::GetEditConditionProperty(Controlled, Negated);
+	if (!Toggle)
+	{
+		// The public helper only understands [!]name. A single boolean
+		// comparison is also displayed as a toggle by FPropertyNode.
+		FString Condition = Controlled->GetMetaData(TEXT("EditCondition")).TrimStartAndEnd();
+		FString Left, Right;
+		if (Condition.Split(TEXT("=="), &Left, &Right) || Condition.Split(TEXT("!="), &Left, &Right))
+		{
+			Left.TrimStartAndEndInline();
+			Right.TrimStartAndEndInline();
+			auto Literal = [](const FString& S){ return S == TEXT("true") || S == TEXT("false"); };
+			if (Literal(Left)) Swap(Left, Right);
+			if (!Literal(Right)) return nullptr;
+			Condition = MoveTemp(Left);
+		}
+		if (Condition.RemoveFromStart(TEXT("!"))) Condition.TrimStartInline();
+		if (Condition.IsEmpty()) return nullptr;
+		Toggle = FindFProperty<FBoolProperty>(Controlled->GetOwnerStruct(), *Condition);
+	}
+	if (!Toggle) return nullptr;
+	if (Toggle->HasMetaData(TEXT("InlineEditConditionToggle"))) return Toggle;
+	const auto* Legacy = IConsoleManager::Get().FindConsoleVariable(
+		TEXT("PropertyEditor.ShowInlineEditConditionToggleWhenNotSpecifiedAndNotEditable"));
+	return (!Legacy || Legacy->GetInt()) && !Toggle->HasAnyPropertyFlags(CPF_Edit) ? Toggle : nullptr;
+}
+
+bool HasNativeEditDeclaration(const FProperty* Property, const UStruct* Scope,
 			TFunctionRef<bool(const FProperty*)> IsDirectlyEditable, uint8 Context = 0)
 		{
 			if (!IsPersistentField(Property)) return false;
@@ -132,7 +171,7 @@ namespace UeAgentAuthoringReflection
 					// can emit an engine diagnostic, so do not eagerly inspect fields
 					// the current context would never reach.
 					const auto& PropertyEditor = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
-					Toggle = PropertyEditor.GetEditConditionToggleProperty(Controlled);
+					Toggle = FindEditToggle(PropertyEditor, Controlled);
 					if (ActiveEditDeclarations) ++ActiveEditDeclarations->Queries;
 					if (Relationships && ActiveEditDeclarations->Edges < 65536) {
 						Relationships->ParsedToggles.Add(Controlled, Toggle); ++ActiveEditDeclarations->Edges;

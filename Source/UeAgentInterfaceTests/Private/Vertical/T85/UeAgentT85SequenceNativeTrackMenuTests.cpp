@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Channels/MovieSceneFloatChannel.h"
@@ -468,11 +469,12 @@ bool FUeAgentT85SequenceNativeTrackMenuTest::RunTest(const FString&)
 					if (Object->TryGetObjectField(TEXT("sections"), Sections))
 						for (const auto& Pair : (*Sections)->Values)
 						{
-							bool bTarget = !TargetFile.IsEmpty() && Pair.Key == TargetSectionKey;
+							const FString& PairName = UaiJson::Name(Pair.Key);
+							bool bTarget = !TargetFile.IsEmpty() && PairName == TargetSectionKey;
 							if (TargetFile.IsEmpty())
 								for (const auto& Key : Pair.Value->AsObject()->GetObjectField(TEXT("keys"))->Values)
 									bTarget |= Key.Value->AsObject()->GetStringField(TEXT("value_lexeme")) == TEXT("1234.5");
-							if (bTarget) { TargetFile = File; TargetSectionKey = Pair.Key; TargetDocument = Document; PublicSection = Pair.Value->AsObject(); }
+							if (bTarget) { TargetFile = File; TargetSectionKey = PairName; TargetDocument = Document; PublicSection = Pair.Value->AsObject(); }
 						}
 					for (const auto& Field : Object->Values) Pending.Add(Field.Value);
 				}

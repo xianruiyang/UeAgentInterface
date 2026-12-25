@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 5,
-  "VersionName": "0.5.0",
+  "Version": 6,
+  "VersionName": "0.6.0",
   "FriendlyName": "UeAgentInterface",
   "Description": "Unreal Editor automation through structured queries, HJSON authoring and recoverable operations with the UAI SDK and CLI.",
   "Category": "Editor",
@@ -22,6 +22,11 @@
     {
       "Name": "EnhancedInput",
       "Enabled": true
+    },
+    {
+      "Name": "Cascade",
+      "Enabled": true,
+      "Optional": true
     },
     {
       "Name": "Niagara",

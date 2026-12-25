@@ -1,0 +1,87 @@
+--- a/Engine/Source/Editor/UnrealEd/Private/PlayLevel.cpp
++++ b/Engine/Source/Editor/UnrealEd/Private/PlayLevel.cpp
+@@ -126,6 +126,7 @@
+ #include "UObject/SoftObjectPath.h"
+ #include "IAssetViewport.h"
+ #include "IPIEAuthorizer.h"
++#include "IPIEBlueprintCompileErrorHandler.h"
+ #include "Features/IModularFeatures.h"
+ #include "Containers/ConsumeAllMpmcQueue.h"
+ #include "TickableEditorObject.h"
+@@ -1519,6 +1520,11 @@
+ 	return true;
+ }
+ 
++FName IPIEBlueprintCompileErrorHandler::GetModularFeatureName()
++{
++	return TEXT("PIEBlueprintCompileErrorHandler");
++}
++
+ bool UE::PIE::IOutOfDateAssetCompilation::ShowCompilationErrorsDialog(TConstArrayView<UObject*> InAssetsWithErrors, const FText& AssetTypeText, TFunction<void(const TWeakObjectPtr<UObject>&)> InOpenAssetFunc)
+ {
+ 	if (FApp::IsUnattended() || GIsRunningUnattendedScript || !InAssetsWithErrors.Num())
+@@ -2692,11 +2698,18 @@
+ 	TArray<UBlueprint*> ErroredBlueprints;
+ 	FInternalPlayLevelUtils::ResolveDirtyBlueprints(!EditorPlaySettings->AutoRecompileBlueprints, ErroredBlueprints);
+ 
+-	// Don't show the dialog if we're in the middle of a demo, just assume they'll work.
+-	if (ErroredBlueprints.Num() && !GIsDemoMode)
++	// Notify only the owners of this play request, after native compilation
++	// (including BeginPIE callbacks) and before either dialog or world creation.
++	bool bCancelWithoutDialog = false;
++	for (IPIEBlueprintCompileErrorHandler* Handler : IModularFeatures::Get().GetModularFeatureImplementations<IPIEBlueprintCompileErrorHandler>(IPIEBlueprintCompileErrorHandler::GetModularFeatureName()))
++	{
++		bCancelWithoutDialog |= Handler->CancelOnBlueprintCompileErrors(InRequestParams, ErroredBlueprints);
++	}
++
++	if (bCancelWithoutDialog || (ErroredBlueprints.Num() && !GIsDemoMode))
+ 	{
+ 		// There was at least one blueprint with an error, make sure the user is OK with that.
+-		bool bContinuePIE = UE::PIE::IOutOfDateAssetCompilation::ShowCompilationErrorsDialog(MakeArrayView<UObject*>((UObject**)ErroredBlueprints.GetData(),ErroredBlueprints.Num()), UBlueprint::StaticClass()->GetDisplayNameText(), [](const TWeakObjectPtr<UObject>& InAssetToOpen)
++		const bool bContinuePIE = !bCancelWithoutDialog && UE::PIE::IOutOfDateAssetCompilation::ShowCompilationErrorsDialog(MakeArrayView<UObject*>((UObject**)ErroredBlueprints.GetData(),ErroredBlueprints.Num()), UBlueprint::StaticClass()->GetDisplayNameText(), [](const TWeakObjectPtr<UObject>& InAssetToOpen)
+ 		{
+ 			check(InAssetToOpen.IsValid());
+ 			GEditor->EditObject(InAssetToOpen.Get());
+@@ -2704,7 +2717,10 @@
+ 
+ 		if (!bContinuePIE)
+ 		{
+-			FMessageLog("BlueprintLog").Open(EMessageSeverity::Warning);
++			if (!bCancelWithoutDialog)
++			{
++				FMessageLog("BlueprintLog").Open(EMessageSeverity::Warning);
++			}
+ 
+ 			FEditorDelegates::EndPIE.Broadcast(InRequestParams.WorldType == EPlaySessionWorldType::SimulateInEditor);
+ 			FNavigationSystem::OnPIEEnd(*InWorld);
+--- /dev/null
++++ b/Engine/Source/Editor/UnrealEd/Public/IPIEBlueprintCompileErrorHandler.h
+@@ -0,0 +1,28 @@
++// Copyright Epic Games, Inc. All Rights Reserved.
++
++#pragma once
++
++#include "CoreMinimal.h"
++#include "Features/IModularFeature.h"
++
++class UBlueprint;
++struct FRequestPlaySessionParams;
++
++/** Optional request-aware policy for native PIE Blueprint compilation errors. */
++class IPIEBlueprintCompileErrorHandler : public IModularFeature
++{
++public:
++	// Exported so consumers cannot silently link against an engine without this hook.
++	static UNREALED_API FName GetModularFeatureName();
++
++	/** Called on the game thread after native compilation, before the error dialog
++	 * or PIE world creation. Return true only for a request owned by this handler
++	 * to cancel through the normal EndPIE/navigation/CancelPIE cleanup path.
++	 * ErroredBlueprints contains native reported errors; it may be empty when a
++	 * prior interactive choice suppressed a Blueprint's display warning.
++	 * Observe/copy errors here; do not reenter play-session lifecycle APIs.
++	 * False preserves the editor's existing behavior for that request.
++	 */
++	virtual bool CancelOnBlueprintCompileErrors(const FRequestPlaySessionParams& Request,
++		const TArray<UBlueprint*>& ErroredBlueprints) = 0;
++};

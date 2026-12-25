@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/Families/AssetData/UeAgentAssetDataSimpleAuthoringProduction.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/Contract/UeAgentContractJson.h"
@@ -204,7 +205,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::AssetData
 			{
 				if (!Payload->TryGetStringField(Field.Key, *Field.Output))
 				{
-					const auto* Value = Payload->Values.Find(Field.Key);
+					const auto* Value = UaiJson::Find(Payload->Values, Field.Key);
 					OutError = ProductionFailure(Code,
 						FString::Printf(TEXT("The captured asset evidence requires a string for %s."), Field.PublicField),
 						Field.PublicField, Field.bInternalValue ? nullptr : (Value ? *Value : nullptr),
@@ -404,11 +405,12 @@ namespace UE::UAI::Composition::SimpleAuthoring::AssetData
 					TArray<TPair<FString, FUeAgentCanonicalValueRef>> Items;
 					for (const auto& Pair : JsonValue->AsObject()->Values)
 					{
+						const FString& PairName = UaiJson::Name(Pair.Key);
 						FUeAgentCanonicalValuePtr Item;
-						const FString Token = Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+						const FString Token = PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 						if (!TryCanonicalValue(Pair.Value, Resources, Item, OutError, Path + TEXT("/") + Token))
 							return false;
-						Items.Emplace(Pair.Key, Item.ToSharedRef());
+						Items.Emplace(PairName, Item.ToSharedRef());
 					}
 					return Result(FUeAgentCanonicalValue::TryObject(Items, Resources, OutValue, OutError));
 				}
@@ -464,7 +466,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::AssetData
 			const TArray<TSharedPtr<FJsonValue>>* Changes = nullptr;
 			if (!Payload.IsValid() || !Payload->TryGetArrayField(TEXT("changes"), Changes) || !Changes)
 			{
-				const auto* Value = Payload.IsValid() ? Payload->Values.Find(TEXT("changes")) : nullptr;
+				const auto* Value = Payload.IsValid() ? UaiJson::Find(Payload->Values, TEXT("changes")) : nullptr;
 				OutError = ProductionFailure(TEXT("asset_data_selected_fields_invalid"),
 					TEXT("Asset changes must be an array."), TEXT("/changes"),
 					Value ? *Value : nullptr, MakeShared<FJsonValueString>(TEXT("non-empty array")), TEXT("command_input"));
@@ -486,7 +488,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::AssetData
 				}
 				else if (!Change->TryGetStringField(TEXT("field_id"), FieldId))
 				{
-					const auto* Field = Change->Values.Find(TEXT("field_id"));
+					const auto* Field = UaiJson::Find(Change->Values, TEXT("field_id"));
 					OutError = ProductionFailure(TEXT("asset_data_selected_fields_invalid"),
 						TEXT("Each asset change requires a string field_id."), Path + TEXT("/field_id"),
 						Field ? *Field : nullptr, MakeShared<FJsonValueString>(TEXT("string")), TEXT("command_input"));
@@ -553,9 +555,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::AssetData
 			}
 			if (Value->Type == EJson::Object)
 			{
-				for (const TPair<
-					FString,
-					TSharedPtr<FJsonValue>>& Item
+				for (const auto& Item
 					: Value->AsObject()->Values)
 				{
 					CollectRequestedAssetRefs(
@@ -815,7 +815,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::AssetData
 				}
 				if (!Payload->TryGetStringField(TEXT("target_ref"), TargetRef) || TargetRef.IsEmpty())
 				{
-					const auto* Value = Payload->Values.Find(TEXT("target_ref"));
+					const auto* Value = UaiJson::Find(Payload->Values, TEXT("target_ref"));
 					OutError = ProductionFailure(TEXT("asset_data_production_profile_missing"), TEXT("The asset operation requires a non-empty target_ref."), TEXT("/target_ref"), Value ? *Value : nullptr, MakeShared<FJsonValueString>(TEXT("non-empty string")), TEXT("command_input"));
 					return false;
 				}
@@ -889,7 +889,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::AssetData
 							SourceRef)
 						|| SourceRef.IsEmpty())
 					{
-						const auto* Value = Payload->Values.Find(TEXT("source_ref"));
+						const auto* Value = UaiJson::Find(Payload->Values, TEXT("source_ref"));
 						SetProductionError(OutError, ProductionFailure(TEXT("asset_data_clone_source_missing"), TEXT("Cloning requires a non-empty source_ref."), TEXT("/source_ref"), Value ? *Value : nullptr, MakeShared<FJsonValueString>(TEXT("non-empty string")), TEXT("command_input")), TargetRef);
 						return false;
 					}

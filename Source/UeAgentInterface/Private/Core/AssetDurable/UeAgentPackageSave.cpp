@@ -1,4 +1,7 @@
 #include "Core/AssetDurable/UeAgentPackageSave.h"
+#if __has_include("Misc/StringOutputDevice.h")
+#include "Misc/StringOutputDevice.h"
+#endif
 
 #include "CoreGlobals.h"
 #include "Engine/Level.h"

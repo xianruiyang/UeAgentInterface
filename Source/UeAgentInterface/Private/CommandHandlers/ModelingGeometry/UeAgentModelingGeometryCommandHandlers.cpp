@@ -1,4 +1,5 @@
 #include "CommandHandlers/ModelingGeometry/UeAgentModelingGeometryCommandHandlers.h"
+#include "UeAgentJsonFields.h"
 
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingGeometryMechanicsBoundary.h"
 #include "Core/Contract/UeAgentCommandJson.h"
@@ -113,7 +114,7 @@ namespace UE::UAI::CommandHandlers::ModelingGeometry
 					|| !Request.GetParams()->TryGetStringField(TEXT("action"), Action)
 					|| !DomainAdapters::ModelingGeometry::IsModelingSessionAction(Action))
 				{
-					auto Error = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("action_missing_or_unknown"), TEXT("/params/action"), MakeShared<FJsonValueString>(TEXT("supported modeling session action")), Request.GetParams().IsValid() ? Request.GetParams()->Values.FindRef(TEXT("action")) : nullptr, TEXT("modeling_session_input"), TEXT("Specify a supported modeling session action."));
+					auto Error = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("action_missing_or_unknown"), TEXT("/params/action"), MakeShared<FJsonValueString>(TEXT("supported modeling session action")), Request.GetParams().IsValid() ? UaiJson::FindRef(Request.GetParams()->Values, TEXT("action")) : nullptr, TEXT("modeling_session_input"), TEXT("Specify a supported modeling session action."));
 					Error.SourceKind = TEXT("command_input");
 					return InputFailure(Request, MoveTemp(Error));
 				}

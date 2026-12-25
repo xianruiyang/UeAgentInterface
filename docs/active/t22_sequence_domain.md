@@ -26,6 +26,8 @@ On a non-looping take, a declared three-point `support_chain` with a driven endp
 
 ### Definition and binding
 
+Sequence export and bone authoring resolve a new binding's name from the same native object ID. In UE 5.7 and later the name belongs to the possessable or spawnable. The track container can have an empty legacy name even when the actor resolves. A saved bone alias keeps its existing ID mapping. For ambiguous names, use the exported animation binding that identifies the intended actor or component.
+
 For a complete reference in one query, use `asset.find` with `source="ue"`, `want="rules"`, `text="frames"` and `select={"mesh": mesh_object_path}` at the definition's `skeleton-definition.hjson` address with `key=["bones"]`. The `rule.frames` map is keyed by native bone name. Read `parent` and `in_mesh` before using `reference_component` or `reference_local`. The component transforms are composed in parent order using the selected reference. Use each bone's rules for calibration details. Bounds come from the selected mesh. The optional `select.component` takes a real actor or mesh component reference and returns the matching `component` and `component_to_world`. `reference_coordinates` gives values on the open axes of the calibrated joint. Read them with `joint_basis_xyzw` and `zero_local`. They are distinct from positions in the reference component frame.
 
 Optional `select.surface={bones:["A","B"],toward:[0,0,-1]}` on the frames query returns `rule.surface` instead of a full pose table. For each named bone this selects the LOD0 vertex with greatest projection along the component direction among vertices dominated by that bone. Tied skin weights can belong to both bones. The lookup uses the chosen reference pose and normalized linear blend skinning. The result gives the render vertex, its reference component position in cm, the equivalent rigid local offset and the bone-local weighted anchors for measuring that material point after baking. A bone without a dominated vertex has no entry. A directional extreme need not be the desired contact patch. Changes in orientation or local skinning can move support elsewhere.
@@ -467,9 +469,11 @@ for the target context, then add a track entry with its returned `name` (and `se
 only if the name is ambiguous). Import the new track without `sections`, read its
 refreshed native section/channel template, and edit sections in the next import.
 The old Float/class initialization list is not a creation catalog for workspaces.
-Candidate discovery does not execute section factories. Bound property candidates
-use the native exact track type or the property's `SequencerTrackClass` override;
-shared C++ ancestry alone does not establish a compatible property animator.
+Discovery checks property compatibility without creating temporary tracks or
+running section factories. Bound properties use the exact track type or their
+`SequencerTrackClass` override. Unbound Blueprint track candidates use ancestry
+and class tags. The selected class must satisfy the native scene, sequence
+and section-context rules before creation.
 Section templates retain the created track's native context. An omitted new section
 range uses its native factory range, not the sequence playback range; specify
 `range` for the intended span. Explicit empty ranges follow native reload cleanup.

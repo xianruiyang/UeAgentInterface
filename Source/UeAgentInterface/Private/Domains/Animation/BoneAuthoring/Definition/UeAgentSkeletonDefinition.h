@@ -18,10 +18,10 @@ class UUeAgentSkeletonDefinition : public UDataAsset
 public:
 	virtual bool IsEditorOnly() const override { return true; }
 
-	UPROPERTY(EditAnywhere, Category="DefinitionStorage")
+	UPROPERTY(EditAnywhere, AssetRegistrySearchable, Category="DefinitionStorage")
 	TSoftObjectPtr<USkeleton> Skeleton;
 
-	UPROPERTY(EditAnywhere, Category="DefinitionStorage")
+	UPROPERTY(EditAnywhere, AssetRegistrySearchable, Category="DefinitionStorage")
 	TSoftObjectPtr<USkeletalMesh> TargetMesh;
 
 	/** Only authored values. The default joint description is projected from the raw reference skeleton. */

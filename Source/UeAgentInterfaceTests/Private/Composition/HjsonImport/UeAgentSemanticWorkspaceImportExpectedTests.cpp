@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Core/HjsonWorkspace/UeAgentSemanticWorkspaceIO.h"
@@ -42,7 +43,7 @@
 #include "Domains/Audio/Authoring/UeAgentAudioAuthoringDocuments.h"
 #include "Domains/Rigging/Authoring/UeAgentRiggingAuthoringDocuments.h"
 #include "MetasoundFrontendLiteral.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "Rigs/RigHierarchy.h"
 #include "Rigs/RigHierarchyController.h"
 #include "Animation/Skeleton.h"
@@ -3205,7 +3206,8 @@ bool FUeAgentSemanticWorkspaceOriginalValueIntentTest::RunTest(const FString&)
 		if (!TestTrue(TEXT("capture native ControlRig initial values"), BuildDocument(EAssetKind::ControlRig, *Rig, RigDocument, JsonError))) return false;
 		for (const auto& Row : RigDocument->GetObjectField(TEXT("hierarchy"))->GetObjectField(TEXT("elements"))->Values)
 		{
-			const TCHAR* ValueField = Row.Key.StartsWith(TEXT("control:")) ? TEXT("initial_value") : TEXT("value");
+			const FString& RowName = UaiJson::Name(Row.Key);
+			const TCHAR* ValueField = RowName.StartsWith(TEXT("control:")) ? TEXT("initial_value") : TEXT("value");
 			UeAgentAuthoringState::FStateEntry Actual = Aliased;
 			Actual.NativeValue.Reset(); Actual.Type.Kind = TEXT("object"); Actual.ValueDefinition.Reset();
 			Actual.Value = Row.Value->AsObject()->TryGetField(ValueField);
@@ -3215,7 +3217,7 @@ bool FUeAgentSemanticWorkspaceOriginalValueIntentTest::RunTest(const FString&)
 			Expected.Value->AsObject()->SetNumberField(TEXT("literal"), 0.15);
 			UeAgentAuthoringSemanticCompare::FEntryComparison Comparison;
 			UeAgentAuthoringSemanticCompare::FCompareOptions Options; Options.bCompareAvailability = false;
-			if (!TestTrue(FString(TEXT("ControlRig native float retains storage: ")) + Row.Key,
+			if (!TestTrue(FString(TEXT("ControlRig native float retains storage: ")) + RowName,
 				UeAgentAuthoringSemanticCompare::CompareEntries(Expected, Actual, Options, Comparison) && Comparison.bEquivalent))
 			{
 				FString DefinitionText;

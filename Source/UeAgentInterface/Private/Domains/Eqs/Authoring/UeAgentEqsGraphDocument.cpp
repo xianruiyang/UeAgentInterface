@@ -1,4 +1,5 @@
 #include "Domains/Eqs/Authoring/UeAgentEqsGraphDocument.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringGraphLinks.h"
@@ -225,15 +226,16 @@ namespace UeAgentEqsAuthoring
 			return NativeFail(Error, TEXT("eqs_graph_root_missing"), TEXT("A nonempty EQS graph must contain a native root node."));
 		for (const auto& Pair : (*Nodes)->Values)
 		{
-			const FString Path = NodePath(Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			const FString Path = NodePath(PairName);
 			if (!Pair.Value || Pair.Value->Type != EJson::Object)
-				return NativeFail(Error, TEXT("eqs_graph_node_invalid"), TEXT("A prepared graph node is missing or is not an object."), Pair.Key);
+				return NativeFail(Error, TEXT("eqs_graph_node_invalid"), TEXT("A prepared graph node is missing or is not an object."), PairName);
 			const auto Node = Pair.Value->AsObject();
 			FString ClassPath, PayloadPath, Parent;
 			const TSharedPtr<FJsonObject>* Pos = nullptr;
 			int32 Order = 0;
 			if (!Node->TryGetStringField(TEXT("node_class"), ClassPath))
-				return NativeFail(Error, TEXT("eqs_graph_node_shape_invalid"), TEXT("The prepared EQS node has no native class reference string."), Pair.Key);
+				return NativeFail(Error, TEXT("eqs_graph_node_shape_invalid"), TEXT("The prepared EQS node has no native class reference string."), PairName);
 			if (Node->HasField(TEXT("parent")) && !Node->TryGetStringField(TEXT("parent"), Parent))
 				return Fail(Error, TEXT("eqs_graph_node_shape_invalid"), TEXT("The parent reference must be a string when present."),
 					Path + TEXT("/parent"), Node->TryGetField(TEXT("parent")), MakeShared<FJsonValueString>(TEXT("node reference string")));
@@ -256,11 +258,11 @@ namespace UeAgentEqsAuthoring
 				continue;
 			}
 			FGuid Guid;
-			if (!Pair.Key.StartsWith(TEXT("node:")) || !FGuid::Parse(Pair.Key.Mid(5), Guid) || !Guid.IsValid())
-				return NativeFail(Error, TEXT("eqs_graph_node_identity_invalid"), TEXT("The captured EQS node identity is not a valid node GUID reference."), Pair.Key);
+			if (!PairName.StartsWith(TEXT("node:")) || !FGuid::Parse(PairName.Mid(5), Guid) || !Guid.IsValid())
+				return NativeFail(Error, TEXT("eqs_graph_node_identity_invalid"), TEXT("The captured EQS node identity is not a valid node GUID reference."), PairName);
 			if (!NodeClass) return NativeFail(Error, TEXT("eqs_graph_node_identity_invalid"), TEXT("The prepared node class cannot be loaded as a concrete AI graph-node class."), ClassPath);
 			if (!Node->TryGetStringField(TEXT("payload_class"), PayloadPath))
-				return NativeFail(Error, TEXT("eqs_graph_node_identity_invalid"), TEXT("The prepared EQS node has no payload class reference string."), Pair.Key);
+				return NativeFail(Error, TEXT("eqs_graph_node_identity_invalid"), TEXT("The prepared EQS node has no payload class reference string."), PairName);
 			if (Parent.IsEmpty())
 			{
 				if (NodeClass != UEnvironmentQueryGraphNode_Option::StaticClass())
@@ -428,13 +430,14 @@ namespace UeAgentEqsAuthoring
 		TMap<FString, TSharedPtr<FJsonObject>> PropertyDocuments, PropertyChanges;
 		for (const auto& Pair : Desired->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			TSharedPtr<FJsonObject> Properties, Changes;
 			if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Pair.Value->AsObject(), TEXT("properties"), Properties, Error))
-				return ForwardAt(Error, NodePath(Pair.Key) + TEXT("/properties"));
+				return ForwardAt(Error, NodePath(PairName) + TEXT("/properties"));
 			if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Pair.Value->AsObject(), TEXT("property_changes"), Changes, Error))
-				return ForwardAt(Error, NodePath(Pair.Key) + TEXT("/property_changes"));
-			if (Properties) PropertyDocuments.Add(Pair.Key, Properties);
-			if (Changes) PropertyChanges.Add(Pair.Key, Changes);
+				return ForwardAt(Error, NodePath(PairName) + TEXT("/property_changes"));
+			if (Properties) PropertyDocuments.Add(PairName, Properties);
+			if (Changes) PropertyChanges.Add(PairName, Changes);
 		}
 		auto* Graph = Cast<UEnvironmentQueryGraph>(Query.EdGraph);
 		if (!Graph && Desired->Values.IsEmpty()) return true;
@@ -457,7 +460,7 @@ namespace UeAgentEqsAuthoring
 			OldParents.Add(Node.Id, Node.ParentId);
 		}
 		TArray<FString> Ids;
-		Desired->Values.GetKeys(Ids);
+		UaiJson::GetKeys(Desired->Values, Ids);
 		Ids.StableSort([&](const FString& A, const FString& B) {
 			return ParentReference(*Desired->GetObjectField(A)).IsEmpty()
 				&& !ParentReference(*Desired->GetObjectField(B)).IsEmpty();
@@ -489,9 +492,10 @@ namespace UeAgentEqsAuthoring
 				if (Spec->TryGetObjectField(TEXT("candidate_select"), Selection))
 					for (const auto& Field : (*Selection)->Values)
 					{
+						const FString& FieldName = UaiJson::Name(Field.Key);
 						FString Text;
-						if (!Field.Value->TryGetString(Text)) return Fail(Error, TEXT("eqs_graph_select_invalid"), TEXT("Each candidate selection value must be a string."), NodePath(Id) + TEXT("/candidate_select/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Field.Key), Field.Value, MakeShared<FJsonValueString>(TEXT("string")));
-						Select.Add(Field.Key, Text);
+						if (!Field.Value->TryGetString(Text)) return Fail(Error, TEXT("eqs_graph_select_invalid"), TEXT("Each candidate selection value must be a string."), NodePath(Id) + TEXT("/candidate_select/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(FieldName), Field.Value, MakeShared<FJsonValueString>(TEXT("string")));
+						Select.Add(FieldName, Text);
 					}
 				UEdGraphNode* Created = nullptr;
 				FAiBehaviorCandidate Candidate;
@@ -561,7 +565,7 @@ namespace UeAgentEqsAuthoring
 			if (const auto Properties = PropertyDocuments.FindRef(Id))
 			{
 				if (!Payload) return NativeFail(Error, TEXT("eqs_graph_properties_target_missing"), TEXT("The node has property edits but no native object that owns those properties."));
-				if (!UeAgentDetailsAuthoringService::ApplyObjectProperties(Payload, Properties, Options, Result)) { Error = Result.Diagnostic; return ForwardAt(Error, NodePath(Id) + TEXT("/properties")); }
+				if (!UeAgentDetailsAuthoringService::ApplyObjectPropertySnapshot(Payload, Properties, Options, Result)) { Error = Result.Diagnostic; return ForwardAt(Error, NodePath(Id) + TEXT("/properties")); }
 				if (OutPropertyIntents) UeAgentDetailsAuthoringService::AppendScopedObjectPropertyIntents(
 					Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), Id, *OutPropertyIntents,
 					{{TEXT("graph_name"), TEXT("main")}});

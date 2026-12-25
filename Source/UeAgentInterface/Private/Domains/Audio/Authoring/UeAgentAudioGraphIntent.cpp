@@ -1,5 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 #include "Domains/Audio/Authoring/UeAgentAudioGraphIntent.h"
+#include "Runtime/Launch/Resources/Version.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -25,12 +26,31 @@ USoundCueGraphNode_Root* FindSoundCueOutputNode(USoundCue& Cue) {
       if (auto* Root = Cast<USoundCueGraphNode_Root>(Node)) return Root;
   return nullptr;
 }
+static const FMetasoundFrontendLiteral* FindInstanceDefault(
+    UMetaSoundBuilderBase& Builder, const FGuid& Node, const FGuid& Pin) {
+  const auto* Page = &Metasound::Frontend::DefaultPageID;
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+  return Builder.GetBuilder().GetNodeInputDefault(Node, Pin, Page);
+#else
+  const auto* Override = Builder.GetBuilder().FindNodeInputDefault(Node, Pin, Page);
+  return Override ? &Override->Value : nullptr;
+#endif
+}
+
 const FMetasoundFrontendLiteral* FindMetaSoundEffectiveInputDefault(
     UMetaSoundBuilderBase& Builder, const FGuid& Node, const FGuid& Pin) {
-  if (const auto* Value = Builder.GetBuilder().GetNodeInputDefault(
-      Node, Pin, &Metasound::Frontend::DefaultPageID)) return Value;
-  return Builder.GetBuilder().GetNodeInputClassDefault(
-      Node, Pin, &Metasound::Frontend::DefaultPageID);
+  if (const auto* Override = FindInstanceDefault(Builder, Node, Pin)) return Override;
+  const auto* Page = &Metasound::Frontend::DefaultPageID;
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+  return Builder.GetBuilder().GetNodeInputClassDefault(Node, Pin, Page);
+#else
+  const auto& Doc = Builder.GetBuilder();
+  const auto* Input = Doc.FindNodeInput(Node, Pin, Page);
+  const auto* Defaults = Input ? Doc.FindNodeClassInputDefaults(Node, Input->Name, Page) : nullptr;
+  const auto* Entry = Defaults ? Defaults->FindByPredicate(
+      [Page](const auto& Row) { return Row.PageID == *Page; }) : nullptr;
+  return Entry ? &Entry->Literal : nullptr;
+#endif
 }
 
 bool FAudioGraphIntent::Verify(UObject& Asset, UE::UAI::Contract::FDiagnostic& OutError) const {
@@ -180,7 +200,7 @@ bool FAudioGraphIntent::Verify(UObject& Asset, UE::UAI::Contract::FDiagnostic& O
             return false;
           }
           const auto* Actual = Intent.bRequireInstanceOverride
-              ? Builder.GetBuilder().GetNodeInputDefault(Intent.Node, Intent.Pin, &Metasound::Frontend::DefaultPageID)
+              ? FindInstanceDefault(Builder, Intent.Node, Intent.Pin)
               : FindMetaSoundEffectiveInputDefault(Builder, Intent.Node, Intent.Pin);
           if (!Actual || !Actual->IsEqual(Expected)) {
             OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("metasound_pin_default_intent_not_retained"),

@@ -19,6 +19,7 @@ class UNiagaraNodeOutput;
 class UNiagaraDataInterface;
 class UNiagaraScript;
 class UNiagaraScriptSource;
+class UNiagaraStackFunctionInput;
 class UNiagaraSystem;
 class UObject;
 struct FAssetData;
@@ -103,6 +104,10 @@ namespace UeAgentNiagaraStageModuleAuthoring
 		FString ShortInputName;
 		FGuid InputScriptVariableGuid;
 		UEdGraphPin* VisiblePin = nullptr;
+		bool bHidden = false;
+		bool bStaticSwitch = false;
+		FName EditCondition;
+		FName VisibleCondition;
 	};
 
 	UEAGENTINTERFACE_API FString ScriptUsageToString(ENiagaraScriptUsage Usage);
@@ -240,6 +245,10 @@ namespace UeAgentNiagaraStageModuleAuthoring
 		FString& OutResolvedInputName,
 		bool& bOutMatches,
 		UE::UAI::Contract::FDiagnostic& OutError);
+	TSharedPtr<FJsonObject> ReadStackValue(UNiagaraStackFunctionInput& Input);
+	// Inline switches can be absent from the editable stack item children.
+	bool InspectInlineSwitch(UNiagaraNodeFunctionCall& Module, const FString& Name,
+		bool bReset, bool& bInherited, bool& bDiffers, bool& bLocal);
 	UEAGENTINTERFACE_API bool SetLiteralInputValueForPin(
 		UEdGraphPin& InputPin,
 		const FNiagaraTypeDefinition& InputType,

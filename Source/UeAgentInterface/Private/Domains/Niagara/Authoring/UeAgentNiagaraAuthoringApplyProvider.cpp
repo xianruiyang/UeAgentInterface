@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Niagara/Authoring/UeAgentNiagaraAuthoringApplyProvider.h"
+#include "Misc/EngineVersionComparison.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentNativeNormalizationIntent.h"
@@ -184,7 +186,11 @@ int32 RepairInvalidEmitterVersions(UNiagaraSystem &System) {
       continue;
     }
     if (!System.ChangeEmitterVersion(Instance, ExposedVersion)) {
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
       Handle.GetInstance().Version = ExposedVersion;
+#else
+      Handle.SetInstanceVersion(ExposedVersion);
+#endif
     }
     ++RepairedCount;
   }
@@ -520,11 +526,11 @@ bool ParseAssignmentTargets(const TSharedPtr<FJsonObject> &Object,
     return false;
   }
   TArray<FString> TargetNames;
-  (*Targets)->Values.GetKeys(TargetNames);
+  UaiJson::GetKeys((*Targets)->Values, TargetNames);
   TargetNames.Sort();
   for (const FString &TargetName : TargetNames) {
     const TSharedPtr<FJsonValue> TargetValue =
-        (*Targets)->Values.FindRef(TargetName);
+        UaiJson::FindRef((*Targets)->Values, TargetName);
     ErrorObject = Targets->Get();
     ErrorField = TargetName;
     FString TypeText;
@@ -877,21 +883,22 @@ bool ParseLiteralInputPatches(const TSharedPtr<const FJsonObject> &Owner,
     return false;
   }
   UeAgentAuthoringDiagnostics::FDiagnostic Errors;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : (*Inputs)->Values) {
+  for (const auto& Pair : (*Inputs)->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     if (Pair.Key.IsEmpty() || !Pair.Value.IsValid() ||
         Pair.Value->Type != EJson::Object) {
       auto Error = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("niagara_workspace_literal_input_invalid"),
-          TEXT("/inputs/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
+          TEXT("/inputs/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
           MakeShared<FJsonValueString>(TEXT("named literal object")), Pair.Value);
       Error.PublicMessage = Pair.Key.IsEmpty() ? TEXT("A literal input entry requires a nonempty input name.")
           : TEXT("A literal input entry must be an object.");
-      Error.CandidateName = Pair.Key;
+      Error.CandidateName = PairName;
       UeAgentAuthoringDiagnostics::LocateFailure(Error, *Owner, TEXT("preflight"), FString(), TEXT("inputs"));
       Errors.Append(Error);
       continue;
     }
     FLiteralInputPatch &Patch = OutPatches.AddDefaulted_GetRef();
-    Patch.InputName = Pair.Key;
+    Patch.InputName = PairName;
     Patch.Payload = Pair.Value->AsObject();
   }
   if (!Errors.Code.IsEmpty()) { OutError = Errors; return false; }
@@ -1174,17 +1181,18 @@ bool ParseDynamicInputPatch(
                 (*DataInterfaces)->Values.Num(),
                 Frame.Pointer + TEXT("/data_interfaces"), OutError))
           return false;
-        for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+        for (const auto& Pair :
              (*DataInterfaces)->Values) {
+          const FString& PairName = UaiJson::Name(Pair.Key);
           if (Pair.Key.IsEmpty() || !Pair.Value.IsValid() ||
               Pair.Value->Type != EJson::Object) {
             SourceObject = *DataInterfaces;
-            SourceField = Pair.Key;
+            SourceField = PairName;
             OutError = AssetValueFailure(TEXT("niagara_workspace_data_interface_invalid"),
                 Pair.Key.IsEmpty() ? TEXT("A data-interface entry requires a nonempty input name.")
                     : TEXT("A data-interface entry must be an object."),
                 TEXT("data_interface"), Pair.Value, MakeShared<FJsonValueString>(TEXT("a named data-interface object")));
-            OutError.CandidateName = Pair.Key;
+            OutError.CandidateName = PairName;
             return false;
           }
           const TSharedPtr<FJsonObject> DataInterfaceObject =
@@ -1192,7 +1200,7 @@ bool ParseDynamicInputPatch(
           FDataInterfacePatch &DataInterface =
               Patch.DataInterfaces.AddDefaulted_GetRef();
           DataInterface.SourceObject = DataInterfaceObject;
-          DataInterface.InputName = Pair.Key;
+          DataInterface.InputName = PairName;
           DataInterfaceObject->TryGetStringField(
               TEXT("input_name"), DataInterface.InputName);
           DataInterfaceObject->TryGetStringField(
@@ -1213,7 +1221,7 @@ bool ParseDynamicInputPatch(
                     : TEXT("A data-interface patch requires a properties object."),
                 SourceField, DataInterfaceObject->TryGetField(SourceField),
                 MakeShared<FJsonValueString>(DataInterface.InputName.IsEmpty() ? TEXT("a nonempty input name") : TEXT("object")));
-            OutError.CandidateName = Pair.Key;
+            OutError.CandidateName = PairName;
             return false;
           }
         }
@@ -1228,20 +1236,21 @@ bool ParseDynamicInputPatch(
                 (*DynamicInputs)->Values.Num(),
                 Frame.Pointer + TEXT("/dynamic_inputs"), OutError))
           return false;
-        for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+        for (const auto& Pair :
              (*DynamicInputs)->Values) {
+          const FString& PairName = UaiJson::Name(Pair.Key);
           TSharedPtr<FDynamicInputPatch> Child =
               MakeShared<FDynamicInputPatch>();
           Patch.DynamicInputs.Add(Child);
           FParseFrame ChildFrame;
           ChildFrame.ExistingModule = InputBaselineDynamic;
-          ChildFrame.InputKey = Pair.Key;
+          ChildFrame.InputKey = PairName;
           ChildFrame.Value = Pair.Value;
           ChildFrame.SourceOwner = *DynamicInputs;
           ChildFrame.Patch = Child.Get();
           ChildFrame.Pointer =
               Frame.Pointer + TEXT("/dynamic_inputs/") +
-              EscapeWorkspacePointerToken(Pair.Key);
+              EscapeWorkspacePointerToken(PairName);
           ChildFrames.Add(MoveTemp(ChildFrame));
         }
       }
@@ -1261,6 +1270,7 @@ bool ParseDynamicInputPatch(
 
 bool ParseModulePatch(UeAgentNiagaraStageModuleAuthoring::FResolvedStage &Stage,
                       const FString &StableAssetPath, const FString &ModuleKey,
+                      const FString &ModulePointer,
                       const TSharedPtr<FJsonObject> &Object,
                       const bool bForceScriptResolution,
                       FUeAgentStructuredResourceTracker &ResourceTracker,
@@ -1521,8 +1531,9 @@ bool ParseModulePatch(UeAgentNiagaraStageModuleAuthoring::FResolvedStage &Stage,
   const TSharedPtr<FJsonObject> *DynamicInputs = nullptr;
   if (Object->TryGetObjectField(TEXT("dynamic_inputs"), DynamicInputs) &&
       DynamicInputs && DynamicInputs->IsValid()) {
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+    for (const auto& Pair :
          (*DynamicInputs)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       FDynamicInputPatch &DynamicPatch =
           OutPatch.DynamicInputs.AddDefaulted_GetRef();
       UEdGraphPin *ExistingTargetPin = nullptr;
@@ -1530,17 +1541,17 @@ bool ParseModulePatch(UeAgentNiagaraStageModuleAuthoring::FResolvedStage &Stage,
         FNiagaraVariable ExistingTarget;
         ExistingTargetPin =
             UeAgentNiagaraStandaloneModuleAuthoring::FindAssignmentTargetPin(
-                *InputBaselineAssignment, Pair.Key, ExistingTarget);
+                *InputBaselineAssignment, PairName, ExistingTarget);
       }
       if (!ParseDynamicInputPatch(
-              InputBaselineModule, ExistingTargetPin, Pair.Key, Pair.Value,
+              InputBaselineModule, ExistingTargetPin, PairName, Pair.Value,
               *DynamicInputs, ResourceTracker,
               TEXT("/provider_extension/stages/") +
                   EscapeWorkspacePointerToken(Stage.StageKey) +
                   TEXT("/modules/") +
                   EscapeWorkspacePointerToken(ModuleKey) +
                   TEXT("/dynamic_inputs/") +
-                  EscapeWorkspacePointerToken(Pair.Key),
+                  EscapeWorkspacePointerToken(PairName),
               DynamicPatch, OutError))
         return false;
       OutPatch.bNeedsMutation |= DynamicPatch.bNeedsMutation ||
@@ -1573,8 +1584,18 @@ bool ParseModulePatch(UeAgentNiagaraStageModuleAuthoring::FResolvedStage &Stage,
   }
   return true;
   }();
-  if (!bParsed)
+  if (!bParsed) {
     UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Object, TEXT("preflight"), StableAssetPath, SourceField);
+    // The public native draft has no physical source map. Keep the module
+    // address across aggregation even when the generated object is inline.
+    if (!OutError.SemanticPointer.StartsWith(TEXT("/provider_extension/"))) {
+      const FString Field = Object->HasField(SourceField) && !SourceField.IsEmpty()
+          ? TEXT("/") + EscapeWorkspacePointerToken(SourceField) : FString();
+      const FString Relative = OutError.SemanticPointer;
+      OutError.SemanticPointer = ModulePointer + (!Field.IsEmpty() && Relative.StartsWith(Field + TEXT("/"))
+          ? Relative : Field);
+    }
+  }
   return bParsed;
 }
 
@@ -1611,15 +1632,16 @@ bool ParseStagePatches(UObject *ProposedAsset, const FString &AssetPath,
     return false;
   }
   UE::UAI::Contract::FDiagnostic Errors;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &StagePair :
+  for (const auto& StagePair :
        (*Stages)->Values) {
+    const FString& StagePairName = UaiJson::Name(StagePair.Key);
     TSharedPtr<const FJsonObject> SourceObject = *Stages;
-    FString SourceField = StagePair.Key;
+    FString SourceField = StagePairName;
     OutError.Reset();
     const bool bParsed = [&]() {
     const FString StagePointer =
         TEXT("/provider_extension/stages/") +
-        EscapeWorkspacePointerToken(StagePair.Key);
+        EscapeWorkspacePointerToken(StagePairName);
     const TSharedPtr<FJsonObject> StageObject =
         StagePair.Value.IsValid() && StagePair.Value->Type == EJson::Object
             ? StagePair.Value->AsObject()
@@ -1631,7 +1653,7 @@ bool ParseStagePatches(UObject *ProposedAsset, const FString &AssetPath,
         !TargetObject || !TargetObject->IsValid()) {
       OutError = AssetValueFailure(TEXT("niagara_workspace_stage_invalid"),
           StageObject.IsValid() ? TEXT("A stage entry requires a target object.") : TEXT("A stage entry must be an object."),
-          StageObject.IsValid() ? TEXT("target") : StagePair.Key,
+          StageObject.IsValid() ? TEXT("target") : StagePairName,
           StageObject.IsValid() ? StageObject->TryGetField(TEXT("target")) : StagePair.Value,
           MakeShared<FJsonValueString>(TEXT("object")));
       return false;
@@ -1642,7 +1664,7 @@ bool ParseStagePatches(UObject *ProposedAsset, const FString &AssetPath,
       return false;
     }
     FStagePatch &StagePatch = OutPatches.AddDefaulted_GetRef();
-    StagePatch.SourceKey = StagePair.Key;
+    StagePatch.SourceKey = StagePairName;
     StagePatch.SourceObject = StageObject;
     SourceField = TEXT("operation");
     FString StageOperation;
@@ -1694,11 +1716,12 @@ bool ParseStagePatches(UObject *ProposedAsset, const FString &AssetPath,
     const TSharedPtr<FJsonObject> *Modules = nullptr;
     if (StageObject->TryGetObjectField(TEXT("modules"), Modules) && Modules &&
         Modules->IsValid()) {
-      for (const TPair<FString, TSharedPtr<FJsonValue>> &ModulePair :
+      for (const auto& ModulePair :
            (*Modules)->Values) {
+        const FString& ModulePairName = UaiJson::Name(ModulePair.Key);
         const FString ModulePointer =
             StagePointer + TEXT("/modules/") +
-            EscapeWorkspacePointerToken(ModulePair.Key);
+            EscapeWorkspacePointerToken(ModulePairName);
         const TSharedPtr<FJsonObject> ModuleObject =
             ModulePair.Value.IsValid() &&
                     ModulePair.Value->Type == EJson::Object
@@ -1706,9 +1729,9 @@ bool ParseStagePatches(UObject *ProposedAsset, const FString &AssetPath,
                 : nullptr;
         if (!ModuleObject.IsValid()) {
           OutError = AssetValueFailure(TEXT("niagara_workspace_module_invalid"),
-              TEXT("A module entry must be an object."), ModulePair.Key, ModulePair.Value,
+              TEXT("A module entry must be an object."), ModulePairName, ModulePair.Value,
               MakeShared<FJsonValueString>(TEXT("object")));
-          AppendPreflightError(OutError, *Modules, ModulePair.Key, AssetPath, Errors);
+          AppendPreflightError(OutError, *Modules, ModulePairName, AssetPath, Errors);
           bModuleErrors = true;
           OutError.Reset();
           continue;
@@ -1719,8 +1742,8 @@ bool ParseStagePatches(UObject *ProposedAsset, const FString &AssetPath,
           return false;
         }
         FModulePatch &ModulePatch = StagePatch.Modules.AddDefaulted_GetRef();
-        if (!ParseModulePatch(StagePatch.Stage, AssetPath, ModulePair.Key,
-                              ModuleObject, StagePatch.bReplaceStage,
+        if (!ParseModulePatch(StagePatch.Stage, AssetPath, ModulePairName,
+                              ModulePointer, ModuleObject, StagePatch.bReplaceStage,
                               ResourceTracker, ModulePatch, OutError)) {
           AppendPreflightError(OutError, ModuleObject, FString(), AssetPath, Errors);
           bModuleErrors = true;
@@ -1838,15 +1861,16 @@ bool ParseEmitterStructurePatches(
     return false;
   }
   UE::UAI::Contract::FDiagnostic Errors;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &OwnerPair :
+  for (const auto& OwnerPair :
        (*Emitters)->Values) {
+    const FString& OwnerPairName = UaiJson::Name(OwnerPair.Key);
     TSharedPtr<const FJsonObject> SourceObject = *Emitters;
-    FString SourceField = OwnerPair.Key;
+    FString SourceField = OwnerPairName;
     OutError.Reset();
     const bool bParsed = [&]() {
     if (!OwnerPair.Value.IsValid() || OwnerPair.Value->Type != EJson::Object) {
       OutError = AssetValueFailure(TEXT("niagara_workspace_emitter_structure_invalid"),
-          TEXT("Each emitter change must be an object."), OwnerPair.Key, OwnerPair.Value,
+          TEXT("Each emitter change must be an object."), OwnerPairName, OwnerPair.Value,
           MakeShared<FJsonValueString>(TEXT("object")));
       return false;
     }
@@ -1870,7 +1894,7 @@ bool ParseEmitterStructurePatches(
     SourceField = TEXT("target");
     const TSharedPtr<FJsonObject> *TargetObject = nullptr;
     FEmitterStructurePatch &Patch = OutPatches.AddDefaulted_GetRef();
-    Patch.SourceKey = OwnerPair.Key;
+    Patch.SourceKey = OwnerPairName;
     Patch.SourceObject = OwnerObject;
     Patch.bCompactValues = bCompactValues;
     if (!OwnerObject->TryGetObjectField(TEXT("target"), TargetObject) ||
@@ -2097,23 +2121,24 @@ bool ParseEmitterStructurePatches(
     if (OwnerObject->TryGetObjectField(TEXT("renderers"), Renderers) &&
         Renderers && Renderers->IsValid()) {
       Patch.bReplaceRenderers = true;
-      for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+      for (const auto& Pair :
            (*Renderers)->Values) {
+        const FString& PairName = UaiJson::Name(Pair.Key);
         SourceObject = *Renderers;
-        SourceField = Pair.Key;
+        SourceField = PairName;
         FRendererPatch &Renderer = Patch.Renderers.AddDefaulted_GetRef();
         Renderer.SourceOwner = *Renderers;
-        Renderer.SourceKey = Pair.Key;
-        Renderer.RendererName = Pair.Key;
+        Renderer.SourceKey = PairName;
+        Renderer.RendererName = PairName;
         if (!Pair.Value.IsValid() || Pair.Value->Type == EJson::Null) {
           Renderer.bRemove = true;
           continue;
         }
         if (Pair.Value->Type != EJson::Object) {
           OutError = AssetValueFailure(TEXT("niagara_workspace_renderer_invalid"),
-              TEXT("A renderer change must be an object or null for removal."), Pair.Key, Pair.Value,
+              TEXT("A renderer change must be an object or null for removal."), PairName, Pair.Value,
               MakeShared<FJsonValueString>(TEXT("object | null")));
-          OutError.CandidateName = Pair.Key;
+          OutError.CandidateName = PairName;
           return false;
         }
         const TSharedPtr<FJsonObject> Object = Pair.Value->AsObject();
@@ -2125,7 +2150,7 @@ bool ParseEmitterStructurePatches(
             {TEXT("remove"), EJson::Boolean}}, OutError)) return false;
         Object->TryGetStringField(TEXT("renderer_name"), Renderer.RendererName);
         if (Renderer.RendererName.IsEmpty())
-          Renderer.RendererName = Pair.Key;
+          Renderer.RendererName = PairName;
         Object->TryGetStringField(TEXT("renderer_class"),
                                   Renderer.RendererClass);
         Object->TryGetBoolField(TEXT("remove"), Renderer.bRemove);
@@ -2143,17 +2168,18 @@ bool ParseEmitterStructurePatches(
     const TSharedPtr<FJsonObject> *Events = nullptr;
     if (OwnerObject->TryGetObjectField(TEXT("event_handlers"), Events) &&
         Events && Events->IsValid()) {
-      for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+      for (const auto& Pair :
            (*Events)->Values) {
+        const FString& PairName = UaiJson::Name(Pair.Key);
         SourceObject = *Events;
-        SourceField = Pair.Key;
+        SourceField = PairName;
         FEventHandlerPatch &Event = Patch.EventHandlers.AddDefaulted_GetRef();
         Event.SourceOwner = *Events;
-        Event.SourceKey = Pair.Key;
-        if (!FGuid::Parse(Pair.Key, Event.UsageId)) {
+        Event.SourceKey = PairName;
+        if (!FGuid::Parse(PairName, Event.UsageId)) {
           OutError = AssetValueFailure(TEXT("niagara_workspace_event_usage_id_invalid"),
               TEXT("An event handler key must be a valid usage GUID."), TEXT("usage_id"),
-              MakeShared<FJsonValueString>(Pair.Key), MakeShared<FJsonValueString>(TEXT("GUID")));
+              MakeShared<FJsonValueString>(PairName), MakeShared<FJsonValueString>(TEXT("GUID")));
           return false;
         }
         if (!Pair.Value.IsValid() || Pair.Value->Type == EJson::Null) {
@@ -2162,7 +2188,7 @@ bool ParseEmitterStructurePatches(
         }
         if (Pair.Value->Type != EJson::Object) {
           OutError = AssetValueFailure(TEXT("niagara_workspace_event_handler_invalid"),
-              TEXT("An event handler change must be an object or null for removal."), Pair.Key, Pair.Value,
+              TEXT("An event handler change must be an object or null for removal."), PairName, Pair.Value,
               MakeShared<FJsonValueString>(TEXT("object | null")));
           return false;
         }
@@ -2265,9 +2291,46 @@ bool ApplyLiteralInputPatches(UNiagaraNodeFunctionCall &Module,
                                UE::UAI::Contract::FDiagnostic& OutError) {
   using namespace UeAgentNiagaraStageModuleAuthoring;
   const bool bAssignmentModule = Cast<UNiagaraNodeAssignment>(&Module) != nullptr;
-  for (const FLiteralInputPatch &Patch : Patches) {
-    if (!Patch.bNeedsMutation && !bAssignmentModule)
-      continue;
+  if (Patches.IsEmpty()) return true;
+  // Order only authored fields. Never synthesize a toggle, replace an
+  // unmentioned binding, or turn the default seen before the edit into a write.
+  TArray<FResolvedModuleInput> Layout;
+  if (!bAssignmentModule) BuildResolvedModuleInputs(Module, Layout);
+  auto Resolve = [&](const FString& Name) {
+    return Layout.FindByPredicate([&](const FResolvedModuleInput& I) { return I.FullInputName == Name; });
+  };
+  auto Controls = [](const FLiteralInputPatch& P, FName Condition) {
+    if (Condition.IsNone()) return false;
+    const FString Name = Condition.ToString();
+    return P.InputName == Name || P.InputName == TEXT("Module.") + Name;
+  };
+  TArray<int32, TInlineAllocator<8>> Pending;
+  for (int32 Index = 0; Index < Patches.Num(); ++Index) Pending.Add(Index);
+  TArray<FString> Changed;
+  bool bRefresh = false;
+  while (!Pending.IsEmpty()) {
+    int32 Pick = INDEX_NONE;
+    bool bStatic = false;
+    for (int32 Pos = 0; Pos < Pending.Num(); ++Pos) {
+      const auto* Field = Resolve(Patches[Pending[Pos]].InputName);
+      if (Field && Pending.ContainsByPredicate([&](int32 I) {
+            return I != Pending[Pos] && (Controls(Patches[I], Field->EditCondition) ||
+                                         Controls(Patches[I], Field->VisibleCondition));
+          })) continue;
+      if (Pick == INDEX_NONE) Pick = Pos;
+      if (Field && Field->bStaticSwitch) { Pick = Pos; bStatic = true; break; }
+    }
+    // Cyclic UI metadata is not a reason to reject explicit assignments.
+    if (Pick == INDEX_NONE) Pick = 0;
+    const auto& Patch = Patches[Pending[Pick]];
+    Pending.RemoveAt(Pick);
+    if (!Patch.bNeedsMutation && !bAssignmentModule) {
+      if (!bRefresh) continue;
+      FString Name;
+      bool bMatches = false;
+      if (!DoesInputValueMatch(Module, Patch.InputName, Patch.Payload, Name, bMatches, OutError)) return false;
+      if (bMatches) continue;
+    }
     FString ResolvedInputName;
     bool bChanged = false;
     if (!SetInputValue(Module, Patch.InputName, Patch.Payload,
@@ -2276,6 +2339,35 @@ bool ApplyLiteralInputPatches(UNiagaraNodeFunctionCall &Module,
         UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Patch.Payload, TEXT("niagara_authoring"), FString());
       return false;
     }
+    if (!bChanged || bAssignmentModule) continue;
+    Changed.Add(ResolvedInputName.IsEmpty() ? Patch.InputName : ResolvedInputName);
+    if (bStatic || Layout.ContainsByPredicate([&](const FResolvedModuleInput& I) {
+          return Controls(Patch, I.EditCondition) || Controls(Patch, I.VisibleCondition);
+        })) {
+      bRefresh = true;
+      BuildResolvedModuleInputs(Module, Layout);
+    }
+  }
+  TMap<FString, UeAgentNiagaraStackValidation::FInputState> States;
+  bool bInspected = false;
+  for (const FString& Name : Changed) {
+    const auto* Field = Resolve(Name);
+    if (!Field || (!Field->bHidden && Field->EditCondition.IsNone() && Field->VisibleCondition.IsNone())) continue;
+    if (!bInspected) {
+      UeAgentNiagaraStackValidation::InspectModuleInputs(Module, States);
+      bInspected = true;
+    }
+    const auto* State = States.Find(Name);
+    if (!Field->bHidden && (!State || State->bEditable)) continue;
+    const FName Switch = !Field->VisibleCondition.IsNone() && (!State || !State->bVisible)
+        ? Field->VisibleCondition : Field->EditCondition;
+    const FString Detail = Switch.IsNone() ? TEXT("hidden by the current static switches")
+        : FString::Printf(TEXT("check '%s'"), *Switch.ToString());
+    auto Note = UE::UAI::Contract::FDiagnostic::Failure(TEXT("niagara_input_inactive"),
+        FString::Printf(TEXT("'%s' is stored but inactive in the current stack (%s)."), *Name, *Detail),
+        TEXT("niagara_authoring"));
+    Note.PropertyPath = Name;
+    UeAgentAuthoringDiagnostics::ReportAuthoringObservation(Note);
   }
   return true;
 }
@@ -2685,13 +2777,13 @@ bool ReadRendererEnabledDescriptor(const TSharedPtr<FJsonObject> &Descriptor,
         MakeShared<FJsonValueString>(TEXT("property descriptor object")));
     return false;
   }
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Field :
+  for (const auto& Field :
        Projected->Values) {
     if (Field.Key != TEXT("property_path") && Field.Key != TEXT("kind") &&
         Field.Key != TEXT("value") && Field.Key != TEXT("authoring_source")) {
       OutError = AssetValueFailure(TEXT("niagara_renderer_enabled_descriptor_field_invalid"),
           FString::Printf(TEXT("Renderer enabled does not support descriptor field '%s'."), *Field.Key),
-          TEXT("bIsEnabled.") + Field.Key, Field.Value, nullptr);
+          TEXT("bIsEnabled.") + UaiJson::Name(Field.Key), Field.Value, nullptr);
       return false;
     }
   }
@@ -2917,7 +3009,7 @@ bool ApplyRendererProperties(UNiagaraRendererProperties &Renderer,
 
   if (!GenericDescriptors.IsEmpty()) {
     TSharedRef<FJsonObject> GenericProperties = MakeShared<FJsonObject>();
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Field :
+    for (const auto& Field :
          Properties->Values) {
       if (Field.Key != TEXT("properties"))
         GenericProperties->SetField(Field.Key, Field.Value);
@@ -3196,8 +3288,12 @@ bool ApplyEmitterStructurePatches(TArray<FEmitterStructurePatch> &Patches,
       }
       Replacement->SetUniqueEmitterName(Patch.Target.EmitterName);
       UeAgentNiagaraOps::ReleaseSystemInstancesForEmitterHandleEdit(*System);
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
       Handle->GetInstance() =
           FVersionedNiagaraEmitter(Replacement, Patch.SourceEmitterVersion);
+#else
+      Handle->SetInstance(FVersionedNiagaraEmitter(Replacement, Patch.SourceEmitterVersion));
+#endif
       Patch.bReplacedEmitterFromSource = true;
       if (!ResolveEmitterOwner(Patch.Target, Patch.Owner, OutError, System))
         return false;
@@ -3630,8 +3726,12 @@ bool RollbackReplacedEmitterHandles(TArray<FEmitterStructurePatch> &Patches,
     }
     UeAgentNiagaraOps::ReleaseSystemInstancesForEmitterHandleEdit(*System);
     System->Modify();
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
     Handle->GetInstance() =
         FVersionedNiagaraEmitter(PreviousEmitter, Patch.PreviousEmitterVersion);
+#else
+    Handle->SetInstance(FVersionedNiagaraEmitter(PreviousEmitter, Patch.PreviousEmitterVersion));
+#endif
     Patch.bReplacedEmitterFromSource = false;
   }
   return true;
@@ -3655,7 +3755,9 @@ bool RollbackRemovedEmitterHandles(TArray<FEmitterStructurePatch>& Patches,
     System->Modify();
     System->GetEmitterHandles().Insert(Patch.RemovedHandle.GetValue(),
         FMath::Clamp(Patch.RemovedHandleIndex, 0, System->GetEmitterHandles().Num()));
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
     System->RefreshSystemParametersFromEmitter(Patch.RemovedHandle.GetValue());
+#endif
     System->InvalidateCachedData();
     Patch.RemovedHandle.Reset();
     Patch.RemovedEmitterInstance.Reset();

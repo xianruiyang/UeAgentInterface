@@ -1,14 +1,18 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
+#include "UObject/StrongObjectPtr.h"
 
 #include "ActorFactories/ActorFactory.h"
 #include "ActorFactories/ActorFactoryBlueprint.h"
+#include "ActorFactories/ActorFactorySkeletalMesh.h"
+#include "Animation/AnimBlueprint.h"
+#include "Animation/SkeletalMeshActor.h"
 #include "AssetRegistry/AssetData.h"
-#include "AssetRegistry/AssetRegistryModule.h"
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchNaming.h"
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentBrushBuilderActorFactory.h"
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
+#include "Core/ContentDiscovery/UeAgentNativeTypeDiscovery.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Editor.h"
@@ -20,6 +24,7 @@
 #include "Factories/AssetFactoryInterface.h"
 #include "GameFramework/Actor.h"
 #include "IPlacementModeModule.h"
+#include "Interfaces/Interface_PreviewMeshProvider.h"
 #include "Internationalization/Text.h"
 #include "Misc/App.h"
 #include "Misc/PackageName.h"
@@ -37,6 +42,7 @@ namespace
 		TSharedPtr<FPlaceableItem> Item;
 		TScriptInterface<IAssetFactoryInterface> AssetFactory;
 		FName Category;
+		bool bResolveFactoryOnSelection = false;
 	};
 
 	using FPlaceableTextFilter = TTextFilter<const FPlaceableItem&>;
@@ -184,20 +190,17 @@ namespace
 		const TSharedPtr<FPlaceableItem>& Right,
 		const bool bNameOnly)
 	{
-		if (bNameOnly)
+		if (!bNameOnly && Left->SortOrder != Right->SortOrder)
 		{
-			return Left->DisplayName.CompareTo(Right->DisplayName) < 0;
+			return Left->SortOrder.IsSet() && (!Right->SortOrder.IsSet()
+				|| Left->SortOrder.GetValue() < Right->SortOrder.GetValue());
 		}
-		if (Left->SortOrder.IsSet())
-		{
-			return !Right->SortOrder.IsSet()
-				|| Left->SortOrder.GetValue() < Right->SortOrder.GetValue();
-		}
-		if (Right->SortOrder.IsSet())
-		{
-			return false;
-		}
-		return Left->DisplayName.CompareTo(Right->DisplayName) < 0;
+		const int32 Order = Left->DisplayName.CompareTo(Right->DisplayName);
+		if (Order != 0) return Order < 0;
+		// Different factories and assets can share a localized display name.
+		const int32 NativeOrder = Left->NativeName.Compare(Right->NativeName);
+		if (NativeOrder != 0) return NativeOrder < 0;
+		return Left->AssetData.GetObjectPathString() < Right->AssetData.GetObjectPathString();
 	}
 
 	FString BuildNativeSignature(
@@ -220,7 +223,8 @@ namespace
 	{
 		if (Item.DragHandler.IsValid() && Item.AssetData.IsValid())
 		{
-			const UClass* BuilderClass = Cast<UClass>(Item.AssetData.GetAsset());
+			const UClass* BuilderClass = Item.AssetData.IsInstanceOf(UClass::StaticClass())
+				? Cast<UClass>(Item.AssetData.GetAsset()) : nullptr;
 			if (BuilderClass && BuilderClass->IsChildOf(UBrushBuilder::StaticClass()))
 			{
 				FString BuilderName = BuilderClass->GetName();
@@ -248,12 +252,55 @@ namespace
 			|| RequestedName.StartsWith(BaseName + TEXT(" ["), ESearchCase::IgnoreCase);
 	}
 
+	// The placement subsystem is an execution API: even its predicate may
+	// synchronously load the generated class, a skeleton and its preview mesh.
+	// Use the same asset and class identities for discovery, then ask the
+	// registered factories (including overrides) about the selected asset only.
+	UActorFactory* BlueprintPlacementMetadata(const FAssetData& Asset,
+		const TSet<FTopLevelAssetPath>& ActorTypes, FString& OutActorClass)
+	{
+		using namespace UE::UAI::ContentDiscovery;
+		const FTopLevelAssetPath Generated = ReadAssetPathTag(Asset, FBlueprintTags::GeneratedClassPath);
+		const FTopLevelAssetPath Parent = ReadAssetPathTag(Asset, FBlueprintTags::ParentClassPath);
+		if (!Generated.IsNull() && (ActorTypes.Contains(Generated) || ActorTypes.Contains(Parent)
+			|| ActorTypes.Contains(ReadAssetPathTag(Asset, FBlueprintTags::NativeParentClassPath))))
+		{
+			const FClassMetadata Type = ReadBlueprintMetadata(Asset, Generated);
+			if (!Type.MatchesFlags(CLASS_NotPlaceable | CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+				return nullptr;
+			OutActorClass = Generated.ToString();
+			return GetMutableDefault<UActorFactoryBlueprint>();
+		}
+
+		const UClass* SourceClass = Asset.GetClass(EResolveClass::No);
+		const bool bAnimation = SourceClass && SourceClass->IsChildOf(UAnimBlueprint::StaticClass());
+		if (bAnimation)
+		{
+			// AnimBlueprint placement uses the target skeleton's preview, not
+			// the optional preview override stored on the animation Blueprint.
+			if (ReadAssetPathTag(Asset, TEXT("TargetSkeleton")).IsNull()) return nullptr;
+		}
+		else
+		{
+			FString Preview;
+			const bool bTagged = Asset.GetTagValue(TEXT("PreviewSkeletalMesh"), Preview);
+			if (bTagged ? (Preview.IsEmpty() || Preview == TEXT("None"))
+				: (!SourceClass || !SourceClass->ImplementsInterface(UInterface_PreviewMeshProvider::StaticClass())))
+				return nullptr;
+		}
+		// Provider metadata indicates a *candidate*. Only its real factory
+		// knows whether a preview can be resolved for this particular asset.
+		OutActorClass = ASkeletalMeshActor::StaticClass()->GetPathName();
+		return GetMutableDefault<UActorFactorySkeletalMesh>();
+	}
+
 	bool BuildCandidate(
 		const FPlacementCategoryInfo& Category,
 		const TSharedPtr<FPlaceableItem>& Item,
 		const int32 UiOrder,
 		FNativePlaceableRecord& OutRecord,
-		FDiagnostic& OutError)
+		FDiagnostic& OutError,
+		const FString& RegistryActorClass = FString())
 	{
 		if (!Item.IsValid())
 		{
@@ -283,15 +330,20 @@ namespace
 		UObject* FactoryObject = AssetFactory.GetObject();
 		UActorFactory* ActorFactory = Cast<UActorFactory>(FactoryObject);
 		UClass* ActorClass = nullptr;
-		FString ActorClassPath;
-		if (ActorFactory && ActorFactory->GetClass() == UActorFactoryBlueprint::StaticClass()
+		FString ActorClassPath = RegistryActorClass;
+		if (!RegistryActorClass.IsEmpty())
+		{
+			OutRecord.bResolveFactoryOnSelection = true;
+		}
+		else if (ActorFactory && ActorFactory->GetClass() == UActorFactoryBlueprint::StaticClass()
 			&& Item->AssetData.IsValid() && Item->AssetData.IsInstanceOf(UBlueprint::StaticClass()))
 		{
 			// The native Blueprint factory resolves precisely this registry tag.
 			// Listing names must not load every Blueprint class and its dependencies.
 			// Keep native factory qualification; PlaceAsset loads the selected asset
 			// and the execution path verifies the resulting Actor class below.
-			if (AssetFactory->CanPlaceElementsFromAssetData(Item->AssetData))
+			FText Reason;
+			if (ActorFactory->CanCreateActorFrom(Item->AssetData, Reason))
 			{
 				ActorClassPath = FPackageName::ExportTextPathToObjectPath(
 					Item->AssetData.GetTagValueRef<FString>(FBlueprintTags::GeneratedClassPath));
@@ -349,7 +401,9 @@ namespace
 		Candidate.bSupportedInContext = FactoryObject != nullptr
 			&& ActorFactory != nullptr
 			&& !ActorClassPath.IsEmpty();
-		Candidate.SupportReason = TEXT("Resolved through the native Place Actors registry and executable through UPlacementSubsystem with the same asset factory.");
+		Candidate.SupportReason = OutRecord.bResolveFactoryOnSelection
+			? TEXT("Discovered from registry metadata. The native placement factory is verified on selection.")
+			: TEXT("Resolved through the native Place Actors registry and executable through UPlacementSubsystem with the same asset factory.");
 		if (!Candidate.bSupportedInContext)
 		{
 			const FString PublicReason = Item->DragHandler.IsValid() && !FactoryObject
@@ -484,35 +538,22 @@ namespace
 
 			// Place Actors' AllClasses catalog is class-oriented and does not promise
 			// to contain the Blueprint assets that the Content Browser can place. Add
-			// those assets through the placement subsystem's registered factory
-			// authority, then retain the same FPlaceableItem for execute/apply.
+			// those assets from metadata. The native factory is bound after
+			// exact name/identity resolution, never once per listed Blueprint.
 			if (Category.UniqueHandle == FBuiltInPlacementCategories::AllClasses()
 				&& GEditor)
 			{
-				UPlacementSubsystem* PlacementSubsystem =
-					GEditor->GetEditorSubsystem<UPlacementSubsystem>();
-				if (!PlacementSubsystem)
-				{
-					OutError = FDiagnostic::Failure(TEXT("placeable_actor_candidate_placement_subsystem_unavailable"), TEXT("The editor placement subsystem required to enumerate placeable Blueprint assets is unavailable."), TEXT("candidate_resolve")); OutError.CandidateName = Category.DisplayName.ToString(); OutError.SourceKind = TEXT("native_result");
-					return false;
-				}
-
-				FARFilter BlueprintFilter;
-				BlueprintFilter.ClassPaths.Add(UBlueprint::StaticClass()->GetClassPathName());
-				BlueprintFilter.bRecursiveClasses = true;
+				TSet<FTopLevelAssetPath> ActorTypes;
 				TArray<FAssetData> BlueprintAssets;
-				FAssetRegistryModule& AssetRegistryModule =
-					FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
-				AssetRegistryModule.Get().GetAssets(BlueprintFilter, BlueprintAssets);
+				if (!UE::UAI::ContentDiscovery::TryCollectDerivedClassPaths(*AActor::StaticClass(), ActorTypes, OutError)
+					|| !UE::UAI::ContentDiscovery::TryCollectTypeAssets(*UBlueprint::StaticClass(), BlueprintAssets, OutError)) return false;
+				ActorTypes.Add(AActor::StaticClass()->GetClassPathName());
 				BlueprintAssets.Sort([](const FAssetData& Left, const FAssetData& Right)
 				{
 					return Left.GetObjectPathString() < Right.GetObjectPathString();
 				});
 
-				// Native factory qualification may load a Blueprint, its skeleton and
-				// preview assets. Names and native text filtering need only registry
-				// metadata. Qualify matching names plus their complete same-name groups;
-				// unrelated groups cannot affect common scoped-name disambiguation.
+				// Retain complete same-name groups for scoped-name disambiguation.
 				const bool bNarrowNames = !RequestedName.IsEmpty()
 					|| !Params.SearchText.TrimStartAndEnd().IsEmpty();
 				TSet<FString> RequiredNames;
@@ -538,6 +579,8 @@ namespace
 					}
 				}
 
+				TArray<FNativePlaceableRecord> Extra;
+				TSet<FString> AssetPaths, ReplacedClasses;
 				for (const FAssetData& BlueprintAsset : BlueprintAssets)
 				{
 					const FPlaceableItem MetadataItem(TScriptInterface<IAssetFactoryInterface>(), BlueprintAsset);
@@ -546,17 +589,15 @@ namespace
 					{
 						continue;
 					}
-					TScriptInterface<IAssetFactoryInterface> AssetFactory =
-						PlacementSubsystem->FindAssetFactoryFromAssetData(BlueprintAsset);
-					UActorFactory* ActorFactory =
-						AssetFactory ? Cast<UActorFactory>(AssetFactory.GetObject()) : nullptr;
+					FString ActorClass;
+					UActorFactory* ActorFactory = BlueprintPlacementMetadata(BlueprintAsset, ActorTypes, ActorClass);
 					if (!ActorFactory)
 					{
 						continue;
 					}
 
 					const TSharedPtr<FPlaceableItem> Item =
-						MakeShared<FPlaceableItem>(AssetFactory, BlueprintAsset);
+						MakeShared<FPlaceableItem>(ActorFactory, BlueprintAsset);
 					const bool bMatchesNativeSearch = TextFilter.PassesFilter(*Item);
 					if (!Params.bIncludeNameContext && !bMatchesNativeSearch)
 					{
@@ -564,7 +605,7 @@ namespace
 					}
 
 					FNativePlaceableRecord Record;
-					if (!BuildCandidate(Category, Item, Items.Num() + OutRecords.Num(), Record, OutError))
+					if (!BuildCandidate(Category, Item, Items.Num() + Extra.Num(), Record, OutError, ActorClass))
 					{
 						return false;
 					}
@@ -574,26 +615,20 @@ namespace
 						continue;
 					}
 
-					const FString ActorClass =
-						Record.Candidate.AuthoringSelectors.FindRef(TEXT("actor_class"));
 					Record.Candidate.bMatchesNativeSearch = bMatchesNativeSearch;
-					const FString AssetIdentity =
-						Record.Candidate.AuthoringSelectors.FindRef(TEXT("asset_override"));
-					OutRecords.RemoveAll([&ActorClass, &AssetIdentity](
-						const FNativePlaceableRecord& Existing)
-					{
-						const FString ExistingAsset =
-							Existing.Candidate.AuthoringSelectors.FindRef(TEXT("asset_override"));
-						const bool bSameAsset = !AssetIdentity.IsEmpty()
-							&& ExistingAsset.Equals(AssetIdentity, ESearchCase::CaseSensitive);
-						const bool bClassOnlyDuplicate = !IsBlueprintAssetRecord(Existing)
-							&& !ActorClass.IsEmpty()
-							&& Existing.Candidate.AuthoringSelectors.FindRef(TEXT("actor_class"))
-								.Equals(ActorClass, ESearchCase::CaseSensitive);
-						return bSameAsset || bClassOnlyDuplicate;
-					});
-					OutRecords.Add(MoveTemp(Record));
+					AssetPaths.Add(BlueprintAsset.GetObjectPathString());
+					// A preview mesh factory can create the same native Actor class for
+					// many distinct assets. Only a Blueprint's own class is its duplicate.
+					if (ActorFactory->IsA<UActorFactoryBlueprint>()) ReplacedClasses.Add(ActorClass);
+					Extra.Add(MoveTemp(Record));
 				}
+				OutRecords.RemoveAll([&](const FNativePlaceableRecord& Existing)
+				{
+					const auto& Selectors = Existing.Candidate.AuthoringSelectors;
+					return AssetPaths.Contains(Selectors.FindRef(TEXT("asset_override")))
+						|| (!IsBlueprintAssetRecord(Existing) && ReplacedClasses.Contains(Selectors.FindRef(TEXT("actor_class"))));
+				});
+				OutRecords.Append(MoveTemp(Extra));
 			}
 		}
 
@@ -637,6 +672,41 @@ namespace
 			if (!bCollision) return Readable;
 		}
 		return Readable;
+	}
+
+	bool BindSelectedFactory(FNativePlaceableRecord& Record, FDiagnostic& OutError)
+	{
+		if (!Record.bResolveFactoryOnSelection) return true;
+		UPlacementSubsystem* Subsystem = GEditor ? GEditor->GetEditorSubsystem<UPlacementSubsystem>() : nullptr;
+		if (!Subsystem)
+		{
+			OutError = FDiagnostic::Failure(TEXT("placeable_actor_candidate_placement_subsystem_unavailable"),
+				TEXT("The editor placement subsystem is unavailable."), TEXT("candidate_resolve"));
+			return false;
+		}
+		const FAssetData& Asset = Record.Item->AssetData;
+		const TScriptInterface<IAssetFactoryInterface> Factory = Subsystem->FindAssetFactoryFromAssetData(Asset);
+		const FPlacementCategoryInfo* Category = IPlacementModeModule::Get().GetRegisteredPlacementCategory(Record.Category);
+		if (!Category || !Cast<UActorFactory>(Factory.GetObject()))
+		{
+			OutError = FDiagnostic::Failure(TEXT("placeable_actor_candidate_factory_rejected"),
+				TEXT("The selected asset is listed by registry metadata but has no available Actor placement factory. Check the asset and its referenced resources."),
+				TEXT("candidate_resolve"));
+			OutError.CandidateName = Record.Candidate.Name;
+			OutError.TargetPath = Asset.GetObjectPathString();
+			OutError.SourceKind = TEXT("native_result");
+			return false;
+		}
+		FNativePlaceableRecord Bound;
+		if (!BuildCandidate(*Category, MakeShared<FPlaceableItem>(Factory, Asset),
+			Record.Candidate.UiOrder, Bound, OutError)) return false;
+		if (!Bound.Candidate.bSupportedInContext)
+		{
+			OutError = Bound.Candidate.SupportDiagnostic;
+			return false;
+		}
+		Record = MoveTemp(Bound);
+		return true;
 	}
 
 	bool ResolveRecord(
@@ -728,7 +798,7 @@ namespace
 					return false;
 				}
 				OutRecord = MoveTemp(Records[EntryRecordIndices[ScopedIndex]]);
-				return true;
+				return BindSelectedFactory(OutRecord, OutError);
 			}
 			OutError = MoveTemp(ScopedError);
 			return false;
@@ -763,7 +833,7 @@ namespace
 		}
 
 		OutRecord = MoveTemp(Records[ResolveResult.ResolvedIndex]);
-		return true;
+		return BindSelectedFactory(OutRecord, OutError);
 	}
 }
 
@@ -844,7 +914,16 @@ bool TryPerformPlaceableActorCandidate(
 		OutError = FDiagnostic::Failure(TEXT("placeable_actor_candidate_factory_rejected"), TEXT("The native factory cannot place elements from the selected candidate's asset data."), TEXT("candidate_resolve")); OutError.CandidateName = Record.Candidate.Name; OutError.TargetPath = Record.Item->AssetData.GetObjectPathString(); OutError.ExpectedValue = MakeShared<FJsonValueString>(AssetFactory.GetObject()->GetClass()->GetName()); OutError.SourceKind = TEXT("native_result");
 		return false;
 	}
-	if (SpawnParameters.OverrideActorGuid.IsValid())
+	// UActorFactory::PlaceAsset reconstructs the spawn parameters. Carry the
+	// draft identity on a request-local builder, never on the shared CDO.
+	TStrongObjectPtr<UUeAgentBrushBuilderActorFactory> BrushFactoryForRequest;
+	if (AssetFactory.GetObject()->IsA<UUeAgentBrushBuilderActorFactory>())
+	{
+		BrushFactoryForRequest.Reset(NewObject<UUeAgentBrushBuilderActorFactory>(GetTransientPackage()));
+		BrushFactoryForRequest->SetPlacementGuid(SpawnParameters.OverrideActorGuid);
+		AssetFactory = BrushFactoryForRequest.Get();
+	}
+	else if (SpawnParameters.OverrideActorGuid.IsValid())
 	{
 		OutError = FDiagnostic::Failure(TEXT("placeable_actor_candidate_explicit_actor_guid_unsupported"), TEXT("Native placement does not support an explicit Actor GUID override."), TEXT("candidate_resolve")); OutError.CandidateName = Record.Candidate.Name; OutError.PropertyPath = TEXT("actor_guid"); OutError.ExpectedValuePresent = false; OutError.ActualValuePresent = true; OutError.ActualEvidence = MakeShared<FJsonValueString>(SpawnParameters.OverrideActorGuid.ToString());
 		return false;
@@ -871,10 +950,6 @@ bool TryPerformPlaceableActorCandidate(
 	FPlacementOptions PlacementOptions;
 	PlacementOptions.bPreferBatchPlacement = false;
 	PlacementOptions.bIsCreatingPreviewElements = false;
-	if (auto* BrushFactory = Cast<UUeAgentBrushBuilderActorFactory>(AssetFactory.GetObject()))
-	{
-		BrushFactory->ResetCreationDiagnostic();
-	}
 	const TArray<FTypedElementHandle> PlacedHandles =
 		PlacementSubsystem->PlaceAsset(PlacementInfo, PlacementOptions);
 	TArray<AActor*> PlacedActors;

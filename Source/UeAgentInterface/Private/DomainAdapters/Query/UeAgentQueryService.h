@@ -19,6 +19,8 @@ namespace UE::UAI::DomainAdapters::Query
 		bool bUsesObjectPath = false;
 		FString RequiredProperty;
 		FString PublicProjectionId = TEXT("legacy_typed_envelope");
+		// Some valid schema minima are degenerate for native geometry, e.g. a zero ray.
+		const TCHAR* ExampleInputJson = nullptr;
 
 		bool IsValid() const;
 		bool TryValidate(UE::UAI::Contract::FDiagnostic& OutDiagnostic) const;

@@ -20,5 +20,5 @@ namespace UE::UAI::HjsonWorkspace
 		TOptional<TArray<UFactory*>> Menu;
 		FScopedDraftFactories* Previous;
 	};
-	const AssetEdit::IDraftServices& GetDraftServices();
+	UEAGENTINTERFACE_API const AssetEdit::IDraftServices& GetDraftServices();
 }

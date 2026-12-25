@@ -1943,7 +1943,7 @@ static bool ExecuteAssetRequest(const FAssetApplyRequest &Request, FAssetApplyRe
                            NormalizePackagePath(Request.SourceAssetPath));
   TSharedRef<FJsonObject> Extension = MakeShared<FJsonObject>();
   if (Request.ProviderExtension.IsValid()) {
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+    for (const auto& Pair :
          Request.ProviderExtension->Values) {
       Extension->SetField(Pair.Key, Pair.Value);
     }

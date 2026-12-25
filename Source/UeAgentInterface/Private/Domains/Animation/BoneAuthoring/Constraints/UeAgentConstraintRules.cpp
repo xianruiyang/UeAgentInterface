@@ -1,16 +1,17 @@
 #include "Domains/Animation/BoneAuthoring/Constraints/UeAgentRuleCompiler.h"
+#include "UeAgentJsonFields.h"
 
 namespace UE::UAI::BoneAuthoring::RuleCompiler
 {
 static TArray<FString> Ordered(const FJsonObject& O)
 {
-	TArray<FString> Names; O.Values.GetKeys(Names); Names.Sort(); return Names;
+	TArray<FString> Names; UaiJson::GetKeys(O.Values, Names); Names.Sort(); return Names;
 }
 static bool Only(const FJsonObject& O, std::initializer_list<const TCHAR*> Keys)
 {
 	for (const auto& Pair:O.Values)
 	{
-		bool Found=false; for (const TCHAR* Key:Keys) Found |= Pair.Key==Key;
+		bool Found=false; for (const TCHAR* Key:Keys) Found |= UaiJson::Name(Pair.Key)==Key;
 		if(!Found) return false;
 	}
 	return true;
@@ -148,9 +149,10 @@ bool FCompiler::BoneRows(const FJsonObject& Bones,const FPath& K,bool Temporary)
 				if(!M) return Bad(MK,TEXT("Expected keyed margins."));
 				for(const auto& Pair:M->Values)
 				{
-					double X; const auto Key=At(MK,Pair.Key); const bool IsAxis=FCString::Strcmp(Block,TEXT("axes"))==0;
+					const FString& PairName = UaiJson::Name(Pair.Key);
+					double X; const auto Key=At(MK,PairName); const bool IsAxis=FCString::Strcmp(Block,TEXT("axes"))==0;
 					if(!Finite(Pair.Value,X) || X<=0. || X>(IsAxis?.5:1.)) return Bad(Key,TEXT("Margin exceeds its normalized range."));
-					if(IsAxis) { FRuleScalar S; if(!Scalar(*B,Pair.Key,Key,S)) return false; P.AxisMargins.Add(S,X); }
+					if(IsAxis) { FRuleScalar S; if(!Scalar(*B,PairName,Key,S)) return false; P.AxisMargins.Add(S,X); }
 				}
 			}
 		}

@@ -1,4 +1,5 @@
 #include "DomainAdapters/Blueprint/Surfaces/UeAgentBlueprintCandidateBindingNormalizer.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -31,7 +32,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Surfaces
 		TSharedPtr<FJsonValue> BindingFieldValue(const TSharedPtr<FJsonObject>& Object, const FString& Field)
 		{
 			if (!Object.IsValid()) return nullptr;
-			const auto* Value = Object->Values.Find(Field);
+			const auto* Value = UaiJson::Find(Object->Values, Field);
 			if (!Value || !Value->IsValid()) return nullptr;
 			if ((*Value)->Type != EJson::Object && (*Value)->Type != EJson::Array) return *Value;
 			auto Type = MakeShared<FJsonObject>();
@@ -177,19 +178,20 @@ namespace UE::UAI::DomainAdapters::Blueprint::Surfaces
 					BindingFieldValue(ProviderExtension, TEXT("components")), MakeShared<FJsonValueString>(TEXT("object"))), TargetIdentity, TEXT("/root/document/provider_extension/components"));
 			}
 
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Entry
+			for (const auto& Entry
 				: (*Components)->Values)
 			{
+				const FString& EntryName = UaiJson::Name(Entry.Key);
 				const TSharedPtr<FJsonObject> Spec = Entry.Value.IsValid()
 					? Entry.Value->AsObject()
 					: nullptr;
 				const FString Pointer =
 					TEXT("/root/document/provider_extension/components/")
-					+ EscapeBindingKey(Entry.Key);
+					+ EscapeBindingKey(EntryName);
 				if (!Spec.IsValid())
 				{
 					return Fail(OutError, BindingFact(TEXT("blueprint_surface_component_spec_invalid"), TEXT("The component definition must be an object."),
-						BindingFieldValue(*Components, Entry.Key),
+						BindingFieldValue(*Components, EntryName),
 						MakeShared<FJsonValueString>(TEXT("object"))), TargetIdentity, Pointer);
 				}
 				ON_SCOPE_EXIT
@@ -301,19 +303,20 @@ namespace UE::UAI::DomainAdapters::Blueprint::Surfaces
 					BindingFieldValue(ProviderExtension, TEXT("graphs")), MakeShared<FJsonValueString>(TEXT("object"))), TargetIdentity, TEXT("/root/document/provider_extension/graphs"));
 			}
 
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& GraphEntry
+			for (const auto& GraphEntry
 				: (*Graphs)->Values)
 			{
+				const FString& GraphEntryName = UaiJson::Name(GraphEntry.Key);
 				const TSharedPtr<FJsonObject> GraphSpec = GraphEntry.Value.IsValid()
 					? GraphEntry.Value->AsObject()
 					: nullptr;
 				const FString GraphPointer =
 					TEXT("/root/document/provider_extension/graphs/")
-					+ EscapeBindingKey(GraphEntry.Key);
+					+ EscapeBindingKey(GraphEntryName);
 				if (!GraphSpec.IsValid())
 				{
 					return Fail(OutError, BindingFact(TEXT("blueprint_surface_graph_spec_invalid"), TEXT("The graph definition must be an object."),
-						BindingFieldValue(*Graphs, GraphEntry.Key), MakeShared<FJsonValueString>(TEXT("object"))), TargetIdentity, GraphPointer);
+						BindingFieldValue(*Graphs, GraphEntryName), MakeShared<FJsonValueString>(TEXT("object"))), TargetIdentity, GraphPointer);
 				}
 				ON_SCOPE_EXIT
 				{
@@ -334,18 +337,19 @@ namespace UE::UAI::DomainAdapters::Blueprint::Surfaces
 				TSet<FString> PendingNodeIds;
 				for (const auto& NodeEntry : (*Nodes)->Values)
 				{
+					const FString& NodeEntryName = UaiJson::Name(NodeEntry.Key);
 					if (!NodeEntry.Value.IsValid() || NodeEntry.Value->Type != EJson::Object)
 					{
 						return Fail(OutError, BindingFact(TEXT("blueprint_surface_node_spec_invalid"), TEXT("The node definition must be an object."),
-							BindingFieldValue(*Nodes, NodeEntry.Key), MakeShared<FJsonValueString>(TEXT("object"))), TargetIdentity, GraphPointer + TEXT("/nodes/") + EscapeBindingKey(NodeEntry.Key));
+							BindingFieldValue(*Nodes, NodeEntryName), MakeShared<FJsonValueString>(TEXT("object"))), TargetIdentity, GraphPointer + TEXT("/nodes/") + EscapeBindingKey(NodeEntryName));
 					}
 					const TSharedPtr<FJsonObject> Spec = NodeEntry.Value->AsObject();
-					FString Id = NodeEntry.Key, Operation;
+					FString Id = NodeEntryName, Operation;
 					Spec->TryGetStringField(TEXT("id"), Id);
 					Spec->TryGetStringField(TEXT("operation"), Operation);
 					if (!Operation.Equals(TEXT("remove"), ESearchCase::IgnoreCase))
 						PendingNodeIds.Add(Id);
-					if (Spec->HasField(TEXT("candidate"))) CandidateNodes.Emplace(NodeEntry.Key, Spec);
+					if (Spec->HasField(TEXT("candidate"))) CandidateNodes.Emplace(NodeEntryName, Spec);
 				}
 				// Ordinary GUID-bound node/property updates need no candidate context.
 				if (CandidateNodes.IsEmpty()) continue;
@@ -369,13 +373,13 @@ namespace UE::UAI::DomainAdapters::Blueprint::Surfaces
 				if (GraphSelector.IsEmpty())
 				{
 					FGuid OpaqueGuid;
-					if (!FGuid::Parse(GraphEntry.Key, OpaqueGuid))
+					if (!FGuid::Parse(GraphEntryName, OpaqueGuid))
 					{
 						int32 Separator = INDEX_NONE;
-						GraphSelector = GraphEntry.Key.FindChar(
+						GraphSelector = GraphEntryName.FindChar(
 							TEXT(':'), Separator)
-							? GraphEntry.Key.Mid(Separator + 1)
-							: GraphEntry.Key;
+							? GraphEntryName.Mid(Separator + 1)
+							: GraphEntryName;
 					}
 				}
 				GraphSelector.TrimStartAndEndInline();
@@ -410,7 +414,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Surfaces
 					{
 						if (!Variable.Value.IsValid() || Variable.Value->Type != EJson::Object) continue;
 						const auto Definition = Variable.Value->AsObject();
-						FString Operation, Name = Variable.Key;
+						FString Operation, Name = UaiJson::Name(Variable.Key);
 						Definition->TryGetStringField(TEXT("operation"), Operation);
 						Definition->TryGetStringField(TEXT("name"), Name);
 						if (!Operation.Equals(TEXT("remove"), ESearchCase::IgnoreCase)
@@ -497,15 +501,16 @@ namespace UE::UAI::DomainAdapters::Blueprint::Surfaces
 							return Fail(OutError, BindingFact(TEXT("blueprint_surface_candidate_context_invalid"), TEXT("candidate_context must be an object."),
 								BindingFieldValue(Spec, TEXT("candidate_context")), MakeShared<FJsonValueString>(TEXT("object"))), TargetIdentity, Pointer + TEXT("/candidate_context"));
 						}
-						for (const TPair<FString, TSharedPtr<FJsonValue>>& Field :
+						for (const auto& Field :
 							(*CandidateContext)->Values)
 						{
+							const FString& FieldName = UaiJson::Name(Field.Key);
 							if (Field.Key != TEXT("node")
 								&& Field.Key != TEXT("alias")
 								&& Field.Key != TEXT("pin"))
 							{
 								return Fail(OutError, BindingFact(TEXT("blueprint_surface_candidate_context_field_unsupported"), TEXT("candidate_context supports only node, alias and pin fields."),
-									MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueString>(TEXT("node | alias | pin"))), TargetIdentity, Pointer + TEXT("/candidate_context/") + EscapeBindingKey(Field.Key));
+									MakeShared<FJsonValueString>(FieldName), MakeShared<FJsonValueString>(TEXT("node | alias | pin"))), TargetIdentity, Pointer + TEXT("/candidate_context/") + EscapeBindingKey(FieldName));
 							}
 						}
 						FString NodeIdentity;

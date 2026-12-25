@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "AIGraphNode.h"
 #include "AIGraphTypes.h"
@@ -375,7 +376,7 @@ bool FUeAgentT85EqsWorkspaceTest::RunTest(const FString& Parameters)
 	const auto DesiredNodes = Desired->AsObject()->GetObjectField(TEXT("nodes"));
 	TArray<FString> RemovedIds{RemovedId};
 	for (const auto& Pair : DesiredNodes->Values)
-		if (Pair.Value->AsObject()->GetStringField(TEXT("parent")) == RemovedId) RemovedIds.Add(Pair.Key);
+		if (Pair.Value->AsObject()->GetStringField(TEXT("parent")) == RemovedId) RemovedIds.Add(UaiJson::Name(Pair.Key));
 	for (const auto& Id : RemovedIds) DesiredNodes->RemoveField(Id);
 	auto DesiredConnections = Desired->AsObject()->GetArrayField(TEXT("connections"));
 	DesiredConnections.RemoveAll([&](const auto& Edge) {

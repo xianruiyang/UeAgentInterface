@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Animation/UeAgentAnimationAssetDomainBackend.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/EditorResources/UeAgentEditorResourcePersistence.h"
@@ -1115,7 +1116,7 @@ namespace UeAgentAnimationEditorOps
 		}
 		for (const FString& Key : Keys)
 		{
-			if (const TSharedPtr<FJsonValue>* FoundValue = Obj->Values.Find(Key))
+			if (const TSharedPtr<FJsonValue>* FoundValue = UaiJson::Find(Obj->Values, Key))
 			{
 				if (FoundValue && FoundValue->IsValid())
 				{

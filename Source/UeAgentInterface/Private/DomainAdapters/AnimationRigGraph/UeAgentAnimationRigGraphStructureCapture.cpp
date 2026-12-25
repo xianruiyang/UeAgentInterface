@@ -1,6 +1,7 @@
 #include "DomainAdapters/AnimationRigGraph/UeAgentAnimationRigGraphStructureCapture.h"
+#include "Domains/Rigging/UeAgentRigNativeAccess.h"
 
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigGizmoLibrary.h"
 #include "Engine/SkeletalMesh.h"
 #include "Retargeter/IKRetargetChainMapping.h"
@@ -136,7 +137,7 @@ namespace UE::UAI::DomainAdapters::AnimationRigGraph
 				const TSharedRef<FJsonObject> Value = MakeShared<FJsonObject>();
 				Value->SetStringField(
 					TEXT("mesh_ref"),
-					Shape.StaticMesh.ToSoftObjectPath().ToString());
+					UeAgentRigAccess::ShapeAsset(Shape).ToSoftObjectPath().ToString());
 				Value->SetStringField(
 					TEXT("material_ref"),
 					Library->DefaultMaterial.ToSoftObjectPath().ToString());

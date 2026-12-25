@@ -1,4 +1,5 @@
 #include "Composition/GraphCompound/UeAgentGraphCompoundPcgAiBindings.h"
+#include "UeAgentJsonFields.h"
 #include "Misc/ScopeExit.h"
 
 #include "Core/Contract/UeAgentContractJson.h"
@@ -136,7 +137,7 @@ namespace UE::UAI::Composition::GraphCompound
 			FDiagnostic& OutError)
 		{
 			if (Object.TryGetStringField(Field, OutValue)) return true;
-			const TSharedPtr<FJsonValue> Actual = Object.Values.FindRef(Field);
+			const TSharedPtr<FJsonValue> Actual = UaiJson::FindRef(Object.Values, Field);
 			OutError = InputFailure(TEXT("graph_compound_typed_request_invalid"),
 				Actual.IsValid() ? TEXT("The graph request field must be a string.")
 					: TEXT("The required graph request field is missing."),
@@ -283,7 +284,7 @@ namespace UE::UAI::Composition::GraphCompound
 				OutError = InputFailure(TEXT("graph_compound_typed_request_invalid"),
 					AssetName.IsEmpty() ? TEXT("The asset name is empty after trimming.")
 						: TEXT("The package path is empty after trimming and removing trailing slashes."),
-					Field, Object->Values.FindRef(Field),
+					Field, UaiJson::FindRef(Object->Values, Field),
 					MakeShared<FJsonValueString>(TEXT("non-empty string after normalization")));
 				return false;
 			}
@@ -320,7 +321,7 @@ namespace UE::UAI::Composition::GraphCompound
 			if (bInvalid)
 			{
 				OutError = InputFailure(TEXT("graph_compound_pcg_ai_target_invalid"),
-					Reason, TEXT("target_ref"), Object->Values.FindRef(TEXT("target_ref")),
+					Reason, TEXT("target_ref"), UaiJson::FindRef(Object->Values, TEXT("target_ref")),
 					MakeShared<FJsonValueString>(TEXT("valid UE object path, e.g. /Game/Folder/Asset.Asset")));
 				OutError.TargetPath = OutTargetRef;
 				return false;
@@ -355,7 +356,7 @@ namespace UE::UAI::Composition::GraphCompound
 			if (bInvalid)
 			{
 				OutError = InputFailure(TEXT("graph_compound_pcg_ai_target_invalid"),
-					Reason, TEXT("target_ref"), Object->Values.FindRef(TEXT("target_ref")),
+					Reason, TEXT("target_ref"), UaiJson::FindRef(Object->Values, TEXT("target_ref")),
 					MakeShared<FJsonValueString>(TEXT("destination package path, e.g. /Game/Folder/Asset")));
 				OutError.TargetPath = OutTargetRef;
 				return false;
@@ -415,7 +416,7 @@ namespace UE::UAI::Composition::GraphCompound
 					OutTargetRef.IsEmpty() ? TEXT("The PCG component reference is empty after trimming.")
 						: !Component ? TEXT("No loaded PCG component was found for the reference.")
 						: TEXT("The resolved PCG component path differs from the requested path."),
-					TargetField, Object->Values.FindRef(TargetField),
+					TargetField, UaiJson::FindRef(Object->Values, TargetField),
 					MakeShared<FJsonValueString>(Component ? Component->GetPathName() : TEXT("exact path of a loaded PCG component")));
 				OutError.TargetPath = OutTargetRef;
 				return false;

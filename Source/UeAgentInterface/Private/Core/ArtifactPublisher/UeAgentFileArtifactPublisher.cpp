@@ -1,4 +1,5 @@
 #include "Core/ArtifactPublisher/UeAgentFileArtifactPublisher.h"
+#include "UeAgentJsonFields.h"
 #include "Core/ArtifactPublisher/UeAgentArtifactGenerationFiles.h"
 #include "Utilities/UeAgentFileOperationDiagnostic.h"
 
@@ -203,7 +204,7 @@ namespace UE::UAI::ArtifactPublisher
 			auto ReadField = [&](const TCHAR* Field, FString& Value)
 			{
 				if (Object->TryGetStringField(Field, Value)) return true;
-				const auto* Actual = Object->Values.Find(Field);
+				const auto* Actual = UaiJson::Find(Object->Values, Field);
 				const FString Reason = Actual
 					? FString::Printf(TEXT("The artifact ownership field '%s' is not a string."), Field)
 					: FString::Printf(TEXT("The artifact ownership record is missing the required field '%s'."), Field);

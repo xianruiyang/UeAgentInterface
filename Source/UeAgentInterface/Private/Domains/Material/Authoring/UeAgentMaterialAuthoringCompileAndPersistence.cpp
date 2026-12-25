@@ -10,6 +10,7 @@
 #include "FileHelpers.h"
 #include "Materials/MaterialInterface.h"
 #include "MaterialShared.h"
+#include "Compatibility/UeAgentMaterialResource.h"
 #include "UObject/Object.h"
 #include "UObject/Package.h"
 
@@ -118,7 +119,7 @@ namespace UeAgentMaterialAuthoring
 		TSet<FString> DedupSet;
 		UMaterialInterface::IterateOverActiveFeatureLevels([&](const ERHIFeatureLevel::Type FeatureLevel)
 		{
-			const FMaterialResource* MaterialResource = MaterialInterface->GetMaterialResource(FeatureLevel);
+			const FMaterialResource* MaterialResource = UeAgentMaterialResource::Find(*MaterialInterface, FeatureLevel);
 			if (!MaterialResource)
 			{
 				return;

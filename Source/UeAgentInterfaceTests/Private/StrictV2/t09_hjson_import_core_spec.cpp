@@ -397,7 +397,7 @@ namespace
 			}
 			const TSharedRef<FJsonObject> FullRow =
 				MakeShared<FJsonObject>(*Unit);
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+			for (const auto& Field
 				: (*ImmutableEnvelope)->Values)
 			{
 				if (Field.Key == TEXT("captured_values"))

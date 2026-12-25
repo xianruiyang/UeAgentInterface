@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "CommandEdge/UeAgentCommandProtocol.h"
@@ -158,8 +159,9 @@ namespace
 		}
 		TArray<FString> ReadableNodeSummaries{
 			FString::Printf(TEXT("nodes=%d"), (*Nodes)->Values.Num())};
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Nodes)->Values)
+		for (const auto& Pair : (*Nodes)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const TSharedPtr<FJsonObject> Node = Pair.Value.IsValid() && Pair.Value->Type == EJson::Object
 				? Pair.Value->AsObject() : nullptr;
 			FString Kind;
@@ -174,7 +176,7 @@ namespace
 				if (ReadableNodeSummaries.Num() < 9) ReadableNodeSummaries.Add(TEXT("node_without_kind"));
 				continue;
 			}
-			if (const auto* PinInterface = PinInterfaces.Find(Pair.Key);
+			if (const auto* PinInterface = PinInterfaces.Find(PairName);
 				PinInterface && (*PinInterface)->Type == EJson::Object)
 				(*PinInterface)->AsObject()->TryGetArrayField(TEXT("pins"), Inputs);
 			if (ReadableNodeSummaries.Num() < 8)
@@ -217,7 +219,7 @@ namespace
 					&& Input->TryGetStringField(TEXT("direction"), Direction) && Direction == TEXT("input")
 					&& Input->TryGetStringField(TEXT("type"), Type) && Type == TEXT("Audio"))
 				{
-					OutAlias = Pair.Key;
+					OutAlias = PairName;
 					OutPin = Name;
 					return true;
 				}
@@ -295,7 +297,7 @@ namespace
 		const TSharedPtr<FJsonObject>* Nodes = nullptr;
 		Document->TryGetObjectField(TEXT("nodes"), Nodes);
 		FString SineAlias;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Nodes)->Values)
+		for (const auto& Pair : (*Nodes)->Values)
 		{
 			const TSharedPtr<FJsonObject> Node = Pair.Value.IsValid() && Pair.Value->Type == EJson::Object
 				? Pair.Value->AsObject() : nullptr;
@@ -315,7 +317,7 @@ namespace
 				&& !Node->HasField(TEXT("major_version"))
 				&& !Node->HasField(TEXT("minor_version")))
 			{
-				SineAlias = Pair.Key;
+				SineAlias = UaiJson::Name(Pair.Key);
 				break;
 			}
 		}

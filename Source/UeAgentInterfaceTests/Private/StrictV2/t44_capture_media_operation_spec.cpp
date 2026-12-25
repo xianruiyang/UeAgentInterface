@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "Animation/AnimBlueprint.h"
 #include "Animation/AnimBlueprintGeneratedClass.h"
@@ -9,7 +10,7 @@
 #include "CommandEdge/UeAgentCommandProtocol.h"
 #include "CommandRegistry/UeAgentImmutableCommandRegistry.h"
 #include "ControlRig.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigBlueprintFactory.h"
 #include "Components/StateTreeComponentSchema.h"
 #include "Core/Contract/UeAgentCommandJson.h"
@@ -1074,9 +1075,9 @@ bool FUeAgentStrictV2T44CaptureMediaOperationTest::RunTest(
 				TryNormalizeTransformCandidateParameters(
 					NormalizedParameters, NormalizeError));
 		const TSharedPtr<FJsonValue>* NormalizedLocation =
-			SchemaTransform->Values.Find(TEXT("location"));
+			UaiJson::Find(SchemaTransform->Values, TEXT("location"));
 		const TSharedPtr<FJsonValue>* NormalizedRotation =
-			SchemaTransform->Values.Find(TEXT("rotation"));
+			UaiJson::Find(SchemaTransform->Values, TEXT("rotation"));
 		FVector DecodedLocation = FVector::ZeroVector;
 		FRotator DecodedRotation = FRotator::ZeroRotator;
 		TestTrue(

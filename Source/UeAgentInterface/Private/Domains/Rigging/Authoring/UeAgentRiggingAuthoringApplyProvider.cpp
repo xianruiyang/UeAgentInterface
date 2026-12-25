@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Rigging/Authoring/UeAgentRiggingAuthoringApplyProvider.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
@@ -8,7 +9,7 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringOps.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringState.h"
 #include "Domains/Rigging/UeAgentControlRigDomainBackend.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "Engine/Blueprint.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -90,17 +91,18 @@ namespace UeAgentRiggingAuthoring
 			OutError.Reset();
 			if (!Extension.IsValid()) return true;
 			const TSet<FString> DocumentFields = GetDocumentFields(Kind);
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Extension->Values)
+			for (const auto& Field : Extension->Values)
 			{
+				const FString& FieldName = UaiJson::Name(Field.Key);
 				if (Field.Key == TEXT("compile") || Field.Key == TEXT("save")) continue;
-				if (!DocumentFields.Contains(Field.Key))
+				if (!DocumentFields.Contains(FieldName))
 				{
 					TArray<FString> Allowed = DocumentFields.Array();
                     Allowed.Append({TEXT("compile"), TEXT("save")});
                     Allowed.Sort();
-                    const FString Pointer = TEXT("/provider_extension/") + Field.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+                    const FString Pointer = TEXT("/provider_extension/") + FieldName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
                     OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("rigging_provider_extension_unknown_field"), Pointer,
-                        MakeShared<FJsonValueString>(TEXT("one of: ") + FString::Join(Allowed, TEXT(", "))), MakeShared<FJsonValueString>(Field.Key),
+                        MakeShared<FJsonValueString>(TEXT("one of: ") + FString::Join(Allowed, TEXT(", "))), MakeShared<FJsonValueString>(FieldName),
                         TEXT("authoring_apply"), TEXT("The Rigging provider does not accept this extension field."));
                     OutError.SourceKind = TEXT("authored_value");
                     OutError.Source.JsonPath = Pointer;
@@ -919,7 +921,7 @@ namespace UeAgentRiggingAuthoring
 			if (!Request.SourceAssetPath.IsEmpty())
 				Target->SetStringField(TEXT("source_asset_path"), Request.SourceAssetPath);
 			TSharedRef<FJsonObject> Extension = Request.Document.IsValid()
-				? MakeShared<FJsonObject>(Request.Document->Values) : MakeShared<FJsonObject>();
+				? MakeShared<FJsonObject>(*Request.Document) : MakeShared<FJsonObject>();
 			Extension->SetBoolField(TEXT("compile"), Request.bCompile);
 			Extension->SetBoolField(TEXT("save"), Request.bSave);
 			TSharedRef<FJsonObject> Document = MakeShared<FJsonObject>();

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Material/Authoring/UeAgentMaterialGraphAuthoring.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Domains/Material/Authoring/UeAgentMaterialAuthoringState.h"
@@ -362,7 +363,7 @@ bool ReadCollectionValues(const TSharedPtr<const FJsonObject> &Document,
   }
   bOutPresent = true;
   TArray<FString> Keys;
-  (*Map)->Values.GenerateKeyArray(Keys);
+  UaiJson::GetKeys((*Map)->Values, Keys);
   Keys.Sort();
   for (const FString &Key : Keys) {
     const TSharedPtr<FJsonValue> Source = (*Map)->TryGetField(Key);
@@ -379,7 +380,7 @@ bool ReadCollectionValues(const TSharedPtr<const FJsonObject> &Document,
       return false;
     }
     TSharedRef<FJsonObject> Copy = MakeShared<FJsonObject>();
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+    for (const auto& Pair :
          SourceObject->Values) {
       Copy->SetField(Pair.Key,
                      UeAgentAuthoringState::CloneCanonicalValue(Pair.Value));
@@ -1379,10 +1380,11 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
     TMap<FString, FString> NodeIds;
 	TSet<FString> RootNodeAliases;
     TArray<TSharedPtr<FJsonValue>> Expressions;
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : (*Nodes)->Values) {
+    for (const auto& Pair : (*Nodes)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object) {
         OutError = GraphFailure(TEXT("material_graph_node_invalid"), FString::Printf(TEXT("Node '%s' must be an object."), *Pair.Key),
-            Pair.Key, Pair.Value, MakeShared<FJsonValueString>(TEXT("object")), Nodes->Get(), Pair.Key);
+            PairName, Pair.Value, MakeShared<FJsonValueString>(TEXT("object")), Nodes->Get(), PairName);
         CollectError(*GraphDocument, TEXT("node_prepare"));
         continue;
       }
@@ -1400,10 +1402,10 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
       };
       FString Id;
       Node->TryGetStringField(TEXT("id"), Id);
-      const FGraphExpressionBinding* Binding = ApplyContext.ExpressionsByAlias.Find(Pair.Key);
+      const FGraphExpressionBinding* Binding = ApplyContext.ExpressionsByAlias.Find(PairName);
       if (Binding) Id = Binding->Guid.ToString(EGuidFormats::DigitsWithHyphensLower);
-      if (Id.IsEmpty()) Id = Pair.Key;
-      NodeIds.Add(Pair.Key, Id);
+      if (Id.IsEmpty()) Id = PairName;
+      NodeIds.Add(PairName, Id);
       FString Name;
       Node->TryGetStringField(TEXT("name"), Name);
       const TSharedPtr<FJsonObject>* Candidate = nullptr;
@@ -1418,7 +1420,7 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
 		    CollectError(*Node, TEXT("node_prepare"));
 		  }
 		}
-		RootNodeAliases.Add(Pair.Key);
+		RootNodeAliases.Add(PairName);
         if (Node->HasField(TEXT("pos")) || Node->HasField(TEXT("x")) || Node->HasField(TEXT("y"))) {
           const auto* Material = Cast<UMaterial>(&ValidationOwner);
           if (!Material) {
@@ -1478,7 +1480,7 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
         Expression->SetObjectField(TEXT("pos"), Pos);
       }
       for (const TCHAR *Field : {TEXT("custom_inputs"), TEXT("properties"), TEXT("layer_stack")}) {
-        if (const TSharedPtr<FJsonValue> *Found = Node->Values.Find(Field))
+        if (const TSharedPtr<FJsonValue> *Found = UaiJson::Find(Node->Values, Field))
           Expression->SetField(Field, *Found);
       }
       TMap<FString, FString> Aliases;

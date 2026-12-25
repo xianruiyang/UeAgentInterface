@@ -1,4 +1,8 @@
 #include "DomainAdapters/OperationPlan/UeAgentOperationPlan.h"
+#if __has_include("Misc/StringOutputDevice.h")
+#include "Misc/StringOutputDevice.h"
+#endif
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -167,11 +171,12 @@ namespace UE::UAI::DomainAdapters::OperationPlan
 			}
 			for (const auto& Field : Object->Values)
 			{
-				if (!Required.Contains(Field.Key) && !Optional.Contains(Field.Key))
+				const FString& FieldName = UaiJson::Name(Field.Key);
+				if (!Required.Contains(FieldName) && !Optional.Contains(FieldName))
 				{
 					OutError = PlanFact(TEXT("operation_plan_step_shape_invalid"),
 						FString::Printf(TEXT("Unknown operation plan step field '%s'."), *Field.Key),
-						FieldPath(Path, Field.Key), MakeShared<FJsonValueString>(Field.Key),
+						FieldPath(Path, FieldName), MakeShared<FJsonValueString>(FieldName),
 						Choices({TEXT("step_id"), TEXT("kind"), TEXT("action"), TEXT("subject_ref"),
 							TEXT("policy_id"), TEXT("parameters"), TEXT("command_binding_hash"), TEXT("expected_revision")}));
 					OutError.ActualEvidence = Field.Value;

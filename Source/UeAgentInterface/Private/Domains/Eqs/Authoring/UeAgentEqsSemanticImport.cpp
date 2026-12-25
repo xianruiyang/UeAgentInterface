@@ -1,4 +1,5 @@
 #include "Domains/Eqs/Authoring/UeAgentEqsGraphDocument.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -203,22 +204,22 @@ namespace UeAgentEqsAuthoring
 		const auto Desired = MakeShared<FJsonObject>();
 		TMap<FString, FString> NativeByRef;
 		TArray<FString> Refs;
-		(*Rows)->Values.GetKeys(Refs);
+		UaiJson::GetKeys((*Rows)->Values, Refs);
 		for (const FString& Ref : Refs)
-			if (!(*Rows)->Values[Ref] || (*Rows)->Values[Ref]->Type != EJson::Object)
+			if (!UaiJson::FindChecked((*Rows)->Values, Ref) || UaiJson::FindChecked((*Rows)->Values, Ref)->Type != EJson::Object)
 				return Fail(TEXT("eqs_semantic_node_invalid"), TEXT("A graph node declaration must be an object."), *GraphUnit,
-					TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Ref), (*Rows)->Values[Ref], MakeShared<FJsonValueString>(TEXT("object")));
+					TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Ref), UaiJson::FindChecked((*Rows)->Values, Ref), MakeShared<FJsonValueString>(TEXT("object")));
 		Refs.StableSort([&](const FString& A, const FString& B) {
 			FString AP, BP;
-			(*Rows)->Values[A]->AsObject()->TryGetStringField(TEXT("parent"), AP);
-			(*Rows)->Values[B]->AsObject()->TryGetStringField(TEXT("parent"), BP);
+			UaiJson::FindChecked((*Rows)->Values, A)->AsObject()->TryGetStringField(TEXT("parent"), AP);
+			UaiJson::FindChecked((*Rows)->Values, B)->AsObject()->TryGetStringField(TEXT("parent"), BP);
 			return AP.IsEmpty() && !BP.IsEmpty();
 		});
 		TStrongObjectPtr<UEnvironmentQueryGraph> ProspectiveGraph;
 		for (const FString& Ref : Refs)
 		{
 			const FString NodePointer = TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Ref);
-			const auto Source = (*Rows)->Values[Ref]->AsObject();
+			const auto Source = UaiJson::FindChecked((*Rows)->Values, Ref)->AsObject();
 			FString Operation, Id, ParentRef;
 			Source->TryGetStringField(TEXT("operation"), Operation);
 			if (Operation == TEXT("remove")) continue;
@@ -346,7 +347,7 @@ namespace UeAgentEqsAuthoring
 		TArray<TSharedPtr<FJsonValue>> Connections;
 		for (const auto& Pair : (*Edges)->Values)
 		{
-			const FString EdgePointer = TEXT("/edges/") + HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key);
+			const FString EdgePointer = TEXT("/edges/") + HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Pair.Key));
 			if (!Pair.Value || Pair.Value->Type != EJson::Object)
 				return Fail(TEXT("eqs_semantic_connection_invalid"), TEXT("A graph connection must be an object."), *GraphUnit,
 					EdgePointer, Pair.Value, MakeShared<FJsonValueString>(TEXT("object")));

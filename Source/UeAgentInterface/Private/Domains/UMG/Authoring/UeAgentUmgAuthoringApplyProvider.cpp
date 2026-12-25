@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/UMG/Authoring/UeAgentUmgAuthoringApplyProvider.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Blueprint/UserWidget.h"
@@ -91,13 +92,14 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 			}
 			for (const auto& Row : (*Collection)->Values)
 			{
+				const FString& RowName = UaiJson::Name(Row.Key);
 				if (!Row.Value || Row.Value->Type != EJson::Object) continue;
 				FString Name;
 				const bool bExplicitName = Row.Value->AsObject()->TryGetStringField(TEXT("name"), Name)
 					&& !Name.IsEmpty();
-				if (!bExplicitName) Name = Row.Key;
+				if (!bExplicitName) Name = RowName;
 				if (Name != Diagnostic.CandidateName) continue;
-				FString Pointer = Prefix + Row.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+				FString Pointer = Prefix + RowName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 				if (bExplicitName) Pointer += TEXT("/name");
 				const auto* Source = Request.Unit->FindSourceLocation(Pointer);
 				if (!Source && bExplicitName)

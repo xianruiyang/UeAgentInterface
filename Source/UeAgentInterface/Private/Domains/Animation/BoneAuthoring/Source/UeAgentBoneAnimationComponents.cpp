@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationValidation.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneResponse.h"
 
 namespace UE::UAI::BoneAuthoring::Source
@@ -63,10 +64,11 @@ bool FSourceValidator::Components(const FNode& N, const FBinding& Binding, const
 	Def.TryGetObjectField(TEXT("bones"), DefinedBones);
 	for (const auto& Pair : N.Object()->Values)
 	{
-		auto B = N.At(Pair.Key);
+		const FString& PairName = UaiJson::Name(Pair.Key);
+		auto B = N.At(PairName);
 		const auto Index = Profile.IndexByName.Find(FName(*Pair.Key));
 		if (!Index || Profile.Bones[*Index].MeshIndex == INDEX_NONE ||
-		    Profile.Bones[*Index].Frame.Name.ToString() != Pair.Key)
+		    Profile.Bones[*Index].Frame.Name.ToString() != PairName)
 			return Fail(B, TEXT("Select an existing native bone of this binding."), TEXT("animation_bone_unresolved"));
 		if (!Map(B))
 			return false;
@@ -76,10 +78,11 @@ bool FSourceValidator::Components(const FNode& N, const FBinding& Binding, const
 			(*BoneRow)->TryGetObjectField(TEXT("derived"), Derived);
 		for (const auto& Entry : B.Object()->Values)
 		{
-			auto C = B.At(Entry.Key);
+			const FString& EntryName = UaiJson::Name(Entry.Key);
+			auto C = B.At(EntryName);
 			EJointComponent Field = EJointComponent::Count;
 			for (int32 I = 0; I < int(EJointComponent::Count); ++I)
-				if (ComponentName(EJointComponent(I)).ToString() == Entry.Key && Frame.IsOpen(EJointComponent(I)))
+				if (ComponentName(EJointComponent(I)).ToString() == EntryName && Frame.IsOpen(EJointComponent(I)))
 				{
 					Field = EJointComponent(I);
 					break;
@@ -95,7 +98,7 @@ bool FSourceValidator::Components(const FNode& N, const FBinding& Binding, const
 			if (Follow.Object())
 				for (const auto& Span : Follow.Object()->Values)
 				{
-					auto S = Follow.At(Span.Key);
+					auto S = Follow.At(UaiJson::Name(Span.Key));
 					FWindow W;
 					if (!Fields(S, {TEXT("range"), TEXT("rest"), TEXT("drive"), TEXT("stiffness"), TEXT("response"), TEXT("model")}) ||
 					    !Range(S.At(TEXT("range")), &Scope, W) || !Response(*this, S.At(TEXT("response"))) ||
@@ -158,7 +161,7 @@ bool FSourceValidator::Contacts(const FNode& N, const FBinding& Binding, const F
 		return true;
 	for (const auto& Pair : N.Object()->Values)
 	{
-		auto C = N.At(Pair.Key);
+		auto C = N.At(UaiJson::Name(Pair.Key));
 		FWindow W;
 		FName Source;
 		FTransform Local;
@@ -203,7 +206,7 @@ bool FSourceValidator::Contacts(const FNode& N, const FBinding& Binding, const F
 			if (!Map(Pairs, true)) return false;
 			for (const auto& Item : Pairs.Object()->Values)
 			{
-				const auto P = Pairs.At(Item.Key);
+				const auto P = Pairs.At(UaiJson::Name(Item.Key));
 				double Vector[3];
 				if (!Fields(P, {TEXT("from_cm"), TEXT("target_cm"), TEXT("from_surface_bone"), TEXT("target_surface_bone"), TEXT("weight"), TEXT("response"), TEXT("direction"), TEXT("gap"), TEXT("support_cm")}))
 					return false;

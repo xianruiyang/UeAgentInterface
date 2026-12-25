@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Audio/Authoring/UeAgentAudioAuthoringApplyProvider.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Audio/Authoring/UeAgentAudioDraft.h"
 #include "Utilities/AuthoringCore/UeAgentNativeGraphDraftLayout.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -115,11 +116,12 @@ bool ExtractDocument(const EAssetKind Kind,
   if (!Extension.IsValid())
     return true;
   const TSet<FString> DocumentFields = GetDocumentFields(Kind);
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Field :
+  for (const auto& Field :
        Extension->Values) {
-    if (Field.Key == TEXT("compile") || Field.Key == TEXT("save") || Field.Key == TEXT("complete_document"))
+    const FString& FieldName = UaiJson::Name(Field.Key);
+    if (FieldName == TEXT("compile") || FieldName == TEXT("save") || FieldName == TEXT("complete_document"))
       continue;
-    if (!DocumentFields.Contains(Field.Key)) {
+    if (!DocumentFields.Contains(FieldName)) {
       TArray<FString> Names = DocumentFields.Array();
       Names.Append({TEXT("compile"), TEXT("save"), TEXT("complete_document")});
       Names.Sort();
@@ -127,11 +129,11 @@ bool ExtractDocument(const EAssetKind Kind,
       for (const FString& Name : Names) Allowed.Add(MakeShared<FJsonValueString>(Name));
       OutError = AudioFailure(TEXT("audio_provider_extension_unknown_field"),
           TEXT("The audio provider extension contains an unsupported field."), TEXT("audio_prepare"),
-          FString(), Field.Key, MakeShared<FJsonValueString>(Field.Key),
-          MakeShared<FJsonValueArray>(MoveTemp(Allowed)), Extension.Get(), Field.Key);
+          FString(), FieldName, MakeShared<FJsonValueString>(FieldName),
+          MakeShared<FJsonValueArray>(MoveTemp(Allowed)), Extension.Get(), FieldName);
       return false;
     }
-    OutDocument->SetField(Field.Key, Field.Value);
+    OutDocument->SetField(FieldName, Field.Value);
   }
   return true;
 }
@@ -666,9 +668,11 @@ public:
     const auto DocumentSources = Request.Input->ProviderExtension
         ? UeAgentAuthoringDiagnostics::FScopedSourceLocations::CaptureProjection(*Request.Input->ProviderExtension)
         : TMap<FString, UeAgentAuthoringDiagnostics::FSourceLocation>();
-    UeAgentAuthoringDiagnostics::FScopedSourceLocations Sources(Document.Get(), [&DocumentSources](const FString& Pointer) {
+    const auto ResolveSource = [&DocumentSources](const FString& Pointer) {
       return UeAgentAuthoringDiagnostics::FScopedSourceLocations::ResolveProjection(DocumentSources, Pointer);
-    });
+    };
+    TOptional<UeAgentAuthoringDiagnostics::FScopedSourceLocations> Sources;
+    Sources.Emplace(Document.Get(), ResolveSource);
     UObject *Source = nullptr;
     FString SourcePath;
     if (Operation == EOperation::Clone) {
@@ -729,16 +733,21 @@ public:
       }
       TStrongObjectPtr<UObject> ProposedGuard(Proposed);
       if (Operation==EOperation::Create && FactoryGraph) {
-        TSharedPtr<FJsonObject> Capture,Authored=MakeShared<FJsonObject>();
+        TSharedPtr<FJsonObject> Capture, Resolved, Authored = MakeShared<FJsonObject>();
         FJsonObject::Duplicate(FactoryGraph,Authored);
         UE::UAI::AssetEdit::FIssue Issue;
         if (!BuildDocument(Profile->Kind,*Proposed,Capture,Error,PackagePath) ||
-            !UE::UAI::AssetEdit::NativeGraph::Resolve(Capture,Authored.ToSharedRef(),{},Document,Issue)) {
+            !UE::UAI::AssetEdit::NativeGraph::Resolve(Capture,Authored.ToSharedRef(),{},Resolved,Issue)) {
           RetireTransientAsset(ProposedGuard);
           if (Error.IsEmpty()) Error=FDiagnostic::Failure(Issue.Code,Issue.Message);
           SetFailure(OutFailure,MoveTemp(Error),PackagePath);
           return false;
         }
+        // Source scopes borrow their roots. NativeGraph replaces the document on
+        // factory creates, so detach before releasing it and bind the resolved graph.
+        Sources.Reset();
+        Document = MoveTemp(Resolved);
+        Sources.Emplace(Document.Get(), ResolveSource);
       }
       if (!ApplyDocument(Profile->Kind, *Proposed, Document, Stats, Error,
                          PackagePath, &PropertyIntents,
@@ -925,7 +934,7 @@ TSharedRef<FJsonObject> MakeApplyDocument(const FAssetApplyRequest &Request) {
     Target->SetStringField(TEXT("source_asset_path"), Request.SourceAssetPath);
   TSharedRef<FJsonObject> Extension =
       Request.Document.IsValid()
-          ? MakeShared<FJsonObject>(Request.Document->Values)
+          ? MakeShared<FJsonObject>(*Request.Document)
           : MakeShared<FJsonObject>();
   Extension->SetBoolField(TEXT("compile"), Request.bCompile);
   Extension->SetBoolField(TEXT("save"), Request.bSave);

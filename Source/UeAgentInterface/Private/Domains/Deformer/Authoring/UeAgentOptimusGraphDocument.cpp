@@ -1,4 +1,5 @@
 #include "Domains/Deformer/Authoring/UeAgentOptimusGraphDocument.h"
+#include "UeAgentJsonFields.h"
 #include "Composition/GraphCompound/UeAgentGraphCompoundDeformerProduction.h"
 #include "Composition/GraphCompound/UeAgentGraphCompoundPcgAnimationRoutes.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
@@ -113,16 +114,18 @@ bool WriteSettings(UOptimusNode& Node,const FObject& Settings,const FObject& Bef
 	TArray<FValue> Changes;
 	for (const auto& GroupItem:Settings->Values)
 	{
-		auto Rows=Child(Settings,GroupItem.Key);
+		const FString& GroupItemName = UaiJson::Name(GroupItem.Key);
+		auto Rows=Child(Settings,GroupItemName);
 		if (!Rows) return Fail(Error,TEXT("Expected a named Optimus setting category."));
 		for (const auto& Setting:Rows->Values)
 		{
-			auto Field=Child(Rows,Setting.Key);
+			const FString& SettingName = UaiJson::Name(Setting.Key);
+			auto Field=Child(Rows,SettingName);
 			if (!Field || !Field->HasField(TEXT("value"))) return Fail(Error,TEXT("Edit an Optimus node setting through its value."));
-			auto Old=Child(Child(Before,GroupItem.Key),Setting.Key);
+			auto Old=Child(Child(Before,GroupItemName),SettingName);
 			const auto Value=Field->TryGetField(TEXT("value"));
 			if (Old && Same(Old->TryGetField(TEXT("value")),Value)) continue;
-			if (!Composition::HjsonImport::ProjectObjectFieldEdit(Node,Setting.Key,GroupItem.Key,Value,NodePolicy(),Changes,Error)) return false;
+			if (!Composition::HjsonImport::ProjectObjectFieldEdit(Node,SettingName,GroupItemName,Value,NodePolicy(),Changes,Error)) return false;
 		}
 	}
 	if (Changes.IsEmpty()) return true;
@@ -174,12 +177,13 @@ bool Apply(UObject& Object,const FValue& Value,const FString& Target,FError& Err
 	}
 	for (const auto& Pair:Rows->Values)
 	{
-		auto Row=Child(Rows,Pair.Key);
+		const FString& PairName = UaiJson::Name(Pair.Key);
+		auto Row=Child(Rows,PairName);
 		FString Type;
 		if (!Row || !Row->TryGetStringField(TEXT("type"),Type)) return Fail(Error,TEXT("Choose an Optimus node type from its menu."));
 		auto& Item=Edit.Nodes.AddDefaulted_GetRef();
-		Item.Identity=Pair.Key;
-		if (auto* Old=Before.ByAlias.FindRef(Pair.Key))
+		Item.Identity=PairName;
+		if (auto* Old=Before.ByAlias.FindRef(PairName))
 		{
 			if (Old->GetClass()->GetName()!=Type) return Fail(Error,TEXT("An existing Optimus node cannot change class."));
 			Item.ExistingName=Old->GetFName();
@@ -201,13 +205,14 @@ bool Apply(UObject& Object,const FValue& Value,const FString& Target,FError& Err
 		}
 		if (auto Inputs=Child(Row,TEXT("inputs"))) for (const auto& Pin:Inputs->Values)
 		{
-			auto Entry=Child(Inputs,Pin.Key);
+			const FString& PinName = UaiJson::Name(Pin.Key);
+			auto Entry=Child(Inputs,PinName);
 			if (!Entry) return Fail(Error,TEXT("An Optimus pin requires a field object."));
 			if (Entry->HasField(TEXT("from")))
 			{
 				auto Source=Child(Entry,TEXT("from"));
 				auto& Edge=Edit.Connections.AddDefaulted_GetRef();
-				Edge.ToNode=Pair.Key;Edge.ToPin=Pin.Key;
+				Edge.ToNode=PairName;Edge.ToPin=PinName;
 				if (!Source || !Source->TryGetStringField(TEXT("node"),Edge.FromNode) || !Source->TryGetStringField(TEXT("pin"),Edge.FromPin))
 					return Fail(Error,TEXT("Choose the source node and output pin for the Optimus connection."));
 			}
@@ -280,7 +285,8 @@ FObject RenameLocations(const FObject& Rows,const FObject& Names)
 	auto Out=MakeShared<FJsonObject>();
 	for (const auto& Pair:Rows->Values)
 	{
-		auto Node=Child(Rows,Pair.Key);
+		const FString& PairName = UaiJson::Name(Pair.Key);
+		auto Node=Child(Rows,PairName);
 		if (!Node) {Out->SetField(Pair.Key,Pair.Value);continue;}
 		auto Row=MakeShared<FJsonObject>(*Node);
 		if (auto Inputs=Child(Node,TEXT("inputs")))
@@ -288,7 +294,7 @@ FObject RenameLocations(const FObject& Rows,const FObject& Names)
 			auto Rebound=MakeShared<FJsonObject>(*Inputs);
 			for (const auto& Field:Inputs->Values)
 			{
-				auto Pin=Child(Inputs,Field.Key),Source=Child(Pin,TEXT("from"));
+				auto Pin=Child(Inputs,UaiJson::Name(Field.Key)),Source=Child(Pin,TEXT("from"));
 				FString Name,Bound;
 				if (!Source || !Source->TryGetStringField(TEXT("node"),Name) || !Names->TryGetStringField(Name,Bound)) continue;
 				auto Endpoint=MakeShared<FJsonObject>(*Source);Endpoint->SetStringField(TEXT("node"),Bound);
@@ -298,7 +304,7 @@ FObject RenameLocations(const FObject& Rows,const FObject& Names)
 			Row->SetObjectField(TEXT("inputs"),Rebound);
 		}
 		FString Name;
-		Out->SetObjectField(Names->TryGetStringField(Pair.Key,Name) ? Name : Pair.Key,Row);
+		Out->SetObjectField(Names->TryGetStringField(Pair.Key,Name) ? Name : PairName,Row);
 	}
 	auto Graph=MakeShared<FJsonObject>();Graph->SetObjectField(TEXT("nodes"),Out);return Graph;
 }
@@ -311,12 +317,12 @@ FObject ProjectDraft(const FObject& Graph,const FObject& Previous,FObject& Bindi
 	if (Previous) for (const auto& Pair:Previous->Values)
 	{
 		const FString Id=Pair.Value->AsString();
-		if (Nodes->HasField(Id)) {Bindings->SetStringField(Pair.Key,Id);Inverse->SetStringField(Id,Pair.Key);}
+		if (Nodes->HasField(Id)) {Bindings->SetStringField(Pair.Key,Id);Inverse->SetStringField(Id,UaiJson::Name(Pair.Key));}
 	}
 	for (const auto& Pair:Nodes->Values) if (!Inverse->HasField(Pair.Key))
 	{
 		const auto Alias=NameFor(Pair.Value->AsObject()->GetStringField(TEXT("name")),Bindings);
-		Bindings->SetStringField(Alias,Pair.Key);Inverse->SetStringField(Pair.Key,Alias);
+		Bindings->SetStringField(Alias,UaiJson::Name(Pair.Key));Inverse->SetStringField(Pair.Key,Alias);
 	}
 	return RenameLocations(Nodes,Inverse);
 }
@@ -325,7 +331,7 @@ FObject ResolveDraft(const FObject& Graph,FObject& Bindings)
 	auto Nodes=Child(Graph,TEXT("nodes"));
 	if (!Nodes) return nullptr;
 	for (const auto& Pair:Nodes->Values)
-		if (!Bindings->HasField(Pair.Key)) Bindings->SetStringField(Pair.Key,TEXT("new/")+Pair.Key);
+		if (!Bindings->HasField(Pair.Key)) Bindings->SetStringField(Pair.Key,TEXT("new/")+UaiJson::Name(Pair.Key));
 	return RenameLocations(Nodes,Bindings);
 }
 bool WithDraftBindings(const FString& Target,FJsonObject& Bindings,TFunctionRef<bool()> Execute)

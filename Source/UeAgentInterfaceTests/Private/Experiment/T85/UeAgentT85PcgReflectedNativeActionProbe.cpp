@@ -6,6 +6,7 @@
 #include "Misc/SecureHash.h"
 #include "Modules/ModuleManager.h"
 #include "PCGGraph.h"
+#include "QueryOwners/Pcg/UeAgentPcgNodeCandidateQuery.h"
 #include "UObject/UnrealType.h"
 
 namespace
@@ -224,8 +225,8 @@ bool FUeAgentT85PcgReflectedNativeActionProbe::RunTest(
 	}
 
 	FObjectPropertyBase* const PcgGraphProperty =
-		FindFProperty<FObjectPropertyBase>(EditorGraphClass, TEXT("PCGGraph"));
-	if (!TestNotNull(TEXT("PCGEditorGraph exposes reflected PCGGraph"),
+		UE::UAI::QueryOwners::Pcg::FindEditorGraphBinding(EditorGraphClass);
+	if (!TestNotNull(TEXT("PCGEditorGraph exposes a unique reflected graph binding"),
 		PcgGraphProperty))
 	{
 		return false;

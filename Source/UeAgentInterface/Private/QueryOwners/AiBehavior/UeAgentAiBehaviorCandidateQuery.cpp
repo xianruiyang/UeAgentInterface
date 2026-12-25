@@ -65,7 +65,6 @@
 #include "StateTreeSchema.h"
 #include "QueryOwners/AiBehavior/UeAgentBehaviorTreeHeadlessSchema.h"
 #include "UObject/StrongObjectPtr.h"
-#include "UObject/UObjectIterator.h"
 #include "UObject/UnrealType.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTargetLocator.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -893,10 +892,6 @@ namespace UE::UAI::QueryOwners::AiBehavior
 				TEXT("StateTree editor data with a schema")));
 			FString SelectedFamily;
 			const bool bFunctionMenu = Context.AttachmentKind == TEXT("property_function");
-			if ((ENGINE_MAJOR_VERSION != 5 || ENGINE_MINOR_VERSION != 6)
-				&& (bFunctionMenu || (bDiscover && Context.AttachmentKind.IsEmpty())))
-				return ForwardDiagnostic(Error, CandidateCatalogIncomplete(
-					TEXT("The field-specific StateTree function picker has been matched against UE 5.6."), Target.GetPathName()));
 			if (bFunctionMenu) SelectedFamily = TEXT("state_tree_property_function");
 			else if (!Context.AttachmentKind.IsEmpty()) {
 				if (!IsStateTreeNodePlacement(Context.AttachmentKind))
@@ -1008,21 +1003,18 @@ namespace UE::UAI::QueryOwners::AiBehavior
 					TEXT("SmartObject placements belong to the definition or one of its slots."), TEXT("definition or slot")));
 			const FString& Kind = Context.AttachmentKind;
 			const bool bAll = Kind.IsEmpty();
-			if ((ENGINE_MAJOR_VERSION != 5 || ENGINE_MINOR_VERSION != 6) && Context.bTargetMenu
-				&& (bAll || Kind == TEXT("definition_data") || Kind == TEXT("behavior")))
-				return ForwardDiagnostic(Error, CandidateCatalogIncomplete(
-					TEXT("The SmartObject data and inline behavior picker rules have been matched against UE 5.6."), Target.GetPathName()));
 			bool bRoot = Context.ParentAlias.IsEmpty() || Context.ParentAlias == TEXT("root");
 			FGuid Id;
 			if (!bRoot && !ResolvePlacementOwner(Target, Context, Observed, Id, Error, &bRoot)) return false;
 			const bool bSlot = !bRoot;
 			if ((!bAll && Kind != TEXT("definition_data") && Kind != TEXT("behavior") && Kind != TEXT("slot") && Kind != TEXT("binding"))
-				|| (bSlot && Kind != TEXT("definition_data") && Kind != TEXT("behavior")))
+				|| (bSlot && !bAll && Kind != TEXT("definition_data") && Kind != TEXT("behavior")))
 				return ForwardDiagnostic(Error, ContextFailure(TEXT("ai_behavior_candidate_attachment_context_invalid"), Target, Context,
 					TEXT("This creation placement is unavailable on the requested SmartObject owner."), TEXT("slot, binding, definition_data or behavior")));
+			int32 SlotIndex = INDEX_NONE;
 			if (bSlot)
 			{
-				int32 SlotIndex = INDEX_NONE, DataIndex = INDEX_NONE;
+				int32 DataIndex = INDEX_NONE;
 				if (!Target.FindSlotAndDefinitionDataIndexByID(Id, SlotIndex, DataIndex) || SlotIndex == INDEX_NONE || DataIndex != INDEX_NONE)
 					return ForwardDiagnostic(Error, ContextFailure(TEXT("ai_behavior_candidate_attachment_context_invalid"), Target, Context,
 						TEXT("The selected parent is not a SmartObject slot."), TEXT("existing slot")));
@@ -1046,8 +1038,8 @@ namespace UE::UAI::QueryOwners::AiBehavior
 				Candidate.SupportedOperations = {TEXT("create")};
 				return SetCandidateIdentity(TEXT("smart_object_native"), Candidate.Kind + TEXT("|") + Candidate.PayloadType, Candidate, Error);
 			};
-			if ((bAll || Kind == TEXT("slot")) && !Add(TEXT("Slot"), TEXT("smart_object_slot"), FSmartObjectSlotDefinition::StaticStruct())) return false;
-			if ((bAll || Kind == TEXT("binding")) && !Add(TEXT("Binding"), TEXT("smart_object_binding"), FSmartObjectDefinitionPropertyBinding::StaticStruct())) return false;
+			if (!bSlot && (bAll || Kind == TEXT("slot")) && !Add(TEXT("Slot"), TEXT("smart_object_slot"), FSmartObjectSlotDefinition::StaticStruct())) return false;
+			if (!bSlot && (bAll || Kind == TEXT("binding")) && !Add(TEXT("Binding"), TEXT("smart_object_binding"), FSmartObjectDefinitionPropertyBinding::StaticStruct())) return false;
 			if (bAll || Kind == TEXT("behavior"))
 			{
 				if (!ContentDiscovery::TryEnsureAssetDiscovery(Error)) return false;
@@ -1058,9 +1050,22 @@ namespace UE::UAI::QueryOwners::AiBehavior
 					Added.Add(Path);
 					bOk = Add(Name, TEXT("smart_object_behavior"), nullptr, Path);
 				};
-				VisitSmartObjectBehaviorTypes(Target, bSlot, AddBehavior);
-				if (bAll && !bSlot && (!Context.bTargetMenu || Target.GetSlots().Num() != 0))
-					VisitSmartObjectBehaviorTypes(Target, true, AddBehavior);
+				if (Context.bTargetMenu)
+				{
+					if (!VisitSmartObjectAppendBehaviors(Target, SlotIndex, AddBehavior))
+						return ForwardDiagnostic(Error, CandidateCatalogIncomplete(
+							TEXT("The selected owner's behavior array has no native editable element."), Target.GetPathName()));
+					if (bAll && !bSlot && Context.ParentAlias.IsEmpty())
+						for (int32 Index = 0; Index < Target.GetSlots().Num(); ++Index)
+							if (!VisitSmartObjectAppendBehaviors(Target, Index, AddBehavior))
+								return ForwardDiagnostic(Error, CandidateCatalogIncomplete(
+									TEXT("A slot has no native behavior element."), Target.GetPathName()));
+				}
+				else
+				{
+					VisitSmartObjectBehaviorTypes(Target, bSlot, AddBehavior);
+					if (bAll && !bSlot) VisitSmartObjectBehaviorTypes(Target, true, AddBehavior);
+				}
 				if (!bOk) return false;
 			}
 			if (bAll || Kind == TEXT("definition_data"))
@@ -1074,7 +1079,7 @@ namespace UE::UAI::QueryOwners::AiBehavior
 				};
 				VisitSmartObjectDataMenu(Target, bSlot, AddData);
 				// Known-name import also resolves children authored under a newly created slot.
-				if (bAll && (!Context.bTargetMenu || Target.GetSlots().Num() != 0)) VisitSmartObjectDataMenu(Target, true, AddData);
+				if (bAll && !bSlot && (!Context.bTargetMenu || (Context.ParentAlias.IsEmpty() && Target.GetSlots().Num() != 0))) VisitSmartObjectDataMenu(Target, true, AddData);
 				if (!bOk) return false;
 			}
 			Catalog.Entries.Sort([](const auto& A, const auto& B) { return A.Candidate.Id < B.Candidate.Id; });
@@ -1168,26 +1173,25 @@ namespace UE::UAI::QueryOwners::AiBehavior
 
 		bool BuildBlackboardCandidate(
 			UObject& Target,
-			const UClass& Class,
+			const FClassMetadata& Class,
 			FAiBehaviorCandidate& OutCandidate,
 			FAiBehaviorCandidateQueryError& OutError)
 		{
 			OutCandidate = {};
 			// Preserve existing native selectors; Blueprint names use the class picker's display name.
-			OutCandidate.Name = Class.ClassGeneratedBy
-				? Class.GetDisplayNameText().ToString() : FName::NameToDisplayString(Class.GetName(), false);
-			OutCandidate.Label = Class.GetDisplayNameText().ToString();
+			OutCandidate.Name = Class.Path.GetPackageName().ToString().StartsWith(TEXT("/Script/"))
+				? FName::NameToDisplayString(Class.Path.GetAssetName().ToString(), false) : Class.DisplayName;
+			OutCandidate.Label = Class.DisplayName;
 			OutCandidate.Kind = TEXT("blackboard_key");
-			OutCandidate.PayloadType = Class.GetPathName();
+			OutCandidate.PayloadType = Class.Path.ToString();
 			OutCandidate.bSupported = true;
 			OutCandidate.WriteSupport = TEXT("supported");
 			OutCandidate.SupportReason = TEXT("native_blackboard_key_type");
 			OutCandidate.SupportedOperations = {TEXT("create")};
-			OutCandidate.Scopes = {OutCandidate.Kind, Class.GetOutermost()->GetName()};
-			OutCandidate.SelectionFields.Add(TEXT("class"), Class.GetName());
-			OutCandidate.SelectionFields.Add(TEXT("source"), Class.ClassGeneratedBy
-				? Class.ClassGeneratedBy->GetName() : FPackageName::GetShortName(Class.GetOutermost()->GetName()));
-			OutCandidate.SelectionFields.Add(TEXT("class_source"), MakeReadableDiscoveryPath(Class.GetPathName()));
+			OutCandidate.Scopes = {OutCandidate.Kind, Class.Path.GetPackageName().ToString()};
+			OutCandidate.SelectionFields.Add(TEXT("class"), Class.Path.GetAssetName().ToString());
+			OutCandidate.SelectionFields.Add(TEXT("source"), Class.SourceName);
+			OutCandidate.SelectionFields.Add(TEXT("class_source"), MakeReadableDiscoveryPath(Class.Path.ToString()));
 			OutCandidate.InputContract = TEXT("uai.ai.blackboard_entry.create/1");
 			OutCandidate.PlacementContract = TEXT("uai.ai.blackboard-entry-placement/1");
 			OutCandidate.RequiredContext = TEXT("target_ref:entry_name:key_type_ref");
@@ -1197,9 +1201,21 @@ namespace UE::UAI::QueryOwners::AiBehavior
 			return SetCandidateIdentity(
 				TEXT("ai_behavior_candidate"),
 				Target.GetClass()->GetPathName() + TEXT("|")
-					+ OutCandidate.Kind + TEXT("|") + Class.GetPathName(),
+					+ OutCandidate.Kind + TEXT("|") + Class.Path.ToString(),
 				OutCandidate,
 				OutError);
+		}
+
+		constexpr uint32 ExcludedBlackboardFlags = CLASS_Abstract | CLASS_HideDropDown | CLASS_Hidden
+			| CLASS_Deprecated | CLASS_NewerVersionExists;
+
+		bool IsBlackboardKeyClass(UClass* Class)
+		{
+			return Class && Class->IsChildOf(UBlackboardKeyType::StaticClass())
+				&& !Class->HasAnyClassFlags(static_cast<EClassFlags>(ExcludedBlackboardFlags))
+				&& Class->HasAnyClassFlags(CLASS_EditInlineNew)
+				&& !FBlueprintSupport::IsClassPlaceholder(Class)
+				&& !FKismetEditorUtilities::IsClassABlueprintSkeleton(Class);
 		}
 
 		bool TryBuildBlackboardCandidateCatalog(
@@ -1207,38 +1223,19 @@ namespace UE::UAI::QueryOwners::AiBehavior
 			TArray<FAiBehaviorCandidate>& OutCandidates,
 			FAiBehaviorCandidateQueryError& OutError)
 		{
-			TArray<TStrongObjectPtr<UClass>> LoadedClasses;
-			if (!TryLoadDerivedBlueprintClasses(*UBlackboardKeyType::StaticClass(), LoadedClasses, OutError)) return false;
-			TArray<const UClass*> Matches;
-			for (TObjectIterator<UClass> It; It; ++It)
+			TArray<FClassMetadata> Matches;
+			if (!TryCollectUnloadedBlueprintMetadata(*UBlackboardKeyType::StaticClass(), Matches, OutError)) return false;
+			Matches.RemoveAll([](const FClassMetadata& Item)
 			{
-				UClass* const Class = *It;
-				// Use Blackboard's native KeyType picker policy after shared discovery loads derived assets.
-				if (!Class->IsChildOf(UBlackboardKeyType::StaticClass())
-					|| Class->HasAnyClassFlags(CLASS_Abstract | CLASS_HideDropDown | CLASS_Hidden
-						| CLASS_Deprecated | CLASS_NewerVersionExists)
-					|| !Class->HasAnyClassFlags(CLASS_EditInlineNew)
-					|| FBlueprintSupport::IsClassPlaceholder(Class)
-					|| FKismetEditorUtilities::IsClassABlueprintSkeleton(Class))
-				{
-					continue;
-				}
-				Matches.Add(Class);
-			}
-			Algo::SortBy(Matches, [](const UObject* Object)
-			{
-				return Object->GetPathName();
+				return !Item.MatchesFlags(ExcludedBlackboardFlags, CLASS_EditInlineNew);
 			});
+			for (UClass* Class : LoadedClassHierarchy(*UBlackboardKeyType::StaticClass()))
+				if (IsBlackboardKeyClass(Class)) Matches.Add(ReadLoadedClassMetadata(*Class));
+
+			Algo::SortBy(Matches, [](const FClassMetadata& Item) { return Item.Path.ToString(); });
 			OutCandidates.Reset(Matches.Num());
-			for (const UClass* Class : Matches)
-			{
-				FAiBehaviorCandidate& Candidate = OutCandidates.AddDefaulted_GetRef();
-				if (!BuildBlackboardCandidate(
-						Target, *Class, Candidate, OutError))
-				{
-					return false;
-				}
-			}
+			for (const FClassMetadata& Class : Matches)
+				if (!BuildBlackboardCandidate(Target, Class, OutCandidates.AddDefaulted_GetRef(), OutError)) return false;
 			return true;
 		}
 
@@ -1368,12 +1365,6 @@ bool IsStateTreeNodePlacement(const FString& Placement)
 				}
 			}
 			OutResult.TotalMatches = MatchedIndices.Num();
-			if (Target.IsA<USmartObjectDefinition>() && (Context.AttachmentKind.IsEmpty() || Context.AttachmentKind == TEXT("behavior"))
-				&& (Query.TrimStartAndEnd().IsEmpty() || MatchedIndices.ContainsByPredicate([&](int32 I) {
-					return Catalog.Entries[I].Candidate.Kind == TEXT("smart_object_behavior");
-				})))
-				OutResult.CatalogDiagnostic = CandidateCatalogIncomplete(
-					TEXT("The matching behavior class picker for the next element needs that element's actual Details restrictions. Read-only append discovery has no such element handle."), OutResult.Target);
 			for (const int32 MatchedIndex : MatchedIndices)
 			{
 				OutResult.Candidates.Add(Catalog.Entries[MatchedIndex].Candidate);
@@ -1471,6 +1462,11 @@ bool IsStateTreeNodePlacement(const FString& Placement)
 		{
 			return CandidateSelectionFailure(Target, Name, Context, OutError);
 		}
+		UClass* SelectedClass = ResolveSelectedClass(*UBlackboardKeyType::StaticClass(), Candidate->PayloadType, OutError);
+		if (!SelectedClass) return false;
+		if (!IsBlackboardKeyClass(SelectedClass))
+			return ForwardDiagnostic(OutError, ContextFailure(TEXT("ai_behavior_candidate_blackboard_class_not_allowed"), Target,
+				Context, TEXT("The selected class is not allowed by the Blackboard key-type picker."), TEXT("selectable Blackboard key type")));
 		OutCandidate = *Candidate;
 		return true;
 	}

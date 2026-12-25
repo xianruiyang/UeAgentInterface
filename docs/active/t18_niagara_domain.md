@@ -2,6 +2,25 @@
 
 Use the folder candidate to open a new Niagara System or Emitter draft, or open a saved asset by package. Commit edited business files through `asset.apply`. To duplicate an existing template with native compile and settle, use `niagara.asset.duplicate`.
 
+## Asset draft fields
+
+`asset.open` projects the public `effect.hjson` document. Names and field
+addresses are relative to this document. In a System, `emitters.<instance>.source`
+holds a saved emitter asset path. `enabled` controls the instance. The source
+asset survives deletion of an instance. Reopen the System to inspect its actual
+stage keys before editing a new instance's modules.
+
+Each `stages.<stage>.modules.<key>` entry uses `script` for a module script
+asset path, `index` for placement, or `writes` for an assignment. Preserve dots
+within stage names and input keys. An input selects one source among `value`,
+`from`, `dynamic` and `$inherit`. Use `$delete: true` on an entry for removal.
+An omitted edit leaves the existing entry intact.
+
+The provider projects the public keys into the domain document internally.
+During preflight, a module failure carries the owning stage, module and
+identified field back to the public draft. A batch failure without an
+attributable field does not inherit the last field visited by the importer.
+
 ## Existing workspace carrier and domain mechanics
 
 `niagara-domain-provider` is the sole `content_graph.*` domain provider for

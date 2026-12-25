@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DomainAdapters/EditorSessionOperation/UeAgentPieLaunchPolicy.h"
+#include "UObject/Package.h"
 #include "DomainAdapters/ContentGraphRead/UeAgentContentGraphReadProductionEnvironment.h"
 
 #include "Async/Async.h"
@@ -9,7 +10,16 @@
 #include "Editor/UnrealEdEngine.h"
 #include "Engine/Blueprint.h"
 #include "Features/IModularFeatures.h"
+#if __has_include("IPIEBlueprintCompileErrorHandler.h")
 #include "IPIEBlueprintCompileErrorHandler.h"
+#define UAI_HAS_COMPILE_POLICY 1
+#else
+#include "IPIEAuthorizer.h"
+#include "IOutOfDateAssetCompilation.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "Kismet2/KismetEditorUtilities.h"
+#define UAI_HAS_COMPILE_POLICY 0
+#endif
 #include "PlayInEditorDataTypes.h"
 #include "Settings/LevelEditorPlaySettings.h"
 #include "UnrealEdGlobals.h"
@@ -20,11 +30,16 @@
 
 namespace UE::UAI::DomainAdapters::EditorSessionOperation
 {
-	struct FPieLaunchPolicy::FImpl final : IPIEBlueprintCompileErrorHandler
+	#if UAI_HAS_COMPILE_POLICY
+	using FLaunchHook = IPIEBlueprintCompileErrorHandler;
+#else
+	using FLaunchHook = UE::PIE::IOutOfDateAssetCompilation;
+#endif
+	struct FPieLaunchPolicy::FImpl final : FLaunchHook
 	{
 		TStrongObjectPtr<ULevelEditorPlaySettings> Settings;
 		FCompletion Completion;
-		Contract::FDiagnostic Diagnostic;
+		mutable Contract::FDiagnostic Diagnostic;
 		FDelegateHandle CancelHandle;
 		FDelegateHandle StartedHandle;
 		bool bRegistered = false;
@@ -37,6 +52,9 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 			if (bRegistered)
 			{
 				IModularFeatures::Get().UnregisterModularFeature(GetModularFeatureName(), this);
+#if !UAI_HAS_COMPILE_POLICY
+				IModularFeatures::Get().UnregisterModularFeature(IPIEAuthorizer::GetModularFeatureName(), &Authorizer);
+#endif
 				bRegistered = false;
 			}
 			FEditorDelegates::CancelPIE.Remove(CancelHandle);
@@ -68,8 +86,65 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 					[Callback = MoveTemp(Completion), Error = Diagnostic, bStarted]() { Callback(bStarted, Error); });
 		}
 
+#if UAI_HAS_COMPILE_POLICY
 		bool CancelOnBlueprintCompileErrors(const FRequestPlaySessionParams& Request,
 			const TArray<UBlueprint*>& ErroredBlueprints) override
+		{
+			return RecordCompilationFailures(Request, ErroredBlueprints);
+		}
+#else
+		// In stock 5.9 the native error dialog precedes out-of-date compilers.
+		// Request permission is the last public, non-silent hook ahead of that
+		// dialog. Never compile on an idle toolbar query or someone else's PIE.
+		struct FAuthorizer final : IPIEAuthorizer
+		{
+			const FImpl& Policy;
+			explicit FAuthorizer(const FImpl& In) : Policy(In) {}
+
+			TValueOrError<bool, FText> IsPIEAuthorizedInternal(bool) const override
+			{
+				return MakeValue(true);
+			}
+
+			TValueOrError<bool, FText> RequestPIEPermissionInternal(bool) const override
+			{
+				if (!GUnrealEd) return MakeValue(true);
+				const auto Request = GUnrealEd->GetPlaySessionRequest();
+				if (!Request.IsSet() || Request->EditorPlaySettings != Policy.Settings.Get())
+					return MakeValue(true);
+
+				TArray<TWeakObjectPtr<UBlueprint>> Pending;
+				for (TObjectIterator<UBlueprint> It; It; ++It)
+				{
+					UBlueprint* BP = *It;
+					if (!IsValid(BP) || BP->IsUpToDate() || BP->Status == BS_Unknown
+						|| BP->GetPackage()->HasAnyPackageFlags(PKG_ForDiffing)) continue;
+					if ((BP->IsPossiblyDirty() || FBlueprintEditorUtils::IsLevelScriptBlueprint(BP))
+						&& !FBlueprintEditorUtils::IsDataOnlyBlueprint(BP)) Pending.Add(BP);
+				}
+
+				TArray<UBlueprint*> Errors;
+				for (const TWeakObjectPtr<UBlueprint>& Item : Pending)
+				{
+					UBlueprint* BP = Item.Get();
+					if (!BP || BP->IsUpToDate()) continue;
+					FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
+					if (Item.IsValid() && !BP->IsUpToDate() && BP->Status != BS_Unknown)
+						Errors.AddUnique(BP);
+				}
+				return MakeValue(!Policy.RecordCompilationFailures(Request.GetValue(), Errors));
+			}
+		};
+		FAuthorizer Authorizer{*this};
+
+		bool HandleOutOfDateAssets_Internal(const FRequestPlaySessionParams& Request, TArray<UObject*>&) const override
+		{
+			return !RecordCompilationFailures(Request, {});
+		}
+#endif
+
+		bool RecordCompilationFailures(const FRequestPlaySessionParams& Request,
+			const TArray<UBlueprint*>& ErroredBlueprints) const
 		{
 			if (Request.EditorPlaySettings != Settings.Get()) return false;
 			TArray<UBlueprint*> Failures = ErroredBlueprints;
@@ -175,6 +250,9 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 		Impl->Completion = MoveTemp(Completion);
 		Impl->Diagnostic.Reset();
 		IModularFeatures::Get().RegisterModularFeature(FImpl::GetModularFeatureName(), Impl.Get());
+		#if !UAI_HAS_COMPILE_POLICY
+		IModularFeatures::Get().RegisterModularFeature(IPIEAuthorizer::GetModularFeatureName(), &Impl->Authorizer);
+#endif
 		Impl->bRegistered = true;
 		Impl->CancelHandle = FEditorDelegates::CancelPIE.AddRaw(Impl.Get(), &FImpl::Complete, false);
 		Impl->StartedHandle = FEditorDelegates::PostPIEStarted.AddLambda([State = Impl.Get()](bool) { State->Complete(true); });

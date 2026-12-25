@@ -20,7 +20,8 @@
 #include "Modules/ModuleManager.h"
 #include "UObject/Class.h"
 #include "UObject/Package.h"
-#include "UObject/UObjectIterator.h"
+#include "Blueprint/BlueprintSupport.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "UObject/UObjectGlobals.h"
 
 namespace UE::UAI::Composition::SimpleAuthoring
@@ -527,24 +528,17 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			return Class;
 		}
 
-		void AddCandidateClass(
-			const FUeAgentAssetDataSimpleEffectProductionProfile& Profile,
-			UClass* Class,
-			TArray<FFactoryCandidateRecord>& OutRecords)
+		FFactoryCandidateRecord DescribeClassCandidate(
+			const FUeAgentAssetDataSimpleEffectProductionProfile& Profile, const FTopLevelAssetPath& Path)
 		{
-			if (!Class)
-			{
-				return;
-			}
-			const FString ClassPath = Class->GetPathName();
+			const FString ClassPath = Path.ToString();
 			FFactoryCandidateRecord Record;
 			Record.Profile = Profile;
 			Record.MechanicId = FactoryMechanicId;
-			Record.ConcreteClass = Class;
-			Record.StableName = StableClassName(Class);
+			Record.StableName = FName::NameToDisplayString(Path.GetAssetName().ToString(), false);
 			Record.ClassPath = ClassPath;
 			Record.DiscoveryScopes = {
-				TEXT("constructor"), StableClassModuleName(Class)};
+				TEXT("constructor"), FName::NameToDisplayString(FPackageName::GetShortName(Path.GetPackageName()), false)};
 			Record.PublicRef =
 				TEXT("uai://factory/asset-data/")
 				+ Profile.ProfileId
@@ -556,10 +550,17 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				+ TEXT(":")
 				+ RuntimePrivate::Sha256(
 					Profile.ProfileId + TEXT("\n") + ClassPath).Mid(7);
-			if (Record.IsValid())
-			{
-				OutRecords.Add(MoveTemp(Record));
-			}
+			return Record;
+		}
+
+		void AddCandidateClass(
+			const FUeAgentAssetDataSimpleEffectProductionProfile& Profile,
+			UClass* Class, TArray<FFactoryCandidateRecord>& OutRecords)
+		{
+			if (!Class) return;
+			auto Record = DescribeClassCandidate(Profile, Class->GetClassPathName());
+			Record.ConcreteClass = Class;
+			if (Record.IsValid()) OutRecords.Add(MoveTemp(Record));
 		}
 
 		void AddGenericConstructorCandidate(
@@ -664,10 +665,32 @@ namespace UE::UAI::Composition::SimpleAuthoring
 			InOutRevisionInput += Record.ClassPath + TEXT("\n");
 		}
 
+		FUeAgentCanonicalIdentity FactoryIdentity(const FFactoryCandidateRecord& Record, const FUeAgentCatalogRevision& Revision)
+		{
+			return FUeAgentCanonicalIdentity(TEXT("uai.asset_data.factory:") + Record.PublicRef,
+				TEXT("factory_candidate"), FactoryCatalogSourceId, Record.PublicRef, TEXT("asset_data_factory"), Revision.GetGeneration());
+		}
+
+		bool MatchesFactory(const FFactoryCandidateRecord& Record, const FString& Search,
+			EUeAgentDiscoveryMatchMode Mode, const FUeAgentCatalogRevision* Revision = nullptr)
+		{
+			if (Mode == EUeAgentDiscoveryMatchMode::Exact)
+			{
+				if (Search == Record.StableName || Search == Record.ClassPath || Search == Record.PublicRef) return true;
+				// A canonical key contains the selector as well as its generation.
+				// Before the revision is known this is only a cheap necessary condition.
+				return Search.Contains(Record.PublicRef, ESearchCase::CaseSensitive)
+					&& (!Revision || Search == FactoryIdentity(Record, *Revision).GetCanonicalKey());
+			}
+			return Mode == EUeAgentDiscoveryMatchMode::Broad && (Search.IsEmpty()
+				|| Record.StableName.Contains(Search) || Record.ClassPath.Contains(Search) || Record.Profile.ProfileId.Contains(Search));
+		}
+
 		bool TryBuildFactoryRecords(
 			TArray<FFactoryCandidateRecord>& OutRecords,
 			FUeAgentCatalogRevision& OutRevision,
-			UE::UAI::Contract::FDiagnostic& OutError)
+			UE::UAI::Contract::FDiagnostic& OutError,
+			TFunctionRef<bool(const FFactoryCandidateRecord&)> NeedsDataObject)
 		{
 			OutRecords.Reset();
 			OutError.Reset();
@@ -697,6 +720,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				if (GenericProfile) OutError.ActualValue = MakeShared<FJsonValueBoolean>(false);
 				return false;
 			}
+			FString DataClassInputs;
 			for (const FUeAgentAssetDataSimpleEffectProductionProfile& Profile
 				: Profiles)
 			{
@@ -793,11 +817,35 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				}
 				else if (Profile.ProfileId == TEXT("data_object"))
 				{
-					TArray<TStrongObjectPtr<UClass>> LoadedClasses;
-					if (!ContentDiscovery::TryLoadDerivedBlueprintClasses(*UDataAsset::StaticClass(), LoadedClasses, OutError)) return false;
-					for (TObjectIterator<UClass> It; It; ++It)
+					// Field registration lives on FProperty, not on the Blueprint asset. Keep
+					// the class inventory stable across queries and inspect only possible hits.
+					UClass* Base = UDataAsset::StaticClass();
+					TArray<ContentDiscovery::FClassMetadata> Pending;
+					if (!ContentDiscovery::TryCollectUnloadedBlueprintMetadata(*Base, Pending, OutError)) return false;
+					constexpr EClassFlags Excluded = CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists;
+					TMap<FTopLevelAssetPath, UClass*> Classes;
+					for (const auto& Type : Pending)
+						if (Type.MatchesFlags(Excluded)) Classes.Add(Type.Path, nullptr);
+					for (UClass* Class : ContentDiscovery::LoadedClassHierarchy(*Base))
 					{
-						AddCandidateClass(Profile, *It, OutRecords);
+						if (Class->HasAnyClassFlags(Excluded) || FBlueprintSupport::IsClassPlaceholder(Class)
+							|| FKismetEditorUtilities::IsClassABlueprintSkeleton(Class)) continue;
+						Classes.Add(Class->GetClassPathName(), Class);
+					}
+					Classes.KeySort([](const FTopLevelAssetPath& A, const FTopLevelAssetPath& B) { return A.Compare(B) < 0; });
+					for (const auto& Pair : Classes)
+					{
+						auto Record = DescribeClassCandidate(Profile, Pair.Key);
+						AppendFactoryRevisionInput(Record, DataClassInputs);
+						if (!NeedsDataObject(Record)) continue;
+						UClass* Class = Pair.Value;
+						if (!Class)
+						{
+							Class = ContentDiscovery::ResolveSelectedClass(*Base, Record.ClassPath, OutError);
+							if (!Class) return false;
+						}
+						Record.ConcreteClass = Class;
+						if (Record.IsValid()) OutRecords.Add(MoveTemp(Record));
 					}
 				}
 			}
@@ -828,10 +876,10 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					}
 					return Left.ClassPath < Right.ClassPath;
 				});
-			FString RevisionInput;
+			FString RevisionInput = DataClassInputs;
 			for (const FFactoryCandidateRecord& Record : OutRecords)
 			{
-				AppendFactoryRevisionInput(Record, RevisionInput);
+				if (Record.Profile.ProfileId != TEXT("data_object")) AppendFactoryRevisionInput(Record, RevisionInput);
 			}
 			OutRevision = FUeAgentCatalogRevision(
 				FactoryCatalogSourceId,
@@ -858,10 +906,10 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					RejectedCandidates.Append(ValidationError);
 					return true;
 				});
-			RevisionInput.Reset();
+			RevisionInput = MoveTemp(DataClassInputs);
 			for (const FFactoryCandidateRecord& Record : OutRecords)
 			{
-				AppendFactoryRevisionInput(Record, RevisionInput);
+				if (Record.Profile.ProfileId != TEXT("data_object")) AppendFactoryRevisionInput(Record, RevisionInput);
 			}
 			OutRevision = FUeAgentCatalogRevision(
 				FactoryCatalogSourceId,
@@ -935,14 +983,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				FUeAgentCandidateBinding(
 					Record.BindingId,
 					FUeAgentCandidateSummary(
-						FUeAgentCanonicalIdentity(
-							TEXT("uai.asset_data.factory:")
-								+ Record.PublicRef,
-							TEXT("factory_candidate"),
-							FactoryCatalogSourceId,
-							Record.PublicRef,
-							TEXT("asset_data_factory"),
-							Revision.GetGeneration()),
+						FactoryIdentity(Record, Revision),
 						FUeAgentDescriptorIdentity(
 							Record.Profile.FactoryContractId,
 							1,
@@ -1050,18 +1091,17 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					TEXT("invalid"),
 					-1);
 				UE::UAI::Contract::FDiagnostic BuildError;
-				if (!TryBuildFactoryRecords(
-						Records,
-						Revision,
-						BuildError))
+				const FString Search = Query.GetSearchText().TrimStartAndEnd();
+				if (!TryBuildFactoryRecords(Records, Revision, BuildError, [&](const FFactoryCandidateRecord& Item)
+					{ return MatchesFactory(Item, Search, Query.GetMatchMode()); }))
 				{
 					OutError = BuildError;
 					return false;
 				}
-				const FString Search = Query.GetSearchText().TrimStartAndEnd();
 				TArray<FUeAgentCandidateSummary> Candidates;
 				for (const FFactoryCandidateRecord& Record : Records)
 				{
+					if (!MatchesFactory(Record, Search, Query.GetMatchMode(), &Revision)) continue;
 					const FUeAgentAssetDataSimpleEffectFactoryBinding Binding =
 						BuildFactoryBinding(Record, Revision);
 					const FUeAgentCandidateBinding* Candidate =
@@ -1070,28 +1110,6 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					{
 						continue;
 					}
-					const bool bExact = Search == Record.StableName
-						|| Search == Record.ClassPath
-						|| Search == Record.PublicRef
-						|| Search == Candidate->GetSummary()
-							.GetIdentity()
-							.GetCanonicalKey();
-					const bool bBroad = Search.IsEmpty()
-						|| Record.StableName.Contains(
-							Search,
-							ESearchCase::IgnoreCase)
-						|| Record.ClassPath.Contains(
-							Search,
-							ESearchCase::IgnoreCase)
-						|| Record.Profile.ProfileId.Contains(
-							Search,
-							ESearchCase::IgnoreCase);
-					if ((Query.GetMatchMode()
-							== EUeAgentDiscoveryMatchMode::Exact
-						&& bExact)
-						|| (Query.GetMatchMode()
-							== EUeAgentDiscoveryMatchMode::Broad
-						&& bBroad))
 					{
 						FUeAgentResourceChargeError ChargeError;
 						if (!Resources.TryCharge(
@@ -1152,7 +1170,9 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					TEXT("invalid"),
 					-1);
 				UE::UAI::Contract::FDiagnostic BuildError;
-				if (!TryBuildFactoryRecords(Records, Revision, BuildError))
+				if (!TryBuildFactoryRecords(Records, Revision, BuildError, [&](const FFactoryCandidateRecord& Item)
+					{ return CandidateId.Contains(Item.PublicRef, ESearchCase::CaseSensitive)
+						&& CandidateId == FactoryIdentity(Item, ExpectedRevision).GetCanonicalKey(); }))
 				{
 					OutError = BuildError;
 					return false;
@@ -1218,7 +1238,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				TArray<FFactoryCandidateRecord> Records;
 				FUeAgentCatalogRevision Revision(TEXT("invalid"), TEXT("invalid"), -1);
 				UE::UAI::Contract::FDiagnostic BuildError;
-				if (!TryBuildFactoryRecords(Records, Revision, BuildError))
+				if (!TryBuildFactoryRecords(Records, Revision, BuildError, [&](const FFactoryCandidateRecord& Item)
+					{ return Item.Profile.ProfileId == ProfileId && Item.StableName.Equals(FactoryName.TrimStartAndEnd(), ESearchCase::IgnoreCase); }))
 				{
 					OutError = MoveTemp(BuildError);
 					return false;
@@ -1310,7 +1331,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					TEXT("invalid"),
 					-1);
 				UE::UAI::Contract::FDiagnostic BuildError;
-				if (!TryBuildFactoryRecords(Records, Revision, BuildError))
+				if (!TryBuildFactoryRecords(Records, Revision, BuildError, [&](const FFactoryCandidateRecord& Item)
+					{ return bBindingId ? Item.BindingId == Identity : Item.PublicRef == Identity; }))
 				{
 					OutError = MoveTemp(BuildError);
 					return false;
@@ -1573,18 +1595,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 		OutCatalogSource.Reset();
 		OutResolver.Reset();
 		OutError = {};
-		TArray<FFactoryCandidateRecord> Records;
-		FUeAgentCatalogRevision Revision(
-			TEXT("invalid"),
-			TEXT("invalid"),
-			-1);
-		UE::UAI::Contract::FDiagnostic BuildError;
-		if (!TryBuildFactoryRecords(Records, Revision, BuildError))
-		{
-			OutError = BuildError;
-			if (OutError.SubjectId.IsEmpty()) OutError.SubjectId = FactoryCatalogSourceId;
-			return false;
-		}
+		// Constructing a resolver must not enumerate factories. Each operation
+		// collects one current snapshot with its own search or selection context.
 		const TSharedRef<FFactoryCatalog, ESPMode::ThreadSafe> Owner =
 			MakeShared<FFactoryCatalog, ESPMode::ThreadSafe>();
 		OutCatalogSource = StaticCastSharedRef<IUeAgentCatalogSource>(Owner);

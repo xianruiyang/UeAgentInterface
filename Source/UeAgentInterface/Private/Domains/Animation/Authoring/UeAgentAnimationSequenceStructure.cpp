@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Animation/Authoring/UeAgentAnimationSequenceStructure.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationEvents.h"
 #include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
 #include "Misc/PackageName.h"
@@ -14,6 +15,12 @@
 #include <numeric>
 #include "Animation/AnimData/IAnimationDataController.h"
 #include "Animation/AnimData/IAnimationDataModel.h"
+#include "Math/QuatRotationTranslationMatrix.h"
+#include "MovieScene.h"
+#include "MovieSceneSequence.h"
+#include "Rigs/FKControlRig.h"
+#include "Sequencer/MovieSceneControlRigParameterSection.h"
+#include "Sequencer/MovieSceneControlRigParameterTrack.h"
 #include "Animation/AnimData/CurveIdentifier.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimTypes.h"
@@ -115,6 +122,72 @@ bool ValidateSamplingEndpoint(const UAnimSequence& Sequence,FFrameRate DraftRate
   return !bCompress || CheckEndpoint(CompressionRate, CompressionRate.AsFrameTime(DraftRate.AsSeconds(Frames)), TEXT("running-platform compression"));
 }
 
+namespace {
+// Both Sequencer controller write paths store Euler channels. Quat::Rotator
+// snaps near-vertical pitches to a pole, discarding a real part of the
+// requested rotation. Recover only that reproducible conversion loss.
+bool RestoreSequencerPole(UAnimSequence& Sequence, FName Bone, FFrameNumber Frame,
+                          const FQuat4f& Requested, const FQuat4f& Stored) {
+  if (!Requested.IsNormalized() || !Stored.IsNormalized()) return false;
+  const FQuat Q = FQuat(Requested).GetNormalized();
+  const auto MatchesPole = [&Stored](const FVector& Angles) {
+    return FMath::Abs(Angles.Y) == 90.0 &&
+           Stored.Equals(FQuat4f(FQuat::MakeFromEuler(Angles)), UE_KINDA_SMALL_NUMBER);
+  };
+  if (!MatchesPole(Q.Euler()) && !MatchesPole(FVector(Requested.Euler()))) return false;
+  UMovieSceneSequence* SequenceModel = Cast<UMovieSceneSequence>(Sequence.GetDataModelInterface().GetObject());
+  UMovieScene* Scene = SequenceModel ? SequenceModel->GetMovieScene() : nullptr;
+  if (!Scene) return false;
+  auto& Model = *Sequence.GetDataModel();
+  IAnimationDataModel::FEvaluationAndModificationLock Lock(Model);
+  for (UMovieSceneTrack* Track : Scene->GetTracks()) {
+    if (!IsValid(Track) || !Track->IsA<UMovieSceneControlRigParameterTrack>()) continue;
+    for (UMovieSceneSection* Item : Track->GetAllSections()) {
+      auto* Section = Cast<UMovieSceneControlRigParameterSection>(Item);
+      const auto* Rig = Section ? Cast<UFKControlRig>(Section->GetControlRig()) : nullptr;
+      if (!Rig || Rig->GetApplyMode() != EControlRigFKRigExecuteMode::Direct) continue;
+      const FName Control = UFKControlRig::GetControlName(Bone, ERigElementType::Bone);
+      auto* Curve = Section->GetTransformParameterNamesAndCurves().FindByPredicate(
+          [Control](const FTransformParameterNameAndCurves& Row) { return Row.ParameterName == Control; });
+      if (!Curve) return false;
+      FVector OldAngles;
+      for (int32 Axis = 0; Axis < 3; ++Axis) {
+        float Value;
+        if (!Curve->Rotation[Axis].Evaluate(Frame, Value)) return false;
+        OldAngles[Axis] = Value;
+      }
+      if (!Stored.Equals(FQuat4f(FQuat::MakeFromEuler(OldAngles)), UE_KINDA_SMALL_NUMBER)) return false;
+      FRotator Precise = FQuatRotationMatrix(Q).Rotator();
+      FRotator::MakeFromEuler(OldAngles).SetClosestToMe(Precise);
+      const FVector Angles = OldAngles + (Precise - FRotator::MakeFromEuler(OldAngles)).GetNormalized().Euler();
+      if (!Requested.Equals(FQuat4f(FQuat::MakeFromEuler(Angles)), UE_KINDA_SMALL_NUMBER)) return false;
+
+      // A constant native channel can contain just one key. Pin the
+      // neighbouring samples before changing it, including across edits.
+      for (int32 Axis = 0; Axis < 3; ++Axis) {
+        auto& Channel = Curve->Rotation[Axis];
+        auto Data = Channel.GetData();
+        for (int32 Offset : {-1, 1}) {
+          const FFrameNumber At(Frame.Value + Offset);
+          if (At.Value < 0 || At.Value >= Model.GetNumberOfKeys() || Data.FindKey(At) != INDEX_NONE) continue;
+          float Neighbour;
+          if (!Channel.Evaluate(At, Neighbour)) return false;
+          Channel.AddLinearKey(At, Neighbour);
+        }
+        FMovieSceneFloatValue Key(static_cast<float>(Angles[Axis]));
+        Key.InterpMode = RCIM_Linear;
+        Data.UpdateOrAddKey(Frame, Key);
+      }
+      // All callers are inside the controller bracket that dispatched
+      // TrackChanged. The model refreshes its proxy and GUID at bracket close.
+      Section->MarkAsChanged();
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
 bool WriteBoneTrack(UAnimSequence& Sequence, FName Name, const TArray<FVector3f>& Positions,
     const TArray<FQuat4f>& Rotations, const TArray<FVector3f>& Scales, int32 First, bool bFull,
     UE::UAI::Contract::FDiagnostic& OutError, const FString& SourcePath, FIntVector SourceCounts) {
@@ -143,6 +216,20 @@ bool WriteBoneTrack(UAnimSequence& Sequence, FName Name, const TArray<FVector3f>
   Samples.Reserve(Positions.Num());
   for (int32 Index = 0; Index < Positions.Num(); ++Index) SampleFrames.Emplace(First + Index);
   Model->GetBoneTrackTransforms(Name, SampleFrames, Samples);
+  bool bRepaired = false;
+  if (Samples.Num() == Positions.Num()) {
+    for (int32 Index = 0; Index < Samples.Num(); ++Index) {
+      const FQuat4f Stored(Samples[Index].GetRotation());
+      if (!Rotations[Index].Equals(Stored, UE_KINDA_SMALL_NUMBER) &&
+          RestoreSequencerPole(Sequence, Name, SampleFrames[Index], Rotations[Index], Stored)) {
+        bRepaired = true;
+      }
+    }
+  }
+  if (bRepaired) {
+    Samples.Reset();
+    Model->GetBoneTrackTransforms(Name, SampleFrames, Samples);
+  }
   for (int32 Index = 0; Index < Positions.Num(); ++Index) {
     const FTransform3f Expected(Rotations[Index], Positions[Index], Scales[Index]);
     const FTransform3f Actual(Samples.Num() == Positions.Num() ? Samples[Index]
@@ -156,8 +243,15 @@ bool WriteBoneTrack(UAnimSequence& Sequence, FName Name, const TArray<FVector3f>
       const TCHAR* Channel = !bTranslation ? TEXT("PosKeys") : !bRotation ? TEXT("RotKeys") : TEXT("ScaleKeys");
       const int32 Count = !bTranslation ? SourceCounts.X : !bRotation ? SourceCounts.Y : SourceCounts.Z;
       const int32 AuthoredIndex = Count == 1 ? 0 : First + Index;
+      FString Reason = FString::Printf(TEXT("Bone %s sample %d did not retain %s."), *Name.ToString(), First + Index, Channel);
+      if (bTranslation && !bRotation) {
+        const FQuat Q = FQuat(Expected.GetRotation()).GetNormalized();
+        const FQuat Stored = FQuat(Actual.GetRotation()).GetNormalized();
+        Reason += FString::Printf(TEXT(" Rotation error %.7g deg. Expected xyzw [%.9g,%.9g,%.9g,%.9g], read [%.9g,%.9g,%.9g,%.9g]."),
+            FMath::RadiansToDegrees(Q.AngularDistance(Stored)), Q.X, Q.Y, Q.Z, Q.W, Stored.X, Stored.Y, Stored.Z, Stored.W);
+      }
       OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("animation_sequence_bone_key_not_retained"),
-          FString::Printf(TEXT("Bone %s sample %d did not retain %s."), *Name.ToString(), First + Index, Channel), TEXT("animation_apply"));
+          Reason, TEXT("animation_apply"));
       OutError.SubjectId = Name.ToString();
       OutError.SourceKind = TEXT("related_input");
       OutError.Source.JsonPath = SourcePath + FString::Printf(TEXT("/fields/%s/items/%d"), Channel, AuthoredIndex);
@@ -379,7 +473,7 @@ bool DecodeTrack(const TSharedPtr<FJsonValue>& Value, FRawAnimSequenceTrack& Tra
   TArray<TSharedPtr<FJsonValue>> Descriptors;
   for (const auto& Field : (*Fields)->Values) {
     const auto Descriptor = MakeShared<FJsonObject>();
-    Descriptor->SetStringField(TEXT("property_path"), Field.Key);
+    Descriptor->SetStringField(TEXT("property_path"), UaiJson::Name(Field.Key));
     Descriptor->SetField(TEXT("value"), Field.Value);
     Descriptors.Add(MakeShared<FJsonValueObject>(Descriptor));
   }
@@ -616,12 +710,13 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
       return false;
     }
     for (const auto& Pair : (*RequestedTracks)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       const FName Name(*Pair.Key);
       if (Name.IsNone() || Desired.Contains(Name)) {
         OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_sequence_bone_name_invalid"),
-            TEXT("/bone_tracks/") + UE::Json::FJsonPointer::EscapePart(Pair.Key),
+            TEXT("/bone_tracks/") + UE::Json::FJsonPointer::EscapePart(PairName),
             MakeShared<FJsonValueString>(Name.IsNone() ? TEXT("non-empty bone name other than None") : TEXT("unique bone name ignoring case")),
-            MakeShared<FJsonValueString>(Pair.Key), TEXT("animation_apply"),
+            MakeShared<FJsonValueString>(PairName), TEXT("animation_apply"),
             Name.IsNone() ? TEXT("The bone track name must not resolve to None.")
                 : TEXT("The bone track name duplicates another name under Unreal's case-insensitive name comparison."));
         return false;
@@ -631,7 +726,7 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
       FRawAnimSequenceTrack Track = Existing;
       if (!DecodeTrack(Pair.Value, Track, Sequence, OutError, CanonicalAssetPath)) {
         UeAgentAuthoringDiagnostics::PrefixDocumentFailure(OutError, TEXT("/bone_tracks/")
-            + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))); return false;
+            + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))); return false;
       }
       // Preserve the codec comparison for any difference, including quaternion
       // representation changes. Unchanged native arrays need no JSON copies.
@@ -639,7 +734,7 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
           && Track.RotKeys == Existing.RotKeys && Track.ScaleKeys == Existing.ScaleKeys;
       TSharedPtr<FJsonValue> Encoded;
       FTrackSource Source;
-      Source.Path = TEXT("/bone_tracks/") + UE::Json::FJsonPointer::EscapePart(Pair.Key);
+      Source.Path = TEXT("/bone_tracks/") + UE::Json::FJsonPointer::EscapePart(PairName);
       Source.KeyCounts = FIntVector(Track.PosKeys.Num(), Track.RotKeys.Num(), Track.ScaleKeys.Num());
       if (!bIdentical && bRecordTrackIntent) {
         // Freeze the decoded input before constant-key expansion. The sample
@@ -672,11 +767,11 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
               ? FString::Printf(TEXT("1 or %d"), Count) : TEXT("at least 1"));
           Expected->SetBoolField(TEXT("finite"), true);
           OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_sequence_bone_keys_invalid"),
-              TEXT("/bone_tracks/") + UE::Json::FJsonPointer::EscapePart(Pair.Key),
+              TEXT("/bone_tracks/") + UE::Json::FJsonPointer::EscapePart(PairName),
               MakeShared<FJsonValueObject>(Expected), MakeShared<FJsonValueObject>(Actual), TEXT("animation_apply"),
               TEXT("Decoded bone channels require finite values and either one key or the common sample count."));
           OutError.SourceKind = TEXT("related_input");
-          OutError.SubjectId = Pair.Key;
+          OutError.SubjectId = PairName;
           return false;
         }
         Changed.Add(Name);
@@ -695,16 +790,17 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
       return false;
     }
     for (const auto& Pair : (*RequestedCurves)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       const FName Name(*Pair.Key);
       if (Name.IsNone() || DesiredCurves.Contains(Name)) {
-        OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_curve_name_invalid"), TEXT("/float_curves/") + UE::Json::FJsonPointer::EscapePart(Pair.Key),
-            MakeShared<FJsonValueString>(TEXT("unique non-None curve name")), MakeShared<FJsonValueString>(Pair.Key), TEXT("curve_decode"), TEXT("Curve names must be non-None and unique under native name comparison."));
+        OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_curve_name_invalid"), TEXT("/float_curves/") + UE::Json::FJsonPointer::EscapePart(PairName),
+            MakeShared<FJsonValueString>(TEXT("unique non-None curve name")), MakeShared<FJsonValueString>(PairName), TEXT("curve_decode"), TEXT("Curve names must be non-None and unique under native name comparison."));
         return false;
       }
       const FAnimationCurveIdentifier Id(Name, ERawCurveTrackTypes::RCT_Float);
       const FRichCurve* Existing = Model->FindRichCurve(Id);
       FRichCurve Curve = Existing ? *Existing : FRichCurve();
-      if (!DecodeCurve(Pair.Value, Curve, TEXT("/float_curves/") + UE::Json::FJsonPointer::EscapePart(Pair.Key), true, OutError)) return false;
+      if (!DecodeCurve(Pair.Value, Curve, TEXT("/float_curves/") + UE::Json::FJsonPointer::EscapePart(PairName), true, OutError)) return false;
       if (!Existing || !(Curve == *Existing)) ChangedCurves.Add(Name);
       DesiredCurves.Add(Name, MoveTemp(Curve));
     }
@@ -720,43 +816,46 @@ bool ApplySequenceStructure(UAnimSequence& Sequence,
       return false;
     }
     for (const auto& Pair : (*RequestedTransforms)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       const FName Name(*Pair.Key);
       const TSharedPtr<FJsonObject>* Channels = nullptr;
       if (Name.IsNone() || DesiredTransforms.Contains(Name) ||
           !Pair.Value || !Pair.Value->TryGetObject(Channels) || !Channels) {
-        OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_transform_curve_invalid"), TEXT("/transform_curves/") + UE::Json::FJsonPointer::EscapePart(Pair.Key),
+        OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_transform_curve_invalid"), TEXT("/transform_curves/") + UE::Json::FJsonPointer::EscapePart(PairName),
             MakeShared<FJsonValueString>(TEXT("component object with a unique non-None curve name")), Pair.Value, TEXT("curve_decode"),
             FString::Printf(TEXT("Transform curve '%s' must have a unique non-None name and an object value."), *Pair.Key));
         return false;
       }
       DesiredTransforms.Add(Name);
       for (const auto& ChannelPair : (*Channels)->Values) {
+        const FString& ChannelPairName = UaiJson::Name(ChannelPair.Key);
         int32 Channel = INDEX_NONE;
         for (int32 Index = 0; Index < 3; ++Index)
-          if (ChannelPair.Key == TransformChannels[Index]) Channel = Index;
+          if (ChannelPairName == TransformChannels[Index]) Channel = Index;
         const TSharedPtr<FJsonObject>* Axes = nullptr;
         if (Channel == INDEX_NONE || !ChannelPair.Value || !ChannelPair.Value->TryGetObject(Axes) || !Axes) {
           OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_transform_curve_channel_invalid"), TEXT("/transform_curves/")
-              + UE::Json::FJsonPointer::EscapePart(Pair.Key) + TEXT("/") + UE::Json::FJsonPointer::EscapePart(ChannelPair.Key),
+              + UE::Json::FJsonPointer::EscapePart(PairName) + TEXT("/") + UE::Json::FJsonPointer::EscapePart(ChannelPairName),
               MakeShared<FJsonValueString>(TEXT("position, rotation or scale with an axis object")), ChannelPair.Value, TEXT("curve_decode"),
               FString::Printf(TEXT("Transform component '%s' must be position, rotation or scale, containing named axis curves."), *ChannelPair.Key));
           return false;
         }
         for (const auto& AxisPair : (*Axes)->Values) {
+          const FString& AxisPairName = UaiJson::Name(AxisPair.Key);
           int32 Axis = INDEX_NONE;
           for (int32 Index = 0; Index < 3; ++Index)
-            if (AxisPair.Key == VectorAxes[Index]) Axis = Index;
+            if (AxisPairName == VectorAxes[Index]) Axis = Index;
           if (Axis == INDEX_NONE) {
             OutError = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("animation_transform_curve_axis_invalid"), TEXT("/transform_curves/")
-                + UE::Json::FJsonPointer::EscapePart(Pair.Key) + TEXT("/") + UE::Json::FJsonPointer::EscapePart(ChannelPair.Key) + TEXT("/") + UE::Json::FJsonPointer::EscapePart(AxisPair.Key),
-                MakeShared<FJsonValueString>(TEXT("x, y or z")), MakeShared<FJsonValueString>(AxisPair.Key), TEXT("curve_decode"), TEXT("Transform-curve axis must be x, y or z."));
+                + UE::Json::FJsonPointer::EscapePart(PairName) + TEXT("/") + UE::Json::FJsonPointer::EscapePart(ChannelPairName) + TEXT("/") + UE::Json::FJsonPointer::EscapePart(AxisPairName),
+                MakeShared<FJsonValueString>(TEXT("x, y or z")), MakeShared<FJsonValueString>(AxisPairName), TEXT("curve_decode"), TEXT("Transform-curve axis must be x, y or z."));
             return false;
           }
           const FAnimationCurveIdentifier Id = TransformChannel(Name, Channel, Axis);
           const FRichCurve* Existing = Model->FindRichCurve(Id);
           FRichCurve Curve = Existing ? *Existing : FRichCurve();
-          if (!DecodeCurve(AxisPair.Value, Curve, TEXT("/transform_curves/") + UE::Json::FJsonPointer::EscapePart(Pair.Key)
-              + TEXT("/") + UE::Json::FJsonPointer::EscapePart(ChannelPair.Key) + TEXT("/") + UE::Json::FJsonPointer::EscapePart(AxisPair.Key), false, OutError)) return false;
+          if (!DecodeCurve(AxisPair.Value, Curve, TEXT("/transform_curves/") + UE::Json::FJsonPointer::EscapePart(PairName)
+              + TEXT("/") + UE::Json::FJsonPointer::EscapePart(ChannelPairName) + TEXT("/") + UE::Json::FJsonPointer::EscapePart(AxisPairName), false, OutError)) return false;
           if (!Existing || !(Curve == *Existing)) ChangedTransformChannels.Add(Id, MoveTemp(Curve));
         }
       }

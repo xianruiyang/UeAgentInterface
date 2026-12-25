@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -517,7 +518,7 @@ bool FUeAgentT208BlueprintCustomEventRemovalTest::RunTest(const FString&)
 				Node->TryGetStringField(TEXT("node_class"), Class);
 				const bool Definition = Node->TryGetStringField(TEXT("event_name"), Name) && Name == TEXT("DoomedEvent");
 				const bool Caller = Node->TryGetStringField(TEXT("custom_event"), Name) && Name == TEXT("DoomedEvent");
-				if (Definition || (Mode >= 1 && Caller) || (Mode == 2 && (Class == UK2Node_CreateDelegate::StaticClass()->GetPathName() || Kind == TEXT("call_function")))) Deleted.Add(Pair.Key);
+				if (Definition || (Mode >= 1 && Caller) || (Mode == 2 && (Class == UK2Node_CreateDelegate::StaticClass()->GetPathName() || Kind == TEXT("call_function")))) Deleted.Add(UaiJson::Name(Pair.Key));
 			}
 			Count += Deleted.Num(); for (const FString& Key : Deleted) Nodes->RemoveField(Key);
 			if (Deleted.IsEmpty()) continue;
@@ -1516,7 +1517,7 @@ bool FUeAgentT208BlueprintMacroTopologyTest::RunTest(const FString&)
 		{
 			const auto Node = Pair.Value->AsObject(); FString Kind, Name;
 			if (Node->TryGetStringField(TEXT("node_type"), Kind) && Kind == TEXT("macro_instance")
-				&& Node->TryGetStringField(TEXT("name"), Name) && Name == TEXT("SelectStatus")) Deleted.Add(Pair.Key);
+				&& Node->TryGetStringField(TEXT("name"), Name) && Name == TEXT("SelectStatus")) Deleted.Add(UaiJson::Name(Pair.Key));
 		}
 		if (Deleted.IsEmpty()) continue;
 		for (const FString& Key : Deleted) { Nodes->RemoveField(Key); ++Edited; }
@@ -1888,7 +1889,7 @@ bool FUeAgentT208BlueprintFunctionRemovalTest::RunTest(const FString&)
 		const auto Nodes = Document->GetObjectField(TEXT("nodes")); TArray<FString> Deleted;
 		for (const auto& Pair : Nodes->Values)
 		{
-			FString FunctionName; if (Pair.Value->AsObject()->TryGetStringField(TEXT("function_graph"), FunctionName) && FunctionName == TEXT("Doomed")) Deleted.Add(Pair.Key);
+			FString FunctionName; if (Pair.Value->AsObject()->TryGetStringField(TEXT("function_graph"), FunctionName) && FunctionName == TEXT("Doomed")) Deleted.Add(UaiJson::Name(Pair.Key));
 		}
 		if (Deleted.IsEmpty()) continue;
 		for (const FString& Key : Deleted) { Nodes->RemoveField(Key); ++EditedCallers; }
@@ -2660,7 +2661,7 @@ bool FUeAgentT208BlueprintDelegateRemovalTest::RunTest(const FString&)
 				const bool Caller = Kind == TEXT("call_delegate");
 				const bool Consumer = Class == UK2Node_AddDelegate::StaticClass()->GetPathName() || Caller;
 				if ((Mode == 0 && Class == UK2Node_AddDelegate::StaticClass()->GetPathName())
-					|| (Mode == 1 && Caller) || (Mode == 2 && (Consumer || Name == TEXT("InvokeStatus") || Name == TEXT("HandleStatus")))) Deleted.Add(Pair.Key);
+					|| (Mode == 1 && Caller) || (Mode == 2 && (Consumer || Name == TEXT("InvokeStatus") || Name == TEXT("HandleStatus")))) Deleted.Add(UaiJson::Name(Pair.Key));
 			}
 			Count += Deleted.Num(); for (const FString& Key : Deleted) Nodes->RemoveField(Key);
 			if (Deleted.IsEmpty()) continue;
@@ -2926,7 +2927,7 @@ bool FUeAgentT208BlueprintVariableRemovalTest::RunTest(const FString&)
 				Node->TryGetStringField(TEXT("variable_name"), Variable); Node->TryGetStringField(TEXT("access"), Access);
 				const bool Getter = Kind == TEXT("variable_node") && Variable == TEXT("Counter") && Access == TEXT("get");
 				const bool Setter = Kind == TEXT("variable_node") && Variable == TEXT("Counter") && Access == TEXT("set");
-				if ((Mode == 0 && Setter) || (Mode == 1 && Getter) || (Mode == 2 && (Getter || Setter || Name == TEXT("SetCounter")))) Deleted.Add(Pair.Key);
+				if ((Mode == 0 && Setter) || (Mode == 1 && Getter) || (Mode == 2 && (Getter || Setter || Name == TEXT("SetCounter")))) Deleted.Add(UaiJson::Name(Pair.Key));
 			}
 			Count += Deleted.Num(); for (const FString& Key : Deleted) Nodes->RemoveField(Key);
 			if (Deleted.IsEmpty()) continue;
@@ -3467,7 +3468,7 @@ bool FUeAgentT208BlueprintVariableTypeTest::RunTest(const FString&)
 				Node->TryGetStringField(TEXT("variable_name"), Variable); Node->TryGetStringField(TEXT("access"), Access);
 				const bool Getter = Kind == TEXT("variable_node") && Variable == TEXT("Counter") && Access == TEXT("get");
 				const bool Setter = Kind == TEXT("variable_node") && Variable == TEXT("Counter") && Access == TEXT("set");
-				if ((Mode == 0 && Setter) || (Mode == 1 && Getter) || (Mode == 2 && (Getter || Setter || Name == TEXT("SetCounter")))) Deleted.Add(Pair.Key);
+				if ((Mode == 0 && Setter) || (Mode == 1 && Getter) || (Mode == 2 && (Getter || Setter || Name == TEXT("SetCounter")))) Deleted.Add(UaiJson::Name(Pair.Key));
 			}
 			Count += Deleted.Num(); for (const FString& Key : Deleted) Nodes->RemoveField(Key);
 			if (Deleted.IsEmpty()) continue;

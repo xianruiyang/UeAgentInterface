@@ -1,5 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "PaperTileSet.h"
 #include "PaperTileMapComponent.h"
 #include "PaperTileMap.h"
@@ -30,7 +31,7 @@ namespace {
 TSharedPtr<FJsonObject> TileSetRow(const TSharedPtr<FJsonObject>& Object, const FString& Name) {
   for (const auto& Field : Object->Values) if (Field.Value->Type == EJson::Object) {
     const auto Child = Field.Value->AsObject();
-    if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+    if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
     if (auto Found = TileSetRow(Child, Name)) return Found;
   }
   return nullptr;
@@ -128,7 +129,7 @@ bool FUaiT208PaperTileSetWorkspace::RunTest(const FString&) {
       if (!FFileHelper::LoadFileToString(Text, *File) || !FUeAgentStructuredHjsonParser::ParseObject(Text, File, Doc, Error)) return false;
       Documents.Add({File, Doc});
       const TSharedPtr<FJsonObject>* Defs;
-      if (Doc->TryGetObjectField(TEXT("definitions"), Defs)) for (const auto& Entry : (*Defs)->Values) Definitions.Add(Entry.Key, Entry.Value->AsObject());
+      if (Doc->TryGetObjectField(TEXT("definitions"), Defs)) for (const auto& Entry : (*Defs)->Values) Definitions.Add(UaiJson::Name(Entry.Key), Entry.Value->AsObject());
       for (const FString Name : {TEXT("Terrains"), TEXT("PerTileData")}) if (auto Row = TileSetRow(Doc, Name)) Rows.Add(Name, Row);
     }
     if (CaptureTemplates) {

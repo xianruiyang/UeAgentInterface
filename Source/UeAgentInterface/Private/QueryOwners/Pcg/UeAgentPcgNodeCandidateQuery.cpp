@@ -26,6 +26,26 @@ namespace UE::UAI::QueryOwners::Pcg
 	using namespace ContentDiscovery;
 	using namespace DomainAdapters::ContentGraphRead;
 
+	// PCGEditor owns this private graph class. Its backing graph used to
+	// be a strong PCGGraph property and is a weak reference in UE 5.9.
+	// Resolve the unique graph slot by reflected type, never by layout.
+	FObjectPropertyBase* FindEditorGraphBinding(UClass* EditorGraphClass)
+	{
+		FObjectPropertyBase* Binding = nullptr;
+		for (TFieldIterator<FObjectPropertyBase> It(EditorGraphClass); It; ++It)
+		{
+			FObjectPropertyBase* Field = *It;
+			if (Field->PropertyClass != UPCGGraph::StaticClass() || Field->ArrayDim != 1
+				|| !(CastField<FObjectProperty>(Field) || CastField<FWeakObjectProperty>(Field)))
+			{
+				continue;
+			}
+			if (Binding) return nullptr;
+			Binding = Field;
+		}
+		return Binding;
+	}
+
 	namespace
 	{
 		const FString CandidateKind = TEXT("pcg_node");
@@ -456,16 +476,14 @@ namespace UE::UAI::QueryOwners::Pcg
 			}
 			UEdGraph* const EditorGraph = Cast<UEdGraph>(NewObject<UObject>(
 				GetTransientPackage(), EditorGraphClass));
-			FObjectPropertyBase* const PcgGraphProperty =
-				FindFProperty<FObjectPropertyBase>(
-					EditorGraphClass, TEXT("PCGGraph"));
+			FObjectPropertyBase* const PcgGraphProperty = FindEditorGraphBinding(EditorGraphClass);
 			FClassProperty* const SchemaProperty = FindFProperty<FClassProperty>(
 				UEdGraph::StaticClass(), TEXT("Schema"));
 			if (!EditorGraph || !PcgGraphProperty || !SchemaProperty)
 			{
 				auto Diagnostic = CandidateDiagnostic(TEXT("pcg_candidate_editor_context_unavailable"), Target.GetPathName(),
 					!EditorGraph ? TEXT("A transient PCG Editor graph could not be created.")
-						: !PcgGraphProperty ? TEXT("The PCG Editor graph has no PCGGraph object property.")
+						: !PcgGraphProperty ? TEXT("The PCG Editor graph has no unique strong or weak reference to a PCG graph.")
 						: TEXT("The Editor graph has no Schema class property."));
 				Diagnostic.PropertyPath = !EditorGraph ? TEXT("editor_graph") : !PcgGraphProperty ? TEXT("PCGGraph") : TEXT("Schema");
 				Diagnostic.ActualValuePresent = false;
@@ -476,19 +494,17 @@ namespace UE::UAI::QueryOwners::Pcg
 				EditorGraph, &Target);
 			SchemaProperty->SetPropertyValue_InContainer(
 				EditorGraph, SchemaClass);
-			if (PcgGraphProperty->GetObjectPropertyValue_InContainer(EditorGraph)
-					!= &Target
-				|| EditorGraph->GetSchema() == nullptr)
+			UObject* const BoundGraph = PcgGraphProperty->GetObjectPropertyValue_InContainer(EditorGraph);
+			if (BoundGraph != &Target || EditorGraph->GetSchema() == nullptr)
 			{
 				auto Diagnostic = CandidateDiagnostic(TEXT("pcg_candidate_editor_context_invalid"), Target.GetPathName(),
-					PcgGraphProperty->GetObjectPropertyValue_InContainer(EditorGraph) != &Target
+					BoundGraph != &Target
 						? TEXT("The transient PCG Editor graph did not retain its target graph binding.")
 						: TEXT("The transient PCG Editor graph did not retain a schema."));
-				Diagnostic.PropertyPath = PcgGraphProperty->GetObjectPropertyValue_InContainer(EditorGraph) != &Target ? TEXT("PCGGraph") : TEXT("Schema");
-				if (Diagnostic.PropertyPath == TEXT("PCGGraph"))
+				Diagnostic.PropertyPath = BoundGraph != &Target ? PcgGraphProperty->GetName() : TEXT("Schema");
+				if (BoundGraph != &Target)
 				{
 					Diagnostic.ExpectedEvidence = MakeShared<FJsonValueString>(Target.GetPathName());
-					UObject* BoundGraph = PcgGraphProperty->GetObjectPropertyValue_InContainer(EditorGraph);
 					Diagnostic.ActualEvidence = MakeShared<FJsonValueString>(BoundGraph ? BoundGraph->GetPathName() : TEXT("<null>"));
 				}
 				else

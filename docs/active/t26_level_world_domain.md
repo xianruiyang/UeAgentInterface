@@ -4,6 +4,12 @@ Open an existing level with `client.asset.open(at=target)`. Read the returned `l
 
 ## Optional scene-editing profile
 
+Both profiles enumerate loaded level packages even when there are no
+editable actors. The entry in `level.hjson` lists a writable shard with
+`actors: {}`. The first instance uses the same class and state fields as
+subsequent additions. The shard supplies the default level package without
+requiring another actor to infer it. Look up the shard again after reopening.
+
 `client.asset.open(at=target, profile_id="scene_editing")` opens a separate Level draft for placement work. Actor and Component filtering happens before their reflected property requests are built. World topology and WorldSettings follow the full contract.
 
 The scene profile retains Actor/Component membership, identity, label, folder,
@@ -32,8 +38,31 @@ identity/revision validation, transaction recovery, persistence or readback. Com
 recovery/persistence captures can still run internally, so reduced export cost does
 not imply an equal reduction in total import/save cost.
 
-For a new Level Actor, query `client.world.actor_candidates(...)` with the saved
-World as `target` and the required placement `category`/`query`. In the exported `actors` map, add one keyed item and copy
+For an `asset.open` Level draft, use `asset.find` on `["actors"]` in a listed
+actor file with `want="addable"`, `text` and `template=True`. A unique match
+returns an insertable `entry` with the native or generated `class` path.
+Class queries use Actor ancestry and saved class flags for unloaded Blueprints.
+Resident classes use their current editor state. Paging and returning a class
+template do not require loading every matching class. Applying the selected
+class checks its native placeability and authorability in the destination.
+The instance key and owning shard supply the defaults.
+
+For the placement-menu workspace, query `client.world.actor_candidates(...)` with the saved
+World as `target` and the required placement `category`/`query`. A saved map package
+and its matching World object path resolve to the same canonical scope. A missing
+package, a non-map asset or a mismatched object name cannot name a World.
+
+The full menu starts with native placement categories. The All Classes category
+also discovers Blueprint assets through registry ancestry, class flags and
+preview-provider or target-skeleton metadata. Known abstract or non-placeable
+Actor classes are excluded. A preview-provider asset can still require a
+specific skeleton or mesh at placement time. After resolving the exact selection,
+UAI asks the editor for the registered factory and checks the selected asset
+before placing it. A factory rejection identifies that asset and leaves the
+other candidates available. Listing the menu does not open every Blueprint to
+probe its factory.
+
+In the exported `actors` map, add one keyed item and copy
 the selected candidate's readable `name` directly into that item; the map key is
 the instance identity. For a real same-name ambiguity, copy the returned short `select`
 alongside `name`; discovery remains names-only. Actor choices can distinguish an asset's
@@ -363,6 +392,30 @@ The SDK examples and scoped property queries are in
 
 ## Apply and native state
 
+When a class-based draft creates an Actor, the scratch world instantiates the
+class defaults once. The live spawn takes the prepared world transform. The
+class root scale, rotation and translation therefore contribute once, including
+when the draft omits the transform. An explicit transform patch replaces its
+selected components. Duplicating an existing Actor for preparation preserves
+its resolved world transform. The readback comparison uses that same baseline.
+
+During a batched Actor creation, a component keyed by the name of a component
+created by the class reuses that component when the classes match. Preflight
+and application share this rule. The prepared Actor includes its placement
+before a later edit reads its native root component. Changing just a root
+property therefore preserves the Actor transform in the expected readback.
+Child components keep their parent-relative transforms. Name conflicts remain errors for explicit
+component additions on an existing Actor. Both paths translate the exported
+`state.attachment.parent` reference before native attachment processing.
+
+An editable struct in a compact Level draft keeps its exported member layout
+under `value`. Edit the members in place, keeping the other members and any
+required override flags. The shared importer accepts the compact form recursively
+and retains the explicit codec form for existing documents. When a failure can
+be traced to one edited property, its draft address includes the matching
+member names present in the document. A full draft may expose properties that
+are outside the optional scene-editing profile.
+
 Level provider mechanics remain domain-owned; common HJSON source resolution,
 transactions, persistence and readback are shared. Generated Level units carry a typed
 source resolver for their original semantic Actor rows, so candidate errors report the
@@ -655,11 +708,15 @@ and cleanup queues must all finish; map reload is not a substitute for refresh.
 PCG-managed generated components and its non-user-managed World service Actor
 are not editable authoring source. Generated meshes remain observable through
 the Actor's read-only geometry projection.
-The persistent path ends its already-discarded Undo recording before compile,
-because native PCG execution pauses while an editor transaction is recording;
-the durable memory/disk checkpoint remains active through final readback.
-REQ30 covers synchronous Static Mesh Spawner loading. This does not establish
-completion for arbitrary PCG graphs waiting on unrelated editor async callbacks.
+The persistent path ends its own Undo recording before compile because native
+PCG execution pauses while an editor transaction is recording. This includes
+Level drafts that supply a published-package observer without a final readback
+callback. Workspace rollback and package publication remain independent of the
+Undo recording. The import log records the transaction state and elapsed time
+under `operation_end_recording` and `pcg_refresh`.
+The Level draft path also settled an editor graph with default asynchronous
+spawner settings and a built-in engine mesh. This does not establish completion for
+arbitrary graphs waiting on unrelated editor callbacks or nonresident assets.
 
 Use `client.content_graph.diagnostics(...)` for explicit read-only diagnostics;
 `ueagentinterfacecmd` exposes the same command-search, exact-detail and execution surface.

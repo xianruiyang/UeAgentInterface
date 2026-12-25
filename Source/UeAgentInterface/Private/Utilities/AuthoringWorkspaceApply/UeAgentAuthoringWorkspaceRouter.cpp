@@ -219,7 +219,7 @@ namespace UeAgentAuthoringWorkspaceRouter
 			if (bIncludeDocuments && Unit.Document.IsValid())
 			{
 				TSharedRef<FJsonObject> DocumentCopy = MakeShared<FJsonObject>();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Unit.Document->Values)
+				for (const auto& Pair : Unit.Document->Values)
 				{
 					DocumentCopy->SetField(Pair.Key, Pair.Value);
 				}

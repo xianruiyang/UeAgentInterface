@@ -1,4 +1,6 @@
 #include "DomainAdapters/WorldRead/SceneAnalysis/UeAgentSceneAnalysis.h"
+#include "Rendering/SubstrateMaterialShared.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Algo/BinarySearch.h"
 
 #include "DomainAdapters/WorldRead/SceneAnalysis/UeAgentSceneGeometry.h"
@@ -1228,6 +1230,21 @@ namespace
                 {Live->ContentFingerprint=S.ContentFingerprint;R->Baseline.Add(S.Id,BindingSignature(*Live));}
             }
         }
+        // An unpredictable property can make the version dependency wider
+        // than the requested geometry. Bind the remaining mutable sources
+        // to the same live state that CheckCurrent compares. Do not add
+        // them to the reported region, mesh snapshots or pair traversal.
+        if (R->bScopeUnknown && R->RegionMode.IsEmpty())
+        {
+            for (auto& Entry : OriginalMutable)
+            {
+                FShape& Live=Entry.Value;
+                if (!Live.ContentFingerprint.IsEmpty()) continue;
+                if (!CaptureMutableFingerprint(Live) || Live.ContentFingerprint.IsEmpty())
+                    return Fail(Error,TEXT("scene_analysis_version_unverifiable"),TEXT("Cannot certify mutable geometry: ")+Entry.Key);
+                R->Baseline.Add(Entry.Key,BindingSignature(Live));
+            }
+        }
         int64 Vertices=0;
         if (Geometry && R->RegionMode.IsEmpty()) for (auto& S:R->Shapes) if (!S.bDeleted) S.Geometry=CaptureMesh(S,Vertices);
         R->bPending=Geometry || (R->SurfaceOverlap && R->SurfaceOverlap->bPending);
@@ -1293,8 +1310,6 @@ namespace
             // still fail the original baseline membership check below.
             if(R.bMainPassGeometryOnly && CapturedShape && !HasGeometrySnapshot(*CapturedShape))
             {Seen.Add(S.Id);continue;}
-            if(R.bScopeUnknown && !Captured && S.Representation==TEXT("dynamic_mesh_snapshot"))
-                return Fail(Error,TEXT("scene_analysis_version_unverifiable"),TEXT("An unbounded proposed effect may depend on mutable geometry outside the captured scope: ")+S.Id);
             FShape Live=S;
             if(!CaptureMutableFingerprint(Live))return Fail(Error,TEXT("scene_analysis_version_unverifiable"),TEXT("Cannot certify mutable geometry: ")+S.Id);
             Seen.Add(S.Id); const FString* Expected=R.Baseline.Find(S.Id);
@@ -1559,7 +1574,13 @@ FViewportGeometrySnapshot CaptureViewportGeometry(UWorld& World, const FVector3d
         {
             if (!Material) {Row.Limitations.AddUnique(TEXT("material_unavailable"));continue;}
             const FMaterialRelevance R=Material->GetRelevance_Concurrent(World.GetFeatureLevel());
-            if (!R.bOpaque || R.bMasked || R.bDisableDepthTest || R.bUsesComplexSpecialRenderPath || R.bUsesSingleLayerWaterMaterial || R.bHasVolumeMaterialDomain)
+            if (!R.bOpaque || R.bMasked || R.bDisableDepthTest ||
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+				R.bUsesComplexSpecialRenderPath ||
+#else
+				UsesSubstrateTileType(R.SubstrateTileTypeMask, ESubstrateTileType::EComplexSpecial) ||
+#endif
+				 R.bUsesSingleLayerWaterMaterial || R.bHasVolumeMaterialDomain)
                 Row.Limitations.AddUnique(TEXT("nonopaque_masked_special_pass_or_depth_override"));
             if (R.bUsesWorldPositionOffset || R.bUsesDisplacement || R.bUsesPixelDepthOffset) Row.Limitations.AddUnique(TEXT("material_position_or_depth_deformation"));
             if (R.bTwoSided) Row.Limitations.AddUnique(TEXT("two_sided_facing_unresolved"));

@@ -234,7 +234,11 @@
 		FSlateApplication::Get().PumpMessages();
 		const float WindowScale = FSlateApplication::Get().GetApplicationScale() * Window->GetDPIScaleFactor();
 		Window->SlatePrepass(WindowScale);
+		#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
 		FSlateApplication::Get().InvalidateAllViewports();
+#else
+		Window->Invalidate(EInvalidateWidgetReason::Paint);
+#endif
 		OutRedrawSkipReason = TEXT("legacy_backbuffer_redraw_disabled");
 		return false;
 	}

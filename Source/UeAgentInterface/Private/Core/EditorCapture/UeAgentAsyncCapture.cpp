@@ -41,6 +41,7 @@ namespace UE::UAI::EditorCapture
 		TArray<FColor> Pixels;
 		FIntPoint Size = FIntPoint::ZeroValue;
 		UE::UAI::Contract::FDiagnostic Error;
+		double CopySeconds = 0.;
 		bool bQueued = false;
 		bool bDone = false;
 	};
@@ -65,6 +66,7 @@ namespace UE::UAI::EditorCapture
 			FScopeLock Lock(&Keep->Mutex);
 			Keep->bQueued = false;
 			if (!Keep->Readback || !Keep->Readback->IsReady()) return;
+			const double CopyStart = FPlatformTime::Seconds();
 			int32 Pitch = 0, Height = 0;
 			const auto* Data = static_cast<const FColor*>(Keep->Readback->Lock(Pitch, &Height));
 			if (!Data || Pitch < Keep->Size.X || Height < Keep->Size.Y)
@@ -81,14 +83,16 @@ namespace UE::UAI::EditorCapture
 						Data + Y * Pitch, Keep->Size.X * sizeof(FColor));
 			}
 			if (Data) Keep->Readback->Unlock();
+			Keep->CopySeconds = FPlatformTime::Seconds() - CopyStart;
 			Keep->Readback.Reset();
 			Keep->bDone = true;
 		});
 	}
-	bool FAsyncCaptureFrame::Take(TArray<FColor>& Pixels, FIntPoint& Size, UE::UAI::Contract::FDiagnostic& Error)
+	bool FAsyncCaptureFrame::Take(TArray<FColor>& Pixels, FIntPoint& Size, UE::UAI::Contract::FDiagnostic& Error, double* CopySeconds)
 	{
 		FScopeLock Lock(&State->Mutex);
 		if (!State->bDone) return false;
+		if (CopySeconds) *CopySeconds = State->CopySeconds;
 		Pixels = MoveTemp(State->Pixels);
 		Size = State->Size;
 		Error = State->Error;

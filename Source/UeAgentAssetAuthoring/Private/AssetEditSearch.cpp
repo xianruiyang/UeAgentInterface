@@ -75,6 +75,13 @@ namespace
 			if (!Source.IsEmpty()) Input.SetStringField(TEXT("source"),Source);
 			auto Result=Direct(Input);
 			CollectUnexamined(*Result,At);
+			if (Result->HasField(TEXT("pending")))
+			{
+				auto Missing=MakeShared<FJsonObject>();
+				Missing->SetObjectField(TEXT("at"),At);
+				Missing->SetStringField(TEXT("reason"),TEXT("relations_unavailable"));
+				Unknown.Add(Id,MakeShared<FJsonValueObject>(Missing));
+			}
 			const FItems* Items=nullptr;
 			if (!Result->TryGetArrayField(TEXT("items"),Items))
 			{
@@ -137,6 +144,62 @@ void ShortenRow(const FObject& Row)
 		const FObject* At=nullptr;
 		if (Row->TryGetObjectField(Field,At)) ShortenAddress(*At);
 	}
+}
+
+// A zero-length page is not a verdict on the asset. Use only evidence already
+// collected by this query. Do not retry it, walk extra edges or loosen a filter.
+static void DescribeEmpty(FJsonObject& Result, const FJsonObject& Request, const FItems& Raw,
+	int32 Matched, int32 Page, bool bProviderPaged, const FString& Kind, const FString& Category)
+{
+	auto Miss=MakeShared<FJsonObject>();
+	const FItems* Missing=nullptr;
+	const FObject* At=nullptr;
+	const bool bSelected=Request.TryGetObjectField(TEXT("at"),At) && (*At)->HasField(TEXT("file"));
+	if (Result.TryGetArrayField(TEXT("unexamined"),Missing) && !Missing->IsEmpty())
+		Miss->SetStringField(TEXT("reason"),TEXT("unexamined"));
+	else if (Result.HasField(TEXT("pending")))
+		Miss->SetStringField(TEXT("reason"),TEXT("discovery_unavailable"));
+	else if (Page>1 && (Matched>0 || bProviderPaged))
+	{
+		Miss->SetStringField(TEXT("reason"),TEXT("empty_page"));
+		Miss->SetNumberField(TEXT("page"),Page);
+		if (!bProviderPaged) Miss->SetNumberField(TEXT("last_page"),(Matched+31)/32);
+	}
+	else if (!Raw.IsEmpty())
+	{
+		TArray<FString> Kinds;
+		bool bKindMatches=Kind.IsEmpty(), bCategoryMatches=Category.IsEmpty(), bHasCategory=false;
+		for (const auto& V:Raw)
+		{
+			if (!V || V->Type!=EJson::Object) continue;
+			const auto Row=V->AsObject();
+			const auto Label=String(*Row,TEXT("_kind"));
+			if (!Label.IsEmpty() && Kinds.Num()<6) Kinds.AddUnique(Label);
+			if (!Kind.IsEmpty() && !Label.Equals(Kind,ESearchCase::IgnoreCase)) continue;
+			bKindMatches=true;
+			const FString Group=String(*Row,TEXT("_category"));
+			bHasCategory |= !Group.IsEmpty();
+			if (Category.Equals(Group,ESearchCase::IgnoreCase)) bCategoryMatches=true;
+		}
+		Miss->SetStringField(TEXT("reason"),!bKindMatches ? (Kinds.IsEmpty() ? TEXT("kind_unavailable") : TEXT("kind_filtered"))
+			: !bCategoryMatches ? (bHasCategory ? TEXT("category_filtered") : TEXT("category_unavailable")) : TEXT("relations_filtered"));
+		if (!bKindMatches && !Kinds.IsEmpty())
+		{
+			FItems Seen;
+			for (const auto& Name:Kinds) Seen.Add(MakeShared<FJsonValueString>(Name));
+			Miss->SetArrayField(TEXT("seen_kinds"),MoveTemp(Seen));
+		}
+	}
+	else if (bSelected)
+	{
+		Miss->SetStringField(TEXT("reason"),TEXT("no_match_in_scope"));
+		const FString Root=String(**At,TEXT("root"));
+		if (!Root.IsEmpty() && !String(**At,TEXT("file")).StartsWith(TEXT("preview/")) &&
+			(String(Request,TEXT("want")).IsEmpty() || String(Request,TEXT("want"))==TEXT("existing")))
+			Miss->SetStringField(TEXT("wider_at"),SearchRoot(Root));
+	}
+	else Miss->SetStringField(TEXT("reason"),TEXT("no_match"));
+	Result.SetObjectField(TEXT("miss"),MoveTemp(Miss));
 }
 
 TSharedRef<FJsonObject> Search(const FJsonObject& Request,FDirectSearch Direct)
@@ -255,6 +318,9 @@ Input.RemoveField(TEXT("_kind_filter"));
 Input.RemoveField(TEXT("_include_relations"));
 if (!Kind.IsEmpty()) Input.SetStringField(TEXT("_kind_filter"),Kind);
 if (Links && !Links->IsEmpty()) Input.SetBoolField(TEXT("_include_relations"),true);
+	Input.RemoveField(TEXT("_index_page"));
+	if (Where && !Kind.IsEmpty() && Category.IsEmpty() && (!Links || Links->IsEmpty()))
+		Input.SetNumberField(TEXT("_index_page"),Page);
 	if (Where) {Input.RemoveField(TEXT("page")); Input.SetBoolField(TEXT("_collect"),true);}
 	auto Result=Direct(Input);
 	const FItems* Raw=nullptr;
@@ -305,7 +371,11 @@ if (Want==TEXT("relations"))
 	Output.RemoveAll([&](const FValue& V){const auto Id=Key(V); if (Emitted.Contains(Id)) return true; Emitted.Add(Id); return false;});
 	Output.Sort([&](const FValue& A,const FValue& B){return Key(A)<Key(B);});
 }
-	if (!bPaged || Where)
+	bool bIndexPage=false;
+	Result->TryGetBoolField(TEXT("_index_page"),bIndexPage);
+	Result->RemoveField(TEXT("_index_page"));
+	const int32 Matched=Output.Num();
+	if (!bPaged || (Where && !bIndexPage))
 	{
 		const int64 First=(static_cast<int64>(Page)-1)*32;
 		const bool bMore=First+32<Output.Num();
@@ -337,7 +407,19 @@ if (Want==TEXT("relations"))
 		if (Result->TryGetArrayField(TEXT("unexamined"),Original)) Missing.Append(*Original);
 		Result->SetArrayField(TEXT("unexamined"),Missing);
 	}
-	if (Output.IsEmpty() && !Result->HasField(TEXT("scope"))) if (auto At=Request.TryGetField(TEXT("at"))) Result->SetField(TEXT("scope"),At);
+	if (Output.IsEmpty())
+	{
+		if (!Result->HasField(TEXT("scope")))
+		{
+			if (const auto At=Request.TryGetField(TEXT("at")))
+			{
+				if (At->Type==EJson::Object) Result->SetObjectField(TEXT("scope"),MakeShared<FJsonObject>(*At->AsObject()));
+				else if (At->Type==EJson::String) Result->SetStringField(TEXT("scope"),SearchRoot(At->AsString()));
+			}
+		}
+		if (!Result->HasField(TEXT("miss")))
+			DescribeEmpty(*Result,Request,*Raw,Matched,static_cast<int32>(Page),bPaged,Kind,Category);
+	}
 	for (const auto& Row:Output) ShortenRow(Row->AsObject());
 	const FItems* Missing=nullptr;
 	if (Result->TryGetArrayField(TEXT("unexamined"),Missing))

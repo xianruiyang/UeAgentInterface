@@ -51,6 +51,21 @@ namespace UeAgentNiagaraStackValidation
 		TArray<FString> Parameters;
 		TArray<UNiagaraScript*> DynamicInputs;
 	};
+	// Value-only snapshot. Never keep view-model pointers across an edit.
+	struct FInputState
+	{
+		bool bParent = false;
+		bool bDiffers = false;
+		bool bLocal = false;
+		bool bVisible = true;
+		bool bEditable = true;
+		bool bStatic = false;
+		FString EditSwitch;
+		FString VisibleSwitch;
+		TSharedPtr<FJsonObject> Observed;
+	};
+	void InspectModuleInputs(UNiagaraNodeFunctionCall& Module, TMap<FString, FInputState>& Out,
+		const FString& ChoiceName = FString(), FInputChoices* Choices = nullptr);
 	void CollectInheritedInputs(UNiagaraSystem& System, TMap<UNiagaraNodeFunctionCall*, TSet<FString>>& Out);
 	bool InspectInputSource(UNiagaraNodeFunctionCall& Module, const FString& Name, bool bReset,
 		bool& bInheritedModule, bool& bDiffersFromBase, bool& bHasLocalOverride, FInputChoices* Choices = nullptr);

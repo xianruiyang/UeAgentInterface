@@ -1,4 +1,5 @@
 #include "Composition/GraphCompound/UeAgentGraphCompoundBlueprintMaterialRoutes.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -199,13 +200,22 @@ namespace UE::UAI::Composition::GraphCompound
 				const auto Property = MakeShared<FJsonObject>();
 				Property->SetStringField(TEXT("type"), TEXT("boolean"));
 				StageProperties->SetObjectField(Field.Key, Property);
-				Required.Add(MakeShared<FJsonValueString>(Field.Key));
+				Required.Add(MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)));
 			}
 			Stages->SetStringField(TEXT("type"), TEXT("object"));
 			Stages->SetBoolField(TEXT("additionalProperties"), false);
 			Stages->SetObjectField(TEXT("properties"), StageProperties);
 			Stages->SetArrayField(TEXT("required"), Required);
 			Schema->GetObjectField(TEXT("properties"))->SetObjectField(TEXT("operation_stages"), Stages);
+			auto Status = MakeShared<FJsonObject>();
+			Status->SetStringField(TEXT("type"), TEXT("string"));
+			Schema->GetObjectField(TEXT("properties"))->SetObjectField(TEXT("compile_status"), Status);
+			if (FString(Spec.TargetKind).StartsWith(TEXT("niagara_")))
+			{
+				auto Scripts = MakeShared<FJsonObject>();
+				Scripts->SetStringField(TEXT("type"), TEXT("integer"));
+				Schema->GetObjectField(TEXT("properties"))->SetObjectField(TEXT("compile_scripts"), Scripts);
+			}
 			if (!Json::TryCanonicalize(Schema, Canonical, Error))
 			{
 				MarkGraphCompoundNativeDiagnostic(Error);
@@ -1536,7 +1546,7 @@ namespace UE::UAI::Composition::GraphCompound
 				InputPointers.Add(SemanticId, InputPointer);
 				FUeAgentCanonicalValuePtr Proposed;
 				const TSharedPtr<FJsonValue>* ProposedJson =
-					Edit->Values.Find(TEXT("value"));
+					UaiJson::Find(Edit->Values, TEXT("value"));
 				if (Intent != EChangeIntent::Delete)
 				{
 					if (!ProposedJson)
@@ -1589,7 +1599,7 @@ namespace UE::UAI::Composition::GraphCompound
 				InputPointers.Add(SemanticId, InputPointer);
 				FUeAgentCanonicalValuePtr Proposed;
 				if (!TryCanonical(
-						Parameter->Values.FindChecked(TEXT("value")),
+						UaiJson::FindChecked(Parameter->Values, TEXT("value")),
 						Resources, Proposed, OutError, SemanticId))
 				{
 					BindGraphCompoundInputValueDiagnostic(OutError, InputPointer + TEXT("/value"));
@@ -1690,7 +1700,7 @@ namespace UE::UAI::Composition::GraphCompound
 			InputPointers.Add(SemanticId, TEXT("/value"));
 			FUeAgentCanonicalValuePtr Proposed;
 			if (!TryCanonical(
-					Object->Values.FindChecked(TEXT("value")),
+					UaiJson::FindChecked(Object->Values, TEXT("value")),
 					Resources, Proposed, OutError, SemanticId))
 			{
 				BindGraphCompoundInputValueDiagnostic(OutError, TEXT("/value"));
@@ -1773,7 +1783,7 @@ namespace UE::UAI::Composition::GraphCompound
 		{
 			OutError = InputFailure(TEXT("graph_compound_typed_target_missing"),
 				TEXT("target_ref must be a non-empty string after trimming."), Profile.GetCapabilityId(), TEXT("target_ref"),
-				Object->Values.FindRef(TEXT("target_ref")), MakeShared<FJsonValueString>(TEXT("non-empty string")));
+				UaiJson::FindRef(Object->Values, TEXT("target_ref")), MakeShared<FJsonValueString>(TEXT("non-empty string")));
 			OutError.ActualValuePresent = Object->HasField(TEXT("target_ref"));
 			return false;
 		}

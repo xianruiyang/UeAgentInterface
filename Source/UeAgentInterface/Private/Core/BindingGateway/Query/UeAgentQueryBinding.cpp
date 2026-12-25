@@ -1,4 +1,5 @@
 #include "Core/BindingGateway/Query/UeAgentQueryBinding.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/BindingGateway/Ticket/UeAgentBindingTicketJson.h"
 #include "Core/Contract/UeAgentContractJson.h"
@@ -1254,7 +1255,7 @@ namespace UE::UAI::BindingGateway::Query
 					if (!Pair.Value.IsValid() || Pair.Value->Type == EJson::Object || Pair.Value->Type == EJson::Array)
 					{
 						Invalid(TEXT("Expected a scalar map value in the query result."));
-						OutError.PropertyPath = PublicPath + TEXT(".") + Pair.Key;
+						OutError.PropertyPath = PublicPath + TEXT(".") + UaiJson::Name(Pair.Key);
 						return nullptr;
 					}
 					Result->SetField(Pair.Key, Pair.Value);
@@ -1304,7 +1305,7 @@ namespace UE::UAI::BindingGateway::Query
 					for (const FQueryPublicFieldProjection& Child : Field.Children)
 					{
 						const TSharedPtr<FJsonValue>* ChildValue =
-							Item->AsObject()->Values.Find(Child.Selector);
+							UaiJson::Find(Item->AsObject()->Values, Child.Selector);
 						if (!ChildValue)
 						{
 							if (Child.bRequired)
@@ -1344,7 +1345,7 @@ namespace UE::UAI::BindingGateway::Query
 				for (const FQueryPublicFieldProjection& Child : Field.Children)
 				{
 					const TSharedPtr<FJsonValue>* ChildValue =
-						Source->AsObject()->Values.Find(Child.Selector);
+						UaiJson::Find(Source->AsObject()->Values, Child.Selector);
 					if (!ChildValue)
 					{
 						if (Child.bRequired)
@@ -1631,7 +1632,7 @@ namespace UE::UAI::BindingGateway::Query
 						: Descriptor.FieldProjections)
 					{
 						const TSharedPtr<FJsonValue>* FieldValue =
-							Source->Values.Find(Field.Selector);
+							UaiJson::Find(Source->Values, Field.Selector);
 						if (!FieldValue || !FieldValue->IsValid()
 							|| ((*FieldValue)->IsNull() && !Field.bNullable))
 						{

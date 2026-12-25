@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationSource.h"
+#include "UeAgentJsonFields.h"
 
 #include "Bindings/MovieSceneSpawnableBinding.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -10,6 +11,7 @@
 #include "LevelSequence.h"
 #include "MovieScene.h"
 #include "MovieSceneBindingReferences.h"
+#include "Utilities/AuthoringCore/UeAgentMovieSceneBindingName.h"
 #include "UniversalObjectLocatorResolveParams.h"
 
 namespace UE::UAI::BoneAuthoring::Source
@@ -30,7 +32,7 @@ FBindings::FBindings(ULevelSequence& InSequence) : Sequence(InSequence)
 			Taken.Add(Pair.Key);
 		}
 	for (const auto& Binding : Scene->GetBindings())
-		Entries.Add({Binding.GetName(), Binding.GetObjectGuid()});
+		Entries.Add({UeAgentTimeline::NativeBindingName(*Scene, Binding), Binding.GetObjectGuid()});
 	Entries.Sort([](const FBinding& A, const FBinding& B) { return A.Id < B.Id; });
 	for (int32 I = 0; I < Entries.Num(); ++I)
 	{
@@ -154,7 +156,7 @@ template <typename F> bool VisitReferences(const FString& Owner, const FJsonObje
 			FString Alias;
 			if (Item.Value->Type == EJson::Object && Item.Value->AsObject()->TryGetObjectField(Names.Value, Ref) &&
 			    (*Ref)->TryGetStringField(TEXT("binding"), Alias) &&
-			    !Visit(Alias, FPath{TEXT("bone_animation"), Owner, Names.Key, Item.Key, Names.Value, TEXT("binding")}))
+			    !Visit(Alias, FPath{TEXT("bone_animation"), Owner, Names.Key, UaiJson::Name(Item.Key), Names.Value, TEXT("binding")}))
 				return false;
 		}
 	}
@@ -199,14 +201,14 @@ bool CheckOpenedBindings(TConstArrayView<AssetEdit::FDocumentEdit> Edits, const 
 		}
 		else
 			for (const auto& Pair : (*Map)->Values)
-				if (!CheckRole(Pair.Key))
+				if (!CheckRole(UaiJson::Name(Pair.Key)))
 					return false;
 	}
 	return true;
 }
 void StoreIds(ULevelSequence& Sequence, const FJsonObject& Doc, TMap<FString, FGuid>& Ids)
 {
-	const auto* Map = Doc.Values.Find(TEXT("bone_animation"));
+	const auto* Map = UaiJson::Find(Doc.Values, TEXT("bone_animation"));
 	if (!Map || (*Map)->Type != EJson::Object)
 	{
 		Ids.Reset();
@@ -222,7 +224,7 @@ void StoreIds(ULevelSequence& Sequence, const FJsonObject& Doc, TMap<FString, FG
 	for (const auto& Pair : (*Map)->AsObject()->Values)
 	{
 		if (Pair.Value->Type == EJson::Object)
-			VisitReferences(Pair.Key, *Pair.Value->AsObject(), Add);
+			VisitReferences(UaiJson::Name(Pair.Key), *Pair.Value->AsObject(), Add);
 	}
 	Ids = MoveTemp(Used);
 }

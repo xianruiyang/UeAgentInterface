@@ -1,4 +1,5 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintSemanticProjection.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
@@ -58,7 +59,7 @@ namespace UeAgentBlueprintAuthoring
 			const TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 			if (Source.IsValid())
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field :
+				for (const auto& Field :
 					Source->Values)
 				{
 					Result->SetField(Field.Key, CloneJsonValue(Field.Value));
@@ -299,9 +300,10 @@ namespace UeAgentBlueprintAuthoring
 			}
 			else if (Container->Type == EJson::Object)
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Item :
+				for (const auto& Item :
 					Container->AsObject()->Values)
 				{
+					const FString& ItemName = UaiJson::Name(Item.Key);
 					if (!bNodes && Item.Value.IsValid()
 						&& Item.Value->Type == EJson::Object)
 					{
@@ -316,11 +318,11 @@ namespace UeAgentBlueprintAuthoring
 								Operation,
 								OutMap,
 								false, AttachSource,
-								SourcePointerPrefix + EscapePointerToken(Item.Key) + TEXT("/"));
+								SourcePointerPrefix + EscapePointerToken(ItemName) + TEXT("/"));
 							continue;
 						}
 					}
-					AddOne(Item.Key, Item.Value);
+					AddOne(ItemName, Item.Value);
 				}
 			}
 		}
@@ -417,26 +419,27 @@ namespace UeAgentBlueprintAuthoring
 			const FString& UnitId)
 		{
 			OutComponent.Reset();
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Entry : Components->Values)
+			for (const auto& Entry : Components->Values)
 			{
+				const FString& EntryName = UaiJson::Name(Entry.Key);
 				if (!Entry.Value.IsValid() || Entry.Value->Type != EJson::Object)
 				{
 					return Fail(
 						OutError,
 						TEXT("blueprint_semantic_component_spec_invalid"), TEXT("Each component declaration must be an object."),
 						UnitId,
-						TEXT("/provider_extension/components/") + EscapeJsonPointerSegment(Entry.Key), Entry.Value, MakeShared<FJsonValueString>(TEXT("object")));
+						TEXT("/provider_extension/components/") + EscapeJsonPointerSegment(EntryName), Entry.Value, MakeShared<FJsonValueString>(TEXT("object")));
 				}
 
 				const TSharedPtr<FJsonObject> Candidate = Entry.Value->AsObject();
 				FString CandidateName;
 				Candidate->TryGetStringField(TEXT("name"), CandidateName);
-				if (CandidateName.IsEmpty() && Entry.Key.StartsWith(TEXT("component:")))
+				if (CandidateName.IsEmpty() && EntryName.StartsWith(TEXT("component:")))
 				{
-					CandidateName = Entry.Key.RightChop(10);
+					CandidateName = EntryName.RightChop(10);
 				}
 				if (!CandidateName.Equals(ComponentName, ESearchCase::IgnoreCase)
-					&& !Entry.Key.Equals(TEXT("component:") + ComponentName, ESearchCase::IgnoreCase))
+					&& !EntryName.Equals(TEXT("component:") + ComponentName, ESearchCase::IgnoreCase))
 				{
 					continue;
 				}
@@ -582,8 +585,9 @@ namespace UeAgentBlueprintAuthoring
 				return Fail(OutError, TEXT("blueprint_graph_declarations_missing"), TEXT("The graph collection requires a graph_declarations object."), Unit.GetUnitId(), TEXT("/graph_declarations"), Values->TryGetField(TEXT("graph_declarations")), MakeShared<FJsonValueString>(TEXT("object")));
 			for (const auto& Entry : (*Declarations)->Values)
 			{
+				const FString& EntryName = UaiJson::Name(Entry.Key);
 				if (!Entry.Value.IsValid() || Entry.Value->Type != EJson::Object)
-					return Fail(OutError, TEXT("blueprint_graph_declaration_invalid"), TEXT("Each graph declaration must be an object."), Unit.GetUnitId(), TEXT("/graph_declarations/") + EscapeJsonPointerSegment(Entry.Key), Entry.Value, MakeShared<FJsonValueString>(TEXT("object")));
+					return Fail(OutError, TEXT("blueprint_graph_declaration_invalid"), TEXT("Each graph declaration must be an object."), Unit.GetUnitId(), TEXT("/graph_declarations/") + EscapeJsonPointerSegment(EntryName), Entry.Value, MakeShared<FJsonValueString>(TEXT("object")));
 				auto Spec = CloneJsonObject(Entry.Value->AsObject());
 				FString Operation;
 				if (Spec->TryGetStringField(TEXT("operation"), Operation) && Operation == TEXT("remove"))
@@ -611,7 +615,7 @@ namespace UeAgentBlueprintAuthoring
 						if (!ExistingValues->TryGetObjectField(TEXT("graph"), Header)) continue;
 						if ((*Header)->GetStringField(TEXT("graph_guid")) != Spec->GetStringField(TEXT("graph_guid"))) continue;
 						if ((*Header)->GetStringField(TEXT("graph_kind")) != Spec->GetStringField(TEXT("graph_kind")))
-							return Fail(OutError, TEXT("blueprint_graph_declaration_identity_change_unsupported"), TEXT("An existing graph cannot change its graph_kind."), Unit.GetUnitId(), TEXT("/graph_declarations/") + EscapeJsonPointerSegment(Entry.Key) + TEXT("/graph_kind"), Spec->TryGetField(TEXT("graph_kind")), (*Header)->TryGetField(TEXT("graph_kind")));
+							return Fail(OutError, TEXT("blueprint_graph_declaration_identity_change_unsupported"), TEXT("An existing graph cannot change its graph_kind."), Unit.GetUnitId(), TEXT("/graph_declarations/") + EscapeJsonPointerSegment(EntryName) + TEXT("/graph_kind"), Spec->TryGetField(TEXT("graph_kind")), (*Header)->TryGetField(TEXT("graph_kind")));
 						if ((*Header)->GetStringField(TEXT("name")) != Spec->GetStringField(TEXT("name")))
 						{
 							FGuid Guid;
@@ -625,12 +629,12 @@ namespace UeAgentBlueprintAuthoring
 					if (!bMatched) return Fail(OutError, TEXT("blueprint_graph_declaration_identity_missing"), TEXT("The graph declaration has no valid identity matching a captured graph."), Unit.GetUnitId());
 					continue;
 				}
-				if (!Spec->HasField(TEXT("name"))) Spec->SetStringField(TEXT("name"), Entry.Key);
+				if (!Spec->HasField(TEXT("name"))) Spec->SetStringField(TEXT("name"), EntryName);
 				FString Kind, Guid;
 				if (!Spec->TryGetStringField(TEXT("graph_kind"), Kind))
-					return Fail(OutError, TEXT("blueprint_graph_kind_missing"), TEXT("The graph declaration requires a graph_kind string."), Unit.GetUnitId(), TEXT("/graph_declarations/") + EscapeJsonPointerSegment(Entry.Key) + TEXT("/graph_kind"), Spec->TryGetField(TEXT("graph_kind")), MakeShared<FJsonValueString>(TEXT("graph kind string")));
+					return Fail(OutError, TEXT("blueprint_graph_kind_missing"), TEXT("The graph declaration requires a graph_kind string."), Unit.GetUnitId(), TEXT("/graph_declarations/") + EscapeJsonPointerSegment(EntryName) + TEXT("/graph_kind"), Spec->TryGetField(TEXT("graph_kind")), MakeShared<FJsonValueString>(TEXT("graph kind string")));
 				Spec->TryGetStringField(TEXT("graph_guid"), Guid);
-				Graphs->SetObjectField(Guid.IsEmpty() ? Kind + TEXT(":") + Entry.Key : Guid, Spec);
+				Graphs->SetObjectField(Guid.IsEmpty() ? Kind + TEXT(":") + EntryName : Guid, Spec);
 			}
 		}
 		auto IsRemovedGraphBody = [&](FString UnitId)
@@ -677,13 +681,14 @@ namespace UeAgentBlueprintAuthoring
 					const auto Declarations = MakeShared<FJsonObject>();
 					for (const auto& Entry : (*Map)->Values)
 					{
+						const FString& EntryName = UaiJson::Name(Entry.Key);
 						if (!Entry.Value.IsValid() || Entry.Value->Type != EJson::Object)
-							return Fail(OutError, TEXT("blueprint_member_declaration_invalid"), TEXT("Each Blueprint member declaration must be an object."), Unit.GetUnitId(), TEXT("/") + FString(Field) + TEXT("/") + EscapeJsonPointerSegment(Entry.Key), Entry.Value, MakeShared<FJsonValueString>(TEXT("object")));
+							return Fail(OutError, TEXT("blueprint_member_declaration_invalid"), TEXT("Each Blueprint member declaration must be an object."), Unit.GetUnitId(), TEXT("/") + FString(Field) + TEXT("/") + EscapeJsonPointerSegment(EntryName), Entry.Value, MakeShared<FJsonValueString>(TEXT("object")));
 						auto Spec = CloneJsonObject(Entry.Value->AsObject());
 						FString Guid;
 						Spec->TryGetStringField(TEXT("guid"), Guid);
-						if (!Spec->HasField(TEXT("name"))) Spec->SetStringField(TEXT("name"), Entry.Key);
-						Declarations->SetObjectField(Guid.IsEmpty() ? Entry.Key : Guid, Spec);
+						if (!Spec->HasField(TEXT("name"))) Spec->SetStringField(TEXT("name"), EntryName);
+						Declarations->SetObjectField(Guid.IsEmpty() ? EntryName : Guid, Spec);
 					}
 					Members->SetObjectField(Field, Declarations);
 				}
@@ -692,7 +697,7 @@ namespace UeAgentBlueprintAuthoring
 			if (ChangedCollections.Contains(TEXT("interfaces")) && Values->TryGetObjectField(TEXT("interfaces"), InterfaceMap)
 				&& InterfaceMap && InterfaceMap->IsValid())
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+				for (const auto& Field
 					: (*InterfaceMap)->Values)
 				{
 					Interfaces->SetField(Field.Key, CloneJsonValue(Field.Value));
@@ -755,7 +760,7 @@ namespace UeAgentBlueprintAuthoring
 			else
 			{
 				GraphSpec = MakeShared<FJsonObject>();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Values->Values)
+				for (const auto& Field : Values->Values)
 				{
 					if (Field.Key != TEXT("nodes") && Field.Key != TEXT("edges"))
 					{
@@ -997,9 +1002,10 @@ namespace UeAgentBlueprintAuthoring
 					ComponentTreeUnit.GetUnitId(),
 					TEXT("/components"), ComponentMapValue, MakeShared<FJsonValueString>(TEXT("object")));
 			}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& ComponentRow :
+			for (const auto& ComponentRow :
 				ComponentMapValue->AsObject()->Values)
 			{
+				const FString& ComponentRowName = UaiJson::Name(ComponentRow.Key);
 				if (!ComponentRow.Value.IsValid()
 					|| ComponentRow.Value->Type != EJson::Object)
 				{
@@ -1007,12 +1013,12 @@ namespace UeAgentBlueprintAuthoring
 						OutError,
 						TEXT("blueprint_semantic_component_spec_invalid"), TEXT("Each component declaration must be an object."),
 						ComponentTreeUnit.GetUnitId(),
-						TEXT("/components/") + EscapeJsonPointerSegment(ComponentRow.Key), ComponentRow.Value, MakeShared<FJsonValueString>(TEXT("object")));
+						TEXT("/components/") + EscapeJsonPointerSegment(ComponentRowName), ComponentRow.Value, MakeShared<FJsonValueString>(TEXT("object")));
 				}
 				const TSharedPtr<FJsonObject> SourceSpec = ComponentRow.Value->AsObject();
-				FString ComponentKey = ComponentRow.Key;
+				FString ComponentKey = ComponentRowName;
 				FGuid ComponentGuid;
-				if (const FString* CapturedKey = CapturedComponentKeys.Find(ComponentRow.Key))
+				if (const FString* CapturedKey = CapturedComponentKeys.Find(ComponentRowName))
 				{
 					// Names are editable aliases, not recoverable selectors in a GUID key.
 					// All views of a captured component must share its canonical key.
@@ -1028,7 +1034,7 @@ namespace UeAgentBlueprintAuthoring
 					FString InstanceName;
 					SourceSpec->TryGetStringField(TEXT("name"), InstanceName);
 					ComponentKey = TEXT("component:")
-						+ (InstanceName.IsEmpty() ? ComponentRow.Key : InstanceName);
+						+ (InstanceName.IsEmpty() ? ComponentRowName : InstanceName);
 				}
 
 				TSharedPtr<FJsonObject> ComponentSpec;
@@ -1038,17 +1044,17 @@ namespace UeAgentBlueprintAuthoring
 				{
 					return false;
 				}
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field :
+				for (const auto& Field :
 					SourceSpec->Values)
 				{
 					ComponentSpec->SetField(Field.Key, CloneJsonValue(Field.Value));
 				}
-				if (const FSemanticUnit* Captured = CapturedComponentUnits.FindRef(ComponentRow.Key))
+				if (const FSemanticUnit* Captured = CapturedComponentUnits.FindRef(ComponentRowName))
 				{
 					// A GUID key no longer supplies the name that the former alias key
 					// supplied to the native stable-map parser.
 					if (!ComponentSpec->HasField(TEXT("name")))
-						ComponentSpec->SetStringField(TEXT("name"), ComponentRow.Key);
+						ComponentSpec->SetStringField(TEXT("name"), ComponentRowName);
 					FString DesiredClass;
 					FString ComponentOperation;
 					ComponentSpec->TryGetStringField(TEXT("operation"), ComponentOperation);
@@ -1061,7 +1067,7 @@ namespace UeAgentBlueprintAuthoring
 				}
 				if (Workspace)
 					Workspace->AttachInlinePropertySources(ComponentTreeUnit.GetUnitId(),
-						TEXT("/components/") + ComponentRow.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
+						TEXT("/components/") + ComponentRowName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
 						*ComponentSpec);
 			}
 		}

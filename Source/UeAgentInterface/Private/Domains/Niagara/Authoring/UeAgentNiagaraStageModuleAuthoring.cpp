@@ -1,6 +1,9 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "UeAgentNiagaraStageModuleAuthoring.h"
+#include "ViewModels/Stack/NiagaraStackFunctionInput.h"
+#include "UObject/StructOnScope.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Domains/Niagara/UeAgentNiagaraStackValidation.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
@@ -2099,6 +2102,26 @@ namespace UeAgentNiagaraStageModuleAuthoring
 		return true;
 	}
 
+	static FVersionedNiagaraEmitter OwningEmitterVersion(UNiagaraNodeFunctionCall& Node)
+	{
+		auto* Emitter = Node.GetTypedOuter<UNiagaraEmitter>();
+		const auto* Source = Node.GetTypedOuter<UNiagaraScriptSource>();
+		if (!Emitter || !Source) return {};
+		auto Matches = [&](const FVersionedNiagaraEmitter& Instance) {
+			const auto* Data = Instance.GetEmitterData();
+			return Data && Data->GraphSource == Source;
+		};
+		if (const auto* System = Emitter->GetTypedOuter<UNiagaraSystem>())
+			for (const auto& Handle : System->GetEmitterHandles())
+				if (Handle.GetInstance().Emitter == Emitter && Matches(Handle.GetInstance())) return Handle.GetInstance();
+		for (const auto& Version : Emitter->GetAllAvailableVersions())
+		{
+			FVersionedNiagaraEmitter Instance(Emitter, Version.VersionGuid);
+			if (Matches(Instance)) return Instance;
+		}
+		return {};
+	}
+
 	void BuildResolvedModuleInputs(
 		UNiagaraNodeFunctionCall& ModuleNode,
 		TArray<FResolvedModuleInput>& OutInputs)
@@ -2157,6 +2180,23 @@ namespace UeAgentNiagaraStageModuleAuthoring
 			return InputName;
 		};
 		TMap<FString, int32> IndexByFullName;
+		// Resolve the script in the emitter version that owns this graph. The
+		// latest version need not be the version selected by this system.
+		FCompileConstantResolver ConstantResolver;
+		const auto Usage = FNiagaraStackGraphUtilities::GetOutputNodeUsage(ModuleNode);
+		[[maybe_unused]] bool bVersionSpecific = false;
+		const auto Instance = OwningEmitterVersion(ModuleNode);
+		if (Instance.Emitter)
+		{
+			ConstantResolver = FCompileConstantResolver(Instance, Usage, ModuleNode.DebugState);
+			bVersionSpecific = Instance.GetEmitterData() != Instance.Emitter->GetLatestEmitterData();
+		}
+		else if (const auto* System = ModuleNode.GetTypedOuter<UNiagaraSystem>())
+			ConstantResolver = FCompileConstantResolver(System, Usage, ModuleNode.DebugState);
+		TArray<UEdGraphPin*> Switches;
+		TSet<UEdGraphPin*> HiddenSwitches;
+		if (!Assignment && ModuleNode.FunctionScript)
+			FNiagaraStackGraphUtilities::GetStackFunctionStaticSwitchPins(ModuleNode, Switches, HiddenSwitches, ConstantResolver);
 		TArray<UEdGraphPin*> VisiblePins;
 		GetModuleInputPins(ModuleNode, VisiblePins);
 		for (UEdGraphPin* Pin : VisiblePins)
@@ -2173,31 +2213,34 @@ namespace UeAgentNiagaraStageModuleAuthoring
 				Input.InputVariable = FNiagaraVariable(UEdGraphSchema_Niagara::PinToTypeDefinition(Pin), Pin->PinName);
 			}
 			Input.VisiblePin = Pin;
+			Input.bStaticSwitch = Switches.Contains(Pin);
+			Input.bHidden = HiddenSwitches.Contains(Pin);
 			const int32 Index = OutInputs.Add(MoveTemp(Input));
 			IndexByFullName.Add(LowerTrimmed(OutInputs[Index].FullInputName), Index);
 		}
 
 		TArray<FNiagaraVariable> StackInputs;
 		TSet<FNiagaraVariable> HiddenInputs;
-		FCompileConstantResolver ConstantResolver;
-		FNiagaraStackGraphUtilities::GetStackFunctionInputs(
-			ModuleNode,
-			StackInputs,
-			HiddenInputs,
-			ConstantResolver,
-			FNiagaraStackGraphUtilities::ENiagaraGetStackFunctionInputPinsOptions::ModuleInputsOnly,
-			false);
+		const auto Options = FNiagaraStackGraphUtilities::ENiagaraGetStackFunctionInputPinsOptions::ModuleInputsOnly;
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+		if (bVersionSpecific)
+			FNiagaraStackGraphUtilities::GetStackFunctionInputsLegacy(ModuleNode, StackInputs, HiddenInputs, ConstantResolver, Options, false);
+		else
+#endif
+			FNiagaraStackGraphUtilities::GetStackFunctionInputs(ModuleNode, StackInputs, HiddenInputs, ConstantResolver, Options, false);
 		for (const FNiagaraVariable& Variable : StackInputs)
 		{
 			if (!Variable.IsValid()) continue;
 			const FString FullName = NormalizeInputName(Variable.GetName().ToString());
 			if (int32* ExistingIndex = IndexByFullName.Find(LowerTrimmed(FullName)))
 			{
+				OutInputs[*ExistingIndex].bHidden |= HiddenInputs.Contains(Variable);
 				if (!OutInputs[*ExistingIndex].InputVariable.IsValid()) OutInputs[*ExistingIndex].InputVariable = Variable;
 				continue;
 			}
 			FResolvedModuleInput Input;
 			Input.InputVariable = Variable;
+			Input.bHidden = HiddenInputs.Contains(Variable);
 			Input.FullInputName = FullName;
 			Input.ShortInputName = FullName;
 			int32 DotIndex = INDEX_NONE;
@@ -2252,6 +2295,19 @@ namespace UeAgentNiagaraStageModuleAuthoring
 					// Assignment targets name their outputs; the callable inputs live in
 					// Module scope. Preserve that scope for native override aliasing.
 					Input.InputVariable = FNiagaraVariable(MatchingTarget->GetType(), FName(*Input.FullInputName));
+				}
+			}
+		}
+		else if (const auto* Source = ModuleNode.GetFunctionScriptSource(); Source && Source->NodeGraph)
+		{
+			const auto& Variables = Source->NodeGraph->GetAllMetaData();
+			for (auto& Item : OutInputs)
+			{
+				if (const auto* Var = Variables.Find(Item.InputVariable); Var && Var->Get())
+				{
+					Item.EditCondition = (*Var)->Metadata.EditCondition.InputName;
+					Item.VisibleCondition = (*Var)->Metadata.VisibleCondition.InputName;
+					Item.bStaticSwitch |= (*Var)->GetIsStaticSwitch();
 				}
 			}
 		}
@@ -2573,6 +2629,8 @@ namespace UeAgentNiagaraStageModuleAuthoring
 			const auto Descriptor = MakeShared<FJsonObject>();
 			Descriptor->SetStringField(TEXT("type"), GetNiagaraTypeToken(Type));
 			const auto Contract = MakeShared<FJsonObject>();
+			if (Input.bStaticSwitch) Contract->SetBoolField(TEXT("static_switch"), true);
+			if (Input.bHidden) Contract->SetBoolField(TEXT("hidden"), true);
 			const FString Kind = GetLiteralValueKind(Type);
 			Contract->SetBoolField(TEXT("literal_supported"), !Kind.IsEmpty());
 			if (!Kind.IsEmpty()) Contract->SetStringField(TEXT("kind"), Kind);
@@ -2585,6 +2643,25 @@ namespace UeAgentNiagaraStageModuleAuthoring
 			const UNiagaraScriptVariable* ScriptVariable = FindInputScriptVariable(ModuleNode, Input);
 			if (const auto* Metadata = FindInputMetadata(Assignment, Input, ScriptVariable, OwningAsset))
 			{
+				auto AddCondition = [&](const TCHAR* Field, const auto& Condition)
+				{
+					if (Condition.InputName.IsNone()) return;
+					auto Dependency = MakeShared<FJsonObject>();
+					const FString Name = Condition.InputName.ToString();
+					const auto* Other = Inputs.FindByPredicate([&](const FResolvedModuleInput& Candidate) {
+						return Candidate.FullInputName == Name || Candidate.FullInputName == TEXT("Module.") + Name;
+					});
+					Dependency->SetStringField(TEXT("input"), Other ? Other->FullInputName : Name);
+					if (!Condition.TargetValues.IsEmpty())
+					{
+						TArray<TSharedPtr<FJsonValue>> Values;
+						for (const auto& Target : Condition.TargetValues) Values.Add(MakeShared<FJsonValueString>(Target));
+						Dependency->SetArrayField(TEXT("values"), Values);
+					}
+					Contract->SetObjectField(Field, Dependency);
+				};
+				AddCondition(TEXT("edit_if"), Metadata->EditCondition);
+				AddCondition(TEXT("visible_if"), Metadata->VisibleCondition);
 				const FString Description = Metadata->Description.ToString();
 				if (!Description.IsEmpty()) Contract->SetStringField(TEXT("description"), Description);
 				if (Metadata->DisplayUnit != EUnit::Unspecified)
@@ -2757,6 +2834,82 @@ namespace UeAgentNiagaraStageModuleAuthoring
 			return false;
 		}
 		bOutMatches = InputPin.LinkedTo.IsEmpty() && InputPin.DefaultValue == DesiredDefaultText;
+		return true;
+	}
+
+	TSharedPtr<FJsonObject> ReadStackValue(UNiagaraStackFunctionInput& Input)
+	{
+		// Script literals can differ from emitter rapid-iteration values. Read
+		// the stack while its view model is alive, preserving the parameter namespace.
+		using EMode = UNiagaraStackFunctionInput::EValueMode;
+		if (Input.GetValueMode() == EMode::Linked)
+		{
+			auto Result = MakeShared<FJsonObject>();
+			Result->SetStringField(TEXT("from"), Input.GetLinkedParameterValue().GetName().ToString());
+			return Result;
+		}
+		if (Input.GetValueMode() != EMode::Local) return nullptr;
+		const auto Memory = Input.GetLocalValueStruct();
+		FNiagaraVariable Local(Input.GetInputType(), Input.GetInputParameterHandle().GetParameterHandleString());
+		if (!Memory || !Memory->IsValid() || !Memory->GetStruct() || !Memory->GetStructMemory() ||
+			Local.GetSizeInBytes() <= 0 || Memory->GetStruct()->GetStructureSize() < Local.GetSizeInBytes()) return nullptr;
+		Local.SetData(Memory->GetStructMemory());
+		FString Text, Kind;
+		TSharedPtr<FJsonValue> Value;
+		UE::UAI::Contract::FDiagnostic Error;
+		if (!GetDefault<UEdGraphSchema_Niagara>()->TryGetPinDefaultValueFromNiagaraVariable(Local, Text) ||
+			!EncodeLiteralValue(Input.GetInputType(), Text, Value, Kind, Error)) return nullptr;
+		auto Result = MakeShared<FJsonObject>();
+		Result->SetField(TEXT("value"), Value);
+		return Result;
+	}
+
+	bool InspectInlineSwitch(UNiagaraNodeFunctionCall& Module, const FString& Name,
+		bool bReset, bool& bInherited, bool& bDiffers, bool& bLocal)
+	{
+		// Niagara omits inline condition toggles from some stack views. Their
+		// source is a typed static pin on the same module in the selected base graph.
+		UEdGraphPin* Pin = Module.FindPin(FName(*Name), EGPD_Input);
+		if (!Pin || !Pin->LinkedTo.IsEmpty() || !Module.FunctionScript) return false;
+		FResolvedModuleInput Input;
+		Input.InputVariable = UEdGraphSchema_Niagara::PinToNiagaraVariable(Pin);
+		const auto* Variable = FindInputScriptVariable(Module, Input);
+		FString Base;
+		if (!Variable || !Variable->GetIsStaticSwitch() || !TryGetLiteralScriptDefault(Input, Variable, Base)) return false;
+		bInherited = false;
+		const auto Instance = OwningEmitterVersion(Module);
+		const auto* Data = Instance.Emitter ? Instance.GetEmitterData() : nullptr;
+		if (Data && Data->GetParent().Emitter)
+		{
+			const auto* Parent = Data->GetParent().GetEmitterData();
+			const auto* Source = Parent ? Cast<UNiagaraScriptSource>(Parent->GraphSource) : nullptr;
+			if (!Source || !Source->NodeGraph) return false;
+			for (UEdGraphNode* Candidate : Source->NodeGraph->Nodes)
+			{
+				if (!Candidate || Candidate->NodeGuid != Module.NodeGuid) continue;
+				const auto* ParentModule = Cast<UNiagaraNodeFunctionCall>(Candidate);
+				if (!ParentModule || ParentModule->FunctionScript != Module.FunctionScript ||
+					ParentModule->SelectedScriptVersion != Module.SelectedScriptVersion) return false;
+				const auto* ParentPin = ParentModule->FindPin(Pin->PinName, EGPD_Input);
+				if (!ParentPin || ParentPin->PinType != Pin->PinType || !ParentPin->LinkedTo.IsEmpty()) return false;
+				if (!ParentPin->DefaultValue.IsEmpty()) Base = ParentPin->DefaultValue;
+				bInherited = true;
+				break;
+			}
+		}
+		bLocal = !Pin->DefaultValue.Equals(Base, ESearchCase::IgnoreCase);
+		bDiffers = bInherited && bLocal;
+		if (bReset && bLocal)
+		{
+			auto* Schema = GetDefault<UEdGraphSchema_Niagara>();
+			if (!Schema) return false;
+			Module.Modify();
+			Pin->Modify();
+			Schema->TrySetDefaultValue(*Pin, Base, true);
+			if (auto* Graph = Module.GetNiagaraGraph()) Graph->NotifyGraphChanged();
+			const auto* After = Module.FindPin(FName(*Name), EGPD_Input);
+			return After && After->DefaultValue.Equals(Base, ESearchCase::IgnoreCase);
+		}
 		return true;
 	}
 

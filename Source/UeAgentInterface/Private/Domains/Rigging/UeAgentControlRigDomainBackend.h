@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "Misc/EngineVersionComparison.h"
 
 #include "CoreMinimal.h"
 
@@ -14,6 +15,7 @@ class FJsonValue;
 class UObject;
 class UBlueprint;
 class UControlRigBlueprint;
+class UControlRigEditorAsset;
 class UControlRigShapeLibrary;
 class URigVMNode;
 enum class EControlRigType : uint8;
@@ -74,4 +76,14 @@ namespace UeAgentControlRigOps
 	bool ApplyShapeDefinitionJson(const TSharedPtr<FJsonObject>& Obj, const FString& Path, FControlRigShapeDefinition& OutShape, TArray<UE::UAI::Contract::FDiagnostic>& Issues);
 	TSharedPtr<FJsonObject> BuildShapeLibraryInfo(UControlRigShapeLibrary* Library);
 	UControlRigShapeLibrary* CreateShapeLibraryAsset(const FString& AssetPath, UE::UAI::Contract::FDiagnostic& OutError);
+
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	bool ApplyPreviewJson(UControlRigEditorAsset* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues);
+	bool ApplyShapeLibrariesJson(UControlRigEditorAsset* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues);
+	bool ApplyGraphsJson(UControlRigEditorAsset* Blueprint, const TSharedPtr<FJsonObject>& Obj, TArray<UE::UAI::Contract::FDiagnostic>& Issues,
+		const TSet<const URigVMNode*>* AddedNodes = nullptr);
+	TSharedPtr<FJsonObject> BuildVariablesJson(UControlRigEditorAsset* Blueprint);
+	void ApplyVariablesJson(UControlRigEditorAsset* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues, FControlRigVariableApplyStats& Stats,
+		const FString& SourcePointerPrefix = FString());
+#endif
 }

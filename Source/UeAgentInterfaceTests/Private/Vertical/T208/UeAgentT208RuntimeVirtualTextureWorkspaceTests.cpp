@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Components/RuntimeVirtualTextureComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -31,7 +32,7 @@ TSharedPtr<FJsonObject> FindRvtProperty(const TSharedPtr<FJsonObject>& Object, c
 	{
 		if (Field.Value->Type != EJson::Object) continue;
 		const auto Child = Field.Value->AsObject();
-		if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+		if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 		if (auto Found = FindRvtProperty(Child, Name)) return Found;
 	}
 	return nullptr;

@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Components/StateTreeAIComponentSchema.h"
@@ -477,13 +478,14 @@ bool FUeAgentT85StateTreeWorkspaceTest::RunTest(const FString& Parameters)
 	FString AccentKey;
 	for (const auto& Row : ColorRows->Values)
 	{
+		const FString& RowName = UaiJson::Name(Row.Key);
 		FString Kind, Label;
 		Row.Value->AsObject()->TryGetStringField(TEXT("kind"), Kind);
 		Row.Value->AsObject()->TryGetStringField(TEXT("label"), Label);
-		if (Label.IsEmpty()) Label = Row.Key;
+		if (Label.IsEmpty()) Label = RowName;
 		if (Kind == TEXT("color") && Label == TEXT("Workspace Accent"))
 		{
-			AccentKey = Row.Key;
+			AccentKey = RowName;
 			Row.Value->AsObject()->SetStringField(TEXT("label"), TEXT("Edited Accent"));
 		}
 	}
@@ -722,7 +724,7 @@ bool FUeAgentT85StateTreeWorkspaceTest::RunTest(const FString& Parameters)
 		{
 			FString Target, Path;
 			if (Row.Value->AsObject()->TryGetStringField(TEXT("target"), Target) && (Target == TEXT("AddedDelay") || Target == TEXT("AddedSum"))
-				&& Row.Value->AsObject()->TryGetStringField(TEXT("target_path"), Path)) DependentBindings.Add(Row.Key);
+				&& Row.Value->AsObject()->TryGetStringField(TEXT("target_path"), Path)) DependentBindings.Add(UaiJson::Name(Row.Key));
 		}
 		if (!TestEqual(TEXT("all four bindings depend on the deleted task and functions"), DependentBindings.Num(), 4)) return false;
 		for (const auto& Key : DependentBindings) (*Rows)->RemoveField(Key);

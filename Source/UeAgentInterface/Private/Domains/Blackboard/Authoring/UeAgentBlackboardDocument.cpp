@@ -1,4 +1,5 @@
 #include "Domains/Blackboard/Authoring/UeAgentBlackboardDocument.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
@@ -212,25 +213,26 @@ namespace UeAgentBlackboardAuthoring
 				TEXT("/blackboard_keys"), JsonType(Value->AsObject()->TryGetField(TEXT("blackboard_keys"))), MakeShared<FJsonValueString>(TEXT("object"))));
 		for (const auto& Pair : (*Keys)->Values)
 		{
-			if (Pair.Key.TrimStartAndEnd().IsEmpty())
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			if (PairName.TrimStartAndEnd().IsEmpty())
 				return Fail(OutError, ValueFailure(TEXT("blackboard_document_key_invalid"), TEXT("A blackboard key name cannot be blank."),
-					KeyPointer(Pair.Key), MakeShared<FJsonValueString>(Pair.Key), MakeShared<FJsonValueString>(TEXT("nonblank key name"))));
+					KeyPointer(PairName), MakeShared<FJsonValueString>(PairName), MakeShared<FJsonValueString>(TEXT("nonblank key name"))));
 			if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object)
 				return Fail(OutError, ValueFailure(TEXT("blackboard_document_key_invalid"), TEXT("A blackboard key definition must be an object."),
-					KeyPointer(Pair.Key), JsonType(Pair.Value), MakeShared<FJsonValueString>(TEXT("object"))));
+					KeyPointer(PairName), JsonType(Pair.Value), MakeShared<FJsonValueString>(TEXT("object"))));
 			const auto Item = Pair.Value->AsObject();
 			if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*Item,
 				{{TEXT("name"), EJson::String}, {TEXT("key_type_class"), EJson::String}, {TEXT("candidate"), EJson::Object},
 				 {TEXT("description"), EJson::String}, {TEXT("category"), EJson::String}, {TEXT("instance_synced"), EJson::Boolean},
 				 {TEXT("properties"), EJson::Object}}, OutError,
-				TEXT("/blackboard_keys/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")))) return false;
+				TEXT("/blackboard_keys/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")))) return false;
 			FString ClassPath;
 			const TSharedPtr<FJsonObject>* Candidate = nullptr;
 			if ((!Item->TryGetStringField(TEXT("key_type_class"), ClassPath) || ClassPath.IsEmpty())
 				&& !Item->TryGetObjectField(TEXT("candidate"), Candidate))
 			{
 				return Fail(OutError, ValueFailure(TEXT("blackboard_document_key_type_missing"), TEXT("The key requires a nonempty key_type_class or a candidate object."),
-					KeyPointer(Pair.Key) + TEXT("/key_type_class"), Item->TryGetField(TEXT("key_type_class")), MakeShared<FJsonValueString>(TEXT("class path or candidate object"))));
+					KeyPointer(PairName) + TEXT("/key_type_class"), Item->TryGetField(TEXT("key_type_class")), MakeShared<FJsonValueString>(TEXT("class path or candidate object"))));
 			}
 		}
 		return true;
@@ -319,7 +321,7 @@ namespace UeAgentBlackboardAuthoring
 		const auto Keys = Document->GetObjectField(TEXT("blackboard_keys"));
 		TSet<FName> Names;
 		TArray<FString> OrderedNames;
-		Keys->Values.GetKeys(OrderedNames);
+		UaiJson::GetKeys(Keys->Values, OrderedNames);
 		TMap<FString, FString> OrderLexemes;
 		for (const FString& Name : OrderedNames)
 		{
@@ -509,15 +511,16 @@ namespace UeAgentBlackboardAuthoring
 		int32 NewIndex = Blackboard.Keys.Num();
 		for (const auto& Pair : KeysValue->AsObject()->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object)
 				return FailWorkspace(ValueFailure(TEXT("blackboard_semantic_key_invalid"), TEXT("The blackboard key definition must be an object."),
-					KeyPointer(Pair.Key), JsonType(Pair.Value), MakeShared<FJsonValueString>(TEXT("object"))), Root);
+					KeyPointer(PairName), JsonType(Pair.Value), MakeShared<FJsonValueString>(TEXT("object"))), Root);
 			const auto Source = Pair.Value->AsObject();
 			FString Operation;
 			Source->TryGetStringField(TEXT("operation"), Operation);
 			if (Operation == TEXT("remove")) continue;
 			FString NativeName;
-			if (!Source->TryGetStringField(TEXT("name"), NativeName)) NativeName = Pair.Key;
+			if (!Source->TryGetStringField(TEXT("name"), NativeName)) NativeName = PairName;
 			const auto Previous = Captured->AsObject()->GetObjectField(TEXT("blackboard_keys"));
 			const TSharedPtr<FJsonObject>* Existing = nullptr;
 			TSharedPtr<FJsonObject> Item = Previous->TryGetObjectField(NativeName, Existing)
@@ -529,21 +532,21 @@ namespace UeAgentBlackboardAuthoring
 				NewTypeKeys.Add(NativeName);
 				if (!BuildNewKey(Blackboard, NativeName, Source, Item, Detail,
 					Prepared.GetWorkspace()->FindValueNode(Root->GetUnitId(), TEXT("/blackboard_keys/")
-						+ HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + TEXT("/categories"))))
+						+ HjsonWorkspace::EscapeJsonPointerSegment(PairName) + TEXT("/categories"))))
 				{
-					UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(Detail, KeyPointer(Pair.Key));
+					UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(Detail, KeyPointer(PairName));
 					return FailWorkspace(Detail, Root);
 				}
 				if (Operation == TEXT("create")) Item->SetNumberField(TEXT("index"), NewIndex++);
 			}
 			else if (Source->HasField(TEXT("categories")))
 				return FailWorkspace(ValueFailure(TEXT("blackboard_initial_categories_require_new_type"), TEXT("Initial categories require creation or a candidate that changes the key type."),
-					KeyPointer(Pair.Key) + TEXT("/categories"), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueString>(TEXT("create operation or candidate binding"))), Root);
+					KeyPointer(PairName) + TEXT("/categories"), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueString>(TEXT("create operation or candidate binding"))), Root);
 			FString TypeLabel;
 			if (Existing && Source->TryGetStringField(TEXT("key_type"), TypeLabel)
 				&& TypeLabel != (*Existing)->GetStringField(TEXT("key_type")))
 				return FailWorkspace(ValueFailure(TEXT("blackboard_key_type_label_read_only_use_candidate"), TEXT("The key_type label is read-only; select a candidate to change the key type."),
-					KeyPointer(Pair.Key) + TEXT("/key_type"), MakeShared<FJsonValueString>(TypeLabel), MakeShared<FJsonValueString>((*Existing)->GetStringField(TEXT("key_type")))), Root);
+					KeyPointer(PairName) + TEXT("/key_type"), MakeShared<FJsonValueString>(TypeLabel), MakeShared<FJsonValueString>((*Existing)->GetStringField(TEXT("key_type")))), Root);
 			for (const auto& Field : Source->Values)
 			{
 				if (Field.Key != TEXT("operation") && Field.Key != TEXT("unit_id")
@@ -552,7 +555,7 @@ namespace UeAgentBlackboardAuthoring
 					Item->SetField(Field.Key, UeAgentAuthoringState::CloneCanonicalValue(Field.Value));
 			}
 			Item->SetStringField(TEXT("name"), NativeName);
-			if (bNewType) NewIds.Add(Pair.Key, NativeName);
+			if (bNewType) NewIds.Add(PairName, NativeName);
 			Desired->SetObjectField(NativeName, Item);
 		}
 

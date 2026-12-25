@@ -1,4 +1,5 @@
 #include "DomainAdapters/AnimationRigGraph/UeAgentAnimationRigGraphNativeHook.h"
+#include "Domains/Rigging/UeAgentRigNativeAccess.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
@@ -14,7 +15,7 @@
 #include "AnimationGraph.h"
 #include "AnimationGraphSchema.h"
 #include "ControlRig.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigGizmoLibrary.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -1104,7 +1105,7 @@ namespace UE::UAI::DomainAdapters::AnimationRigGraph
             }
 			return false;
 		}
-		Blueprint.Modify();
+		static_cast<UObject&>(Blueprint).Modify();
 		Blueprint.ParentClass = UControlRig::StaticClass();
 		const FRigElementKey BoneKey(ParentBoneName, ERigElementType::Bone);
 		if (!Hierarchy->Contains(BoneKey))
@@ -1174,7 +1175,7 @@ namespace UE::UAI::DomainAdapters::AnimationRigGraph
 					: TEXT("No control or RigVM node mutations were supplied."), Blueprint);
 			return false;
 		}
-		Blueprint.Modify();
+		static_cast<UObject&>(Blueprint).Modify();
 		Blueprint.ParentClass = UControlRig::StaticClass();
 		for (const FAnimationRigGraphControlMutation& Mutation : Mutations)
 		{
@@ -1641,7 +1642,7 @@ namespace UE::UAI::DomainAdapters::AnimationRigGraph
 			}
 			FControlRigShapeDefinition Shape;
 			Shape.ShapeName = Mutation.Name;
-			Shape.StaticMesh = Mutation.Mesh;
+			UeAgentRigAccess::ShapeAsset(Shape) = Mutation.Mesh;
 			Library.Shapes.Insert(
 				MoveTemp(Shape), FMath::Clamp(Mutation.OrderIndex, 0, Library.Shapes.Num()));
 		}

@@ -523,7 +523,9 @@ bool Analyze(const FJsonObject& Params, TFunctionRef<bool()> Cancelled, FJsonObj
     const bool ReadyForScan=Sequence->IsCompressedDataValid();
     // The base-class CPU skinning helper reads the mesh and supplied matrices. No actor, world or animation instance.
     TStrongObjectPtr<USkeletalMeshComponent> Holder(NewObject<USkeletalMeshComponent>(GetTransientPackage()));
-    Holder->SetSkinnedAsset(Mesh);
+    // Use the component setter so the editor's skinned-asset cache is
+    // notified before ComputeSkinnedPositions queries the transient mesh.
+    Holder->SetSkeletalMesh(Mesh, false);
     int32 Intervals = FMath::CeilToInt((End - Start) / Step);
     if (Intervals > 1 && Start + (Intervals - 1) * Step >= End) --Intervals;
     auto FrameAt = [&](int32 I){ return I == Intervals ? End : FMath::Min(Start + I * Step, End); };

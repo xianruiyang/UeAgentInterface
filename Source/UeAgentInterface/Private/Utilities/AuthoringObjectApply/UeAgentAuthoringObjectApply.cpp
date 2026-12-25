@@ -1,6 +1,9 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringObjectApply/UeAgentAuthoringObjectApply.h"
+#include "DomainAdapters/AssetSimple/UeAgentRenderTargetEdit.h"
+#include "UeAgentFieldEffects.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
 #include "Utilities/AuthoringObjectApply/UeAgentOwnedObjectCreation.h"
 #include "Utilities/AuthoringObjectApply/UeAgentTemplatePropertyPropagation.h"
@@ -306,7 +309,7 @@ TSharedPtr<FJsonValue> ProjectNativeNormalizedIntentValue(const FResolvedNode& N
   for (const auto& FieldValue : (*EncodedFields)->Values) {
     FProperty* Field = FindFProperty<FProperty>(Struct->Struct, *FieldValue.Key);
     if (!Field) { Error = FDiagnostic::Failure(TEXT("property_intent_field_missing"), TEXT("A field captured in the property intent no longer exists in the native struct."), TEXT("object_apply")); return nullptr; }
-    const FString Path = Node.PropertyPath + TEXT(".") + FieldValue.Key;
+    const FString Path = Node.PropertyPath + TEXT(".") + UaiJson::Name(FieldValue.Key);
     const auto* Authored = Node.Children.FindByPredicate([&](const auto& Child) {
       return Child.bExplicit && Child.PropertyPath == Path;
     });
@@ -382,9 +385,9 @@ ProjectValueForApply(const TSharedPtr<FJsonValue> &Value) {
         Object->HasTypedField<EJson::String>(TEXT("property_path")) &&
         Object->HasField(TEXT("value"));
     TSharedRef<FJsonObject> Projected = MakeShared<FJsonObject>();
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : Object->Values) {
+    for (const auto& Pair : Object->Values) {
       if (bPropertyDescriptor &&
-          PropertyDescriptorPresentationFields().Contains(Pair.Key))
+          PropertyDescriptorPresentationFields().Contains(UaiJson::Name(Pair.Key)))
         continue;
       Projected->SetField(Pair.Key, ProjectValueForApply(Pair.Value));
     }
@@ -521,7 +524,7 @@ bool HasOnlyFields(const TSharedPtr<FJsonObject> &Object,
   for (const TCHAR *Field : AllowedFields)
     Allowed.Add(Field);
   TArray<FString> Actual;
-  Object->Values.GetKeys(Actual);
+  UaiJson::GetKeys(Object->Values, Actual);
   Actual.Sort();
   for (const FString &Field : Actual) {
     if (Allowed.Contains(Field))
@@ -646,7 +649,7 @@ bool ResolveReadableOwnedProperties(UObject* NativeObject,
     if (ReadableProperties->Type == EJson::Object) {
       for (const auto& Category : ReadableProperties->AsObject()->Values) {
         if (!Category.Value.IsValid() || Category.Value->Type != EJson::Object) continue;
-        for (const auto& Property : Category.Value->AsObject()->Values) RequestedProperties.Add(Property.Key);
+        for (const auto& Property : Category.Value->AsObject()->Values) RequestedProperties.Add(UaiJson::Name(Property.Key));
       }
     }
     Policy.IncludeProperty = [RequestedProperties = MoveTemp(RequestedProperties)](
@@ -785,7 +788,8 @@ bool BuildOwnedObjectValue(FObjectPropertyBase *ObjectProperty,
 		if (!UE::UAI::ContentDiscovery::TryResolveNameSelection(Names, Selector.Name, Selector.Select, Selected, Reason)) {
 			SetFailure(OutFailure, Reason, FString(), PropertyPath); return false;
 		}
-		ObjectClass = Candidates[Selected].Class;
+		ObjectClass = NativeContext->Resolve(Names[Selected], Reason);
+		if (!ObjectClass) { SetFailure(OutFailure, Reason, PropertyPath, PropertyPath); return false; }
 	}
   if (NativeContext) {
     // The native picker has resolved the exact class in the prospective owner.
@@ -1005,7 +1009,7 @@ bool BuildCompletedValue(FProperty *Property,
             ShapeValue, Owner, MakeCodecOptions(Options),
             0, nullptr, bIgnoreFixedArray);
         if (Shape.IsValid() && Shape->Type == EJson::Object && Shape->AsObject()->Values.Num() == 1)
-          for (const auto& Field : Shape->AsObject()->Values) Wrapper = Field.Key;
+          for (const auto& Field : Shape->AsObject()->Values) Wrapper = UaiJson::Name(Field.Key);
       }
     }
     const auto Object = InputValue->Type == EJson::Object ? InputValue->AsObject() : nullptr;
@@ -1097,15 +1101,23 @@ bool BuildCompletedValue(FProperty *Property,
       TSharedPtr<FJsonObject> InputObject;
       if (!GetStrictObject(InputValue, InputObject,
                            TEXT("struct_value_invalid"), OutFailure,
-                           PropertyPath) ||
-          !HasOnlyFields(InputObject, {TEXT("fields")}, OutFailure,
-                         PropertyPath, TEXT("struct_unknown_field")))
+                           PropertyPath))
         return false;
-      const TSharedPtr<FJsonObject> *InputFields = nullptr;
-      if (!InputObject->TryGetObjectField(TEXT("fields"), InputFields) ||
-          !InputFields || !InputFields->IsValid()) {
-        SetFailure(OutFailure, PropertyFailure(TEXT("missing_struct_fields"), TEXT("The struct edit requires a fields object."), PropertyPath, InputObject->TryGetField(TEXT("fields")), MakeShared<FJsonValueString>(TEXT("object")), TEXT("/fields")), FString());
-        return false;
+      // A compact record exposes native members directly. Accept the explicit
+      // codec envelope too, without treating a real member named fields as metadata.
+      const bool bHasWrapper = InputObject->HasField(TEXT("fields"));
+      const bool bDirect = Options.bCompactValues &&
+          (!bHasWrapper || FindFProperty<FProperty>(StructProperty->Struct, TEXT("fields")));
+      const TSharedPtr<FJsonObject> *InputFields = &InputObject;
+      if (!bDirect) {
+        if (!HasOnlyFields(InputObject, {TEXT("fields")}, OutFailure,
+                           PropertyPath, TEXT("struct_unknown_field")))
+          return false;
+        if (!InputObject->TryGetObjectField(TEXT("fields"), InputFields) ||
+            !InputFields || !InputFields->IsValid()) {
+          SetFailure(OutFailure, PropertyFailure(TEXT("missing_struct_fields"), TEXT("The struct edit requires a fields object."), PropertyPath, InputObject->TryGetField(TEXT("fields")), MakeShared<FJsonValueString>(TEXT("object")), TEXT("/fields")), FString());
+          return false;
+        }
       }
 
       TSharedPtr<FPropertyValueStorage> DefaultStorage;
@@ -1137,16 +1149,20 @@ bool BuildCompletedValue(FProperty *Property,
       }
       TSharedPtr<FJsonObject> CompletedFields = *CompletedFieldsPtr;
       TArray<FString> FieldNames;
-      (*InputFields)->Values.GetKeys(FieldNames);
+      UaiJson::GetKeys((*InputFields)->Values, FieldNames);
       FieldNames.Sort();
       for (const FString &FieldName : FieldNames) {
         const bool bCompleted = [&]() -> bool {
+        const auto MemberPointer = [&]() {
+          return FString(bDirect ? TEXT("/") : TEXT("/fields/")) +
+              FieldName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+        };
         FProperty *Field =
             FindFProperty<FProperty>(StructProperty->Struct, *FieldName);
         FDiagnostic FieldReason;
         if (!Field || !IsEditableForApply(Field, Owner, Options, FieldReason, StructProperty->Struct)) {
           SetFailure(OutFailure,
-                     Field ? FieldReason : PropertyFailure(TEXT("unknown_struct_field"), TEXT("The requested field does not exist in the native struct."), PropertyPath + TEXT(".") + FieldName, MakeShared<FJsonValueString>(FieldName), MakeShared<FJsonValueString>(StructProperty->Struct->GetPathName()), TEXT("/fields/") + FieldName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))),
+                     Field ? FieldReason : PropertyFailure(TEXT("unknown_struct_field"), TEXT("The requested field does not exist in the native struct."), PropertyPath + TEXT(".") + FieldName, MakeShared<FJsonValueString>(FieldName), MakeShared<FJsonValueString>(StructProperty->Struct->GetPathName()), MemberPointer()),
                      FieldName, PropertyPath + TEXT(".") + FieldName);
           return false;
         }
@@ -1159,8 +1175,7 @@ bool BuildCompletedValue(FProperty *Property,
                 PropertyPath + TEXT(".") + FieldName, CompletedField, Child,
                 OutFailure))
         {
-          UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutFailure.Diagnostic,
-              TEXT("/fields/") + FieldName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
+          UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutFailure.Diagnostic, MemberPointer());
           return false;
         }
         CompletedFields->SetField(FieldName, CompletedField);
@@ -1298,7 +1313,7 @@ bool BuildCompletedValue(FProperty *Property,
       }
       const auto CompletedFields = *CompletedFieldsPtr;
       TArray<FString> FieldNames;
-      (*InputFields)->Values.GetKeys(FieldNames);
+      UaiJson::GetKeys((*InputFields)->Values, FieldNames);
       FieldNames.Sort();
       for (const FString& FieldName : FieldNames) {
         const bool bCompleted = [&]() -> bool {
@@ -2001,13 +2016,14 @@ bool ValidateDescriptor(const TSharedPtr<FJsonValue> &DescriptorValue,
         TEXT("A property descriptor must be an object."), FString(), DescriptorValue, TEXT("object"));
   }
   Descriptor->TryGetStringField(TEXT("property_path"), OutPropertyPath);
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+  for (const auto& Pair :
        Descriptor->Values) {
-    if (!PropertyDescriptorFields().Contains(Pair.Key)
-        && !UeAgentAuthoringTypeDescriptors::IsReadOnlyTypeMetadataField(Pair.Key)) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
+    if (!PropertyDescriptorFields().Contains(PairName)
+        && !UeAgentAuthoringTypeDescriptors::IsReadOnlyTypeMetadataField(PairName)) {
       return FailDescriptor(TEXT("unexpected_property_descriptor_field"),
-          TEXT("The property descriptor contains an unsupported field."), Pair.Key,
-          MakeShared<FJsonValueString>(Pair.Key), TEXT("supported property descriptor field"));
+          TEXT("The property descriptor contains an unsupported field."), PairName,
+          MakeShared<FJsonValueString>(PairName), TEXT("supported property descriptor field"));
     }
   }
   if (!Descriptor->TryGetStringField(TEXT("property_path"), OutPropertyPath) ||
@@ -2430,7 +2446,7 @@ bool MaterializeEntry(FPreparedApply::FImpl &Prepared, FPreparedProperty &Entry,
     int32 Selected = INDEX_NONE;
     if (!UE::UAI::ContentDiscovery::TryResolveNameSelection(Names,
         Item.NativeSelector.Name, Item.NativeSelector.Select, Selected, Error)
-        || Candidates[Selected].Class != Item.ScratchObject->GetClass()) {
+        || Context.Resolve(Names[Selected], Error) != Item.ScratchObject->GetClass()) {
       OutResult.Diagnostic = Error.IsEmpty() ? FDiagnostic::Failure(TEXT("owned_candidate_context_changed"), TEXT("The native creation context changed after the owned object candidate was prepared."), TEXT("object_apply")) : Error;
       OutResult.Diagnostic.PropertyPath = Entry.PropertyPath; return false;
     }
@@ -2599,7 +2615,7 @@ bool NotifyPropertyChains(UObject& Owner, const FNotificationChains& Notificatio
           return false;
         }
       } else if (!PostEditNotification || !PostEditNotification(Owner, ChainEvent))
-        Owner.PostEditChangeChainProperty(ChainEvent);
+        UE::UAI::RenderTargetEdit::Notify(Owner,[&] { Owner.PostEditChangeChainProperty(ChainEvent); });
     }
   }
   return true;
@@ -2621,8 +2637,10 @@ bool NotifyWholeObject(UObject& Owner, const FOptions& Options, FFailure& Failur
   if (Owner.IsA<UInputAction>())
     return NotifyObjectMembers(Owner, {GET_MEMBER_NAME_CHECKED(UInputAction, ValueType),
         GET_MEMBER_NAME_CHECKED(UInputAction, Modifiers), GET_MEMBER_NAME_CHECKED(UInputAction, Triggers)}, false, Failure);
-  if (bUseObjectHook) Owner.PostEditChange();
-  else Owner.PostEditChangeProperty(Event);
+  UE::UAI::RenderTargetEdit::Notify(Owner,[&] {
+    if (bUseObjectHook) Owner.PostEditChange();
+    else Owner.PostEditChangeProperty(Event);
+  });
   return true;
 }
 
@@ -3725,6 +3743,75 @@ bool FPreparedApply::CaptureNativeNormalizedDescriptors(
   return true;
 }
 
+// Preserve domain-specific phases. For the remaining fields, decode the
+// dependent descriptions again after the controls' native notifications.
+// Condense mutually dependent fields into one notification group.
+static void PlanConditionStages(const UStruct* Type, const TArray<TSharedPtr<FJsonValue>>& Values, FOptions& Options) {
+  if (!Type || Values.IsEmpty()) return;
+  TMap<FName, const FProperty*> Selected;
+  TMap<FName, FString> Expressions;
+  for (const auto& V : Values) {
+    FString Key;
+    if (!V || V->Type!=EJson::Object || !V->AsObject()->TryGetStringField(TEXT("property_path"),Key)) continue;
+    int32 End;
+    if (Key.FindChar(TEXT('.'),End)) Key.LeftInline(End);
+    if (Key.FindChar(TEXT('['),End)) Key.LeftInline(End);
+    auto* Field=FindFProperty<FProperty>(Type,*Key);
+    if (!Field) continue;
+    const auto Name=Field->GetFName();
+    if (Field->HasMetaData(TEXT("EditCondition"))) {
+      UE::UAI::AssetEdit::FFieldEffectScope::Observe(Name);
+      Expressions.Add(Name,Field->GetMetaData(TEXT("EditCondition")));
+    }
+    if (!Options.NativeStages.ContainsByPredicate([&](const auto& Stage){return Stage.RootProperties.Contains(Name);}))
+      Selected.Add(Name,Field);
+  }
+  if (Selected.Num()<2 || Expressions.IsEmpty() || !Options.bEmitEditorNotifications || Options.bWholeObjectNotification) return;
+  TMap<FName,TSet<FName>> Needs;
+  for (const auto& Entry : Expressions) {
+    if (!Selected.Contains(Entry.Key)) continue;
+    const FString& S=Entry.Value;
+    for (int32 I=0; I<S.Len();) {
+      if (!FChar::IsAlpha(S[I]) && S[I]!=TEXT('_')) { ++I; continue; }
+      const int32 First=I++;
+      while (I<S.Len() && (FChar::IsAlnum(S[I]) || S[I]==TEXT('_'))) ++I;
+      if ((First && (S[First-1]==TEXT(':') || S[First-1]==TEXT('.'))) ||
+          (I<S.Len() && (S[I]==TEXT(':') || S[I]==TEXT('(')))) continue;
+      const FName Dependency(*S.Mid(First,I-First),FNAME_Find);
+      if (Dependency==Entry.Key || !Selected.Contains(Dependency)) continue;
+      Needs.FindOrAdd(Entry.Key).Add(Dependency);
+      Needs.FindOrAdd(Dependency);
+    }
+  }
+  while (!Needs.IsEmpty()) {
+    FOptions::FNativeStage Phase;
+    for (const auto& Entry : Needs)
+      if (Entry.Value.IsEmpty()) Phase.RootProperties.Add(Entry.Key);
+    if (Phase.RootProperties.Num()==Needs.Num()) break;
+    if (Phase.RootProperties.IsEmpty()) {
+      // Pick a source strongly connected component. Its dependencies are
+      // all internal, so all its values can change before notifications.
+      for (const auto& Root : Needs) {
+        TSet<FName> Closed;
+        TArray<FName> Stack{Root.Key};
+        while (!Stack.IsEmpty()) {
+          const FName Here=Stack.Pop(EAllowShrinking::No);
+          if (Closed.Contains(Here)) continue;
+          Closed.Add(Here);
+          for (FName N:Needs.FindChecked(Here)) Stack.Add(N);
+        }
+        if (Phase.RootProperties.IsEmpty() || Closed.Num() < Phase.RootProperties.Num())
+          Phase.RootProperties=MoveTemp(Closed);
+      }
+    }
+    for (const FName Done:Phase.RootProperties) {
+      Needs.Remove(Done);
+      for (auto& Entry:Needs) Entry.Value.Remove(Done);
+    }
+    Options.NativeStages.Add(MoveTemp(Phase));
+  }
+}
+
 bool PrepareObject(UObject *RootObject,
                    const TArray<TSharedPtr<FJsonValue>> &PropertyDescriptors,
                    const FOptions &Options, FPreparedApply &OutPrepared,
@@ -3743,6 +3830,7 @@ bool PrepareObject(UObject *RootObject,
       NativeOptions.NativeStages.Insert(MoveTemp(Keys), 0);
     }
   }
+  if (RootObject) PlanConditionStages(RootObject->GetClass(), PropertyDescriptors, NativeOptions);
   return PrepareRootInternal(
       RootObject ? RootObject->GetClass() : nullptr, RootObject, RootObject,
       RootObject, RootObject ? RootObject->GetPathName() : FString(),
@@ -3758,8 +3846,10 @@ bool PrepareStruct(UStruct *RootStruct, void *RootData,
   const FString RootOwnerPath =
       NotificationOwner ? NotificationOwner->GetPathName()
                         : (RootStruct ? RootStruct->GetPathName() : FString());
+  FOptions NativeOptions=Options;
+  PlanConditionStages(RootStruct,PropertyDescriptors,NativeOptions);
   return PrepareRootInternal(RootStruct, RootData, nullptr, NotificationOwner,
-                             RootOwnerPath, PropertyDescriptors, Options,
+                             RootOwnerPath, PropertyDescriptors, NativeOptions,
                              Session, OutPrepared, OutFailure);
 }
 

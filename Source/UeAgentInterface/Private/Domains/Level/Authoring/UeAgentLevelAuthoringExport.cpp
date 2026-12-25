@@ -298,6 +298,12 @@ FLevelPartitionReadScope::FLevelPartitionReadScope(UWorld& World,const TArray<FG
 				Cache->Snapshot.Num(), Retained, Cache->NativeClasses.Num());
 		}
 
+		struct FCurrentPropertyProof
+		{
+			bool bSchemaMatches = false;
+			bool bDetachedComparable = false;
+		};
+
 		TOptional<bool> TryCaptureWithNativeBaseline(UWorld& World, const bool bSceneEditing,
 			const TArray<UeAgentAuthoringState::FReadRequestBinding>& Requests,
 			FScopedLevelSemanticFacts& SemanticFacts,
@@ -332,11 +338,6 @@ FLevelPartitionReadScope::FLevelPartitionReadScope(UWorld& World,const TArray<FG
 			TBitArray<> ReadIndices(false, Requests.Num());
 			TArray<int32> OrderedProbeIndices;
 			const auto MarkProbe = [&](int32 Index) { ReadIndices[Index] = true; OrderedProbeIndices.Add(Index); };
-			struct FCurrentPropertyProof
-			{
-				bool bSchemaMatches = false;
-				bool bDetachedComparable = false;
-			};
 			TMap<const FProperty*, FCurrentPropertyProof> CurrentPropertyProofs;
 			TMap<const FProperty*, FString> CurrentSchemas;
 			TMap<const UClass*, TMap<FString, FProperty*>> CurrentFields;

@@ -1,6 +1,7 @@
 #pragma once
 #if WITH_DEV_AUTOMATION_TESTS
 #include "CoreMinimal.h"
+#include "Misc/EngineVersionComparison.h"
 #include "HttpModule.h"
 #include "HttpRequestAdapter.h"
 #include "Interfaces/IHttpResponse.h"
@@ -24,6 +25,9 @@ public:
     TArray<FString> GetAllHeaders() const override { return {}; }
     FString GetContentType() const override { return TEXT("application/octet-stream"); }
     uint64 GetContentLength() const override { return Body.Num(); }
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+    TArray<uint8> TakeContent() override { return MoveTemp(Body); }
+#endif
     const TArray<uint8>& GetContent() const override { return Body; }
     int32 GetResponseCode() const override { return Code; }
     FString GetContentAsString() const override { return {}; }

@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Sound/SoundMix.h"
 #include "Sound/SoundClass.h"
 #include "Dom/JsonObject.h"
@@ -75,7 +76,7 @@ bool FUeAgentT208EmptyStructElementDefinitionTest::RunTest(const FString&)
 			if (!FFileHelper::LoadFileToString(Text, *File) || !FUeAgentStructuredHjsonParser::ParseObject(Text, File, Document, Error)) { AddError(Error); return false; }
 			const TSharedPtr<FJsonObject>* Definitions = nullptr;
 			if (Document->TryGetObjectField(TEXT("definitions"), Definitions))
-				for (const auto& Entry : (*Definitions)->Values) { auto Definition = Entry.Value->AsObject(); DefinitionsByName.Add(Entry.Key, Definition); DefinitionsByRef.Add(Definition->GetStringField(TEXT("ref")), Definition); }
+				for (const auto& Entry : (*Definitions)->Values) { auto Definition = Entry.Value->AsObject(); DefinitionsByName.Add(UaiJson::Name(Entry.Key), Definition); DefinitionsByRef.Add(Definition->GetStringField(TEXT("ref")), Definition); }
 			if (auto Found = FindElementProperty(Document)) { Property = Found; PropertyDocument = Document; PropertyFile = File; }
 		}
 		if (!TestTrue(TEXT("ordinary property and definition are available"), Property && DefinitionsByName.Contains(Property->GetStringField(TEXT("definition"))))) return false;
@@ -95,13 +96,14 @@ bool FUeAgentT208EmptyStructElementDefinitionTest::RunTest(const FString&)
 		const auto Defaults = Template->AsObject()->TryGetObjectField(TEXT("fields"), DefaultFields) ? *DefaultFields : Template->AsObject();
 		for (const auto& Field : Fields->Values)
 		{
+			const FString& FieldName = UaiJson::Name(Field.Key);
 			const auto Definition = DefinitionsByRef.FindRef(Field.Value->AsString());
 			if (!Definition) continue;
 			const auto Type = Definition->GetObjectField(TEXT("type")); FString Kind, Allowed;
 			Type->TryGetStringField(TEXT("kind"), Kind); Type->TryGetStringField(TEXT("allowed_class"), Allowed);
-			if (Kind == TEXT("object_ref") && Allowed == TEXT("/Script/Engine.SoundClass")) ReferenceField = Field.Key;
+			if (Kind == TEXT("object_ref") && Allowed == TEXT("/Script/Engine.SoundClass")) ReferenceField = FieldName;
 			double DefaultNumber = 0;
-			if (NumberField.IsEmpty() && Kind == TEXT("float") && Defaults->TryGetNumberField(Field.Key, DefaultNumber) && DefaultNumber == 1.0) NumberField = Field.Key;
+			if (NumberField.IsEmpty() && Kind == TEXT("float") && Defaults->TryGetNumberField(Field.Key, DefaultNumber) && DefaultNumber == 1.0) NumberField = FieldName;
 		}
 		if (!TestTrue(TEXT("legal reference and scalar fields are discoverable without source"), !ReferenceField.IsEmpty() && !NumberField.IsEmpty())) return false;
 		auto Item = MakeShared<FJsonObject>(); Item->Values = Template->AsObject()->Values;

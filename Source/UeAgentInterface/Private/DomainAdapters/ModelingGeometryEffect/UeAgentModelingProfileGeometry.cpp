@@ -1,4 +1,5 @@
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingProfileGeometry.h"
+#include "UeAgentJsonFields.h"
 
 #include "CompGeom/Delaunay2.h"
 #include "Dom/JsonObject.h"
@@ -142,7 +143,7 @@ namespace UE::UAI::ModelingProfileGeometry
 			{
 				if (Entry.Key != TEXT("translation_cm") && Entry.Key != TEXT("rotation_quaternion_xyzw"))
 				{
-					return Fail(Error, Profile.Name + TEXT(".pose has an unsupported field: ") + Entry.Key);
+					return Fail(Error, Profile.Name + TEXT(".pose has an unsupported field: ") + UaiJson::Name(Entry.Key));
 				}
 			}
 			if ((*Pose)->HasField(TEXT("translation_cm"))

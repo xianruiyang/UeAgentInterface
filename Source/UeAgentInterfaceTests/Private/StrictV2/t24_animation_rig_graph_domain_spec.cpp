@@ -1,7 +1,7 @@
 #include "Misc/AutomationTest.h"
 
 #include "ControlRig.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigBlueprintFactory.h"
 #include "Core/HjsonWorkspace/ImportInitialization/UeAgentHjsonDomainProviderRegistry.h"
 

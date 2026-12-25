@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentPhysicalVersion.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Drive/UeAgentAssistedMotion.h"
 #include "Domains/Animation/BoneAuthoring/Collision/UeAgentCollisionGeometry.h"
 #include "Domains/Animation/Analysis/UeAgentReferenceFolds.h"
@@ -50,7 +51,7 @@ struct FEncode
 		// Preserve contribution order. In particular, overlapping gravity
 		// replacements may deliberately be declared in a different order.
 		Number(O.Values.Num());
-		for (const auto& KV:O.Values) {Text(KV.Key);Field(KV.Value);}
+		for (const auto& KV:O.Values) {Text(UaiJson::Name(KV.Key));Field(KV.Value);}
 	}
 	void Body(const FBody& X)
 	{
@@ -216,13 +217,13 @@ bool FPhysicalVersion::Capture(FScene& Scene,TConstArrayView<FParticipant> Parti
 		{
 			if (Pair.Key!=TEXT("fields") || Pair.Value->Type!=EJson::Object)
 			{
-				Out.Text(Pair.Key);Out.Field(Pair.Value);continue;
+				Out.Text(UaiJson::Name(Pair.Key));Out.Field(Pair.Value);continue;
 			}
 			for (const auto& Item:Pair.Value->AsObject()->Values)
 			{
 				if (Item.Value->Type!=EJson::Object) return No(TEXT("unknown_field"));
 				const auto Source=Item.Value->AsObject();
-				auto& Section=Sections.Add(TEXT("field/")+Item.Key);
+				auto& Section=Sections.Add(TEXT("field/")+UaiJson::Name(Item.Key));
 				TOptional<FRational> First;
 				FRational At;
 				if (const auto Time=Source->TryGetField(TEXT("at"));Time && Scene.ReadTime(Time,At)) First=At;
@@ -284,7 +285,7 @@ bool FPhysicalVersion::Capture(FScene& Scene,TConstArrayView<FParticipant> Parti
 			Out.Number(P.Times.Num());
 			for (const auto T:P.Times) Out.Time(T);
 			for (const auto& Name:{TEXT("targets"),TEXT("bones")})
-				if (const auto* Field=P.Source->Values.Find(Name)) {Out.Text(Name);Out.Field(*Field);}
+				if (const auto* Field=UaiJson::Find(P.Source->Values, Name)) {Out.Text(Name);Out.Field(*Field);}
 			Out.Text(FString());
 		}
 		if (P.Mesh)
@@ -314,6 +315,7 @@ bool FPhysicalVersion::Capture(FScene& Scene,TConstArrayView<FParticipant> Parti
 		}
 		for (const auto& KV:P.Source->Values)
 		{
+			const FString& KVName = UaiJson::Name(KV.Key);
 			// The target set is fully resolved above. Output routing and
 			// compression are downstream of the physical clock. Base inputs,
 			// native/prescribed movement, rates and all clocks remain keyed.
@@ -326,12 +328,12 @@ bool FPhysicalVersion::Capture(FScene& Scene,TConstArrayView<FParticipant> Parti
 					if (It.Value->Type!=EJson::Object || It.Value->AsObject()->Values.IsEmpty()) continue;
 					TOptional<FRational> First;
 					Earliest(Scene,*It.Value->AsObject(),First);
-					auto& Section=Sections.Add(Prefix+TEXT("S")+Token(KV.Key)+Token(It.Key));
+					auto& Section=Sections.Add(Prefix+TEXT("S")+Token(KVName)+Token(UaiJson::Name(It.Key)));
 					Section.Begin=First.Get(Clock[0]);
 					FEncode{Section.Values}.Field(It.Value);
 				}
 			}
-			else { Out.Text(KV.Key);Out.Field(KV.Value); }
+			else { Out.Text(KVName);Out.Field(KV.Value); }
 		}
 		Out.Text(FString());
 		Out.Number(P.Retained.Num());

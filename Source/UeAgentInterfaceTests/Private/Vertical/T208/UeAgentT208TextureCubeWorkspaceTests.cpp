@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Engine/Texture2D.h"
 #include "Engine/TextureCube.h"
 #include "TextureResource.h"
@@ -39,7 +40,7 @@ TSharedPtr<FJsonObject> FindCubeField(const TSharedPtr<FJsonObject>& Object, con
     {
         if (Pair.Value->Type != EJson::Object) continue;
         auto Child = Pair.Value->AsObject();
-        if (Pair.Key == Name && Child->HasField(TEXT("value"))) return Child;
+        if (UaiJson::Name(Pair.Key) == Name && Child->HasField(TEXT("value"))) return Child;
         if (auto Found = FindCubeField(Child, Name)) return Found;
     }
     return nullptr;

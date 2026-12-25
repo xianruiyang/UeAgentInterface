@@ -8,7 +8,7 @@
 
 namespace UE::UAI::Composition::HjsonImport
 {
-	/** Project selected field values to native descriptors. The domain's transaction prepares the owner. */
+	/** Append one field's native descriptors. Failed projections leave earlier fields intact. */
 	UEAGENTINTERFACE_API bool ProjectObjectFieldEdit(const UObject& Owner,const FString& Field,const FString& Category,
 		const TSharedPtr<FJsonValue>& Value,const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,
 		TArray<TSharedPtr<FJsonValue>>& Changes,UE::UAI::Contract::FDiagnostic& Error);

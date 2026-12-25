@@ -1,4 +1,5 @@
 #include "DomainAdapters/Sequence/UeAgentSequenceMotionEvaluation.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentDraftServices.h"
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentBoneNativePreview.h"
 #include "Algo/Count.h"
@@ -323,15 +324,17 @@ bool Sample(ULevelSequence& Sequence,const FObject& Document,const TArray<FStrin
 	if(Channel) for(const auto& Mode:Channel->Values)
 		for(const auto& Span:Mode.Value->AsObject()->Values)
 		{
+			const FString& SpanName = UaiJson::Name(Span.Key);
 			const auto S=Span.Value->AsObject();
 			if (!Contains(S,Target)) continue;
-			Driver=Mode.Key+TEXT(".")+Span.Key;
+			Driver=UaiJson::Name(Mode.Key)+TEXT(".")+SpanName;
 			if (auto Actions=Object(S,TEXT("actions"))) for(const auto& Action:Actions->Values)
 			{
+				const FString& ActionName = UaiJson::Name(Action.Key);
 				const auto A=Action.Value->AsObject();
 				if (A->HasField(TEXT("range")) && !Contains(A,S)) continue;
-				Driver+=TEXT(".")+Action.Key;
-				if (Key.Num()>8 && Key[5]==TEXT("active") && Key[6]==Span.Key && Key[8]==Action.Key)
+				Driver+=TEXT(".")+ActionName;
+				if (Key.Num()>8 && Key[5]==TEXT("active") && Key[6]==SpanName && Key[8]==ActionName)
 				{
 					A->TryGetStringField(TEXT("space"),Ref);
 					for (const auto& Knot:A->GetArrayField(TEXT("keys")))
@@ -348,7 +351,7 @@ bool Sample(ULevelSequence& Sequence,const FObject& Document,const TArray<FStrin
 	{
 		const auto P=Pair.Value->AsObject();
 		const FString From=P->GetStringField(TEXT("from"));
-		if (Contains(P,nullptr) && (From==Key[3] || From==Key[1]+TEXT("/")+Key[3]) && P->GetArrayField(TEXT("lock")).ContainsByPredicate([&](const auto& L){return L->AsString()==Key[4];})) Driver=TEXT("contacts.")+Pair.Key;
+		if (Contains(P,nullptr) && (From==Key[3] || From==Key[1]+TEXT("/")+Key[3]) && P->GetArrayField(TEXT("lock")).ContainsByPredicate([&](const auto& L){return L->AsString()==Key[4];})) Driver=TEXT("contacts.")+UaiJson::Name(Pair.Key);
 	}
 	FEvaluation Evaluation(Sequence,Targets); FTransform Pose,Basis;
 	FObject RotationObservation;

@@ -1,4 +1,6 @@
 #include "Domains/Audio/Authoring/UeAgentAudioDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "UeAgentEditDiscovery.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Core/ContentDiscovery/UeAgentDraftCandidateSelector.h"
 #include "Domains/Audio/Authoring/UeAgentAudioAuthoringApplyProvider.h"
@@ -21,7 +23,7 @@ namespace
 using FObject=TSharedPtr<FJsonObject>;
 using FValue=TSharedPtr<FJsonValue>;
 bool Failed(FIssue& Issue,const Contract::FDiagnostic& Cause)
-{Issue.Code=Cause.Code;Issue.Message=Cause.PublicMessage;return false;}
+{return AssetEdit::NativeDraftError(Issue, Cause);}
 class FAudioWrite final : public IPreparedWrite
 {
 public:
@@ -42,6 +44,12 @@ class FAudioDraft final : public FNativeDocumentDraft
 public:
 	FAudioDraft(const TCHAR* Type,const TCHAR* Label,UClass* Class,EAssetKind InKind)
 		: FNativeDocumentDraft(Type,Label,TEXT("graph.hjson"),Class),Kind(InKind) {}
+	TArray<FDocumentCollection> Collections() const override
+	{
+		return {{ShardedEntry(),{TEXT("nodes")},TEXT("node"),true,TEXT("name")},
+			FDocumentCollection::Properties(ShardedEntry()),
+			FDocumentCollection::Properties(ShardedEntry(),{TEXT("nodes"),TEXT("*"),TEXT("properties")})};
+	}
 	bool Read(UObject& Object,const FTarget& Target,FObject& Document,FIssue& Issue) const override
 	{
 		FObject Native,Properties,Definitions;Contract::FDiagnostic Cause;
@@ -111,7 +119,23 @@ public:
 	bool Query(const FTarget& Target,const FJsonObject& Request,const TArray<FString>& Key,const FJsonObject* Draft,FObject& Out,FIssue& Issue) const override
 	{
 		FString Want,Search;Request.TryGetStringField(TEXT("want"),Want);
-		if (Want!=TEXT("addable") || Key!=TArray<FString>{TEXT("nodes")}) return IDocumentProvider::Query(Target,Request,Key,Draft,Out,Issue);
+		const bool bPin = Kind==EAssetKind::SoundCue && Key.Num()==4 && Key[0]==TEXT("nodes")
+			&& (Key[2]==TEXT("inputs") || Key[2]==TEXT("outputs"));
+		if (Want!=TEXT("addable") || (!bPin && Key!=TArray<FString>{TEXT("nodes")})) return IDocumentProvider::Query(Target,Request,Key,Draft,Out,Issue);
+		if (bPin)
+		{
+			const FJsonObject* Context=Draft;
+			for (const FString& Part : Key)
+			{
+				const FObject* Child=nullptr;
+				if (!Context || !Context->TryGetObjectField(Part,Child))
+				{
+					Issue={TEXT("pin_missing"),TEXT("Select an existing SoundCue pin in this graph."),Key};
+					return false;
+				}
+				Context=Child->Get();
+			}
+		}
 		Request.TryGetStringField(TEXT("text"),Search);
 		TSharedPtr<IDraftDeclaration> Seed;auto* Owner=Native(Target,Seed,Issue);
 		if (!Owner) return false;
@@ -124,6 +148,14 @@ public:
 		for (int32 I=0;I<Catalog.Candidates.Num();++I)
 		{
 			const auto& Candidate=Catalog.Candidates[I];if (!Candidate.bSupported) continue;
+			// Same rule as USoundCueGraphSchema::GetGraphContextActions. Selection-
+			// dependent actions remain in the live editor, outside this class list.
+			if (bPin && Key[2]==TEXT("outputs"))
+			{
+				UClass* NodeType=FindObject<UClass>(nullptr,*Candidate.NativeClassName);
+				if (!NodeType || !NodeType->IsChildOf(USoundNode::StaticClass()) ||
+					NodeType->GetDefaultObject<USoundNode>()->GetMaxChildNodes()<=0) continue;
+			}
 			FObject Selector;
 			if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Selector,Cause)) return Failed(Issue,Cause);
 			auto Row=Selector;
@@ -131,15 +163,23 @@ public:
 			{
 				FString Base=Candidate.Name;
 				for (auto& C:Base) if (!FChar::IsAlnum(C) && C!=TEXT('_')) C=TEXT('_');
-				FString Name=Base;
 				const FObject* Existing=nullptr;
-				for (int32 Suffix=2;Draft && Draft->TryGetObjectField(TEXT("nodes"),Existing) && (*Existing)->HasField(Name);++Suffix) Name=Base+FString::FromInt(Suffix);
+				if (Draft) Draft->TryGetObjectField(TEXT("nodes"),Existing);
+				const FString Name=AvailableKey(Base,{},[&](const FString& Id){return Existing && (*Existing)->HasField(Id);});
 				auto Node=MakeShared<FJsonObject>();Node->SetObjectField(TEXT("candidate"),Selector);
 				if (Kind==EAssetKind::MetaSound) Node->SetStringField(TEXT("kind"),TEXT("external"));
-				auto Entry=MakeShared<FJsonObject>();Entry->SetObjectField(Name,Node);
-				Row=MakeShared<FJsonObject>();Row->SetObjectField(TEXT("entry"),Entry);
-				if (auto At=Request.TryGetField(TEXT("at"))) Row->SetField(TEXT("into"),At);
+				Row=MakeShared<FJsonObject>();
+				const FObject* At=nullptr;
+				Request.TryGetObjectField(TEXT("at"),At);
+				FObject Into=At ? *At : nullptr;
+				if (bPin && Into)
+				{
+					Into=MakeShared<FJsonObject>(*Into);
+					Into->SetArrayField(TEXT("key"),{MakeShared<FJsonValueString>(TEXT("nodes"))});
+				}
+				SetCandidateEntry(*Row,Into,Name,Node);
 			}
+			Row->SetStringField(TEXT("_kind"),TEXT("node"));
 			Rows.Add(MakeShared<FJsonValueObject>(Row));
 		}
 		Out=MakeShared<FJsonObject>();Out->SetArrayField(TEXT("items"),Rows);return true;

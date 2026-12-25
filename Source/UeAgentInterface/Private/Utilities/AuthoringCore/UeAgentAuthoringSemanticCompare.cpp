@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringSemanticCompare.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
@@ -154,8 +155,9 @@ namespace UeAgentAuthoringSemanticCompare
 			}
 			TArray<FString> Keys;
 			for (const auto& Field : Object->Values) {
-				for (const auto& Key : Keys) if (ObjectKeysEquivalent(Key, Field.Key, &Declaration)) return false;
-				Keys.Add(Field.Key);
+				const FString& FieldName = UaiJson::Name(Field.Key);
+				for (const auto& Key : Keys) if (ObjectKeysEquivalent(Key, FieldName, &Declaration)) return false;
+				Keys.Add(FieldName);
 			}
 			return true;
 		}
@@ -172,9 +174,9 @@ namespace UeAgentAuthoringSemanticCompare
 			if (ObjectKeyType(Declaration))
 			{
 				for (const auto& Field : Object->Values)
-					if (ObjectKeysEquivalent(Field.Key, Key, Declaration))
+					if (ObjectKeysEquivalent(UaiJson::Name(Field.Key), Key, Declaration))
 					{
-						if (ResolvedKey) *ResolvedKey = Field.Key;
+						if (ResolvedKey) *ResolvedKey = UaiJson::Name(Field.Key);
 						return Field.Value;
 					}
 			}
@@ -269,7 +271,7 @@ namespace UeAgentAuthoringSemanticCompare
 				{
 					if (!Field.Value || Field.Value->Type != EJson::Object) continue;
 					const auto Descriptor = Field.Value->AsObject();
-					FString Key = Field.Key;
+					FString Key = UaiJson::Name(Field.Key);
 					const auto Member = FindObjectMember(Values, Key, &FieldDeclaration, &Key);
 					CollectDeclaredTypes(ObjectField(Descriptor, TEXT("type")), ObjectField(Descriptor, TEXT("value_definition")),
 						Member, ChildPointer(FieldsPath, Key), Out, bStoredValues, false, DeferredCollections);
@@ -442,7 +444,7 @@ namespace UeAgentAuthoringSemanticCompare
 					if (!HasDistinctObjectKeys(Side.Value, FCString::Strcmp(Side.Key, TEXT("expected")) == 0 ? AType : BType)) {
 						auto Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("semantic_collection_keys_ambiguous"),
 							FString::Printf(TEXT("The %s object has multiple keys with the same declared identity."), Side.Key), TEXT("semantic_compare"));
-						TArray<FString> Keys; Side.Value->Values.GetKeys(Keys); Keys.Sort();
+						TArray<FString> Keys; UaiJson::GetKeys(Side.Value->Values, Keys); Keys.Sort();
 						TArray<TSharedPtr<FJsonValue>> Values;
 						for (const auto& Key : Keys) Values.Add(MakeShared<FJsonValueString>(Key));
 						Error.ActualValue = MakeShared<FJsonValueArray>(MoveTemp(Values));
@@ -460,7 +462,7 @@ namespace UeAgentAuthoringSemanticCompare
 					return Result;
 				};
 				TArray<FString> Keys;
-				Left->Values.GetKeys(Keys); Keys.Sort();
+				UaiJson::GetKeys(Left->Values, Keys); Keys.Sort();
 				for (const FString& Key : Keys)
 				{
 					FString RightKey = Key;
@@ -469,7 +471,7 @@ namespace UeAgentAuthoringSemanticCompare
 					const auto Compared = CompareTypedJson(MemberType(AType, Key), Left->TryGetField(Key), MemberType(BType, RightKey), Native);
 					if (!Compared.bEquivalent) return Compared.WithPrefix(ChildPointer(FString(), Key));
 				}
-				Keys.Reset(); Right->Values.GetKeys(Keys); Keys.Sort();
+				Keys.Reset(); UaiJson::GetKeys(Right->Values, Keys); Keys.Sort();
 				for (const FString& Key : Keys)
 					if (!FindObjectMember(Left, Key, &AType))
 						return FValueComparison::Different(ChildPointer(FString(), Key), nullptr, Right->TryGetField(Key));
@@ -1201,16 +1203,17 @@ namespace UeAgentAuthoringSemanticCompare
 				// Patch maps edit only supplied members; they are not inventories.
 				// The native owner declares this independently of export sparsity.
 				if (Base && !PreservesOmittedMembers(Path)) for (const auto& Field : Base->AsObject()->Values)
-					if (!FindObjectMember(Input->AsObject(), Field.Key, KeyDeclaration) && !PreservesOmittedMembers(ChildPointer(Path, Field.Key))) {
-						FString NativeKey = Field.Key;
-						FindObjectMember(Result, Field.Key, KeyDeclaration, &NativeKey);
+					if (!FindObjectMember(Input->AsObject(), UaiJson::Name(Field.Key), KeyDeclaration) && !PreservesOmittedMembers(ChildPointer(Path, UaiJson::Name(Field.Key)))) {
+						FString NativeKey = UaiJson::Name(Field.Key);
+						FindObjectMember(Result, UaiJson::Name(Field.Key), KeyDeclaration, &NativeKey);
 						Result->RemoveField(NativeKey);
 					}
 				for (const auto& Field : Input->AsObject()->Values) {
-					const auto BaseField = Base ? FindObjectMember(Base->AsObject(), Field.Key, KeyDeclaration) : nullptr;
-					const FString FieldPath = ChildPointer(Path, Field.Key);
-					FString NativeKey = Field.Key;
-					const auto NativeField = FindObjectMember(Native->AsObject(), Field.Key, KeyDeclaration, &NativeKey);
+					const FString& FieldName = UaiJson::Name(Field.Key);
+					const auto BaseField = Base ? FindObjectMember(Base->AsObject(), FieldName, KeyDeclaration) : nullptr;
+					const FString FieldPath = ChildPointer(Path, FieldName);
+					FString NativeKey = FieldName;
+					const auto NativeField = FindObjectMember(Native->AsObject(), FieldName, KeyDeclaration, &NativeKey);
 					if (!Equal(BaseField, Field.Value, FieldPath)) Result->SetField(NativeKey,
 						Overlay(BaseField, Field.Value, NativeField, FieldPath));
 				}

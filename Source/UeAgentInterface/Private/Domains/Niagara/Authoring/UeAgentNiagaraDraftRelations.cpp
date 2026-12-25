@@ -1,4 +1,5 @@
 #include "Domains/Niagara/Authoring/UeAgentNiagaraDraftRelations.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Niagara/Authoring/UeAgentNiagaraStageModuleAuthoring.h"
 #include "NiagaraNodeFunctionCall.h"
 
@@ -25,7 +26,7 @@ void InputUses(const FJsonObject& Inputs,TSet<FString>& Reads,TSet<FString>& Unk
 {
 	for (const auto& Pair:Inputs.Values)
 	{
-		const auto* Input=Child(Inputs,Pair.Key);
+		const auto* Input=Child(Inputs,UaiJson::Name(Pair.Key));
 		if (!Input) continue;
 		FString From;
 		if (Input->TryGetStringField(TEXT("from"),From) && !From.IsEmpty()) Reads.Add(From);
@@ -45,9 +46,11 @@ bool IsEffectRelationQuery(const FJsonObject& Request,const FKeys& Key,bool IsSy
 	if (!Want.IsEmpty() && Want!=TEXT("existing")) return false;
 	bool bLinks=false;
 	Request.TryGetBoolField(TEXT("_include_relations"),bLinks);
+	const FString Kind=String(Request,TEXT("_kind_filter")).ToLower();
 	if (Key.IsEmpty())
-		return bLinks || String(Request,TEXT("_kind_filter"))==TEXT("emitter") ||
+		return bLinks || Kind==TEXT("emitter") || Kind==TEXT("parameter") ||
 			(IsSystem && !String(Request,TEXT("text")).IsEmpty());
+	if (Key==FKeys{TEXT("parameters")} && Kind==TEXT("parameter")) return true;
 	return Key[0]==TEXT("emitters") && (Key.Num()==1 || Key.Num()==2);
 }
 
@@ -74,24 +77,36 @@ void QueryEffectRelations(const FJsonObject& Request,const FKeys& Key,const FStr
 	Out=MakeShared<FJsonObject>();
 	Out->SetObjectField(TEXT("scope"),Address(Key));
 	FItems Rows,DirectEdges;
+	const FString Kind=String(Request,TEXT("_kind_filter")).ToLower();
+	if (!bDirect && (Key.IsEmpty() || Key==FKeys{TEXT("parameters")}) &&
+		(Kind==TEXT("parameter") || (Kind.IsEmpty() && !Text.IsEmpty())))
+	{
+		UE::UAI::AssetEdit::AppendParameterMatches(Doc,Root,TEXT("effect.hjson"),Text,Rows);
+		if (Kind==TEXT("parameter"))
+		{
+			Out->SetArrayField(TEXT("items"),MoveTemp(Rows));
+			return;
+		}
+	}
 	const auto* Emitters=Child(Doc,TEXT("emitters"));
-	const bool bEmitterList=Emitters && (Key.IsEmpty() || Key==FKeys{TEXT("emitters")});
+	const bool bEmitterList=Emitters && (Key.IsEmpty() || Key==FKeys{TEXT("emitters")}) &&
+		(Kind.IsEmpty() || Kind==TEXT("emitter"));
 	if (bEmitterList)
 	{
 		for (const auto& Pair:Emitters->Values)
 		{
-			if (!Pair.Key.Contains(Text)) continue;
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			if (!PairName.Contains(Text)) continue;
 			auto Row=MakeShared<FJsonObject>();
-			Row->SetStringField(TEXT("name"),Pair.Key);
+			Row->SetStringField(TEXT("name"),PairName);
 			Row->SetStringField(TEXT("_kind"),TEXT("emitter"));
-			Row->SetObjectField(TEXT("at"),Address({TEXT("emitters"),Pair.Key}));
+			Row->SetObjectField(TEXT("at"),Address({TEXT("emitters"),PairName}));
 			Rows.Add(MakeShared<FJsonValueObject>(Row));
 		}
 		Out->SetArrayField(TEXT("items"),MoveTemp(Rows));
 		return;
 	}
 	const FString SelectedEmitter=Key.Num()>=2 && Key[0]==TEXT("emitters") ? Key[1] : FString();
-	const FJsonObject* Owner=Emitters ? Child(*Emitters,SelectedEmitter) : &Doc;
 	auto Add=[&](const FKeys& Path,const FString& Emitter,const TCHAR* Kind,const FString& Name,
 		const TSet<FString>& Reads,const TSet<FString>& Writes,const TSet<FString>& Unknown)
 	{
@@ -133,19 +148,22 @@ void QueryEffectRelations(const FJsonObject& Request,const FKeys& Key,const FStr
 			Rows.Add(MakeShared<FJsonValueObject>(Row));
 		}
 	};
+	if (Kind.IsEmpty() || Kind==TEXT("module"))
 	if (const auto* Stages=Child(Doc,TEXT("stages")))
 	for (const auto& Stage:Stages->Values)
 	{
-		if (!SelectedEmitter.IsEmpty() && !Stage.Key.StartsWith(SelectedEmitter+TEXT("."))) continue;
-		if (bDirect && (Key.Num()!=4 || Key[0]!=TEXT("stages") || Key[1]!=Stage.Key)) continue;
-		const auto* StageRow=Child(*Stages,Stage.Key);
+		const FString& StageName = UaiJson::Name(Stage.Key);
+		if (!SelectedEmitter.IsEmpty() && !StageName.StartsWith(SelectedEmitter+TEXT("."))) continue;
+		if (bDirect && (Key.Num()!=4 || Key[0]!=TEXT("stages") || Key[1]!=StageName)) continue;
+		const auto* StageRow=Child(*Stages,StageName);
 		const auto* Modules=StageRow ? Child(*StageRow,TEXT("modules")) : nullptr;
 		if (!Modules) continue;
 		for (const auto& Pair:Modules->Values)
 		{
-			FKeys Path{TEXT("stages"),Stage.Key,TEXT("modules"),Pair.Key};
-			if ((bDirect && Key!=Path) || !Pair.Key.Contains(Text)) continue;
-			const auto* Item=Child(*Modules,Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			FKeys Path{TEXT("stages"),StageName,TEXT("modules"),PairName};
+			if ((bDirect && Key!=Path) || !PairName.Contains(Text)) continue;
+			const auto* Item=Child(*Modules,PairName);
 			if (!Item) continue;
 			bool bDeleted=false; Item->TryGetBoolField(TEXT("$delete"),bDeleted);
 			if (bDeleted) continue;
@@ -153,40 +171,58 @@ void QueryEffectRelations(const FJsonObject& Request,const FKeys& Key,const FStr
 			if (bEdges)
 			{
 				FJsonObject Inputs;
-				auto* Native=Module(Stage.Key,Pair.Key,Inputs);
+				auto* Native=Module(StageName,PairName,Inputs);
 				if (const auto* Override=Child(*Item,TEXT("inputs")))
 					for (const auto& Field:Override->Values) Inputs.SetField(Field.Key,Field.Value);
 				InputUses(Inputs,Reads,Unknown);
 				if (const auto* Declared=Child(*Item,TEXT("writes")))
-					for (const auto& Field:Declared->Values) Writes.Add(Field.Key);
+					for (const auto& Field:Declared->Values) Writes.Add(UaiJson::Name(Field.Key));
 				else if (Native && String(*Item,TEXT("script"))==UeAgentNiagaraStageModuleAuthoring::GetModuleScriptPath(*Native))
 					UeAgentNiagaraStageModuleAuthoring::CollectScriptAttributeUses(*Native,Reads,Writes,Unknown);
 				else Unknown.Add(TEXT("unapplied_module_script"));
 			}
 			FString Emitter,Usage;
-			if (Emitters) Stage.Key.Split(TEXT("."),&Emitter,&Usage,ESearchCase::CaseSensitive,ESearchDir::FromEnd);
-			Add(Path,Emitter,TEXT("module"),Pair.Key,Reads,Writes,Unknown);
+			if (Emitters) StageName.Split(TEXT("."),&Emitter,&Usage,ESearchCase::CaseSensitive,ESearchDir::FromEnd);
+			Add(Path,Emitter,TEXT("module"),PairName,Reads,Writes,Unknown);
 		}
 	}
-	if (Owner)
-	if (const auto* Renderers=Child(*Owner,TEXT("renderers")))
-	for (const auto& Pair:Renderers->Values)
+	const auto CollectBindings=[&](const FJsonObject& Owner,const FString& EmitterName)
 	{
-		const auto* Renderer=Child(*Renderers,Pair.Key);
-		const auto* Bindings=Renderer ? Child(*Renderer,TEXT("bindings")) : nullptr;
-		if (!Bindings) continue;
-		for (const auto& Field:Bindings->Values)
+		if (const auto* Renderers=Child(Owner,TEXT("renderers")))
+		for (const auto& Pair:Renderers->Values)
 		{
-			FKeys Path;
-			if (Emitters) Path={TEXT("emitters"),SelectedEmitter};
-			Path.Append({TEXT("renderers"),Pair.Key,TEXT("bindings"),Field.Key});
-			if ((bDirect && Path!=Key) || !Field.Key.Contains(Text)) continue;
-			const auto* Binding=Child(*Bindings,Field.Key);
-			FString From;
-			TSet<FString> Reads;
-			if (bEdges && Binding && Binding->TryGetStringField(TEXT("from"),From) && !From.IsEmpty()) Reads.Add(From);
-			Add(Path,SelectedEmitter,TEXT("renderer_binding"),Field.Key,Reads,{},{});
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			const auto* Renderer=Child(*Renderers,PairName);
+			const auto* Bindings=Renderer ? Child(*Renderer,TEXT("bindings")) : nullptr;
+			if (!Bindings) continue;
+			for (const auto& Field:Bindings->Values)
+			{
+				const FString& FieldName = UaiJson::Name(Field.Key);
+				FKeys Path;
+				if (Emitters) Path={TEXT("emitters"),EmitterName};
+				Path.Append({TEXT("renderers"),PairName,TEXT("bindings"),FieldName});
+				if ((bDirect && Path!=Key) || !FieldName.Contains(Text)) continue;
+				const auto* Binding=Child(*Bindings,FieldName);
+				FString From;
+				TSet<FString> Reads;
+				if (bEdges && Binding && Binding->TryGetStringField(TEXT("from"),From) && !From.IsEmpty()) Reads.Add(From);
+				Add(Path,EmitterName,TEXT("renderer_binding"),FieldName,Reads,{},{});
+			}
 		}
+	};
+	if (Kind.IsEmpty() || Kind==TEXT("renderer_binding"))
+	{
+		if (!Emitters) CollectBindings(Doc,{});
+		else if (!SelectedEmitter.IsEmpty())
+		{
+			if (const auto* Owner=Child(*Emitters,SelectedEmitter)) CollectBindings(*Owner,SelectedEmitter);
+		}
+		else if (!bDirect)
+			for (const auto& Pair:Emitters->Values)
+			{
+				const FString Name=UaiJson::Name(Pair.Key);
+				if (const auto* Owner=Child(*Emitters,Name)) CollectBindings(*Owner,Name);
+			}
 	}
 	Rows.Sort([](const auto& A,const auto& B){return String(*A->AsObject(),TEXT("name"))<String(*B->AsObject(),TEXT("name"));});
 	Out->SetArrayField(TEXT("items"),bDirect ? MoveTemp(DirectEdges) : MoveTemp(Rows));

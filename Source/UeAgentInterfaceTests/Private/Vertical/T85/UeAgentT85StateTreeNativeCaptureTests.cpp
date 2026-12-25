@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Components/StateTreeAIComponentSchema.h"
@@ -334,7 +335,7 @@ bool FUeAgentT85StateTreeNativeCaptureTest::RunTest(const FString& Parameters)
 		FString Source, Target;
 		if (Spec->GetStringField(TEXT("kind")) == TEXT("binding")
 			&& ((Spec->TryGetStringField(TEXT("source"), Source) && Source == TaskKey)
-				|| (Spec->TryGetStringField(TEXT("target"), Target) && Target == TaskKey))) RemovedBindings.Add(Item.Key);
+				|| (Spec->TryGetStringField(TEXT("target"), Target) && Target == TaskKey))) RemovedBindings.Add(UaiJson::Name(Item.Key));
 	}
 	for (const auto& Key : RemovedBindings) ReducedItems->RemoveField(Key);
 	const auto InvalidDocument = UeAgentAuthoringState::CloneCanonicalValue(TreeDocument);

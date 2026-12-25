@@ -1,4 +1,5 @@
 #include "DomainAdapters/HjsonExternalInput/UeAgentHjsonExternalInputWorkspace.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -220,7 +221,7 @@ namespace UE::UAI::DomainAdapters::HjsonExternalInput
 				OutError.SetFailure(JsonError, FString());
 				return false;
 			}
-			Values.Add(Field.Key, Value.ToSharedRef());
+			Values.Add(UaiJson::Name(Field.Key), Value.ToSharedRef());
 		}
 		TArray<FSemanticUnit> Units;
 		Units.Emplace(TEXT("target"), ESemanticUnitKind::TargetState, FString(), RootType,

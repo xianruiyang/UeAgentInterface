@@ -1,4 +1,8 @@
 #include "DomainAdapters/TimelineAnimation/UeAgentTimelineAnimationNative.h"
+#include "Utilities/AuthoringCore/UeAgentPreparedPossessable.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/EngineVersionComparison.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -195,27 +199,28 @@ namespace UE::UAI::DomainAdapters::TimelineAnimation
 TArray<TPair<TSharedRef<UeAgentAuthoringObjectApply::FPreparedApply>, FString>> Edits;
 			for (const auto& Field : Desired->Values)
 			{
-				UObject* const* Template = Templates.Find(Field.Key);
+				const FString& FieldName = UaiJson::Name(Field.Key);
+				UObject* const* Template = Templates.Find(FieldName);
 				if (!Template)
 				{
 					TArray<TSharedPtr<FJsonValue>> Names;
 					for (const auto& Entry : Templates) Names.Add(MakeShared<FJsonValueString>(Entry.Key));
 					Error = TimelineNativeFact(TEXT("timeline_binding_template_unresolved"),
-						TEXT("The sequence binding has no template with the requested selector."), TEXT("/template_properties/") + TimelineNativePointer(Field.Key),
-						MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueArray>(MoveTemp(Names)), Sequence.GetPathName());
-					LocateTimelineInput(Error, Record, TEXT("/template_properties/") + TimelineNativePointer(Field.Key));
+						TEXT("The sequence binding has no template with the requested selector."), TEXT("/template_properties/") + TimelineNativePointer(FieldName),
+						MakeShared<FJsonValueString>(FieldName), MakeShared<FJsonValueArray>(MoveTemp(Names)), Sequence.GetPathName());
+					LocateTimelineInput(Error, Record, TEXT("/template_properties/") + TimelineNativePointer(FieldName));
 					return false;
 				}
 				if (!Field.Value || Field.Value->Type != EJson::Object)
 				{
 					Error = TimelineNativeFact(TEXT("timeline_binding_template_unresolved"),
-						TEXT("Template properties must be an object."), TEXT("/template_properties/") + TimelineNativePointer(Field.Key),
+						TEXT("Template properties must be an object."), TEXT("/template_properties/") + TimelineNativePointer(FieldName),
 						Field.Value, MakeShared<FJsonValueString>(TEXT("object")), Sequence.GetPathName());
-					LocateTimelineInput(Error, Record, TEXT("/template_properties/") + TimelineNativePointer(Field.Key));
+					LocateTimelineInput(Error, Record, TEXT("/template_properties/") + TimelineNativePointer(FieldName));
 					return false;
 				}
 				auto Prepared = MakeShared<UeAgentAuthoringObjectApply::FPreparedApply>();
-const FString InputPointer = TEXT("/template_properties/") + TimelineNativePointer(Field.Key);
+const FString InputPointer = TEXT("/template_properties/") + TimelineNativePointer(FieldName);
 				if (!Composition::HjsonImport::PrepareReflectedObjectRecord(**Template, {}, Field.Value->AsObject(), *Prepared, Error)) {
 					LocateTimelineInput(Error, Record, InputPointer);
 					return false;
@@ -363,8 +368,8 @@ nullptr, Out.Object, Error)) {
 						const FString Label = CastChecked<AActor>(Parent)->GetActorLabel();
 						FMovieScenePossessable ParentBinding(Label, Parent->GetClass());
 						ParentBinding.SetGuid(ParentGuid);
-						Scene->AddPossessable(ParentBinding, FMovieSceneBinding(ParentGuid, Label));
-						Owner.BindPossessableObject(ParentGuid, *Parent, Context);
+						if (!UeAgentTimeline::AddPreparedPossessable(*Scene, ParentBinding, Label, Parent->GetClass())) ParentGuid.Invalidate();
+						if (ParentGuid.IsValid()) Owner.BindPossessableObject(ParentGuid, *Parent, Context);
 					}
 					auto* Child = Scene->FindPossessable(Guid);
 					if (!ParentGuid.IsValid() || !Child)
@@ -1427,10 +1432,21 @@ if (!Scene) return Fail(OutError, TimelineNativePresence(TEXT("timeline_animatio
 			Reader.Movie = &Sequence;
 			Reader.BindMesh(*Mesh, Bones);
 			Sequence.WaitOnExistingCompression();
+			#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			// UE 5.6 exposes its current-platform raw fallback check through this public accessor.
 			PRAGMA_DISABLE_DEPRECATION_WARNINGS
 			const bool UsesRaw = Sequence.UseRawDataForPoseExtraction(*Reader.MeshBones);
 			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+#else
+			// The native choice is now protected. Use the public running-platform
+			// and container inputs to the same check after compression has settled.
+			const auto* ForceRaw = IConsoleManager::Get().FindConsoleVariable(TEXT("a.ForceEvalRawData"));
+			const auto& Required = *Reader.MeshBones;
+			const bool UsesRaw = Required.GetDisableRetargeting() || Required.ShouldUseRawData()
+				|| Required.ShouldUseSourceData() || (ForceRaw && ForceRaw->GetInt() == 1)
+				|| !Sequence.IsCompressedDataValid() || !Sequence.GetSkeleton()
+				|| Sequence.GetSkeletonVirtualBoneGuid() != Sequence.GetSkeleton()->GetVirtualBoneGuid();
+#endif
 			// A null platform selects the running editor platform's derived-data key.
 			if (UsesRaw || !Sequence.HasCompressedDataForPlatform(nullptr) ||
 				(Sequence.IsValidAdditive() && Sequence.RefPoseType != ABPT_RefPose))

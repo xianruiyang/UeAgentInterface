@@ -1,4 +1,5 @@
 #include "DomainAdapters/Sequence/UeAgentSequenceDraftLayout.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentDocumentProvider.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
 #include "Core/HjsonWorkspace/UeAgentKeyedItemAuthoringProjection.h"
@@ -16,7 +17,7 @@ namespace
 {
 bool Failed(AssetEdit::FIssue& Issue,const Contract::FDiagnostic& Cause)
 {
-	Issue.Code=Cause.Code;Issue.Message=Cause.PublicMessage;return false;
+	return AssetEdit::NativeDraftError(Issue, Cause);
 }
 }
 bool TransformDraft(const FObject& Native,const FObject& Edited,FObject& Result,AssetEdit::FIssue& Issue)

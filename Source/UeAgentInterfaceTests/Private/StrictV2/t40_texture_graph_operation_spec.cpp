@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "CommandEdge/UeAgentCommandProtocol.h"
 #include "CommandRegistry/UeAgentImmutableCommandRegistry.h"
@@ -424,7 +425,7 @@ bool FUeAgentStrictV2T40TextureGraphHjsonProductTest::RunTest(const FString& Par
 	FString OutputKey;
 	for (const auto& Pair : Nodes->Values)
 		if (Pair.Value->AsObject()->GetStringField(TEXT("node_type")) == UTG_Expression_Output::StaticClass()->GetName())
-			OutputKey = Pair.Key;
+			OutputKey = UaiJson::Name(Pair.Key);
 	if (!TestFalse(TEXT("public output node has a readable key"), OutputKey.IsEmpty())) return false;
 	const FString AddedKey = TEXT("AddedGain");
 	auto Added = MakeShared<FJsonObject>();
@@ -499,13 +500,14 @@ bool FUeAgentStrictV2T40TextureGraphHjsonProductTest::RunTest(const FString& Par
 	FString ReadbackScalarKey, ReadbackOutputKey;
 	for (const auto& Pair : Nodes->Values)
 	{
+		const FString& PairName = UaiJson::Name(Pair.Key);
 		auto Node = Pair.Value->AsObject();
 		const FString Type = Node->GetStringField(TEXT("node_type"));
-		if (Type == UTG_Expression_Output::StaticClass()->GetName()) ReadbackOutputKey = Pair.Key;
+		if (Type == UTG_Expression_Output::StaticClass()->GetName()) ReadbackOutputKey = PairName;
 		if (Type != UTG_Expression_Scalar::StaticClass()->GetName()) continue;
 		auto Input = Node->GetObjectField(TEXT("inputs"))->GetObjectField(TEXT("Scalar"));
 		if (Input->GetStringField(TEXT("alias")) == AddedKey && Input->GetNumberField(TEXT("value")) == 0.625)
-			ReadbackScalarKey = Pair.Key;
+			ReadbackScalarKey = PairName;
 	}
 	bool bEdge = false;
 	for (const auto& Item : Document->GetArrayField(TEXT("connections")))

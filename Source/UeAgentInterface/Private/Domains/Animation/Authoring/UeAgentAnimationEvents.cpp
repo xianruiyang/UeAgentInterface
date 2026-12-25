@@ -1,4 +1,5 @@
 #include "Domains/Animation/Authoring/UeAgentAnimationEvents.h"
+#include "UeAgentJsonFields.h"
 
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimData/IAnimationDataModel.h"
@@ -83,7 +84,7 @@ bool ApplyFields(UScriptStruct* Type, void* Data, UAnimSequenceBase& Asset,
   TArray<TSharedPtr<FJsonValue>> Descriptors;
   for (const auto& Field : (*Fields)->Values) {
     auto Descriptor = MakeShared<FJsonObject>();
-    Descriptor->SetStringField(TEXT("property_path"), Field.Key);
+    Descriptor->SetStringField(TEXT("property_path"), UaiJson::Name(Field.Key));
     Descriptor->SetField(TEXT("value"), Field.Value);
     Descriptors.Add(MakeShared<FJsonValueObject>(Descriptor));
   }

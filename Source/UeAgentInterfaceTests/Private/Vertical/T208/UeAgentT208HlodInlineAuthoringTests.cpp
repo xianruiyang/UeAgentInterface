@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Dom/JsonObject.h"
@@ -109,7 +110,7 @@ namespace
 		for (const auto& Pair : Object->Values) {
 			if (Pair.Value->Type != EJson::Object) continue;
 			const auto Child = Pair.Value->AsObject();
-			if (Pair.Key == Name && Child->HasField(TEXT("value"))) return Child;
+			if (UaiJson::Name(Pair.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 			if (auto Found = FindRow(Child, Name)) return Found;
 		}
 		return nullptr;

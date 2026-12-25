@@ -1,4 +1,5 @@
 #include "Domains/StateTree/Authoring/UeAgentStateTreeDocument.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
@@ -136,9 +137,10 @@ namespace UeAgentStateTreeAuthoring
 			TArray<UE::UAI::HjsonWorkspace::FOwnedItemRemovalCandidate> Candidates;
 			for (const auto& Row : BeforeItems->Values)
 			{
-				if (!DesiredItems->HasField(Row.Key)) { RemovedOwners.Add(Row.Key); continue; }
+				const FString& RowName = UaiJson::Name(Row.Key);
+				if (!DesiredItems->HasField(Row.Key)) { RemovedOwners.Add(RowName); continue; }
 				const FString Parent = Text(Row.Value->AsObject(), TEXT("parent"));
-				if (!Parent.IsEmpty()) Candidates.Add({Row.Key, Parent});
+				if (!Parent.IsEmpty()) Candidates.Add({RowName, Parent});
 			}
 			if (!UE::UAI::HjsonWorkspace::TryCollectOwnedItemRemovals(Candidates, RemovedOwners,
 				[&](const FString& Id, bool& bUnchanged) {
@@ -164,7 +166,7 @@ namespace UeAgentStateTreeAuthoring
 						for (const auto& Row : Items->Values)
 							if (Row.Value.IsValid() && Row.Value->Type == EJson::Object
 								&& Text(Row.Value->AsObject(), TEXT("kind")) == TEXT("binding")
-								&& Text(Row.Value->AsObject(), TEXT("source")) == It.Key()) return true;
+								&& Text(Row.Value->AsObject(), TEXT("source")) == UaiJson::Name(It.Key())) return true;
 						return false;
 					};
 					bFunctionBindingRemoved = HasBinding(BeforeItems) && !HasBinding(DesiredItems);
@@ -204,7 +206,7 @@ namespace UeAgentStateTreeAuthoring
 					Error = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("state_tree_new_link_target_missing"),
 						TEXT("/") + FString(Field), MakeShared<FJsonValueString>(TEXT("an existing item key")), MakeShared<FJsonValueString>(Target), TEXT("state_tree_document"));
 					Error.PublicMessage = TEXT("The new link refers to an item that is absent from the desired tree.");
-					Error.SubjectId = Row.Key;
+					Error.SubjectId = UaiJson::Name(Row.Key);
 					UeAgentAuthoringDiagnostics::LocateAuthoringSource(Error, *Item, Field);
 					return false;
 				}
@@ -252,11 +254,11 @@ namespace UeAgentStateTreeAuthoring
 		Value->AsObject()->TryGetObjectField(TEXT("authoring_parameter_edits"), Edits);
 		if (Resets)
 			for (const auto& Reset : (*Resets)->Values)
-				if (!Data->GetStateByID(Guid(Reset.Key)) || !Reset.Value.IsValid() || Reset.Value->Type != EJson::Array)
+				if (!Data->GetStateByID(Guid(UaiJson::Name(Reset.Key))) || !Reset.Value.IsValid() || Reset.Value->Type != EJson::Array)
 					return DocumentFailure(Error, TEXT("state_tree_parameter_reset_invalid"),
-						!Data->GetStateByID(Guid(Reset.Key)) ? TEXT("The parameter reset owner is not present in the StateTree.")
+						!Data->GetStateByID(Guid(UaiJson::Name(Reset.Key))) ? TEXT("The parameter reset owner is not present in the StateTree.")
 							: TEXT("Parameter reset names must be supplied as an array."),
-						TEXT("/authoring_parameter_resets/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Reset.Key),
+						TEXT("/authoring_parameter_resets/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Reset.Key)),
 						Reset.Value, MakeShared<FJsonValueString>(TEXT("retained state with an array of parameter names")), Value->AsObject().Get());
 		TArray<FStateCapture> States;
 		if (!CaptureHierarchy(*Data, States, Error)) return false;
@@ -397,16 +399,17 @@ namespace UeAgentStateTreeAuthoring
 		TMap<FString, TSharedPtr<FJsonObject>> Specs;
 		for (const auto& Pair : Items->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object)
 				return DocumentFailure(Error, TEXT("state_tree_document_item_invalid"), TEXT("Each StateTree item must be an object."),
-					TEXT("/items/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key), Pair.Value,
+					TEXT("/items/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName), Pair.Value,
 					MakeShared<FJsonValueString>(TEXT("object")), Value->AsObject().Get());
 			const auto Item = Pair.Value->AsObject();
 			const auto Reject = [&](const TCHAR* Code, const FString& Reason, const FString& Field, TSharedPtr<FJsonValue> Expected) {
-				return ItemFailure(Error, Code, Reason, *Item, Pair.Key, Field, Item->TryGetField(Field), MoveTemp(Expected));
+				return ItemFailure(Error, Code, Reason, *Item, PairName, Field, Item->TryGetField(Field), MoveTemp(Expected));
 			};
 			const FString Kind = Text(Item, TEXT("kind"));
-			if (Text(Item, TEXT("id")) != Pair.Key)
+			if (Text(Item, TEXT("id")) != PairName)
 				return Reject(TEXT("state_tree_document_identity_mismatch"), TEXT("The item id differs from its containing document key."),
 					TEXT("id"), MakeShared<FJsonValueString>(TEXT("identity of the containing item")));
 			if (Kind != TEXT("state") && Kind != TEXT("node") && Kind != TEXT("transition") && Kind != TEXT("parameters")
@@ -416,21 +419,21 @@ namespace UeAgentStateTreeAuthoring
 			if (Kind == TEXT("color"))
 			{
 				FGuid ColorGuid;
-				if (!Pair.Key.StartsWith(TEXT("color:")) || !FGuid::Parse(Pair.Key.Mid(6), ColorGuid))
+				if (!PairName.StartsWith(TEXT("color:")) || !FGuid::Parse(PairName.Mid(6), ColorGuid))
 					return Reject(TEXT("state_tree_document_color_identity_invalid"), TEXT("A color item identity must use the color: prefix followed by a GUID."),
 						TEXT("id"), MakeShared<FJsonValueString>(TEXT("color:<GUID>")));
 			}
-			else if (Kind != TEXT("binding") && Kind != TEXT("settings") && !Guid(Pair.Key).IsValid())
+			else if (Kind != TEXT("binding") && Kind != TEXT("settings") && !Guid(PairName).IsValid())
 				return Reject(TEXT("state_tree_document_identity_invalid"), TEXT("This StateTree item kind requires a valid GUID identity."),
 					TEXT("id"), MakeShared<FJsonValueString>(TEXT("valid GUID")));
 			int32 Index = 0;
 			if (!UeAgentAuthoringJsonFields::ReadInt32Field(*Item, TEXT("index"), Index, Error)) {
-				LocateItemFailure(Error, *Item, Pair.Key, TEXT("index")); return false;
+				LocateItemFailure(Error, *Item, PairName, TEXT("index")); return false;
 			}
 			if (!Item->HasField(TEXT("index")) || Index < 0)
 				return Reject(TEXT("state_tree_document_order_invalid"), TEXT("The item index must be a present, non-negative integer."),
 					TEXT("index"), MakeShared<FJsonValueString>(TEXT("non-negative int32")));
-			Specs.Add(Pair.Key, Item);
+			Specs.Add(PairName, Item);
 		}
 		auto IsKind = [&](const FString& Key, const TCHAR* Kind) { const auto* Spec = Specs.Find(Key); return Spec && Text(*Spec, TEXT("kind")) == Kind; };
 		TSet<FString> ParameterOwners;
@@ -669,7 +672,7 @@ namespace UeAgentStateTreeAuthoring
 		for (const auto& Entry : Before.Transitions) Transitions.Add(Id(Entry.Transition->ID), *Entry.Transition);
 		const auto Items = Document->GetObjectField(TEXT("items"));
 		TArray<FString> Keys;
-		Items->Values.GetKeys(Keys);
+		UaiJson::GetKeys(Items->Values, Keys);
 		Keys.Sort([&](const FString& A, const FString& B) {
 			const int32 Left = Items->GetObjectField(A)->GetIntegerField(TEXT("index")), Right = Items->GetObjectField(B)->GetIntegerField(TEXT("index"));
 			return Left == Right ? A < B : Left < Right;
@@ -806,7 +809,8 @@ namespace UeAgentStateTreeAuthoring
 			const auto Spec = Items->GetObjectField(Key);
 			if (Text(Spec, TEXT("kind")) == TEXT("transition")) States.FindChecked(Text(Spec, TEXT("parent")))->Transitions.Add(Transitions.FindChecked(Key));
 		}
-		Data->EditorBindings = {};
+		// Reset through the owning module; the derived binding collection has non-exported virtuals.
+		StaticStruct<FStateTreeEditorPropertyBindings>()->ClearScriptStruct(&Data->EditorBindings);
 		for (const auto& Key : Keys)
 		{
 			const auto Spec = Items->GetObjectField(Key);

@@ -1,9 +1,11 @@
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimationNode.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationSource.h"
 #include "ControlRig.h"
 #include "LevelSequence.h"
 #include "MovieScene.h"
+#include "Utilities/AuthoringCore/UeAgentMovieSceneBindingName.h"
 #include "Rigs/RigHierarchy.h"
 #include "Sequencer/MovieSceneControlRigParameterSection.h"
 
@@ -31,9 +33,10 @@ public:
 		if (!N.Object()) return Fail(N, TEXT("Supply a named object."));
 		for (const auto& Pair : N.Object()->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			bool Found = false;
-			for (const auto* Name : Allowed) if (Pair.Key == Name) { Found = true; break; }
-			if (!Found) return Fail(N.At(Pair.Key), TEXT("This animation field is unknown."));
+			for (const auto* Name : Allowed) if (PairName == Name) { Found = true; break; }
+			if (!Found) return Fail(N.At(PairName), TEXT("This animation field is unknown."));
 		}
 		return true;
 	}
@@ -73,7 +76,8 @@ public:
 		for (const auto& Rig : Rigs)
 			for (const auto* Control : Rig.Rig->GetHierarchy()->GetControls())
 				if (Name == Control->GetName() || Name == Rig.Alias + TEXT("/") + Control->GetName()) ++Count;
-		for (const auto& Binding : Sequence.GetMovieScene()->GetBindings()) if (Name == Binding.GetName()) ++Count;
+		for (const auto& Binding : Sequence.GetMovieScene()->GetBindings())
+			if (Name == UeAgentTimeline::NativeBindingName(*Sequence.GetMovieScene(), Binding)) ++Count;
 		return Count == 1 || Fail(N, Count ? TEXT("The reference matches multiple native objects. Qualify the control with its target.") :
 			TEXT("The reference is absent from the current sequence and bound rigs."), TEXT("animation_reference_unresolved"));
 	}
@@ -83,11 +87,12 @@ public:
 		if (!Fields(N, Roles)) return false;
 		for (const auto& Pair : N.Object()->Values)
 		{
-			const auto M = N.At(Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			const auto M = N.At(PairName);
 			if (M.Null()) continue;
 			if (!Fields(M, {TEXT("id"),TEXT("params")})) return false;
 			const auto Id=M.At(TEXT("id"));
-			const auto Descriptor=Id.Text() ? ModelDescription(Id.Value->AsString(),Pair.Key) : nullptr;
+			const auto Descriptor=Id.Text() ? ModelDescription(Id.Value->AsString(),PairName) : nullptr;
 			if (!Descriptor) return Fail(Id, TEXT("No provider with this model ID is registered for this role."), TEXT("animation_model_unavailable"));
 			const auto Params = M.At(TEXT("params"));
 			if (Params.Value && !Params.Object()) return Fail(Params,TEXT("Model parameters must be an object."));
@@ -130,7 +135,7 @@ public:
 		TArray<FWindow> Windows;
 		for (const auto& Pair : Items.Object()->Values)
 		{
-			const auto A=Items.At(Pair.Key);
+			const auto A=Items.At(UaiJson::Name(Pair.Key));
 			if (!Fields(A,{TEXT("range"),TEXT("keys"),TEXT("space"),TEXT("timing"),TEXT("handoff"),TEXT("model")})) return false;
 			FWindow W;
 			if (!Range(A.At(TEXT("range")),&Parent,W,Items.Object()->Values.Num()==1) || !Insert(A,W,Windows)) return false;
@@ -187,11 +192,11 @@ public:
 		TArray<FWindow> Windows;
 		for (const auto& Mode : C.Object()->Values)
 		{
-			const auto Group=C.At(Mode.Key);
+			const auto Group=C.At(UaiJson::Name(Mode.Key));
 			if (!Group.Object()) return Fail(Group,TEXT("Supply named time intervals."));
 			for (const auto& Entry : Group.Object()->Values)
 			{
-				const auto Span=Group.At(Entry.Key);
+				const auto Span=Group.At(UaiJson::Name(Entry.Key));
 				const bool Active=Mode.Key==TEXT("active");
 				if (Active ? !Fields(Span,{TEXT("range"),TEXT("actions")}) : !Fields(Span,{TEXT("range"),TEXT("source"),TEXT("rest"),TEXT("stiffness"),TEXT("model")})) return false;
 				FWindow SpanRange;
@@ -212,14 +217,15 @@ public:
 		const auto E=Root.At(TEXT("events"));
 		Events=E.Object();
 		if (E.Value && !Events) return Fail(E,TEXT("Supply a map of named display frames or exact ticks."));
-		if (Events && !BoneSource.Value) for (const auto& Event : Events->Values) { FFrameNumber T; if (!Time(Sequence,Event.Value,nullptr,T)) return Fail(E.At(Event.Key),TEXT("The event is not an exact sequence time.")); }
+		if (Events && !BoneSource.Value) for (const auto& Event : Events->Values) { FFrameNumber T; if (!Time(Sequence,Event.Value,nullptr,T)) return Fail(E.At(UaiJson::Name(Event.Key)),TEXT("The event is not an exact sequence time.")); }
 		const auto Targets=Root.At(TEXT("targets"));
 		if (!Targets.Object()) return Fail(Targets,TEXT("Supply a map of bound rig targets."));
 		if(!Targets.Object()->Values.IsEmpty() || (Root.At(TEXT("contacts")).Object() && !Root.At(TEXT("contacts")).Object()->Values.IsEmpty())) Discover(Sequence,Rigs);
 		for (const auto& Entry : Targets.Object()->Values)
 		{
-			const auto Target=Targets.At(Entry.Key);
-			const auto* Rig=Rigs.FindByPredicate([&](const auto& R){return R.Alias==Entry.Key;});
+			const FString& EntryName = UaiJson::Name(Entry.Key);
+			const auto Target=Targets.At(EntryName);
+			const auto* Rig=Rigs.FindByPredicate([&](const auto& R){return R.Alias==EntryName;});
 			if (!Rig) return Fail(Target,TEXT("Select a current target from the sequence's rig_control query."),TEXT("animation_rig_unresolved"));
 			if (!Fields(Target,{TEXT("range"),TEXT("controls"),TEXT("model")}) || !Model(Target.At(TEXT("model")),{TEXT("path"),TEXT("timing"),TEXT("follow")})) return false;
 			FWindow W;
@@ -228,16 +234,17 @@ public:
 			if (!Controls.Object()) return Fail(Controls,TEXT("Supply a map keyed by native control name."));
 			for (const auto& ControlEntry : Controls.Object()->Values)
 			{
-				const auto C=Controls.At(ControlEntry.Key);
+				const auto C=Controls.At(UaiJson::Name(ControlEntry.Key));
 				const auto* Native=Rig->Rig->GetHierarchy()->Find<FRigControlElement>(FRigElementKey(FName(*ControlEntry.Key),ERigElementType::Control));
 				if (!Native || !C.Object()) return Fail(C,TEXT("This control must be an existing native Rig control."),TEXT("animation_control_unresolved"));
 				TArray<FControlComponent> Actual;
 				for (auto* Section : Rig->Sections) Components(*Section,*Native,Actual);
 				for (const auto& Part : C.Object()->Values)
 				{
-					const auto* Channel=Actual.FindByPredicate([&](const auto& Item){return Item.Name==Part.Key;});
-					if (!Channel) return Fail(C.At(Part.Key),TEXT("This native control has no writable channel for the selected component."),TEXT("component_unavailable"));
-					if (!Component(C.At(Part.Key),*Rig,W,Channel->Axes.Num())) return false;
+					const FString& PartName = UaiJson::Name(Part.Key);
+					const auto* Channel=Actual.FindByPredicate([&](const auto& Item){return Item.Name==PartName;});
+					if (!Channel) return Fail(C.At(PartName),TEXT("This native control has no writable channel for the selected component."),TEXT("component_unavailable"));
+					if (!Component(C.At(PartName),*Rig,W,Channel->Axes.Num())) return false;
 				}
 			}
 		}
@@ -246,7 +253,7 @@ public:
 		if (!Contacts.Object()) return Fail(Contacts,TEXT("Supply named contacts."));
 		for (const auto& Pair : Contacts.Object()->Values)
 		{
-			const auto C=Contacts.At(Pair.Key); FWindow W;
+			const auto C=Contacts.At(UaiJson::Name(Pair.Key)); FWindow W;
 			if (!Fields(C,{TEXT("range"),TEXT("from"),TEXT("target"),TEXT("offset"),TEXT("arrival"),TEXT("lock")}) ||
 				!Range(C.At(TEXT("range")),nullptr,W) || !Reference(C.At(TEXT("from")),nullptr) || !Reference(C.At(TEXT("target")),nullptr)) return false;
 			const auto Lock=C.At(TEXT("lock"));

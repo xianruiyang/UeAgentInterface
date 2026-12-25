@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "Vertical/T208/UeAgentT208DataObjectTestTypes.h"
 #include "DomainAdapters/AssetDataSimpleEffect/UeAgentDataObjectEligibility.h"
@@ -26,7 +27,7 @@ TSharedPtr<FJsonObject> FindDataObjectProperty(const TSharedPtr<FJsonObject>& Ob
 	{
 		if (Field.Value->Type != EJson::Object) continue;
 		const auto Child = Field.Value->AsObject();
-		if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+		if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 		if (auto Found = FindDataObjectProperty(Child, Name)) return Found;
 	}
 	return nullptr;

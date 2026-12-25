@@ -1,4 +1,5 @@
 #include "DomainAdapters/Niagara/UeAgentNiagaraDomainMechanics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/ContentDiscovery/UeAgentReadOnlyCandidateBatch.h"
@@ -56,7 +57,7 @@ namespace UE::UAI::DomainAdapters::Niagara
 
 		TSharedPtr<FJsonValue> NiagaraField(const TSharedPtr<FJsonObject>& Object, const FString& Field)
 		{
-			const TSharedPtr<FJsonValue>* Value = Object.IsValid() ? Object->Values.Find(Field) : nullptr;
+			const TSharedPtr<FJsonValue>* Value = Object.IsValid() ? UaiJson::Find(Object->Values, Field) : nullptr;
 			return Value ? *Value : nullptr;
 		}
 
@@ -234,10 +235,11 @@ namespace UE::UAI::DomainAdapters::Niagara
 					ProviderExtension, TEXT("stages"), MakeShared<FJsonValueString>(TEXT("object")), Target));
 			}
 			ContentDiscovery::FReadOnlyCandidateBatch CandidateBatch;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& StagePair
+			for (const auto& StagePair
 				: (*Stages)->Values)
 			{
-				const FString StagePointer = NiagaraPointer(TEXT("/root/document/provider_extension/stages"), StagePair.Key);
+				const FString& StagePairName = UaiJson::Name(StagePair.Key);
+				const FString StagePointer = NiagaraPointer(TEXT("/root/document/provider_extension/stages"), StagePairName);
 				const TSharedPtr<FJsonObject> Stage =
 					StagePair.Value.IsValid()
 						? StagePair.Value->AsObject() : nullptr;
@@ -251,7 +253,7 @@ namespace UE::UAI::DomainAdapters::Niagara
 				{
 					if (!Stage.IsValid())
 						return Fail(OutError, NiagaraFieldFact(TEXT("niagara_domain_stage_target_invalid"),
-							TEXT("A Niagara stage must be an object."), StagePointer, *Stages, StagePair.Key,
+							TEXT("A Niagara stage must be an object."), StagePointer, *Stages, StagePairName,
 							MakeShared<FJsonValueString>(TEXT("object")), Target));
 					if (!StageTarget || !StageTarget->IsValid())
 						return Fail(OutError, NiagaraFieldFact(TEXT("niagara_domain_stage_target_invalid"),
@@ -283,13 +285,13 @@ namespace UE::UAI::DomainAdapters::Niagara
 						TEXT("Niagara stage modules must be a keyed object."), StagePointer + TEXT("/modules"),
 						Stage, TEXT("modules"), MakeShared<FJsonValueString>(TEXT("object")), Target));
 				}
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& ModulePair
+				for (const auto& ModulePair
 					: (*Modules)->Values)
 				{
 					const TSharedPtr<FJsonObject> Module =
 						ModulePair.Value.IsValid()
 							? ModulePair.Value->AsObject() : nullptr;
-					const FString ModulePointer = NiagaraPointer(StagePointer + TEXT("/modules"), ModulePair.Key);
+					const FString ModulePointer = NiagaraPointer(StagePointer + TEXT("/modules"), UaiJson::Name(ModulePair.Key));
 					const FString Pointer = ModulePointer + TEXT("/candidate");
 					TSharedPtr<FJsonObject> Candidate;
 					bool bPresent = false;
@@ -650,10 +652,11 @@ namespace UE::UAI::DomainAdapters::Niagara
 					FWorkspaceError EmitterErrors;
 					for (const auto& Entry : (*DesiredItems)->Values)
 					{
+						const FString& EntryName = UaiJson::Name(Entry.Key);
 						FWorkspaceError EmitterError;
 						auto ProjectEmitter = [&]() -> bool
 						{
-							const FString Pointer = NiagaraPointer(TEXT("/emitters"), Entry.Key);
+							const FString Pointer = NiagaraPointer(TEXT("/emitters"), EntryName);
 							auto EmitterFail = [&](UE::UAI::Contract::FDiagnostic Error, const FString& Field = FString())
 							{
 								return LocateFailure(EmitterError, MoveTemp(Error), UnitId, Pointer + Field);
@@ -681,7 +684,7 @@ namespace UE::UAI::DomainAdapters::Niagara
 							}
 							const TSharedRef<FJsonObject> Owner = MakeShared<FJsonObject>();
 							const TSharedRef<FJsonObject> OwnerTarget = MakeShared<FJsonObject>();
-							FString OwnerKey = Entry.Key;
+							FString OwnerKey = EntryName;
 							if (Operation == TEXT("create"))
 							{
 								FString SourcePath;
@@ -693,7 +696,7 @@ namespace UE::UAI::DomainAdapters::Niagara
 									return EmitterFail(NiagaraFieldFact(TEXT("niagara_semantic_emitter_source_required"),
 										TEXT("A new emitter requires a non-empty source asset path."), Pointer + TEXT("/source_asset_path"),
 										Row, TEXT("source_asset_path"), MakeShared<FJsonValueString>(TEXT("non-empty source asset path"))));
-								OwnerTarget->SetStringField(TEXT("emitter_name"), Entry.Key);
+								OwnerTarget->SetStringField(TEXT("emitter_name"), EntryName);
 							}
 							else if (Operation == TEXT("update") || Operation == TEXT("remove"))
 							{
@@ -724,8 +727,8 @@ namespace UE::UAI::DomainAdapters::Niagara
 								bool bSyncSource = Operation == TEXT("create") || Row->HasField(TEXT("source_sync_mode"));
 								for (const TCHAR* Field : {TEXT("source_asset_path"), TEXT("emitter_version")})
 								{
-									const TSharedPtr<FJsonValue>* Value = Row->Values.Find(Field);
-									const TSharedPtr<FJsonValue>* Previous = Captured ? (*Captured)->Values.Find(Field) : nullptr;
+									const TSharedPtr<FJsonValue>* Value = UaiJson::Find(Row->Values, Field);
+									const TSharedPtr<FJsonValue>* Previous = Captured ? UaiJson::Find((*Captured)->Values, Field) : nullptr;
 									if (Value)
 									{
 										if (!Previous) bSyncSource = true;
@@ -741,7 +744,7 @@ namespace UE::UAI::DomainAdapters::Niagara
 								}
 								for (const TCHAR* Field : {TEXT("enabled"), TEXT("source_asset_path"), TEXT("source_sync_mode"), TEXT("emitter_version")})
 								{
-									const TSharedPtr<FJsonValue>* Value = Row->Values.Find(Field);
+									const TSharedPtr<FJsonValue>* Value = UaiJson::Find(Row->Values, Field);
 									if (Value && (FString(Field) == TEXT("enabled") || bSyncSource)) Owner->SetField(Field, *Value);
 								}
 							}
@@ -781,7 +784,8 @@ namespace UE::UAI::DomainAdapters::Niagara
 							Before, TEXT("user_parameters"), MakeShared<FJsonValueString>(TEXT("object"))), UnitId);
 					for (const auto& Entry : (*DesiredItems)->Values)
 					{
-						const FString Pointer = NiagaraPointer(TEXT("/user_parameters"), Entry.Key);
+						const FString& EntryName = UaiJson::Name(Entry.Key);
+						const FString Pointer = NiagaraPointer(TEXT("/user_parameters"), EntryName);
 						if (!Entry.Value.IsValid() || Entry.Value->Type != EJson::Object)
 							return SemanticFail(NiagaraFact(TEXT("niagara_semantic_user_parameter_invalid"),
 								TEXT("The user parameter item must be an object."), Pointer,
@@ -801,7 +805,7 @@ namespace UE::UAI::DomainAdapters::Niagara
 								UnitId, Pointer, Difference)) return false;
 							if (Difference.bEquivalent) continue;
 						}
-						FString Name = Entry.Key;
+						FString Name = EntryName;
 						if (Operation == TEXT("update") || Operation == TEXT("remove"))
 						{
 							FString BoundId;
@@ -823,7 +827,7 @@ namespace UE::UAI::DomainAdapters::Niagara
 						else
 						{
 							for (const TCHAR* Field : {TEXT("type"), TEXT("value"), TEXT("has_value")})
-								if (const auto* Value = Row->Values.Find(Field)) Parameter->SetField(Field, *Value);
+								if (const auto* Value = UaiJson::Find(Row->Values, Field)) Parameter->SetField(Field, *Value);
 						}
 						Workspace.AttachInlinePropertySources(UnitId, Pointer, *Parameter);
 						if (!OutUserParameters.IsValid()) OutUserParameters = MakeShared<FJsonObject>();
@@ -852,8 +856,8 @@ namespace UE::UAI::DomainAdapters::Niagara
 					for (const TCHAR* Field : {TEXT("name"), TEXT("event_index")})
 					{
 						const FString Pointer = NiagaraPointer(FString(), Field);
-						const auto* Value = Event->Values.Find(Field);
-						const auto* Captured = Before->Values.Find(Field);
+						const auto* Value = UaiJson::Find(Event->Values, Field);
+						const auto* Captured = UaiJson::Find(Before->Values, Field);
 						if (!Value || !Captured)
 							return SemanticFail(DifferenceDiagnostic(TEXT("niagara_semantic_event_identity_read_only"),
 								TEXT("The event identity field must be present in both the desired and captured event."),
@@ -1125,7 +1129,8 @@ namespace UE::UAI::DomainAdapters::Niagara
 				bool bStageFieldError = false;
 				for (const auto& Entry : DesiredModules->Values)
 				{
-					const FString ModulePointer = NiagaraPointer(TEXT("/modules"), Entry.Key);
+					const FString& EntryName = UaiJson::Name(Entry.Key);
+					const FString ModulePointer = NiagaraPointer(TEXT("/modules"), EntryName);
 					if (!Entry.Value.IsValid() || Entry.Value->Type != EJson::Object)
 						return SemanticFail(NiagaraFact(TEXT("niagara_semantic_module_invalid"),
 							TEXT("The stage module item must be an object."), ModulePointer,
@@ -1152,8 +1157,8 @@ namespace UE::UAI::DomainAdapters::Niagara
 							|| Field.Key == TEXT("inputs") || Field.Key == TEXT("assignment_targets")
 							|| Field.Key == TEXT("module_kind") || Field.Key == TEXT("operation")) continue;
 						if (Operation == TEXT("create") && Field.Key == TEXT("id")) continue;
-						const TSharedPtr<FJsonValue>* BeforeValue = BeforeField ? (*BeforeField)->Values.Find(Field.Key) : nullptr;
-						const FString Pointer = NiagaraPointer(ModulePointer, Field.Key);
+						const TSharedPtr<FJsonValue>* BeforeValue = BeforeField ? UaiJson::Find((*BeforeField)->Values, Field.Key) : nullptr;
+						const FString Pointer = NiagaraPointer(ModulePointer, UaiJson::Name(Field.Key));
 						StateSemantic::CanonicalJson::FValueComparison Difference;
 						if (!CompareValues(BeforeValue ? *BeforeValue : nullptr, Field.Value, StageId, Pointer, Difference)) return false;
 						if (!BeforeValue || !Difference.bEquivalent)
@@ -1210,7 +1215,7 @@ namespace UE::UAI::DomainAdapters::Niagara
 					Module->RemoveField(TEXT("name"));
 					if (Module->HasField(TEXT("candidate"))) Module->RemoveField(TEXT("script_asset_path"));
 					Workspace.AttachInlinePropertySources(StageId,
-						TEXT("/modules/") + PointerToken(Entry.Key), *Module, TEXT("name"));
+						TEXT("/modules/") + PointerToken(EntryName), *Module, TEXT("name"));
 					Modules->SetObjectField(Entry.Key, Module);
 				}
 				if (bStageFieldError) continue;
@@ -1294,8 +1299,8 @@ namespace UE::UAI::DomainAdapters::Niagara
 						MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)), DynamicUnit->GetUnitId());
 				if (!ProjectValues(*BeforeDynamicUnit, BeforeDynamic)) return false;
 				for (const TCHAR* Field : {TEXT("name"), TEXT("input_name")}) {
-					const auto* Value = Dynamic->Values.Find(Field);
-					const auto* Captured = BeforeDynamic->Values.Find(Field);
+					const auto* Value = UaiJson::Find(Dynamic->Values, Field);
+					const auto* Captured = UaiJson::Find(BeforeDynamic->Values, Field);
 					const FString Pointer = NiagaraPointer(FString(), Field);
 					if (!Value || !Captured)
 						return SemanticFail(DifferenceDiagnostic(TEXT("niagara_semantic_dynamic_input_identity_read_only"),

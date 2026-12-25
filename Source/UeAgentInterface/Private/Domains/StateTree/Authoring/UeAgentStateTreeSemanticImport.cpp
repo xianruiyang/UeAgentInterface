@@ -1,4 +1,5 @@
 #include "Domains/StateTree/Authoring/UeAgentStateTreeDocument.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -37,7 +38,8 @@ namespace UeAgentStateTreeAuthoring
 	{
 		bool BuildNewItem(UStateTree& Target, const FString& Key, const TSharedPtr<FJsonObject>& Source,
 			TSharedPtr<FJsonObject>& Item, TSharedPtr<FJsonObject>& Parameters, UE::UAI::HjsonWorkspace::FWorkspaceError& Error,
-			const UE::UAI::HjsonWorkspace::FHjsonNode* InitialCategorySource)
+			const UE::UAI::HjsonWorkspace::FHjsonNode* InitialCategorySource,
+			const UE::UAI::QueryOwners::AiBehavior::FAiBehaviorCandidateContext* PlacementContext = nullptr)
 		{
 			using namespace UE::UAI;
 			const FString RowPointer = TEXT("/tree_items/") + HjsonWorkspace::EscapeJsonPointerSegment(Key);
@@ -68,8 +70,9 @@ namespace UeAgentStateTreeAuthoring
 				if (bGlobal || (Source->TryGetStringField(TEXT("parent"), Parent) && FGuid::Parse(Parent, Context.StateTreeParentId)))
 					Context.AttachmentKind = Placement;
 			}
+			if (PlacementContext) Context = *PlacementContext;
 			auto InitialSelection = Selector.Select;
-			if (Placement == TEXT("property_function")) InitialSelection.Remove(TEXT("output"));
+			if (!PlacementContext && Placement == TEXT("property_function")) InitialSelection.Remove(TEXT("output"));
 			if (!QueryOwners::AiBehavior::TryResolveAiBehaviorCandidate(Target, Selector.Name, FString(), Candidate, Failure, InitialSelection, Context))
 			{ auto Detail = UeAgentAuthoringDiagnostics::CandidateFailure(Failure.Code, Selector.Name, Target.GetPathName(), TEXT("StateTree"), TEXT("ai.behavior.candidates"), Failure);
 				UeAgentAuthoringDiagnostics::PrefixDocumentFailure(Detail, CandidatePointer);
@@ -109,6 +112,88 @@ namespace UeAgentStateTreeAuthoring
 				LoadObject<UStruct>(nullptr, *Candidate.PayloadType), Placement, Item, Parameters, Error,
 				Categories ? *Categories : nullptr, InitialCategorySource);
 		}
+	}
+
+	bool BuildDraftTreeItem(UStateTree& Tree, const FString& Key, const TSharedPtr<FJsonObject>& Source,
+		const FGuid& Receiver, const FString& Field, const FString& Output, TSharedPtr<FJsonObject>& Item,
+		TSharedPtr<FJsonObject>& Parameters, UE::UAI::Contract::FDiagnostic& Diagnostic)
+	{
+		UE::UAI::HjsonWorkspace::FWorkspaceError Error;
+		UE::UAI::QueryOwners::AiBehavior::FAiBehaviorCandidateContext Context;
+		Context.AttachmentKind = TEXT("property_function");
+		Context.StateTreeParentId = Receiver;
+		Context.TargetPath = Field;
+		Context.FunctionOutput = Output;
+		if (BuildNewItem(Tree, Key, Source, Item, Parameters, Error, nullptr,
+			Receiver.IsValid() && !Field.IsEmpty() ? &Context : nullptr)) return true;
+		Diagnostic = Error.GetDiagnostic();
+		return false;
+	}
+
+	bool UpdateDraftBindingPaths(const TSharedPtr<FJsonObject>& Item, const TSharedPtr<FJsonObject>& Prior,
+		bool& bChanged, UE::UAI::Contract::FDiagnostic& Diagnostic)
+	{
+		for (const TCHAR* Side : {TEXT("source"), TEXT("target")})
+		{
+			const FString Field = FString(Side) + TEXT("_path");
+			FString Owner, Name;
+			FGuid Id;
+			if (!Item->TryGetStringField(Side, Owner) || !FGuid::Parse(Owner, Id) || !Item->TryGetStringField(Field, Name))
+			{
+				Diagnostic = UE::UAI::Contract::FDiagnostic::Failure(TEXT("state_tree_binding_endpoint_invalid"),
+					TEXT("A binding requires both item aliases and their property paths."), TEXT("binding_resolve"));
+				return false;
+			}
+			if (Prior && Prior->GetStringField(Side) == Owner && Prior->GetStringField(Field) == Name) continue;
+			bChanged = true;
+			FPropertyBindingPath Path(Id);
+			if (!Path.FromString(Name))
+			{
+				Diagnostic = UE::UAI::Contract::FDiagnostic::Failure(TEXT("state_tree_binding_path_invalid"),
+					FString::Printf(TEXT("Invalid %s on this StateTree binding."), *Field), TEXT("binding_resolve"));
+				return false;
+			}
+			Item->SetField(Field + TEXT("_state"), UeAgentPropertyValueCodec::EncodeStructValue(
+				FPropertyBindingPath::StaticStruct(), &Path, nullptr, {}));
+		}
+		return true;
+	}
+
+	// Resolve after all owners, including new property functions, exist. FromString alone
+	// cannot know whether a segment dereferences an instanced struct or an ordinary field.
+	bool ResolveDraftBindings(UStateTree& Tree, const TSharedPtr<FJsonValue>& Document,
+		const TMap<FString,FString>& Changed, FString& Key, UE::UAI::Contract::FDiagnostic& Diagnostic)
+	{
+		Key = Changed.CreateConstIterator().Key();
+		TStrongObjectPtr<UStateTree> Proposed(DuplicateObject<UStateTree>(&Tree, GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStateTree::StaticClass(), TEXT("StateTreeBindingValidation"))));
+		if (!InitializeTreeAuthoringPreview(Tree, *Proposed, Diagnostic)
+			|| !ApplyTreeDocument(*Proposed, Document, Diagnostic)) return false;
+		auto* Data = CastChecked<UStateTreeEditorData>(Proposed->EditorData);
+		const auto Items = Document->AsObject()->GetObjectField(TEXT("items"));
+		for (const auto& Pair : Changed)
+		{
+			Key = Pair.Key;
+			const auto Item = Items->GetObjectField(Pair.Value);
+			for (const TCHAR* Side : {TEXT("source_path_state"),TEXT("target_path_state")})
+			{
+				FPropertyBindingPath Path;
+				if (!UeAgentPropertyValueCodec::DecodeStructValue(FPropertyBindingPath::StaticStruct(),
+					Item->TryGetField(Side), &Path, Diagnostic)) return false;
+				FPropertyBindingDataView View;
+				FString Detail;
+				if (!Data->GetBindingDataViewByID(Path.GetStructID(), View) || !Path.UpdateSegmentsFromValue(View, &Detail))
+				{
+					Diagnostic = UE::UAI::Contract::FDiagnostic::Failure(TEXT("state_tree_binding_path_invalid"),
+						Detail.IsEmpty() ? TEXT("The binding path does not resolve on the selected endpoint.") : Detail,
+						TEXT("binding_resolve"));
+					return false;
+				}
+				Item->SetField(Side, UeAgentPropertyValueCodec::EncodeStructValue(
+					FPropertyBindingPath::StaticStruct(), &Path, nullptr, {}));
+			}
+		}
+		return true;
 	}
 
 	bool BuildTreeItemDefaults(UStateTree& Target, const FString& Key, const FString& Kind,
@@ -364,7 +449,8 @@ namespace UeAgentStateTreeAuthoring
 		int32 NewBindingCount = 0;
 		for (const auto& Row : RowsValue->AsObject()->Values)
 		{
-			SourcePointer = TEXT("/tree_items/") + HjsonWorkspace::EscapeJsonPointerSegment(Row.Key);
+			const FString& RowName = UaiJson::Name(Row.Key);
+			SourcePointer = TEXT("/tree_items/") + HjsonWorkspace::EscapeJsonPointerSegment(RowName);
 			if (!Row.Value.IsValid() || Row.Value->Type != EJson::Object) return Fail(TEXT("state_tree_semantic_item_invalid"), FString(), TEXT("Each StateTree item must be an object."), Row.Value, MakeShared<FJsonValueString>(TEXT("object")));
 			const auto Source = Row.Value->AsObject();
 			FString Operation, Id;
@@ -378,11 +464,11 @@ namespace UeAgentStateTreeAuthoring
 			if (Operation == TEXT("create"))
 			{
 				TSharedPtr<FJsonObject> Parameters;
-				if (!BuildNewItem(Tree, Row.Key, Source, Item, Parameters, Error,
+				if (!BuildNewItem(Tree, RowName, Source, Item, Parameters, Error,
 					Prepared.GetWorkspace()->FindValueNode(TreeUnit->GetUnitId(), TEXT("/tree_items/")
-						+ HjsonWorkspace::EscapeJsonPointerSegment(Row.Key) + TEXT("/categories")))) return FailDiagnostic(Error.GetDiagnostic());
+						+ HjsonWorkspace::EscapeJsonPointerSegment(RowName) + TEXT("/categories")))) return FailDiagnostic(Error.GetDiagnostic());
 				Id = Item->GetStringField(TEXT("id"));
-				NativeByNewKey.Add(Row.Key, Id);
+				NativeByNewKey.Add(RowName, Id);
 				if (Item->GetStringField(TEXT("kind")) == TEXT("binding"))
 				{
 					Item->SetNumberField(TEXT("index"), CastChecked<UStateTreeEditorData>(Tree.EditorData)->EditorBindings.GetNumBindings() + NewBindingCount++);
@@ -390,10 +476,10 @@ namespace UeAgentStateTreeAuthoring
 				}
 				if (Parameters) Desired->SetObjectField(Parameters->GetStringField(TEXT("id")), Parameters);
 			}
-			else if (!Existing->TryGetObjectField(Id, Previous)) return Fail(TEXT("state_tree_semantic_existing_item_missing"), TEXT("id"), TEXT("The edited StateTree item is no longer present in the native tree."), MakeShared<FJsonValueString>(Row.Key));
+			else if (!Existing->TryGetObjectField(Id, Previous)) return Fail(TEXT("state_tree_semantic_existing_item_missing"), TEXT("id"), TEXT("The edited StateTree item is no longer present in the native tree."), MakeShared<FJsonValueString>(RowName));
 			else Item = UeAgentAuthoringState::CloneCanonicalValue(MakeShared<FJsonValueObject>(*Previous))->AsObject();
 			if (Desired->HasField(Id)) return Fail(TEXT("state_tree_semantic_item_duplicate"), FString(), TEXT("The same native StateTree item is addressed by more than one authored row."));
-			SourceKeyByNativeId.Add(Id, Row.Key);
+			SourceKeyByNativeId.Add(Id, RowName);
 			for (const TCHAR* Field : {TEXT("kind"), TEXT("placement"), TEXT("source_type")})
 				if (const auto Value = Source->TryGetField(Field))
 					if (UeAgentAuthoringState::MakeStableCanonicalValueKey(Value)
@@ -434,8 +520,8 @@ namespace UeAgentStateTreeAuthoring
 			for (const TCHAR* Field : {TEXT("parent"), TEXT("target"), TEXT("source"), TEXT("linked_state"), TEXT("color_ref")})
 				if (const auto Value = Row.Value->AsObject()->TryGetField(Field); Value && Value->Type == EJson::Object)
 				{
-					SourcePointer = SourceKeyByNativeId.Contains(Row.Key)
-						? TEXT("/tree_items/") + HjsonWorkspace::EscapeJsonPointerSegment(SourceKeyByNativeId.FindChecked(Row.Key)) : TEXT("/tree_items");
+					SourcePointer = SourceKeyByNativeId.Contains(UaiJson::Name(Row.Key))
+						? TEXT("/tree_items/") + HjsonWorkspace::EscapeJsonPointerSegment(SourceKeyByNativeId.FindChecked(UaiJson::Name(Row.Key))) : TEXT("/tree_items");
 					FString Key;
 					if (!Value->AsObject()->TryGetStringField(TEXT("new_item"), Key) || !NativeByNewKey.Contains(Key))
 						return Fail(TEXT("state_tree_semantic_new_reference_unresolved"), Field, TEXT("The new_item reference does not identify an item created by this import."), Value->AsObject()->TryGetField(TEXT("new_item")), MakeShared<FJsonValueString>(TEXT("created item key")));
@@ -510,7 +596,7 @@ namespace UeAgentStateTreeAuthoring
 						for (const auto& Field : (*NewFields)->Values)
 							if (UeAgentAuthoringState::MakeStableCanonicalValueKey(Field.Value)
 								!= UeAgentAuthoringState::MakeStableCanonicalValueKey((*OldFields)->TryGetField(Field.Key)))
-								Fields.Add(MakeShared<FJsonValueString>(Field.Key));
+								Fields.Add(MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)));
 						const auto Edit = MakeShared<FJsonObject>();
 						Edit->SetArrayField(TEXT("fields"), Fields);
 						Edit->SetBoolField(TEXT("schema"),

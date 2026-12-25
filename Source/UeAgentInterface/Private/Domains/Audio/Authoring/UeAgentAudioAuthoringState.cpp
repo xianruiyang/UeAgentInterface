@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Audio/Authoring/UeAgentAudioAuthoringState.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
@@ -20,7 +21,7 @@ void RemoveMetaSoundNativeNodeIdentity(
       !Nodes->IsValid())
     return;
   TMap<FString, FString> AliasByNativeNodeId;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : (*Nodes)->Values) {
+  for (const auto& Pair : (*Nodes)->Values) {
     const TSharedPtr<FJsonObject> Node =
         Pair.Value.IsValid() && Pair.Value->Type == EJson::Object
             ? Pair.Value->AsObject()
@@ -28,7 +29,7 @@ void RemoveMetaSoundNativeNodeIdentity(
     FString NativeId;
     if (Node.IsValid() && Node->TryGetStringField(TEXT("id"), NativeId) &&
         !NativeId.IsEmpty())
-      AliasByNativeNodeId.Add(NativeId, Pair.Key);
+      AliasByNativeNodeId.Add(NativeId, UaiJson::Name(Pair.Key));
     if (Node.IsValid())
       Node->RemoveField(TEXT("id"));
   }
@@ -36,7 +37,7 @@ void RemoveMetaSoundNativeNodeIdentity(
   if (!Document->TryGetObjectField(TEXT("edges"), Edges) || !Edges ||
       !Edges->IsValid())
     return;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : (*Edges)->Values) {
+  for (const auto& Pair : (*Edges)->Values) {
     const TSharedPtr<FJsonObject> Edge =
         Pair.Value.IsValid() && Pair.Value->Type == EJson::Object
             ? Pair.Value->AsObject()

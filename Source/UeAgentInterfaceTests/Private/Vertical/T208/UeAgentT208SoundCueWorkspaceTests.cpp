@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "EdGraph/EdGraphNode.h"
@@ -166,12 +167,13 @@ bool FUeAgentT208SoundCueWorkspaceTest::RunTest(const FString &) {
   const FString MixerAlias = References->GetStringField(TEXT("root"));
   FString FirstAlias, SecondAlias;
   for (const auto &Pair : Nodes->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     const auto Node = Pair.Value->AsObject();
     const TSharedPtr<FJsonObject> *Position = nullptr;
     double X = 0;
     if (Node->TryGetObjectField(TEXT("pos"), Position) && Position && Position->IsValid() && (*Position)->TryGetNumberField(TEXT("x"), X)) {
-      if (X == 128) FirstAlias = Pair.Key;
-      if (X == 256) SecondAlias = Pair.Key;
+      if (X == 128) FirstAlias = PairName;
+      if (X == 256) SecondAlias = PairName;
     }
   }
   if (!TestTrue(TEXT("ordinary workspace exposes existing node aliases"), !MixerAlias.IsEmpty() && !FirstAlias.IsEmpty() && !SecondAlias.IsEmpty())) return false;

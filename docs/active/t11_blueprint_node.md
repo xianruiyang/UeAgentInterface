@@ -2,6 +2,24 @@
 
 Use the Blueprint draft's graph file or an existing drag-from pin as the query location. A selected native action provides an entry and the collection to receive it.
 
+When resolution fails, the recovery hint uses the active successor from the
+command lifecycle policy. A failed selection with native alternatives exposes
+them in the draft issue's `choices` and in `diagnostic.choose`. A candidate
+that is unique within a batch can be addressed by its draft file and key.
+If a pending node fails menu selection, query the graph's `nodes` collection
+to get a replacement without committing or removing the draft. The recovery
+menu uses the proposed declarations and components without pending graph
+edits. A drag-from query still requires the real proposed pin and its type.
+Checking and applying the draft always validate all edits.
+
+When a name alone is ambiguous, the draft importer tries the graph's incoming
+links and literal input names against the native action templates. It only
+selects a unique matching identity among supported call/operator templates.
+Explicit selectors take precedence. With insufficient evidence, select one
+complete choice from the diagnostic. The canonical field is `candidate.select`.
+The draft also accepts that one choice as `candidate.choose` or row `choose`.
+Conflicting choices and lists of alternatives cannot select an entry.
+
 ```python
 position = {"root": draft, "file": graph_file, "key": ["nodes"]}
 menu = client.asset.find(at=position, want="addable", text="If Then Else", template=True)
@@ -10,6 +28,26 @@ row = next(item for item in menu.payload["items"] if "entry" in item)
 ```
 
 Merge `row["entry"]` into the collection at `row["into"]`, then call `client.asset.apply([draft])`. For a drag-from menu extend the key to `["nodes", node, "outputs", pin]` or its input counterpart. The returned template preserves that context. Query the graph again after committing a newly declared graph.
+
+On first apply, factory-created default nodes are matched against the actual
+graph by class and stable event identity. Temporary preview GUIDs cannot
+identify those nodes in the saved asset. An existing graph keeps native GUIDs.
+
+Component-bound candidates come from reflected delegates. When a name has
+multiple owners, use the returned `select.component_name`. The executor
+resolves both properties on the current Blueprint class, spawns the native
+bound event in the selected graph, and checks that the new node belongs to
+that graph. Errors identify the draft node and selected action. Ordinary
+menu candidates retain their native action and bindings.
+
+In UE 5.9, exact background node names can limit native palette construction
+to matching static functions, plain node classes and asset spawners. Selection
+still uses the graph's filter, semantic name and requested selectors. A pin
+query, broad lookup or uncertain spawner uses the full applicable menu.
+
+Numeric defaults are compared as typed values. K2 can keep editor spellings
+such as `.3` on a real pin. The expected and observed snapshots serialize
+that value as a valid JSON number without changing the stored pin text.
 
 ## Earlier workspace format and native selection details
 

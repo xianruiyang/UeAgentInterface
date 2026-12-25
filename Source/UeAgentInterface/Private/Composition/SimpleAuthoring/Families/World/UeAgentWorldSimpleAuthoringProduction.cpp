@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/Families/World/UeAgentWorldSimpleAuthoringProduction.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentContractJson.h"
 
 #include "Components/SceneComponent.h"
@@ -228,7 +229,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::World
 			const FString& Expected, const FString& Path = FString())
 		{
 			return JsonValueFailure(Path.IsEmpty() ? Field : Path,
-				Object.IsValid() ? Object->Values.FindRef(Field) : nullptr, Expected);
+				Object.IsValid() ? UaiJson::FindRef(Object->Values, Field) : nullptr, Expected);
 		}
 
 		FDiagnostic MissingProfile(const FUeAgentDescriptorIdentity& Identity)
@@ -442,9 +443,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::World
 						TPair<
 							FString,
 							FUeAgentCanonicalValueRef>> Items;
-					for (const TPair<
-						FString,
-						TSharedPtr<FJsonValue>>& Pair
+					for (const auto& Pair
 						: JsonValue->AsObject()->Values)
 					{
 						FUeAgentCanonicalValuePtr CanonicalItem;
@@ -453,12 +452,12 @@ namespace UE::UAI::Composition::SimpleAuthoring::World
 								Resources,
 								CanonicalItem,
 								OutError,
-								Path + TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))))
+								Path + TEXT("/") + UaiJson::Name(Pair.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))))
 						{
 							return false;
 						}
 						Items.Emplace(
-							Pair.Key,
+							UaiJson::Name(Pair.Key),
 							CanonicalItem.ToSharedRef());
 					}
 					return Complete(FUeAgentCanonicalValue::TryObject(
@@ -2554,7 +2553,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::World
 							};
 					if (Selectors.IsEmpty())
 					{
-						const auto Raw = Payload->Values.FindRef(TEXT("target_refs"));
+						const auto Raw = UaiJson::FindRef(Payload->Values, TEXT("target_refs"));
 						OutError = Raw.IsValid() && Raw->Type == EJson::Array && !Raw->AsArray().IsEmpty()
 							? JsonValueFailure(TEXT("target_refs/0"), Raw->AsArray()[0], TEXT("nonempty reference string; no usable selectors were read"))
 							: JsonFieldFailure(Payload, TEXT("target_refs"), TEXT("array containing at least one nonempty reference"));
@@ -2617,7 +2616,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::World
 							};
 					if (Selectors.IsEmpty())
 					{
-						const auto Raw = Payload->Values.FindRef(TEXT("target_refs"));
+						const auto Raw = UaiJson::FindRef(Payload->Values, TEXT("target_refs"));
 						OutError = Raw.IsValid() && Raw->Type == EJson::Array && !Raw->AsArray().IsEmpty()
 							? JsonValueFailure(TEXT("target_refs/0"), Raw->AsArray()[0], TEXT("nonempty reference string; no usable selectors were read"))
 							: JsonFieldFailure(Payload, TEXT("target_refs"), TEXT("array containing at least one nonempty reference"));
@@ -2734,7 +2733,7 @@ namespace UE::UAI::Composition::SimpleAuthoring::World
 							};
 					if (Selectors.IsEmpty())
 					{
-						const auto Raw = Payload->Values.FindRef(TEXT("subject_refs"));
+						const auto Raw = UaiJson::FindRef(Payload->Values, TEXT("subject_refs"));
 						OutError = Raw.IsValid() && Raw->Type == EJson::Array && !Raw->AsArray().IsEmpty()
 							? JsonValueFailure(TEXT("subject_refs/0"), Raw->AsArray()[0], TEXT("nonempty reference string; no usable selectors were read"))
 							: JsonFieldFailure(Payload, TEXT("subject_refs"), TEXT("array containing at least one nonempty reference"));

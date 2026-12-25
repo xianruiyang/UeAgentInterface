@@ -1,4 +1,8 @@
 #include "Utilities/AuthoringCore/UeAgentMovieSceneAuthoring.h"
+#include "Utilities/AuthoringCore/UeAgentMovieSceneBindingName.h"
+#include "Utilities/AuthoringCore/UeAgentPreparedPossessable.h"
+#include "Misc/EngineVersionComparison.h"
+#include "UeAgentJsonFields.h"
 #include "Core/StateSemantic/UeAgentStateSemantic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentMovieSceneScalarChannel.h"
@@ -258,7 +262,7 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 
 		// MovieSceneTools initializes this native context from the leaf property.
 		// Asset authoring has no ISequencer; it uses the same public track setters.
-		bool InitializePropertyContext(UMovieSceneTrack& Track, const FProperty& Property)
+		UClass* PropertyTrackOverride(const FProperty& Property)
 		{
 			// Property editors match their exact track type. Inheritance alone does
 			// not make a global/specialized track a property animator (Fade/Slomo).
@@ -270,34 +274,43 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 				Override = UClass::TryFindTypeSlow<UClass>(OverrideName);
 				if (!Override) Override = LoadObject<UClass>(nullptr, *OverrideName);
 			}
-			if (Override && Track.GetClass() != Override) return false;
+			return Override;
+		}
+
+		// Discovery asks the same compatibility question as creation, without
+		// constructing a transient track or writing to its default object.
+		bool PropertyTrackContext(UClass* TrackClass, const FProperty& Property, UClass* Override,
+			UMovieSceneTrack* Track = nullptr)
+		{
+			if (Override && TrackClass != Override) return false;
 			auto Matches = [&](UClass* NativePropertyTrack) {
-				return Track.GetClass() == NativePropertyTrack
-					|| (Override == Track.GetClass() && Override->IsChildOf(NativePropertyTrack));
+				return TrackClass == NativePropertyTrack
+					|| (Override == TrackClass && Override->IsChildOf(NativePropertyTrack));
 			};
 			const auto* Struct = CastField<FStructProperty>(&Property);
 			const FName Type = Struct ? Struct->Struct->GetFName() : NAME_None;
 			if (Matches(UMovieSceneFloatVectorTrack::StaticClass()))
 			{
-				auto* Vector = CastChecked<UMovieSceneFloatVectorTrack>(&Track);
 				const int32 Dimensions = Type == NAME_Vector2f ? 2 : Type == NAME_Vector3f ? 3 : Type == NAME_Vector4f ? 4 : 0;
 				if (!Dimensions) return false;
-				Vector->SetNumChannelsUsed(Dimensions); return true;
+				if (Track) CastChecked<UMovieSceneFloatVectorTrack>(Track)->SetNumChannelsUsed(Dimensions);
+				return true;
 			}
 			if (Matches(UMovieSceneDoubleVectorTrack::StaticClass()))
 			{
-				auto* Vector = CastChecked<UMovieSceneDoubleVectorTrack>(&Track);
 				const int32 Dimensions = Type == NAME_Vector2D ? 2
 					: (Type == NAME_Vector || Type == NAME_Vector3d) ? 3
 					: (Type == NAME_Vector4 || Type == NAME_Vector4d) ? 4 : 0;
 				if (!Dimensions) return false;
-				Vector->SetNumChannelsUsed(Dimensions); return true;
+				if (Track) CastChecked<UMovieSceneDoubleVectorTrack>(Track)->SetNumChannelsUsed(Dimensions);
+				return true;
 			}
 			if (Matches(UMovieSceneObjectPropertyTrack::StaticClass()))
 			{
-				auto* ObjectTrack = CastChecked<UMovieSceneObjectPropertyTrack>(&Track);
 				const auto* Object = CastField<FObjectPropertyBase>(&Property);
 				if (!Object) return false;
+				if (!Track) return true;
+				auto* ObjectTrack = CastChecked<UMovieSceneObjectPropertyTrack>(Track);
 				ObjectTrack->PropertyClass = Object->PropertyClass;
 				if (const auto* Class = CastField<FClassProperty>(Object); Class && Object->HasAllPropertyFlags(CPF_UObjectWrapper))
 				{ ObjectTrack->PropertyClass = Class->MetaClass; ObjectTrack->bClassProperty = true; }
@@ -305,9 +318,8 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 			}
 			if (Matches(UMovieSceneByteTrack::StaticClass()))
 			{
-				auto* Byte = CastChecked<UMovieSceneByteTrack>(&Track);
-				if (const auto* Enum = CastField<FEnumProperty>(&Property)) { Byte->SetEnum(Enum->GetEnum()); return true; }
-				if (const auto* NativeByte = CastField<FByteProperty>(&Property)) { Byte->SetEnum(NativeByte->Enum); return true; }
+				if (const auto* Enum = CastField<FEnumProperty>(&Property)) { if (Track) CastChecked<UMovieSceneByteTrack>(Track)->SetEnum(Enum->GetEnum()); return true; }
+				if (const auto* NativeByte = CastField<FByteProperty>(&Property)) { if (Track) CastChecked<UMovieSceneByteTrack>(Track)->SetEnum(NativeByte->Enum); return true; }
 				return false;
 			}
 			if (Matches(UMovieSceneFloatTrack::StaticClass())) return Property.IsA<FFloatProperty>();
@@ -322,14 +334,14 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 			// A native metadata-selected animator need not inherit a scalar track
 			// (Visibility derives directly from PropertyTrack). The property owns
 			// this association; do not replace it with another UAI class list.
-			return Override == Track.GetClass() && ScalarChannel::HasRequiredSectionContext(Track);
+			return Override == TrackClass && ScalarChannel::HasRequiredSectionContext(
+				Track ? *Track : *TrackClass->GetDefaultObject<UMovieSceneTrack>());
 		}
 
-		struct FTrackClassCandidate
+		bool InitializePropertyContext(UMovieSceneTrack& Track, const FProperty& Property)
 		{
-			ContentDiscovery::FNameSelectionEntry Selection;
-			TStrongObjectPtr<UClass> Class;
-		};
+			return PropertyTrackContext(Track.GetClass(), Property, PropertyTrackOverride(Property), &Track);
+		}
 
 		bool IsComponentTransformContext(const UObject* Object, const FString& Path)
 		{
@@ -337,36 +349,50 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 				MovieSceneHelpers::SceneComponentFromRuntimeObject(const_cast<UObject*>(Object)) != nullptr;
 		}
 
+		constexpr EClassFlags ExcludedTrackFlags = CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists;
+
+		bool AllowsTrack(const UMovieScene& Scene, UClass* Class, const FProperty* Property, UClass* Override)
+		{
+			if (!Class->IsChildOf(UMovieSceneTrack::StaticClass()) || Class->HasAnyClassFlags(ExcludedTrackFlags)
+				|| !Scene.IsTrackClassAllowed(Class)) return false;
+			const auto* Sequence = Scene.GetTypedOuter<UMovieSceneSequence>();
+			if (Sequence && Sequence->IsTrackSupported(Class) == ETrackSupport::NotSupported) return false;
+			return Property ? PropertyTrackContext(Class, *Property, Override)
+				: ScalarChannel::HasRequiredSectionContext(*Class->GetDefaultObject<UMovieSceneTrack>());
+		}
+
 		bool CollectTrackClasses(const UMovieScene& Scene, const FProperty* Property,
-			TArray<FTrackClassCandidate>& Result, UE::UAI::Contract::FDiagnostic& OutError)
+			TArray<ContentDiscovery::FNameSelectionEntry>& Result, UE::UAI::Contract::FDiagnostic& OutError,
+			const FString& Query = FString(), bool bVirtualTransform = false)
 		{
 			Result.Reset();
-			TArray<TStrongObjectPtr<UClass>> LoadedClasses;
-			if (!ContentDiscovery::TryLoadDerivedBlueprintClasses(*UMovieSceneTrack::StaticClass(), LoadedClasses, OutError)) return false;
-			const auto* Sequence = Scene.GetTypedOuter<UMovieSceneSequence>();
-			for (TObjectIterator<UClass> It; It; ++It)
+			UClass* Override = Property ? PropertyTrackOverride(*Property) : nullptr;
+			UClass* Base = bVirtualTransform ? UMovieScene3DTransformTrack::StaticClass() : UMovieSceneTrack::StaticClass();
+			const FString CompactQuery = Query.Replace(TEXT(" "), TEXT(""));
+			auto Add = [&](const ContentDiscovery::FClassMetadata& Type, UClass* Loaded)
 			{
-				UClass* Class = *It;
-				if (!Class->IsChildOf(UMovieSceneTrack::StaticClass())
-					|| Class->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists)
-					|| !Scene.IsTrackClassAllowed(Class)
-					|| (Sequence && Sequence->IsTrackSupported(Class) == ETrackSupport::NotSupported)) continue;
-				// Discovery reads native class metadata and the supplied property context.
-				// Do not execute every class's section factory as a capability probe.
-				if (Property)
-				{
-					TStrongObjectPtr<UMovieSceneTrack> Template(NewObject<UMovieSceneTrack>(GetTransientPackage(), Class));
-					if (!InitializePropertyContext(*Template, *Property)) continue;
-				}
-				else if (!ScalarChannel::HasRequiredSectionContext(*Class->GetDefaultObject<UMovieSceneTrack>())) continue;
-				ContentDiscovery::FNameSelectionEntry Entry;
-				Entry.Name = Class->GetDisplayNameText().ToString();
-				Entry.Identity = Class->GetPathName();
-				Entry.Select.Add(TEXT("class"), Class->GetName());
-				Entry.Select.Add(TEXT("class_source"), ContentDiscovery::MakeReadableDiscoveryPath(Class->GetPathName()));
-				Result.Add({MoveTemp(Entry), TStrongObjectPtr<UClass>(Class)});
+				const FString Name = Type.Path.GetAssetName().ToString();
+				if (!Query.IsEmpty() && !Type.DisplayName.Contains(Query) && !Name.Contains(CompactQuery)) return;
+				if (Loaded && !AllowsTrack(Scene, Loaded, Property, Override)) return;
+				auto& Entry = Result.AddDefaulted_GetRef();
+				Entry.Name = Type.DisplayName;
+				Entry.Identity = Type.Path.ToString();
+				Entry.Select.Add(TEXT("class"), Name);
+				Entry.Select.Add(TEXT("class_source"), ContentDiscovery::MakeReadableDiscoveryPath(Entry.Identity));
+			};
+			// Property animators use exact native types or one explicit override (resolved above).
+			// Other tracks may be Blueprint classes with a native policy only knowable on selection.
+			if (!Property)
+			{
+				TArray<ContentDiscovery::FClassMetadata> Pending;
+				if (!ContentDiscovery::TryCollectUnloadedBlueprintMetadata(*Base, Pending, OutError)) return false;
+				for (const auto& Item : Pending)
+					if (Item.MatchesFlags(ExcludedTrackFlags)) Add(Item, nullptr);
 			}
-			Result.Sort([](const auto& A, const auto& B) { return A.Selection.Identity < B.Selection.Identity; });
+			for (UClass* Class : ContentDiscovery::LoadedClassHierarchy(*Base))
+				if ((!Override || Override == Class) && !Class->HasAnyClassFlags(ExcludedTrackFlags))
+					Add(ContentDiscovery::ReadLoadedClassMetadata(*Class), Class);
+			Result.Sort([](const auto& A, const auto& B) { return A.Identity < B.Identity; });
 			return true;
 		}
 
@@ -386,24 +412,32 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 				if (!Record.TryGetObjectField(TEXT("select"), Selection)) { RejectField(TEXT("timeline_track_candidate_select_invalid"), TEXT("Track candidate discriminators must be an object."), Record, TEXT("select")); return nullptr; }
 				for (const auto& Field : (*Selection)->Values)
 				{
+					const FString& FieldName = UaiJson::Name(Field.Key);
 					FString Value;
 					if (!Field.Value || !Field.Value->TryGetString(Value)) {
-						RejectField(TEXT("timeline_track_candidate_select_invalid"), TEXT("A track candidate discriminator must be a string."), **Selection, Field.Key);
+						RejectField(TEXT("timeline_track_candidate_select_invalid"), TEXT("A track candidate discriminator must be a string."), **Selection, FieldName);
 						if (Error.Source.SourceFile.IsEmpty()) { UeAgentAuthoringDiagnostics::PrefixDocumentFailure(Error, TEXT("/select")); UeAgentAuthoringDiagnostics::LocateAuthoringSource(Error, Record); }
 						return nullptr;
 					}
-					Select.Add(Field.Key, Value);
+					Select.Add(FieldName, Value);
 				}
 			}
-			TArray<FTrackClassCandidate> Candidates;
-			if (!CollectTrackClasses(Scene, Property, Candidates, Error))
-			{ UeAgentAuthoringDiagnostics::LocateAuthoringSource(Error, Record, TEXT("name")); return nullptr; }
 			TArray<ContentDiscovery::FNameSelectionEntry> Entries;
-			for (const auto& Candidate : Candidates) Entries.Add(Candidate.Selection);
+			if (!CollectTrackClasses(Scene, Property, Entries, Error))
+			{ UeAgentAuthoringDiagnostics::LocateAuthoringSource(Error, Record, TEXT("name")); return nullptr; }
 			int32 Index = INDEX_NONE;
 			if (!ContentDiscovery::TryResolveNameSelection(Entries, Name, Select, Index, Error))
 			{ UeAgentAuthoringDiagnostics::LocateAuthoringSource(Error, Record, TEXT("name")); return nullptr; }
-			return Candidates[Index].Class.Get();
+			UClass* Class = ContentDiscovery::ResolveSelectedClass(*UMovieSceneTrack::StaticClass(), Entries[Index].Identity, Error);
+			if (Class && AllowsTrack(Scene, Class, Property, Property ? PropertyTrackOverride(*Property) : nullptr)) return Class;
+			if (Class)
+			{
+				Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("timeline_track_class_not_allowed"),
+					TEXT("The selected track cannot be used for this sequence or property."), TEXT("authoring"));
+				Error.TargetPath = Entries[Index].Identity;
+			}
+			UeAgentAuthoringDiagnostics::LocateAuthoringSource(Error, Record, TEXT("name"));
+			return nullptr;
 		}
 
 		UeAgentDetailsAuthoringService::FCapturePolicy MovieSceneObjectPropertyPolicy()
@@ -972,12 +1006,7 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 			return false;
 		}
 		TArray<ContentDiscovery::FNameSelectionEntry> Entries;
-		TArray<FTrackClassCandidate> Candidates;
-		if (!CollectTrackClasses(Scene, Property, Candidates, OutError)) return false;
-		for (const auto& Candidate : Candidates)
-			if ((!bVirtualTransform || Candidate.Class->IsChildOf(UMovieScene3DTransformTrack::StaticClass())) &&
-				(Query.IsEmpty() || Candidate.Selection.Name.Contains(Query) || Candidate.Class->GetName().Contains(Query.Replace(TEXT(" "),TEXT("")))))
-				Entries.Add(Candidate.Selection);
+		if (!CollectTrackClasses(Scene, Property, Entries, OutError, Query, bVirtualTransform)) return false;
 		Entries.StableSort([](const auto& A, const auto& B) { return A.Name < B.Name; });
 		return ContentDiscovery::TryBuildCandidateNamesOnlyPayload(Entries, ContentDiscovery::ENameComparison::CaseSensitive, OutPayload, OutError);
 	}
@@ -1466,7 +1495,7 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 					Addition.Desired->SourceRecord, TEXT("binding_ref"), BoundClass->GetName(), Name);
 				FMovieScenePossessable Possessable(Name, BoundClass);
 				Possessable.SetGuid(Guid);
-				Scene->AddPossessable(Possessable, FMovieSceneBinding(Guid, Name));
+				if (!UeAgentTimeline::AddPreparedPossessable(*Scene, Possessable, Name, BoundClass)) Guid.Invalidate();
 			}
 			else Guid = Scene->AddPossessable(Name, BoundClass);
 			CameraBindingIds.Add(Name,Guid);
@@ -1958,11 +1987,12 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 			const FMovieSceneBinding& NativeBinding = Scene->GetBindings()[Index];
 			const TSharedRef<FJsonObject> Binding = MakeShared<FJsonObject>();
 			Binding->SetStringField(TEXT("binding_ref"), NativeBinding.GetObjectGuid().ToString(EGuidFormats::Digits));
-			Binding->SetStringField(TEXT("display_name"), NativeBinding.GetName());
+			const FString NativeName = UeAgentTimeline::NativeBindingName(*Scene, NativeBinding);
+			Binding->SetStringField(TEXT("display_name"), NativeName);
 			const auto* Identity = Identities.Find(NativeBinding.GetObjectGuid());
 			if (!Identity) {
 				OutError = FDiagnostic::Failure(TEXT("movie_scene_binding_identity_missing"), TEXT("The native binding has no corresponding captured identity record."), TEXT("native_execution"), NativeBinding.GetObjectGuid().ToString(EGuidFormats::Digits));
-				OutError.CandidateName = NativeBinding.GetName(); OutError.PropertyPath = TEXT("binding_identity");
+				OutError.CandidateName = NativeName; OutError.PropertyPath = TEXT("binding_identity");
 				OutError.ExpectedValuePresent = true; OutError.ActualValuePresent = false;
 				OutError.SourceKind = TEXT("native_result"); return false;
 			}

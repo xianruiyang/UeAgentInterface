@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentKeyedItemAuthoringProjection.h"
+#include "UeAgentJsonFields.h"
 #include "Core/StateSemantic/UeAgentExactStringKeys.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 #include "Core/HjsonWorkspace/UeAgentReflectedPropertyRows.h"
@@ -101,15 +102,16 @@ namespace UE::UAI::HjsonWorkspace
 			FString Id;
 			if (Record.Value && Record.Value->Type == EJson::Object
 				&& !(Id = CapturedIdentity(Record.Value->AsObject())).IsEmpty())
-				AuthoredAliasById.Add(Id, Record.Key);
+				AuthoredAliasById.Add(Id, UaiJson::Name(Record.Key));
 		}
 		const auto Base = MakeShared<FJsonObject>();
 		for (const auto& Record : Before->AsObject()->Values)
 		{
+			const FString& RecordName = UaiJson::Name(Record.Key);
 			FString Id;
 			Id = CapturedIdentity(Record.Value->AsObject());
 			const auto* Alias = AuthoredAliasById.Find(Id);
-			Base->SetObjectField(Alias ? *Alias : Record.Key, RestoreProjectedName(Record.Key, Record.Value));
+			Base->SetObjectField(Alias ? *Alias : RecordName, RestoreProjectedName(RecordName, Record.Value));
 		}
 		Before = MakeShared<FJsonValueObject>(Base);
 		const auto Resolved = UeAgentAuthoringState::CloneCanonicalValue(Before)->AsObject();
@@ -135,10 +137,10 @@ namespace UE::UAI::HjsonWorkspace
 			}
 			else {
 				const auto Value = UeAgentAuthoringState::CloneCanonicalValue(Argument ? Argument : Record.Value);
-				for (const auto& Field : Row->Values) if (Contract.VisibleFieldPolicy.Allows(Field.Key)
+				for (const auto& Field : Row->Values) if (Contract.VisibleFieldPolicy.Allows(UaiJson::Name(Field.Key))
 					&& !(Contract.bRequiresCreationCandidate && Field.Key == TEXT("candidate"))) {
 					FString NewKey;
-					if (Contract.ReferenceFields.Contains(Field.Key) && Field.Value->Type == EJson::Object
+					if (Contract.ReferenceFields.Contains(UaiJson::Name(Field.Key)) && Field.Value->Type == EJson::Object
 						&& Field.Value->AsObject()->TryGetStringField(TEXT("new_item"), NewKey))
 					{
 						const auto Target = CreationArguments ? CreationArguments->TryGetField(NewKey) : nullptr;
@@ -149,7 +151,7 @@ namespace UE::UAI::HjsonWorkspace
 				}
 				Resolved->SetField(Record.Key, Value);
 			}
-			if (Operation == TEXT("create")) Created.Add(Record.Key);
+			if (Operation == TEXT("create")) Created.Add(UaiJson::Name(Record.Key));
 		}
 		for (const auto& Record : Resolved->Values)
 			for (const auto& Field : Contract.ReferenceFields)
@@ -177,7 +179,7 @@ namespace UE::UAI::HjsonWorkspace
 					const FString Part = UeAgentAuthoringState::MakeStableCanonicalValueKey(Row->TryGetField(Field));
 					Group += FString::FromInt(Part.Len()) + TEXT(":") + Part;
 				}
-				Groups.FindOrAdd(Group).Emplace(Record.Key, Row);
+				Groups.FindOrAdd(Group).Emplace(UaiJson::Name(Record.Key), Row);
 			}
 			for (auto& Group : Groups)
 			{
@@ -229,33 +231,36 @@ namespace UE::UAI::HjsonWorkspace
 		};
 		for (const auto& Record : Resolved->Values) {
 			const FString Key = DerivedIdentity(Record.Value->AsObject());
-			if (!Key.IsEmpty()) AliasByDerivedIdentity.Add(Key, Record.Key);
+			if (!Key.IsEmpty()) AliasByDerivedIdentity.Add(Key, UaiJson::Name(Record.Key));
 		}
 		for (const auto& Record : Base->Values)
 		{
+			const FString& RecordName = UaiJson::Name(Record.Key);
 			FString Id;
 			if (!(Id = CapturedIdentity(Record.Value->AsObject())).IsEmpty())
-				AliasById.Add(Id, Record.Key);
+				AliasById.Add(Id, RecordName);
 			if (Record.Value->AsObject()->TryGetStringField(TEXT("id"), Id) && !Id.IsEmpty())
-				AliasByNativeId.Add(Id, Record.Key);
+				AliasByNativeId.Add(Id, RecordName);
 		}
 		// The native receipt also covers candidate replacement (an update),
 		// whose resulting object can have a new identity just like a creation.
 		if (CreationArguments) for (const auto& Argument : CreationArguments->Values) {
+			const FString& ArgumentName = UaiJson::Name(Argument.Key);
 			if (!Resolved->HasField(Argument.Key) || !Argument.Value || Argument.Value->Type != EJson::Object) continue;
 			FString Id; const auto Row = Argument.Value->AsObject();
-			if (!(Id = CapturedIdentity(Row)).IsEmpty()) AliasById.Add(Id, Argument.Key);
-			if (Row->TryGetStringField(TEXT("id"), Id) && !Id.IsEmpty()) AliasByNativeId.Add(Id, Argument.Key);
+			if (!(Id = CapturedIdentity(Row)).IsEmpty()) AliasById.Add(Id, ArgumentName);
+			if (Row->TryGetStringField(TEXT("id"), Id) && !Id.IsEmpty()) AliasByNativeId.Add(Id, ArgumentName);
 		}
 		// Reserve request/baseline aliases before reading native rows. An unmatched
 		// native object must not overwrite a matched one or impersonate an edited
 		// object merely because UE assigned it the same readable title.
 		TSet<FString, FExactStringKeyFuncs> ReservedAliases;
-		for (const auto& Record : Base->Values) ReservedAliases.Add(Record.Key);
-		for (const auto& Record : Resolved->Values) ReservedAliases.Add(Record.Key);
+		for (const auto& Record : Base->Values) ReservedAliases.Add(UaiJson::Name(Record.Key));
+		for (const auto& Record : Resolved->Values) ReservedAliases.Add(UaiJson::Name(Record.Key));
 		const auto Native = MakeShared<FJsonObject>();
 		for (const auto& Record : Actual->AsObject()->Values)
 		{
+			const FString& RecordName = UaiJson::Name(Record.Key);
 			FString Id = CapturedIdentity(Record.Value->AsObject());
 			const auto* Alias = AliasByDerivedIdentity.Find(DerivedIdentity(Record.Value->AsObject()));
 			if (!Alias) Alias = AliasById.Find(Id);
@@ -264,12 +269,12 @@ namespace UE::UAI::HjsonWorkspace
 			FString NativeId;
 			if (!Alias && Record.Value->AsObject()->TryGetStringField(TEXT("id"), NativeId))
 				Alias = AliasByNativeId.Find(NativeId);
-			FString NativeAlias = Alias ? *Alias : Record.Key;
+			FString NativeAlias = Alias ? *Alias : RecordName;
 			const auto Existing = Base->TryGetField(Record.Key);
 			const bool bIdentityBearing = !Id.IsEmpty()
 				|| (Existing && !CapturedIdentity(Existing->AsObject()).IsEmpty());
 			if (!Alias && bIdentityBearing)
-				NativeAlias = UE::UAI::AllocateReadableName(Record.Key, [&](const FString& Name) {
+				NativeAlias = UE::UAI::AllocateReadableName(RecordName, [&](const FString& Name) {
 					return ReservedAliases.Contains(Name) || Native->HasField(Name);
 				});
 			// A valid correspondence is one-to-one. Never silently overwrite a row.
@@ -279,7 +284,7 @@ namespace UE::UAI::HjsonWorkspace
 			// never be synthesized from a display key to satisfy an import check.
 			Native->SetObjectField(NativeAlias, UeAgentAuthoringState::CloneCanonicalValue(Record.Value)->AsObject());
 			ReservedAliases.Add(NativeAlias);
-			if (OutNativeAliases) OutNativeAliases->Add(Record.Key, NativeAlias);
+			if (OutNativeAliases) OutNativeAliases->Add(RecordName, NativeAlias);
 		}
 		for (const FString& Key : Created) {
 			Base->RemoveField(Key);
@@ -288,7 +293,7 @@ namespace UE::UAI::HjsonWorkspace
 		// Diagnostic paths retain the authored alias after native renaming.
 		for (const auto& Record : Resolved->Values)
 		{
-			const FString Path = TEXT("/") + EscapeJsonPointerSegment(Contract.RootField) + TEXT("/") + EscapeJsonPointerSegment(Record.Key);
+			const FString Path = TEXT("/") + EscapeJsonPointerSegment(Contract.RootField) + TEXT("/") + EscapeJsonPointerSegment(UaiJson::Name(Record.Key));
 			SourcePaths.Add(Path, Path);
 		}
 		// Bindings/candidate instructions are consumed above, not business values.
@@ -300,7 +305,7 @@ namespace UE::UAI::HjsonWorkspace
 			{
 				auto Business = MakeShared<FJsonObject>();
 				for (const auto& Field : Row.Value->AsObject()->Values)
-					if (Contract.VisibleFieldPolicy.Allows(Field.Key)) Business->SetField(Field.Key, Field.Value);
+					if (Contract.VisibleFieldPolicy.Allows(UaiJson::Name(Field.Key))) Business->SetField(Field.Key, Field.Value);
 				if (Contract.bRequiresCreationCandidate) Business->RemoveField(TEXT("candidate"));
 				Projected->SetObjectField(Row.Key, Business);
 			}
@@ -381,9 +386,9 @@ namespace UE::UAI::HjsonWorkspace
 				// Even equal partial objects can omit captured fields.
 				const TSharedPtr<FJsonObject> Base = Captured.IsValid() ? Captured->AsObject() : nullptr;
 				TSet<FString> FieldSet;
-				if (Base.IsValid()) for (const auto& Field : Base->Values) FieldSet.Add(Field.Key);
-				if (Left.IsValid()) for (const auto& Field : Left->AsObject()->Values) FieldSet.Add(Field.Key);
-				if (Right.IsValid()) for (const auto& Field : Right->AsObject()->Values) FieldSet.Add(Field.Key);
+				if (Base.IsValid()) for (const auto& Field : Base->Values) FieldSet.Add(UaiJson::Name(Field.Key));
+				if (Left.IsValid()) for (const auto& Field : Left->AsObject()->Values) FieldSet.Add(UaiJson::Name(Field.Key));
+				if (Right.IsValid()) for (const auto& Field : Right->AsObject()->Values) FieldSet.Add(UaiJson::Name(Field.Key));
 				TArray<FString> Fields = FieldSet.Array();
 				Fields.Sort();
 				const TSharedRef<FJsonObject> Merged = MakeShared<FJsonObject>();
@@ -626,7 +631,7 @@ namespace UE::UAI::HjsonWorkspace
 						Field.Value->GetKind() == EUeAgentValueKind::String ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(Field.Value->GetText())) : nullptr,
 						MakeShared<FJsonValueString>(TEXT("a nonempty captured entry key"))); }
 					const int32* Captured = CapturedKeys.Find(Field.Value->GetText());
-					if (!Captured) { return FailAt(OutError, TEXT("structured_item_key_unknown"), TEXT("Structured-item instance does not identify a captured entry."), FString(), FString::Printf(TEXT("/%d/instance"), OutItems.Num()), MakeShared<FJsonValueString>(Field.Value->GetText())); }
+					if (!Captured) { return FailAt(OutError, TEXT("structured_item_key_unknown"), TEXT("Unknown structured-item instance. Keep the captured instance when editing an entry, or omit instance to add a new entry."), FString(), FString::Printf(TEXT("/%d/instance"), OutItems.Num()), MakeShared<FJsonValueString>(Field.Value->GetText())); }
 					if (UsedCaptured.Contains(*Captured)) { return FailAt(OutError, TEXT("structured_item_key_duplicate"), TEXT("A captured structured-item instance cannot be used more than once."), FString(), FString::Printf(TEXT("/%d/instance"), OutItems.Num()), MakeShared<FJsonValueString>(Field.Value->GetText())); }
 					Binding.CapturedIndex = *Captured;
 					UsedCaptured.Add(*Captured);
@@ -1562,7 +1567,7 @@ namespace UE::UAI::HjsonWorkspace
 		OutVisibleItem = MakeShared<FJsonObject>();
 		for (const auto& Field : CapturedItem->Values)
 		{
-			if (FieldPolicy.Allows(Field.Key))
+			if (FieldPolicy.Allows(UaiJson::Name(Field.Key)))
 			{
 				OutVisibleItem->SetField(Field.Key, Field.Value);
 			}

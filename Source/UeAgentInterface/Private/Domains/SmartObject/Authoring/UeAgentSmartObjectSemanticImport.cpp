@@ -1,4 +1,5 @@
 #include "Domains/SmartObject/Authoring/UeAgentSmartObjectSemanticImport.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -124,6 +125,40 @@ namespace UeAgentSmartObjectAuthoring
 		return true;
 	}
 
+	bool BuildDraftDefinitionItem(USmartObjectDefinition& Asset, const FString& Key, const TSharedPtr<FJsonObject>& Source, const FGuid& Slot,
+		TSharedPtr<FJsonObject>& Item, UE::UAI::Contract::FDiagnostic& Error)
+	{
+		using namespace UE::UAI;
+		HjsonWorkspace::FWorkspaceError Parse;
+		HjsonWorkspace::DomainAuthoring::FDomainHjsonCandidateSelector Selector;
+		const TSharedPtr<FJsonObject>* Spec = nullptr;
+		Source->TryGetObjectField(TEXT("candidate"), Spec);
+		if (!HjsonWorkspace::DomainAuthoring::TryReadCandidateSelector(Spec ? *Spec : nullptr, TEXT("/candidate"), Selector, Parse))
+		{
+			Error = Parse.GetDiagnostic();
+			return false;
+		}
+		QueryOwners::AiBehavior::FAiBehaviorCandidate Candidate;
+		QueryOwners::AiBehavior::FAiBehaviorCandidateContext Context;
+		Source->TryGetStringField(TEXT("parent"), Context.ParentAlias);
+		if (Context.ParentAlias.IsEmpty()) Context.ParentAlias = TEXT("root");
+		Context.StateTreeParentId = Slot;
+		// A new slot has no native array index until the batch is applied.
+		if (Slot.IsValid() || Context.ParentAlias == TEXT("root")) Context.bTargetMenu = true;
+		else Context.ParentAlias.Reset();
+		if (!QueryOwners::AiBehavior::TryResolveAiBehaviorCandidate(Asset, Selector.Name, {}, Candidate, Error, Selector.Select, Context)) return false;
+		if (!Candidate.bSupported)
+		{
+			Error = Candidate.SupportDiagnostic;
+			return false;
+		}
+		FString Kind = Candidate.Kind;
+		Kind.RemoveFromStart(TEXT("smart_object_"));
+		if (!BuildDefinitionItemDefaults(Asset, Key, Kind, LoadObject<UStruct>(nullptr, *Candidate.PayloadType), Item, Error)) return false;
+		if (Kind != TEXT("binding")) Item->SetStringField(TEXT("parent"), TEXT("root"));
+		return true;
+	}
+
 	bool BuildDefinitionDocumentFromSemanticModel(USmartObjectDefinition& Definition,
 		const TSharedRef<const UE::UAI::HjsonWorkspace::FAuthoringModel>& Model,
 		const UE::UAI::Composition::HjsonImport::FPreparedAuthoringImport& Prepared,
@@ -194,7 +229,8 @@ namespace UeAgentSmartObjectAuthoring
 		TSet<FString> NewItems;
 		for (const auto& Row : Rows->AsObject()->Values)
 		{
-			SourcePointer = TEXT("/smart_object_items/") + HjsonWorkspace::EscapeJsonPointerSegment(Row.Key);
+			const FString& RowName = UaiJson::Name(Row.Key);
+			SourcePointer = TEXT("/smart_object_items/") + HjsonWorkspace::EscapeJsonPointerSegment(RowName);
 			if (!Row.Value.IsValid() || Row.Value->Type != EJson::Object) return Reject(TEXT("smart_object_semantic_item_invalid"), TEXT("Each SmartObject item must be an object."), FString(), Row.Value, MakeShared<FJsonValueString>(TEXT("object")));
 			const auto Source = Row.Value->AsObject();
 			FString Operation, Id; Source->TryGetStringField(TEXT("operation"), Operation); Source->TryGetStringField(TEXT("id"), Id);
@@ -225,24 +261,24 @@ namespace UeAgentSmartObjectAuthoring
 					UeAgentAuthoringDiagnostics::PrefixDocumentFailure(SupportFailure, SourcePointer + TEXT("/candidate"));
 					return Fail(MoveTemp(SupportFailure));
 				}
-				if (!BuildDefinitionItemDefaults(Definition, Row.Key, Kind,
+				if (!BuildDefinitionItemDefaults(Definition, RowName, Kind,
 					LoadObject<UStruct>(nullptr, *Candidate.PayloadType), Item, Detail, Categories ? *Categories : nullptr,
 					Prepared.GetWorkspace()->FindValueNode(Root->GetUnitId(), TEXT("/smart_object_items/")
-						+ HjsonWorkspace::EscapeJsonPointerSegment(Row.Key) + TEXT("/categories")))) return Fail(Detail);
+						+ HjsonWorkspace::EscapeJsonPointerSegment(RowName) + TEXT("/categories")))) return Fail(Detail);
 				Id = Kind == TEXT("behavior") ? TEXT("new_behavior:") + FGuid::NewGuid().ToString(EGuidFormats::Digits) : Item->GetStringField(TEXT("id"));
 				Item->SetStringField(TEXT("id"), Id); if (Kind != TEXT("binding")) Item->SetStringField(TEXT("parent"), TEXT("root")); Item->SetNumberField(TEXT("index"), -1);
 				if (Kind == TEXT("binding") && (!Source->HasField(TEXT("source")) || !Source->HasField(TEXT("target"))))
 					return Reject(TEXT("smart_object_binding_endpoint_required"), TEXT("A SmartObject binding requires both source and target endpoints."), Source->HasField(TEXT("source")) ? TEXT("target") : TEXT("source"), nullptr, MakeShared<FJsonValueString>(TEXT("binding endpoint")));
-				NewIds.Add(Row.Key, Id); NewItems.Add(Id);
+				NewIds.Add(RowName, Id); NewItems.Add(Id);
 			}
 			else
 			{
 				if (Source->HasField(TEXT("candidate")) || Source->HasField(TEXT("categories"))) return Reject(TEXT("smart_object_retype_unsupported"), TEXT("Candidate selection and initial categories may only be supplied when creating a SmartObject item."), Source->HasField(TEXT("candidate")) ? TEXT("candidate") : TEXT("categories"));
-				if (!Before->TryGetObjectField(Id, Previous)) return Reject(TEXT("smart_object_semantic_existing_item_missing"), TEXT("The edited SmartObject item is no longer present in the native definition."), FString(), MakeShared<FJsonValueString>(Row.Key));
+				if (!Before->TryGetObjectField(Id, Previous)) return Reject(TEXT("smart_object_semantic_existing_item_missing"), TEXT("The edited SmartObject item is no longer present in the native definition."), FString(), MakeShared<FJsonValueString>(RowName));
 				Item = UeAgentAuthoringState::CloneCanonicalValue(MakeShared<FJsonValueObject>(*Previous))->AsObject();
 			}
-			if (Items->HasField(Id)) return Reject(TEXT("smart_object_semantic_identity_duplicate"), TEXT("The same native SmartObject item is addressed by more than one authored row."), FString(), MakeShared<FJsonValueString>(Row.Key));
-			SourceKeyByNativeId.Add(Id, Row.Key);
+			if (Items->HasField(Id)) return Reject(TEXT("smart_object_semantic_identity_duplicate"), TEXT("The same native SmartObject item is addressed by more than one authored row."), FString(), MakeShared<FJsonValueString>(RowName));
+			SourceKeyByNativeId.Add(Id, RowName);
 			if (Source->HasField(TEXT("kind")) && Source->GetStringField(TEXT("kind")) != Item->GetStringField(TEXT("kind")))
 				return Reject(TEXT("smart_object_kind_requires_candidate"), TEXT("An existing SmartObject item's kind cannot be changed directly; creation requires a candidate."), TEXT("kind"), Source->TryGetField(TEXT("kind")), Item->TryGetField(TEXT("kind")));
 			if (Id == TEXT("root") || Id == TEXT("parameters"))
@@ -284,7 +320,7 @@ namespace UeAgentSmartObjectAuthoring
 			for (const TCHAR* Field : {TEXT("parent"), TEXT("source"), TEXT("target"), TEXT("linked_slot")})
 			if (const auto Parent = Pair.Value->AsObject()->TryGetField(Field); Parent && Parent->Type == EJson::Object)
 			{
-				SelectItemSource(Pair.Key);
+				SelectItemSource(UaiJson::Name(Pair.Key));
 				FString Name;
 				if (!Parent->AsObject()->TryGetStringField(TEXT("new_item"), Name) || !NewIds.Contains(Name)) return Reject(TEXT("smart_object_new_parent_unresolved"), TEXT("The new_item reference does not identify an item created by this import."), Field, Parent->AsObject()->TryGetField(TEXT("new_item")), MakeShared<FJsonValueString>(TEXT("created item key")));
 				Pair.Value->AsObject()->SetStringField(Field, NewIds.FindChecked(Name));
@@ -333,7 +369,8 @@ namespace UeAgentSmartObjectAuthoring
 		TMap<FString, TArray<TSharedPtr<FJsonObject>>> Orders;
 		for (const auto& Pair : Items->Values)
 		{
-			SelectItemSource(Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			SelectItemSource(PairName);
 			const auto Item = Pair.Value->AsObject(); const FString Kind = Item->GetStringField(TEXT("kind"));
 			if (Kind == TEXT("settings") || Kind == TEXT("parameters")) continue;
 			FString Parent; Item->TryGetStringField(TEXT("parent"), Parent);
@@ -342,7 +379,7 @@ namespace UeAgentSmartObjectAuthoring
 				return Reject(TEXT("smart_object_parent_invalid"), TEXT("The item's parent must identify the root settings or an existing slot."), TEXT("parent"), nullptr, MakeShared<FJsonValueString>(TEXT("root settings or an existing slot")));
 			if (Kind == TEXT("slot") && Parent != TEXT("root")) return Reject(TEXT("smart_object_slot_parent_invalid"), TEXT("SmartObject slots must belong directly to the root settings."), TEXT("parent"), nullptr, MakeShared<FJsonValueString>(TEXT("root settings")));
 			if (Kind == TEXT("definition_data")
-				&& (NewItems.Contains(Pair.Key) || !Before->HasField(Pair.Key)
+				&& (NewItems.Contains(PairName) || !Before->HasField(Pair.Key)
 					|| Before->GetObjectField(Pair.Key)->GetStringField(TEXT("parent")) != Parent))
 			{
 				const auto* Type = LoadObject<UScriptStruct>(nullptr, *Item->GetStringField(TEXT("class_path")));
@@ -386,8 +423,9 @@ namespace UeAgentSmartObjectAuthoring
 		const auto FinalItems = MakeShared<FJsonObject>();
 		for (const auto& Pair : Items->Values)
 		{
-			SelectItemSource(Pair.Key);
-			const auto Item = Pair.Value->AsObject(); FString Id = Pair.Key;
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			SelectItemSource(PairName);
+			const auto Item = Pair.Value->AsObject(); FString Id = PairName;
 			if (Item->GetStringField(TEXT("kind")) == TEXT("behavior"))
 				Id = TEXT("behavior:") + Item->GetStringField(TEXT("parent")) + TEXT(":") + FString::FromInt(Item->GetIntegerField(TEXT("index")));
 			if (Item->GetStringField(TEXT("kind")) == TEXT("binding"))

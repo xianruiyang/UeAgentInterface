@@ -4,6 +4,7 @@
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "Editor.h"
 #include "UObject/Class.h"
 #include "Domains/PCG/UeAgentPCGDomainBackend.h"
 #include "PCGComponent.h"
@@ -79,6 +80,12 @@ bool SettleOwnedInputs(AActor& Actor, UE::UAI::Contract::FDiagnostic& Error)
         Component->DirtyGenerated(EPCGComponentDirtyFlag::Input);
         Component->Refresh(EPCGChangeType::Input);
         const double Started = FPlatformTime::Seconds();
+        const bool bInTransaction = GEditor && GEditor->IsTransactionActive();
+        ON_SCOPE_EXIT
+        {
+            UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=pcg_refresh component=%s transaction=%d elapsed_s=%.6f generated=%d"),
+                *Component->GetName(), int32(bInTransaction), FPlatformTime::Seconds() - Started, int32(Component->bGenerated));
+        };
         while (Component->IsRefreshInProgress() || Component->IsGenerating() || Component->IsCleaningUp())
         {
             // Advance PCG work only, not a reentrant Editor/world tick.
@@ -90,9 +97,14 @@ bool SettleOwnedInputs(AActor& Actor, UE::UAI::Contract::FDiagnostic& Error)
                 State->SetBoolField(TEXT("refresh_in_progress"), Component->IsRefreshInProgress());
                 State->SetBoolField(TEXT("generating"), Component->IsGenerating());
                 State->SetBoolField(TEXT("cleaning_up"), Component->IsCleaningUp());
+                State->SetBoolField(TEXT("editor_transaction"), bInTransaction);
+                const FString Message = FString::Printf(
+                    TEXT("Native PCG refresh timed out after 30 seconds (refresh=%d, generation=%d, cleanup=%d, editor transaction=%d). Cancellation requested."),
+                    int32(Component->IsRefreshInProgress()), int32(Component->IsGenerating()),
+                    int32(Component->IsCleaningUp()), int32(bInTransaction));
                 Subsystem->CancelGeneration(Component);
                 Error = FDiagnostic::Failure(TEXT("pcg_native_refresh_did_not_settle"),
-                    TEXT("Native PCG refresh did not settle within 30 seconds and generation was cancelled."),
+                    Message,
                     TEXT("pcg_native_refresh"));
                 Error.SourceKind = TEXT("native_result");
                 Error.TargetPath = Component->GetPathName();

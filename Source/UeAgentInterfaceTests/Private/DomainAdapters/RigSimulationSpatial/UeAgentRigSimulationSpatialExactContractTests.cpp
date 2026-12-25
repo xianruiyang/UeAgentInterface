@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentContractJson.h"
 #include "Core/Contract/UeAgentContractSchema.h"
@@ -97,7 +98,7 @@ namespace
 			if (Object->TryGetStringField(TEXT("component"), ComponentName))
 			{
 				const TSharedPtr<FJsonValue>* Definition =
-					Components->Values.Find(ComponentName);
+					UaiJson::Find(Components->Values, ComponentName);
 				if (Object->Values.Num() != 1 || !Definition || Stack.Contains(ComponentName))
 				{
 					OutError = TEXT("timeline_fixture_component_invalid:") + ComponentName;
@@ -110,7 +111,7 @@ namespace
 				return Result;
 			}
 			const TSharedPtr<FJsonObject> ExpandedObject = MakeShared<FJsonObject>();
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+			for (const auto& Pair : Object->Values)
 			{
 				TSharedPtr<FJsonValue> ExpandedField = ExpandValue(
 					Pair.Value, Components, Stack, OutError);
@@ -261,9 +262,9 @@ namespace
 				Object->TryGetBoolField(TEXT("additionalProperties"), bAdditional)
 					&& !bAdditional);
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+		for (const auto& Pair : Object->Values)
 		{
-			CheckClosedObjects(Test, Pair.Value, Path + TEXT(".") + Pair.Key);
+			CheckClosedObjects(Test, Pair.Value, Path + TEXT(".") + UaiJson::Name(Pair.Key));
 		}
 	}
 

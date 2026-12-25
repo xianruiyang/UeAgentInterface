@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Material/Authoring/UeAgentMaterialAuthoringApplyProvider.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -12,6 +13,15 @@
 #include "DomainAdapters/MaterialNiagaraGraph/UeAgentMaterialNiagaraGraphNativeHook.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+#include "Compatibility/UeAgentMaterialResource.h"
+#include "Framework/Commands/InputBindingManager.h"
+#include "Framework/Commands/UIAction.h"
+#include "IMaterialEditor.h"
+#include "ShaderCompiler.h"
+#include "Toolkits/ToolkitManager.h"
+#endif
 #include "Materials/Material.h"
 #include "Materials/MaterialExpression.h"
 #include "Materials/MaterialFunction.h"
@@ -197,13 +207,13 @@ namespace UeAgentMaterialAuthoring
 					return false;
 				}
 			}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : (*Settings)->Values)
+			for (const auto& Field : (*Settings)->Values)
 			{
 				if (Field.Key != TEXT("description") && Field.Key != TEXT("expose_to_library"))
 				{
 					OutError = AssetFailure(TEXT("material_function_settings_unknown_field"),
 						FString::Printf(TEXT("Unknown material function setting '%s'; allowed settings are description and expose_to_library."), *Field.Key),
-						Field.Key, Field.Value, MakeShared<FJsonValueString>(TEXT("description or expose_to_library")), Settings->Get());
+						UaiJson::Name(Field.Key), Field.Value, MakeShared<FJsonValueString>(TEXT("description or expose_to_library")), Settings->Get());
 					return false;
 				}
 			}
@@ -722,8 +732,10 @@ namespace UeAgentMaterialAuthoring
 		class FAssetLifecycle final : public IReflectionOperationLifecycle
 		{
 			FGraphApplyContext Context;
+			const bool bObservePreview;
 		public:
-			explicit FAssetLifecycle(const FGraphApplyContext& InContext) : Context(InContext) {}
+			explicit FAssetLifecycle(const FGraphApplyContext& InContext, bool bInObservePreview)
+				: Context(InContext), bObservePreview(bInObservePreview) {}
 			virtual bool PrepareLifecycle(
 				const FPrepareRequest& Request,
 				TUniquePtr<IReflectionOperationLifecycleState>& OutState,
@@ -933,6 +945,24 @@ namespace UeAgentMaterialAuthoring
 						}
 						SetFailure(OutFailure, Error);
 						return false;
+					}
+					// PostEditChange may already have diagnosed the proposed graph.
+					// Expose those messages without waiting for jobs or treating a
+					// preview as the final compile of the destination package.
+					if (bObservePreview && ValidationOwner->IsA<UMaterial>())
+					{
+						TArray<TSharedPtr<FJsonValue>> Messages;
+						int32 Count = 0;
+						CollectMaterialCompileMessages(CastChecked<UMaterial>(ValidationOwner),
+							ECompileMessageSeverityFilter::Error, Messages, Count);
+						for (const auto& Message : Messages)
+						{
+							auto Observation = UE::UAI::Contract::FDiagnostic::Failure(
+								TEXT("material_preview_shader_error"), Message->AsObject()->GetStringField(TEXT("message")),
+								TEXT("material_preview"));
+							Observation.SubjectId = PackagePath;
+							UeAgentAuthoringDiagnostics::ReportAuthoringObservation(Observation);
+						}
 					}
 				}
 
@@ -1144,6 +1174,15 @@ namespace UeAgentMaterialAuthoring
 				: 0;
 		}
 
+		TSharedRef<IApplyProvider> MakeMaterialProvider(const FGraphApplyContext& Context, bool bObservePreview)
+		{
+			const TSharedRef<IReflectionOperationLifecycle> Lifecycle = MakeShared<FAssetLifecycle>(Context, bObservePreview);
+			UeAgentAuthoringObjectApply::FOptions Options;
+			Options.bAllowDomainAuthorizedOwners = true;
+			Options.bCompactValues = Context.Policy == EGraphApplyPolicy::PreserveExisting;
+			return MakeShared<FReflectionApplyProvider>(ApplyProviderId, Lifecycle, Options);
+		}
+
 		bool ExecuteAssetWorkspaceSource(
 			const UeAgentAuthoringWorkspaceLoader::FSourceRequest& Source,
 			const FString& ExpectedAssetKind,
@@ -1242,7 +1281,7 @@ namespace UeAgentMaterialAuthoring
 			{
 				UeAgentAuthoringOperationApply::ERegistrationResult Registered;
 				UE::UAI::Contract::FDiagnostic RegistrationError;
-				if (!LocalProviders.RegisterProvider(MakeApplyProvider(Context), Registered, RegistrationError))
+				if (!LocalProviders.RegisterProvider(MakeMaterialProvider(Context, bPreflightOnly), Registered, RegistrationError))
 				{ OutResult.Phase = TEXT("preflight"); OutResult.Diagnostic = RegistrationError; return false; }
 				Providers = &LocalProviders;
 			}
@@ -1285,6 +1324,25 @@ namespace UeAgentMaterialAuthoring
 				UeAgentAuthoringAssetIdentity::NormalizePackagePath(
 					Request.AssetPath);
 			OutResult.Asset = ResolvedOperation == EOperation::Remove ? nullptr : LoadAsset(OutResult.AssetPath);
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+			// UE can defer shader work on PostLoad. A verified package reload
+			// replaces the resource that RecompileMaterial settled. Finish the
+			// requested compile on that replacement only, never from a query.
+			if (Request.bCompile && Request.bSave && !PackageStager)
+			{
+				if (auto* Material = Cast<UMaterialInterface>(OutResult.Asset))
+				{
+					UMaterialInterface::IterateOverActiveFeatureLevels([Material](ERHIFeatureLevel::Type Level)
+					{
+						auto* Resource = UeAgentMaterialResource::Find(*Material, Level);
+						if (!Resource || Resource->GetMaterialInterface() != Material ||
+							Resource->IsGameThreadShaderMapComplete() || !Resource->GetCompileErrors().IsEmpty()) return;
+						Resource->SubmitCompileJobs_GameThread(EShaderCompileJobPriority::High);
+						Resource->FinishCompilation();
+					});
+				}
+			}
+#endif
 			OutResult.ObjectPath = OutResult.Asset
 				? OutResult.Asset->GetPathName()
 				: UeAgentAuthoringAssetIdentity::ToObjectPath(
@@ -1300,6 +1358,30 @@ namespace UeAgentMaterialAuthoring
 		}
 	}
 
+	FString RefreshPublishedGraph(UObject* Asset)
+	{
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+		if (!Asset || !(Asset->IsA<UMaterial>() || Asset->IsA<UMaterialFunctionInterface>())) return {};
+		const TSharedPtr<IToolkit> Toolkit = FToolkitManager::Get().FindEditorForAsset(Asset);
+		if (!Toolkit || Toolkit->GetToolkitFName() != TEXT("MaterialEditor")) return {};
+		const auto Editor = StaticCastSharedPtr<IMaterialEditor>(Toolkit);
+		// RecompileMaterial only notifies dependencies. The editor renders its
+		// own UPreviewMaterial. UE's broad refresh also replaces dependents and
+		// discards unapplied edits. Only refresh this editor when its own Apply
+		// action (FMaterialEditor::OnApplyEnabled) confirms a clean graph.
+		const auto Apply = FInputBindingManager::Get().FindCommandInContext(
+			FName(TEXT("MaterialEditor")), FName(TEXT("Apply")));
+		const auto* Action = Apply ? Editor->GetToolkitCommands()->GetActionForCommand(Apply) : nullptr;
+		if (!Action || GIsTransacting) return TEXT("refresh_unconfirmed");
+		if (Action->CanExecute()) return TEXT("unapplied_editor_changes_preserved");
+		const auto* Previous = Editor->GetMaterialInterface();
+		Editor->RefreshGraphFromOriginal();
+		return Previous != Editor->GetMaterialInterface() ? TEXT("refreshed") : TEXT("refresh_unconfirmed");
+#else
+		return {};
+#endif
+	}
+
 	bool RegisterApplyContracts(UE::UAI::Contract::FDiagnostic& OutError)
 	{
 		UeAgentApplyInputContract::ERegistrationResult InputResult;
@@ -1312,11 +1394,7 @@ namespace UeAgentMaterialAuthoring
 
 	TSharedRef<IApplyProvider> MakeApplyProvider(const FGraphApplyContext& Context)
 	{
-		const TSharedRef<IReflectionOperationLifecycle> Lifecycle = MakeShared<FAssetLifecycle>(Context);
-		UeAgentAuthoringObjectApply::FOptions Options;
-		Options.bAllowDomainAuthorizedOwners = true;
-		Options.bCompactValues = Context.Policy == EGraphApplyPolicy::PreserveExisting;
-		return MakeShared<FReflectionApplyProvider>(ApplyProviderId, Lifecycle, Options);
+		return MakeMaterialProvider(Context, false);
 	}
 
 	bool ApplyAsset(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult, const FString& RequestId)

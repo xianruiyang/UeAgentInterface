@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Constraints/UeAgentRuleCompiler.h"
+#include "UeAgentJsonFields.h"
 
 namespace UE::UAI::BoneAuthoring::RuleCompiler
 {
@@ -66,7 +67,7 @@ bool FCompiler::Geometry(const FString& Name,const FString& Type,const FJsonObje
 }
 bool FCompiler::Anchors(const FJsonObject& O,const FPath& K)
 {
-	TArray<FString> Names; O.Values.GetKeys(Names); Names.Sort();
+	TArray<FString> Names; UaiJson::GetKeys(O.Values, Names); Names.Sort();
 	for(const auto& Name:Names)
 	{
 		const auto Path=At(K,Name); const int32* Id=SupportByName.Find(Name);

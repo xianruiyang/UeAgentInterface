@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Diagnostics/UeAgentPhysicalResponse.h"
+#include "UeAgentJsonFields.h"
 #include "UeAgentAssetEdit.h"
 #include "Algo/BinarySearch.h"
 #include "Dom/JsonObject.h"
@@ -457,7 +458,7 @@ static FObject Focus(const FPhysicalTrace& Trace,const FJsonObject& Full,const T
 			{
 				const TSharedPtr<FJsonObject>* Body=nullptr;
 				const TSharedPtr<FJsonObject>* Layers=nullptr;
-				if (!MatchesShape(Binding.Key,Which) || !Binding.Value->TryGetObject(Body) ||
+				if (!MatchesShape(UaiJson::Name(Binding.Key),Which) || !Binding.Value->TryGetObject(Body) ||
 					!(*Body)->TryGetObjectField(TEXT("layers"),Layers)) continue;
 				auto Parts=MakeShared<FJsonObject>();
 				for (const auto& Piece:(*Layers)->Values)
@@ -479,7 +480,7 @@ static FObject Focus(const FPhysicalTrace& Trace,const FJsonObject& Full,const T
 	else if (View==TEXT("timing"))
 	{
 		for (const auto& K:Full.Values)
-			if ((K.Key.StartsWith(TEXT("process_")) && K.Key.EndsWith(TEXT("_bytes"))) || K.Key.EndsWith(TEXT("_ms")) || K.Key.EndsWith(TEXT("_calls"))) Out->SetField(K.Key,K.Value);
+			if ((FStringView(K.Key).StartsWith(TEXT("process_")) && FStringView(K.Key).EndsWith(TEXT("_bytes"))) || FStringView(K.Key).EndsWith(TEXT("_ms")) || FStringView(K.Key).EndsWith(TEXT("_calls"))) Out->SetField(K.Key,K.Value);
 		Copy(Full,*Out,{TEXT("work"),TEXT("trial_outcome_ms"),TEXT("history"),TEXT("trial_outcomes"),TEXT("steps"),TEXT("steps_attempted"),
 			TEXT("impact_steps"),TEXT("trial_ms"),TEXT("costliest_intervals"),TEXT("worker_exit"),TEXT("steps_replayed"),
 			TEXT("replayed_steps"),TEXT("max_replay_error"),TEXT("replay_max_impulse_difference"),

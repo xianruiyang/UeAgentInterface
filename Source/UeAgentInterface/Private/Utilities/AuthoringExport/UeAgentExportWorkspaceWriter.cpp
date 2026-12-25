@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringExport/UeAgentExportWorkspaceWriter.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 
@@ -268,22 +269,23 @@ namespace
 			OutError.ActualValuePresent = false;
 			return false;
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+		for (const auto& Pair : Object->Values)
 		{
-			const FString ChildPath = Path + TEXT("/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			const FString ChildPath = Path + TEXT("/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName);
 			if (!bInsideCanonicalValue)
 			{
-				if (IsRemovedField(Policy, Pair.Key))
+				if (IsRemovedField(Policy, PairName))
 				{
 					OutError = WriterFailure(TEXT("export_writer_removed_field_present"),
 						TEXT("The projected document contains a field excluded by the export writer policy."), ChildPath,
 						MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false));
 					return false;
 				}
-				if (Pair.Key.Equals(TEXT("value_text"), ESearchCase::IgnoreCase)
+				if (PairName.Equals(TEXT("value_text"), ESearchCase::IgnoreCase)
 					&& !Policy.PreservesValueText(ProfileId))
 				{
-					const TSharedPtr<FJsonValue>* StructuredValue = Object->Values.Find(TEXT("value"));
+					const TSharedPtr<FJsonValue>* StructuredValue = UaiJson::Find(Object->Values, TEXT("value"));
 					const bool bHasStructuredValue = StructuredValue && StructuredValue->IsValid()
 						&& (*StructuredValue)->Type != EJson::None
 						&& (*StructuredValue)->Type != EJson::Null;
@@ -296,7 +298,7 @@ namespace
 						return false;
 					}
 				}
-				if (Pair.Key.Equals(TEXT("property_path"), ESearchCase::IgnoreCase) && !bAllowsPropertyPath)
+				if (PairName.Equals(TEXT("property_path"), ESearchCase::IgnoreCase) && !bAllowsPropertyPath)
 				{
 					OutError = WriterFailure(TEXT("export_writer_property_path_not_editable"),
 						TEXT("A property_path is only allowed for an editable field or an identity/reference field."),
@@ -305,7 +307,7 @@ namespace
 				}
 			}
 			const bool bChildInsideCanonicalValue = bInsideCanonicalValue
-				|| Pair.Key.Equals(TEXT("value"), ESearchCase::IgnoreCase);
+				|| PairName.Equals(TEXT("value"), ESearchCase::IgnoreCase);
 			if (!ValidateFieldPolicy(
 				Pair.Value, Policy, ProfileId, bAllowsPropertyPath, bChildInsideCanonicalValue,
 				ChildPath, OutError))

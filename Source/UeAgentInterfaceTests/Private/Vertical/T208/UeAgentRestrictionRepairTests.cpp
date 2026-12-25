@@ -3,7 +3,7 @@
 #include "Animation/AnimSequence.h"
 #include "Animation/BlendSpace1D.h"
 #include "Animation/Skeleton.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "Rigs/RigHierarchy.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringApplyProvider.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringRegistration.h"

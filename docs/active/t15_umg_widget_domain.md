@@ -243,6 +243,10 @@ without a retired-owner fallback or residue.
 
 ## Widget event discovery
 
+The graph draft uses `asset.find` on its nodes and the component-bound
+event path described in [T11](t11_blueprint_node.md). The candidate names
+and component selector refer to the current widget instance in the Blueprint.
+
 `umg.widget.events.discover` is a names-only query. Its public result is
 `{names:[...]}` with every matching readable event name after query filtering;
 event references, signature paths, target references, hashes, GUIDs, and other

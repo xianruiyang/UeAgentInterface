@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationInput.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Input/UeAgentBoneGoalRelation.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneMotionLimits.h"
 
@@ -82,7 +83,7 @@ bool FSourceValidator::Actions(const FNode& N, const FString& Channel, const FWi
 	TArray<FWindow> Windows;
 	for (const auto& Pair : N.Object()->Values)
 	{
-		const auto A = N.At(Pair.Key);
+		const auto A = N.At(UaiJson::Name(Pair.Key));
 		if (!Fields(A, {TEXT("range"), TEXT("keys"), TEXT("timing"), TEXT("handoff"), TEXT("model")}))
 			return false;
 		FWindow W;
@@ -222,7 +223,8 @@ bool FSourceValidator::Targets(const FNode& N, const FBinding& Binding, const FW
 	TMap<TPair<FName, FString>, TArray<FAnchorDrivers>> Groups;
 	for (const auto& Pair : N.Object()->Values)
 	{
-		auto T = N.At(Pair.Key);
+		const FString& PairName = UaiJson::Name(Pair.Key);
+		auto T = N.At(PairName);
 		if (!Fields(T,
 		            {TEXT("drive_group"), TEXT("bone"), TEXT("frame"), TEXT("reference"), TEXT("position"), TEXT("orientation"), TEXT("transform"), TEXT("scale")}))
 			return false;
@@ -262,7 +264,7 @@ bool FSourceValidator::Targets(const FNode& N, const FBinding& Binding, const FW
 				return false;
 			// Concurrent physical intentions share one limited motor. Overlap inside
 			// one authored curve would instead give two values for a single time.
-			auto& List = Groups.FindOrAdd({BoneName, Pair.Key + TEXT("/") + Name});
+			auto& List = Groups.FindOrAdd({BoneName, PairName + TEXT("/") + Name});
 			auto* G = List.FindByPredicate([&](const FAnchorDrivers& A) {
 				return A.Frame.GetTranslation() == Anchor.GetTranslation() &&
 				       A.Frame.GetRotation().Equals(Anchor.GetRotation(), 1.e-12);
@@ -274,7 +276,7 @@ bool FSourceValidator::Targets(const FNode& N, const FBinding& Binding, const FW
 			}
 			for (const auto& Span : Active.Object()->Values)
 			{
-				auto S = Active.At(Span.Key);
+				auto S = Active.At(UaiJson::Name(Span.Key));
 				FWindow W;
 				if (!Fields(S, {TEXT("range"), TEXT("actions")}) ||
 				    !Range(S.At(TEXT("range")), &Scope, W, Active.Object()->Values.Num() == 1) ||

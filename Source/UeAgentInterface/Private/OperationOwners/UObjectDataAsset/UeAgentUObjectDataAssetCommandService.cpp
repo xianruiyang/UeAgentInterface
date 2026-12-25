@@ -1,4 +1,5 @@
 #include "OperationOwners/UObjectDataAsset/UeAgentUObjectDataAssetCommandService.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentWorkspaceRefresh.h"
 
 #include "Dom/JsonValue.h"
@@ -128,7 +129,7 @@ namespace UE::UAI::OperationOwners::UObjectDataAsset
 			const FString& Field, const FString& Expected, const FString& Target = FString(),
 			const bool bPrivateValue = false)
 		{
-			const auto* Value = Params.IsValid() ? Params->Values.Find(Field) : nullptr;
+			const auto* Value = Params.IsValid() ? UaiJson::Find(Params->Values, Field) : nullptr;
 			auto Diagnostic = UeAgentAuthoringDiagnostics::MakeValueFailure(Code,
 				Field.IsEmpty() ? FString() : TEXT("/") + Field,
 				MakeShared<FJsonValueString>(Expected), Value ? *Value : nullptr,
@@ -430,15 +431,16 @@ namespace UE::UAI::OperationOwners::UObjectDataAsset
 						return Fail(OutError, InputFailure(TEXT("uobject_dataasset_value_type_invalid"), TEXT("Named numbers must be an object keyed by name."), *Values, Entry.Key, TEXT("object")), Entry.Key);
 					}
 					TArray<TSharedPtr<FJsonValue>> Entries;
-					for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Input->Values)
+					for (const auto& Pair : Input->Values)
 					{
+						const FString& PairName = UaiJson::Name(Pair.Key);
 						const FString MapPointer = DescriptorPointer + TEXT("/value/entries/") + ::LexToString(Entries.Num());
-						const FString AuthoredPointer = InputPointer + TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+						const FString AuthoredPointer = InputPointer + TEXT("/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 						OutValues.InputPointers.Add(MapPointer, AuthoredPointer);
 						OutValues.InputPointers.Add(MapPointer + TEXT("/key"), AuthoredPointer);
 						OutValues.InputPointers.Add(MapPointer + TEXT("/value"), AuthoredPointer);
 						const TSharedPtr<FJsonObject> MapEntry = MakeShared<FJsonObject>();
-						MapEntry->SetStringField(TEXT("key"), Pair.Key);
+						MapEntry->SetStringField(TEXT("key"), PairName);
 						MapEntry->SetField(TEXT("value"), Pair.Value);
 						Entries.Add(MakeShared<FJsonValueObject>(MapEntry));
 					}
@@ -1496,9 +1498,7 @@ namespace UE::UAI::OperationOwners::UObjectDataAsset
 				Context->Asset = Reloaded;
 				Context->IndependentReadback = BuildReadback(*Reloaded, true);
 				const TSharedPtr<FJsonObject> Expected = MakeShared<FJsonObject>();
-				Expected->Values = Context->ExpectedReadback.IsValid()
-					? Context->ExpectedReadback->Values
-					: TMap<FString, TSharedPtr<FJsonValue>>();
+				if (Context->ExpectedReadback) Expected->Values = Context->ExpectedReadback->Values;
 				Expected->RemoveField(TEXT("reloaded"));
 				const TSharedPtr<FJsonObject> Actual = MakeShared<FJsonObject>();
 				Actual->Values = Context->IndependentReadback->Values;
@@ -1771,7 +1771,7 @@ namespace UE::UAI::OperationOwners::UObjectDataAsset
 					TEXT("Command field 'target' must be a non-empty asset reference."), TEXT("command_execute"));
 				Diagnostic.SourceKind = TEXT("command_input");
 				Diagnostic.Source.JsonPath = TEXT("/target");
-				Diagnostic.ActualValue = Params->Values.FindRef(TEXT("target"));
+				Diagnostic.ActualValue = UaiJson::FindRef(Params->Values, TEXT("target"));
 				return FailWithTerminalFacts(OutError, Diagnostic);
 			}
 			FString SchemaId = TEXT("uai.content_graph.resolved_target/1");
@@ -1798,7 +1798,7 @@ namespace UE::UAI::OperationOwners::UObjectDataAsset
 						TEXT("Command field 'source' must be an input source object."), TEXT("command_execute"));
 					Diagnostic.SourceKind = TEXT("command_input");
 					Diagnostic.Source.JsonPath = TEXT("/source");
-					Diagnostic.ActualValue = Params->Values.FindRef(TEXT("source"));
+					Diagnostic.ActualValue = UaiJson::FindRef(Params->Values, TEXT("source"));
 					return FailWithTerminalFacts(OutError, Diagnostic);
 				}
 				FUeAgentResourceTracker Resources =

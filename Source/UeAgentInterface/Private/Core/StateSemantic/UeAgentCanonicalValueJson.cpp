@@ -1,4 +1,5 @@
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/ContextResource/UeAgentContextResource.h"
 #include "Core/StateSemantic/UeAgentStateSemantic.h"
@@ -329,8 +330,8 @@ namespace UE::UAI::StateSemantic::CanonicalJson
 				if (!LeftObject.IsValid() || !RightObject.IsValid()) return SetDifference(Node);
 				TArray<FString> LeftKeys;
 				TArray<FString> RightKeys;
-				LeftObject->Values.GenerateKeyArray(LeftKeys);
-				RightObject->Values.GenerateKeyArray(RightKeys);
+				UaiJson::GetKeys(LeftObject->Values, LeftKeys);
+				UaiJson::GetKeys(RightObject->Values, RightKeys);
 				const auto KeyLess = [CaseSensitivity](const FString& A, const FString& B)
 				{
 					return A.Compare(B, CaseSensitivity) < 0;
@@ -434,12 +435,12 @@ namespace UE::UAI::StateSemantic::CanonicalJson
 				const auto Object = Json.AsObject();
 				if (Canonical.GetKind() != EUeAgentValueKind::Object || !Object
 					|| Object->Values.Num() != Canonical.GetObjectItems().Num()) return false;
-				TArray<FString> Keys; Object->Values.GetKeys(Keys);
+				TArray<FString> Keys; UaiJson::GetKeys(Object->Values, Keys);
 				Keys.Sort([](const FString& A, const FString& B) { return A.Compare(B, ESearchCase::CaseSensitive) < 0; });
 				for (int32 Index = 0; Index < Keys.Num(); ++Index) {
 					const auto& Item = Canonical.GetObjectItems()[Index];
 					if (!Keys[Index].Equals(Item.Key, ESearchCase::CaseSensitive)) return false;
-					Work.Emplace(Object->Values.FindChecked(Keys[Index]).Get(), &Item.Value.Get());
+					Work.Emplace(UaiJson::FindChecked(Object->Values, Keys[Index]).Get(), &Item.Value.Get());
 				}
 				break;
 			}
@@ -576,13 +577,13 @@ namespace UE::UAI::StateSemantic::CanonicalJson
 						OutError = ConversionFailure(TEXT("canonical_json_object_invalid"), TEXT("The JSON object value has no object storage."), Current.Path);
 						return false;
 					}
-					TArray<FString> Keys; Object->Values.GetKeys(Keys); Keys.Sort();
+					TArray<FString> Keys; UaiJson::GetKeys(Object->Values, Keys); Keys.Sort();
 					const int32 Count = Keys.Num(); const FString* OrderedKeys = Keys.GetData();
 					// The original expanded frame owns this allocation through the join;
 					// moving/reallocating Work moves TArray ownership, not its elements.
 					Work.Add({Current.Value, true, Current.Path, MoveTemp(Keys)});
 					for (int32 Index = Count - 1; Index >= 0; --Index)
-						Work.Add({Object->Values.FindChecked(OrderedKeys[Index]).Get(), false, ChildPath(Current.Path, OrderedKeys[Index])});
+						Work.Add({UaiJson::FindChecked(Object->Values, OrderedKeys[Index]).Get(), false, ChildPath(Current.Path, OrderedKeys[Index])});
 				}
 				continue;
 			}
@@ -631,7 +632,7 @@ namespace UE::UAI::StateSemantic::CanonicalJson
 				for (const FString& Key : Current.Keys)
 				{
 					const TSharedPtr<FJsonValue>& Child =
-						Object->Values.FindChecked(Key);
+						UaiJson::FindChecked(Object->Values, Key);
 					const auto* Found = Built.Find(Child.Get());
 					if (!Found || !Found->Value.IsValid())
 					{
@@ -792,7 +793,7 @@ static bool ProjectToJson(
 						OutError = ConversionFailure(TEXT("canonical_json_object_child_missing"), TEXT("The canonical object member has no projected JSON value."), ChildPath(Current.Path, Item.Key));
 						return false;
 					}
-					if (Object->Values.Contains(Item.Key))
+					if (UaiJson::Find(Object->Values, Item.Key))
 					{
 						OutError = ConversionFailure(TEXT("canonical_json_object_key_collision"), TEXT("The projected JSON object contains a duplicate member key."), ChildPath(Current.Path, Item.Key), MakeShared<FJsonValueString>(Item.Key));
 						return false;

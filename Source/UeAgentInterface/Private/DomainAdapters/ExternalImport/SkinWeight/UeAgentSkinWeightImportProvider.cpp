@@ -2,7 +2,7 @@
 #include "Dom/JsonValue.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
-#include "Animation/SkinWeightProfile.h"
+#include "Compatibility/UeAgentSkinWeightProfile.h"
 #include "Engine/SkeletalMesh.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"

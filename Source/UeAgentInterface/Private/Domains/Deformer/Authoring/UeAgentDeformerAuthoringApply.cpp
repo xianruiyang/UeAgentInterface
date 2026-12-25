@@ -1,4 +1,5 @@
 #include "Domains/Deformer/Authoring/UeAgentDeformerAuthoringApply.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
 #include "Domains/Deformer/Authoring/UeAgentDeformerAuthoring.h"
@@ -367,7 +368,7 @@ namespace UeAgentDeformerAuthoring
 			Edit.ConnectionContext = Connections;
 			for (const auto& Edge : (*Edges)->Values)
 			{
-				const FString EdgePointer = TEXT("/edges/") + HjsonWorkspace::EscapeJsonPointerSegment(Edge.Key);
+				const FString EdgePointer = TEXT("/edges/") + HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Edge.Key));
 				if (!Edge.Value.IsValid() || Edge.Value->Type != EJson::Object)
 					return Reject(TEXT("deformer_semantic_connection_invalid"), TEXT("A connection entry must be an object."), EdgePointer, Edge.Value, TEXT("object"));
 				const auto Value = Edge.Value->AsObject();
@@ -411,7 +412,7 @@ namespace UeAgentDeformerAuthoring
 			}
 			for (const auto& Item : (*Nodes)->Values)
 			{
-				const FString NodePointer = TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Item.Key);
+				const FString NodePointer = TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Item.Key));
 				if (!Item.Value.IsValid() || Item.Value->Type != EJson::Object)
 					return Reject(TEXT("deformer_semantic_node_invalid"), TEXT("A Deformer node entry must be an object."), NodePointer, Item.Value, TEXT("object"));
 				const auto Node = Item.Value->AsObject();

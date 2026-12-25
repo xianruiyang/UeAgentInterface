@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/ContextResource/UeAgentContextResource.h"
 #include "Core/PlanningPreflight/UeAgentPlanningPreflight.h"
@@ -151,7 +152,7 @@ bool FUeAgentLevelSemanticWorkspaceAdapterTest::RunTest(const FString& Parameter
 	bool bNamedTransformNormalized = false;
 	for (const auto& Pair : (*ProjectedUnits)->Values)
 	{
-		if (!Pair.Key.EndsWith(TEXT("actor.hjson"))) continue;
+		if (!UaiJson::Name(Pair.Key).EndsWith(TEXT("actor.hjson"))) continue;
 		const TSharedPtr<FJsonObject> Unit = Pair.Value->AsObject();
 		const TSharedPtr<FJsonObject>* Target = nullptr;
 		Unit->TryGetObjectField(TEXT("target"), Target);

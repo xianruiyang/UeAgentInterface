@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Audio/Authoring/UeAgentAudioAuthoringDocuments.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -126,16 +127,17 @@ bool ValidateFields(const TSharedPtr<const FJsonObject> &Object,
                     UE::UAI::Contract::FDiagnostic& OutError) {
   if (!Object.IsValid())
     return true;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Field : Object->Values) {
-    if (!Allowed.Contains(Field.Key)) {
+  for (const auto& Field : Object->Values) {
+    const FString& FieldName = UaiJson::Name(Field.Key);
+    if (!Allowed.Contains(FieldName)) {
       TArray<FString> Names = Allowed.Array();
       Names.Sort();
       TArray<TSharedPtr<FJsonValue>> Choices;
       for (const FString& Name : Names) Choices.Add(MakeShared<FJsonValueString>(Name));
       OutError = DocumentFailure(Prefix + TEXT("_unknown_field"),
           TEXT("The audio document contains an unsupported field."), TEXT("field_name"),
-          MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueArray>(MoveTemp(Choices)),
-          Object.Get(), Field.Key);
+          MakeShared<FJsonValueString>(FieldName), MakeShared<FJsonValueArray>(MoveTemp(Choices)),
+          Object.Get(), FieldName);
       return false;
     }
   }
@@ -1297,16 +1299,17 @@ bool ApplyMetaSoundNodeDefaults(UMetaSoundBuilderBase& Builder,
   const TSharedPtr<FJsonObject>* PinDefaults = nullptr;
   if (Item.TryGetObjectField(TEXT("pin_defaults"), PinDefaults)) {
     for (const auto& Pair : (*PinDefaults)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       const auto Default = Pair.Value && Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
       const TSharedPtr<FJsonObject>* Literal = nullptr;
-      FString Name = Pair.Key;
+      FString Name = PairName;
       int32 Occurrence = 0;
       if (!Default || !Default->TryGetObjectField(TEXT("default_value"), Literal)) {
         OutError = DocumentFailure(TEXT("metasound_pin_default_invalid"),
             !Default ? TEXT("Each pin default must be an object.") : TEXT("The pin default requires a default_value literal object."),
             TEXT("default_value"), Default ? Default->TryGetField(TEXT("default_value")) : Pair.Value,
             MakeShared<FJsonValueString>(TEXT("a literal object")),
-            Default ? Default.Get() : PinDefaults->Get(), Default ? TEXT("default_value") : Pair.Key, Pair.Key);
+            Default ? Default.Get() : PinDefaults->Get(), Default ? TEXT("default_value") : PairName, PairName);
         return false;
       }
       Default->TryGetStringField(TEXT("pin_name"), Name);
@@ -1774,7 +1777,7 @@ bool ApplyMetaSoundDocument(UObject &Asset,
     GraphForApply = MakeShared<FJsonObject>();
     if (bHasGraph) {
       GraphSources = UeAgentAuthoringDiagnostics::FScopedSourceLocations::CaptureProjection(**Graph);
-      for (const TPair<FString, TSharedPtr<FJsonValue>> &Field : (*Graph)->Values)
+      for (const auto& Field : (*Graph)->Values)
         GraphForApply->SetField(Field.Key, Field.Value);
     }
     if (bHasPublicGraph) {
@@ -1788,7 +1791,7 @@ bool ApplyMetaSoundDocument(UObject &Asset,
           bHasCapturedEdges ? TEXT("/edges") : TEXT("/connections")));
       TArray<TSharedPtr<FJsonValue>> Nodes;
       TArray<FString> NodeAliases;
-      (*PublicNodes)->Values.GetKeys(NodeAliases);
+      UaiJson::GetKeys((*PublicNodes)->Values, NodeAliases);
       NodeAliases.Sort();
       for (const FString &Alias : NodeAliases) {
         const TSharedPtr<FJsonObject> *Node = nullptr;
@@ -1957,7 +1960,7 @@ bool ApplyMetaSoundDocument(UObject &Asset,
       }
       if (bHasCapturedEdges) {
         TMap<FString, FString> AliasByNativeNodeId;
-        for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+        for (const auto& Pair :
              (*PublicNodes)->Values) {
           const TSharedPtr<FJsonObject> Node =
               Pair.Value.IsValid() && Pair.Value->Type == EJson::Object
@@ -1967,10 +1970,10 @@ bool ApplyMetaSoundDocument(UObject &Asset,
           if (Node.IsValid() &&
               Node->TryGetStringField(TEXT("id"), NativeId) &&
               !NativeId.IsEmpty())
-            AliasByNativeNodeId.Add(NativeId, Pair.Key);
+            AliasByNativeNodeId.Add(NativeId, UaiJson::Name(Pair.Key));
         }
         TArray<FString> EdgeAliases;
-        (*CapturedEdges)->Values.GetKeys(EdgeAliases);
+        UaiJson::GetKeys((*CapturedEdges)->Values, EdgeAliases);
         EdgeAliases.Sort();
         for (const FString &EdgeAlias : EdgeAliases) {
           const TSharedPtr<FJsonObject> *CapturedEdge = nullptr;
@@ -2302,6 +2305,7 @@ bool ApplySoundCueDocument(USoundCue &Cue,
   };
   const FString NodePrefix = Cue.GetPathName() + TEXT(":");
   for (const auto &Pair : (*Nodes)->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     const auto Item = Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
     FString Id, Operation;
     if (!Item.IsValid() || !Item->TryGetStringField(TEXT("id"), Id) || Id.IsEmpty()) {
@@ -2309,7 +2313,7 @@ bool ApplySoundCueDocument(USoundCue &Cue,
           !Item ? TEXT("Each named SoundCue node must be an object.") : TEXT("A SoundCue node requires a nonempty string id."),
           TEXT("id"), Item ? Item->TryGetField(TEXT("id")) : Pair.Value,
           MakeShared<FJsonValueString>(Item ? TEXT("a nonempty string") : TEXT("a node object")),
-          Item ? Item.Get() : Nodes->Get(), Item ? TEXT("id") : Pair.Key, Pair.Key);
+          Item ? Item.Get() : Nodes->Get(), Item ? TEXT("id") : PairName, PairName);
       return false;
     }
     Item->TryGetStringField(TEXT("operation"), Operation);
@@ -2318,46 +2322,46 @@ bool ApplySoundCueDocument(USoundCue &Cue,
       if (!Output) {
         OutError = DocumentFailure(TEXT("sound_cue_output_node_missing"),
             TEXT("The SoundCue has no native output node to receive the authored output settings."),
-            TEXT("output_node_present"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), Item.Get(), FString(), Pair.Key);
+            TEXT("output_node_present"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), Item.Get(), FString(), PairName);
         return false;
       }
       if (Operation == TEXT("remove") && !Output->CanUserDeleteNode()) {
         OutError = DocumentFailure(TEXT("sound_cue_output_node_remove_forbidden"),
             TEXT("The SoundCue output node does not permit user deletion."), TEXT("operation"),
-            MakeShared<FJsonValueString>(Operation), MakeShared<FJsonValueString>(TEXT("retain the output node")), Item.Get(), TEXT("operation"), Pair.Key);
+            MakeShared<FJsonValueString>(Operation), MakeShared<FJsonValueString>(TEXT("retain the output node")), Item.Get(), TEXT("operation"), PairName);
         return false;
       }
       const TSharedPtr<FJsonObject>* Position = nullptr;
       if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*Item,
-          {{TEXT("pos"), EJson::Object}}, OutError, Pair.Key)) return false;
+          {{TEXT("pos"), EJson::Object}}, OutError, PairName)) return false;
       if (Item->TryGetObjectField(TEXT("pos"), Position)) {
         FIntPoint NativePosition(Output->NodePosX, Output->NodePosY);
         if (!UeAgentAuthoringJsonFields::ReadInt32Field(**Position, TEXT("x"), NativePosition.X, OutError)
             || !UeAgentAuthoringJsonFields::ReadInt32Field(**Position, TEXT("y"), NativePosition.Y, OutError)) return false;
         GraphIntent.SoundOutputPosition = NativePosition;
-        GraphIntent.SoundOutputSourcePointer = TEXT("/nodes/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+        GraphIntent.SoundOutputSourcePointer = TEXT("/nodes/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
       }
       continue;
     }
-    NodeInputPointers.Add(Id, TEXT("/nodes/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
+    NodeInputPointers.Add(Id, TEXT("/nodes/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
     if (Operation == TEXT("remove")) continue;
     if (DesiredById.Contains(Id)) {
       OutError = DocumentFailure(TEXT("sound_cue_node_identity_duplicate"),
           TEXT("Two SoundCue node entries use the same id."), TEXT("id"),
-          MakeShared<FJsonValueString>(Id), MakeShared<FJsonValueString>(TEXT("a unique node id")), Item.Get(), TEXT("id"), Pair.Key);
+          MakeShared<FJsonValueString>(Id), MakeShared<FJsonValueString>(TEXT("a unique node id")), Item.Get(), TEXT("id"), PairName);
       return false;
     }
     DesiredById.Add(Id, Item);
     GraphIntent.CompleteSoundNodes->Add(*Id);
     auto& NodeIntent = GraphIntent.SoundNodes.AddDefaulted_GetRef();
     NodeIntent.Name = *Id;
-    NodeIntent.SourcePointer = TEXT("/nodes/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+    NodeIntent.SourcePointer = TEXT("/nodes/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
     USoundNode *Existing = FindObject<USoundNode>(&Cue, *Id);
     if (Existing && Cue.AllNodes.Contains(Existing)) {
       if (Item->HasField(TEXT("candidate"))) {
         OutError = DocumentFailure(TEXT("sound_cue_existing_node_candidate_unsupported"),
             TEXT("An existing SoundCue node cannot be reselected through a creation candidate."), TEXT("candidate"),
-            Item->TryGetField(TEXT("candidate")), nullptr, Item.Get(), TEXT("candidate"), Pair.Key);
+            Item->TryGetField(TEXT("candidate")), nullptr, Item.Get(), TEXT("candidate"), PairName);
         return false;
       }
       FString ClassPath;
@@ -2366,7 +2370,7 @@ bool ApplySoundCueDocument(USoundCue &Cue,
         OutError = DocumentFailure(TEXT("sound_cue_node_class_immutable"),
             TEXT("The class of an existing SoundCue node cannot be changed in place."), TEXT("class_path"),
             MakeShared<FJsonValueString>(ClassPath), MakeShared<FJsonValueString>(Existing->GetClass()->GetPathName()),
-            Item.Get(), TEXT("class_path"), Pair.Key);
+            Item.Get(), TEXT("class_path"), PairName);
         return false;
       }
       NodeIntent.ClassPath = ClassPath.IsEmpty() ? Existing->GetClass()->GetPathName() : ClassPath;
@@ -2375,7 +2379,7 @@ bool ApplySoundCueDocument(USoundCue &Cue,
     if (!Item->HasField(TEXT("candidate"))) {
       OutError = DocumentFailure(TEXT("sound_cue_candidate_required"),
           TEXT("Creating a SoundCue node requires a readable candidate selector."), TEXT("candidate"), nullptr,
-          MakeShared<FJsonValueString>(TEXT("a candidate selector")), Item.Get(), TEXT("candidate"), Pair.Key);
+          MakeShared<FJsonValueString>(TEXT("a candidate selector")), Item.Get(), TEXT("candidate"), PairName);
       return false;
     }
     auto CandidateNode = MakeShared<FJsonObject>();
@@ -2458,6 +2462,7 @@ bool ApplySoundCueDocument(USoundCue &Cue,
   }
   TMap<USoundNode*, TMap<USoundNode*, const FJsonObject*>> ConnectionSources;
   for (const auto &Pair : (*Edges)->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     const auto Edge = Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
     FString Operation;
     if (Edge.IsValid() && Edge->TryGetStringField(TEXT("operation"), Operation) && Operation == TEXT("remove")) continue;
@@ -2469,11 +2474,11 @@ bool ApplySoundCueDocument(USoundCue &Cue,
       FString Ignored;
       const FJsonObject* Source = !Edge ? Edges->Get() : !From || !From->IsValid() || !To || !To->IsValid()
           ? Edge.Get() : !(*From)->TryGetStringField(TEXT("node"), Ignored) ? From->Get() : To->Get();
-      const FString Field = !Edge ? Pair.Key : !From || !From->IsValid() ? TEXT("from")
+      const FString Field = !Edge ? PairName : !From || !From->IsValid() ? TEXT("from")
           : !To || !To->IsValid() ? TEXT("to") : TEXT("node");
       OutError = DocumentFailure(TEXT("sound_cue_edge_invalid"),
           TEXT("A SoundCue edge requires from/to objects with string node identities."), Field,
-          Source->TryGetField(Field), MakeShared<FJsonValueString>(Field == TEXT("node") ? TEXT("a string") : TEXT("an object")), Source, Field, Pair.Key);
+          Source->TryGetField(Field), MakeShared<FJsonValueString>(Field == TEXT("node") ? TEXT("a string") : TEXT("an object")), Source, Field, PairName);
       return false;
     }
     USoundNode *Child = NativeById.FindRef(ChildId), *Parent = NativeById.FindRef(ParentId);
@@ -2483,7 +2488,7 @@ bool ApplySoundCueDocument(USoundCue &Cue,
           !Child ? TEXT("The SoundCue edge's source node does not exist in the requested graph.")
                  : TEXT("The SoundCue edge's destination node does not exist in the requested graph."),
           TEXT("node"), MakeShared<FJsonValueString>(!Child ? ChildId : ParentId),
-          MakeShared<FJsonValueString>(TEXT("an existing node id")), !Child ? From->Get() : To->Get(), TEXT("node"), Pair.Key);
+          MakeShared<FJsonValueString>(TEXT("an existing node id")), !Child ? From->Get() : To->Get(), TEXT("node"), PairName);
       return false;
     }
     if (!ResolveSoundCuePin(*Child, **From, EGPD_Output, NewNodeIds.Contains(ChildId), OutputIndex, OutError) ||

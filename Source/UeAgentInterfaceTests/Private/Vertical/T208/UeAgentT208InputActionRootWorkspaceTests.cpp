@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "InputAction.h"
 #include "InputTriggers.h"
 #include "InputModifiers.h"
@@ -29,7 +30,7 @@ TSharedPtr<FJsonObject> FindInputRow(const TSharedPtr<FJsonObject>& Object, cons
 		if (Field.Value->Type == EJson::Object)
 		{
 			const auto Child = Field.Value->AsObject();
-			if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+			if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 			if (auto Row = FindInputRow(Child, Name)) return Row;
 		}
 		if (Field.Value->Type == EJson::Array)

@@ -4,6 +4,10 @@
 
 namespace UE::UAI::AssetEdit
 {
+	/** Search declared parameters without scanning binding uses or literal values. */
+	UEAGENTASSETAUTHORING_API void AppendParameterMatches(const FJsonObject& Document,
+		const FString& Root, const FString& File, const FString& Text, TArray<TSharedPtr<FJsonValue>>& Items);
+
 	/** A domain supplies native documents and the names of the owners affected by an edit. */
 	class UEAGENTASSETAUTHORING_API IDocumentProvider : public IRootProvider
 	{

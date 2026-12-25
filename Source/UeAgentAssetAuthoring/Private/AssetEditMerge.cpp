@@ -1,4 +1,7 @@
 #include "AssetEditMerge.h"
+#include "AssetEditFeedback.h"
+#include "UObject/CoreRedirects.h"
+#include "UeAgentJsonFields.h"
 #include "Misc/Paths.h"
 
 namespace UE::UAI::AssetEdit
@@ -17,7 +20,7 @@ namespace UE::UAI::AssetEdit
 			if (!Left || !Right || Left->Values.Num() != Right->Values.Num()) return false;
 			for (const auto& Member : Left->Values)
 			{
-				const auto* Other = Right->Values.Find(Member.Key);
+				const auto* Other = UaiJson::Find(Right->Values, Member.Key);
 				if (!Other || !SameDocumentValue(Member.Value, *Other)) return false;
 			}
 			return true;
@@ -190,8 +193,9 @@ namespace UE::UAI::AssetEdit
 				auto Merged = MakeShared<FJsonObject>(*B);
 				for (const auto& P : C->Values)
 				{
-					Key.Add(P.Key);
-					auto Value = Reconcile(Draft,Request,Get(A,P.Key),Get(B,P.Key),P.Value,Key,Issues);
+					const FString& PFieldName = UaiJson::Name(P.Key);
+					Key.Add(PFieldName);
+					auto Value = Reconcile(Draft,Request,Get(A,PFieldName),Get(B,PFieldName),P.Value,Key,Issues);
 					if (Value) Merged->SetField(P.Key,Value); else Merged->RemoveField(P.Key);
 					Key.Pop(EAllowShrinking::No);
 				}
@@ -216,19 +220,164 @@ namespace UE::UAI::AssetEdit
 		return Value;
 	}
 
+	// Project only evidenced identities. Display labels and ordinal enum values
+	// are never identities. The disk draft stays untouched until publication.
+	bool RebaseFieldIdentities(FDraft& Draft,const FObservation& Current,const FJsonObject* Request,FIssue& Issue)
+	{
+		if (!Current.FieldContracts || !Draft.Baseline || !Draft.Authored) return true;
+		TMap<FString,FString> Groups;
+		for (const auto& G:Current.Properties->Values)
+			if (const auto* Rows=Object(G.Value)) for (const auto& P:Rows->Values)
+				Groups.Add(UaiJson::Name(P.Key),UaiJson::Name(G.Key));
+
+		auto Text=[](const FJsonObject* Row,const TCHAR* K)
+		{
+			FString S;
+			if (Row) Row->TryGetStringField(K,S);
+			return S;
+		};
+		const auto Before=Draft.Baseline;
+		const auto Author=Draft.Authored;
+		auto Detach=[&]()
+		{
+			if (Draft.Baseline==Before)
+			{
+				Draft.Baseline=CopyGroups(*Before);
+				Draft.Authored=CopyGroups(*Author);
+			}
+		};
+		for (const auto& Group:Before->Values)
+		{
+			const FString& Category=UaiJson::Name(Group.Key);
+			const auto* Was=Object(Group.Value);
+			const auto* Input=Object(Author->TryGetField(Category));
+			if (!Was || !Input) continue;
+			for (const auto& P:Was->Values)
+			{
+				const FString& Old=UaiJson::Name(P.Key);
+				const auto Desired=Input->TryGetField(Old);
+				if (!Desired || SameDocumentValue(Desired,P.Value)) continue;
+				const auto* Source=Object(Get(Draft.FieldContracts.Get(),Old));
+				FString Name=Old;
+				const FString Owner=Text(Source,TEXT("owner"));
+				// Older writers had no metadata. Use a redirect only if its fully
+				// qualified destination is unique and is an observed native field.
+				auto Redirect=[&](const FString& OwnerName)->FString
+				{
+					if (OwnerName.IsEmpty()) return {};
+					FCoreRedirectObjectName From(OwnerName);
+					From.OuterName=From.ObjectName; From.ObjectName=FName(*Old);
+					const auto To=FCoreRedirects::GetRedirectedName(ECoreRedirectFlags::Type_Property,From);
+					const auto* Field=Object(Current.FieldContracts->TryGetField(To.ObjectName.ToString()));
+					if (!Field || To.ObjectName==From.ObjectName) return {};
+					const FCoreRedirectObjectName Found(Text(Field,TEXT("owner")));
+					return To.PackageName==Found.PackageName && To.OuterName==Found.ObjectName ? To.ObjectName.ToString() : FString{};
+				};
+				if (!Groups.Contains(Old))
+				{
+					TSet<FString> Destinations;
+					if (!Owner.IsEmpty()) Destinations.Add(Redirect(Owner));
+					else for (const auto& Property:Current.FieldContracts->Values)
+						Destinations.Add(Redirect(Text(Object(Property.Value),TEXT("owner"))));
+					Destinations.Remove(FString{});
+					if (Destinations.Num()==1) Name=*Destinations.CreateConstIterator();
+				}
+				const FString* Dest=Groups.Find(Name);
+				const auto Native=Dest ? Get(Object(Current.Properties->TryGetField(*Dest)),Name) : FValue{};
+				const TArray<FString> Key{Category,Old};
+				auto Conflict=[&](const TCHAR* Code,const TCHAR* Reason)
+				{
+					Issue={Code,FString(Reason)+TEXT(" The original draft was kept. Compare the current rule before editing."),Key};
+					Issue.Opened=P.Value;
+					Issue.Current=Native ? Native : MakeShared<FJsonValueNull>();
+					Issue.Desired=Desired;
+					return false;
+				};
+				if (!Dest || !Native)
+					return Conflict(TEXT("field_removed"),TEXT("No unique native field matches the edited property."));
+				const auto* Now=Object(Current.FieldContracts->TryGetField(Name));
+				const bool bMoved=Name!=Old || *Dest!=Category;
+				if (bMoved && (Get(Object(Author->TryGetField(*Dest)),Name) || Get(Object(Before->TryGetField(*Dest)),Name)))
+					return Conflict(TEXT("field_mapping_conflict"),TEXT("Multiple entries map to the same native field."));
+				const FString Kind=Text(Object(Native),TEXT("kind"));
+				if (Kind!=Text(Object(P.Value),TEXT("kind")) ||
+					(Source && (!Now || Text(Source,TEXT("type"))!=Text(Now,TEXT("type")) ||
+					Text(Source,TEXT("Units"))!=Text(Now,TEXT("Units")) || Text(Source,TEXT("ForceUnits"))!=Text(Now,TEXT("ForceUnits")))))
+					return Conflict(TEXT("field_definition_changed"),TEXT("The native type or units changed and a lossless conversion is not established."));
+				if (Source && Name==Old && Owner!=Text(Now,TEXT("owner")) &&
+					FCoreRedirects::GetRedirectedName(ECoreRedirectFlags::Type_Class,FCoreRedirectObjectName(Owner)).ToString()!=Text(Now,TEXT("owner")))
+					return Conflict(TEXT("field_owner_changed"),TEXT("The original declaring class cannot be matched."));
+				if (Source && Text(Source,TEXT("EditCondition"))!=Text(Now,TEXT("EditCondition")) && !Resolved(Request,Draft,Key,Native))
+					return Conflict(TEXT("field_condition_changed"),TEXT("The native activation rule changed."));
+				const FString Enum=Text(Now,TEXT("enum"));
+				auto Canonical=[&](const FValue& Row)->FValue
+				{
+					const auto* R=Object(Row);
+					const FString Value=Text(R,TEXT("value"));
+					if (Value.IsEmpty()) return Row;
+					FString To=Value;
+					if (!Enum.IsEmpty())
+					{
+						const FString OldEnum=Text(Source,TEXT("enum"));
+						if (const auto* Map=FCoreRedirects::GetValueRedirects(ECoreRedirectFlags::Type_Enum,
+							FCoreRedirectObjectName(OldEnum.IsEmpty()?Enum:OldEnum)))
+							if (const FString* Renamed=Map->Find(Value)) To=*Renamed;
+					}
+					else if ((Kind==TEXT("class_ref") || Kind==TEXT("object_ref") || Kind==TEXT("soft_object_ref") || Kind==TEXT("soft_class_ref"))
+						&& Value.StartsWith(TEXT("/")) && Value.Contains(TEXT(".")))
+					{
+						const auto Type=Kind.Contains(TEXT("class"))?ECoreRedirectFlags::Type_Class:ECoreRedirectFlags::Type_Object;
+						const FCoreRedirectObjectName OldRef(Value);
+						const auto Redirected=FCoreRedirects::GetRedirectedName(Type,OldRef);
+						if (Redirected!=OldRef && !Redirected.ObjectName.IsNone()) To=Redirected.ToString();
+					}
+					if (To==Value) return Row;
+					auto Copy=MakeShared<FJsonObject>(*R);
+					Copy->SetStringField(TEXT("value"),To);
+					return MakeShared<FJsonValueObject>(Copy);
+				};
+				const auto Opened=Canonical(P.Value), Requested=Canonical(Desired);
+				if (bMoved || Opened!=P.Value || Requested!=Desired)
+				{
+					Detach();
+					if (bMoved)
+					{
+						Put(*Draft.Baseline,Category,Old,{});
+						Put(*Draft.Authored,Category,Old,{});
+					}
+					Put(*Draft.Baseline,*Dest,Name,Opened);
+					Put(*Draft.Authored,*Dest,Name,Requested);
+				}
+			}
+		}
+		return true;
+	}
+
 	bool LocalIntents(const FDraft& Draft, TSet<FName>& Fields, FIssue& Issue)
 	{
 		for (const auto& G : Draft.Authored->Values)
 		{
+			const FString& GFieldName = UaiJson::Name(G.Key);
 			const auto* Rows = Object(G.Value);
 			const auto* OpenedGroup = Object(Draft.Baseline->TryGetField(G.Key));
 			if (!Rows || !OpenedGroup)
-			{ Issue = {TEXT("unknown_category"),TEXT("Choose a category from the selected asset."),{G.Key}}; return false; }
+			{
+				Issue = {TEXT("unknown_category"),TEXT("Choose a category from the selected asset."),{GFieldName}};
+				if (!OpenedGroup) DescribeUnknownName(Issue, *Draft.Baseline);
+				else DescribeInvalidField(Issue, G.Value, Draft.Baseline->TryGetField(G.Key));
+				return false;
+			}
 			for (const auto& Field : Rows->Values)
 			{
-				const auto Saved = Get(OpenedGroup,Field.Key);
+				const FString& FieldName = UaiJson::Name(Field.Key);
+				const auto Saved = Get(OpenedGroup,FieldName);
 				if (!Saved || !Object(Field.Value))
-				{ Issue = {TEXT("unknown_field"),TEXT("Choose a native field in the selected category."),{G.Key,Field.Key}}; return false; }
+				{
+					Issue = {TEXT("unknown_field"),TEXT("Choose a native field in the selected category."),{GFieldName,FieldName}};
+					if (!Saved) DescribeUnknownName(Issue, *OpenedGroup);
+					else DescribeInvalidField(Issue, Field.Value, Saved);
+					return false;
+				}
 				if (!SameDocumentValue(Saved,Field.Value)) Fields.Add(FName(*Field.Key));
 			}
 		}
@@ -239,16 +388,23 @@ namespace UE::UAI::AssetEdit
 	{
 		if (!Fields) return Provider.Observe(Draft.Target, Current, Issue);
 		Current.Properties = CopyGroups(*Draft.Baseline);
+		if (Draft.FieldContracts) Current.FieldContracts=MakeShared<FJsonObject>(*Draft.FieldContracts);
 		Current.NativeBindings = Draft.Target.Bindings ? MakeShared<FJsonObject>(*Draft.Target.Bindings) : MakeShared<FJsonObject>();
 		if (Fields->IsEmpty()) return true;
 		FObservation Selected;
 		if (!Provider.ObserveFields(Draft.Target,*Fields,Selected,Issue)) return false;
+		if (Selected.FieldContracts)
+		{
+			if (!Current.FieldContracts) Current.FieldContracts=MakeShared<FJsonObject>();
+			for (FName Name : *Fields) Current.FieldContracts->RemoveField(Name.ToString());
+			for (const auto& It:Selected.FieldContracts->Values) Current.FieldContracts->SetField(It.Key,It.Value);
+		}
 		for (FName Name : *Fields) Current.NativeBindings->RemoveField(Name.ToString());
 		if (Selected.NativeBindings) for (const auto& P : Selected.NativeBindings->Values) Current.NativeBindings->SetField(P.Key,P.Value);
 		for (const auto& Group : Draft.Baseline->Values) if (const auto* Rows = Object(Group.Value))
-			for (const auto& P : Rows->Values) if (Fields->Contains(FName(*P.Key))) Put(*Current.Properties,Group.Key,P.Key,nullptr);
+			for (const auto& P : Rows->Values) if (Fields->Contains(FName(*P.Key))) Put(*Current.Properties,UaiJson::Name(Group.Key),UaiJson::Name(P.Key),nullptr);
 		for (const auto& Group : Selected.Properties->Values) if (const auto* Rows = Object(Group.Value))
-			for (const auto& P : Rows->Values) Put(*Current.Properties,Group.Key,P.Key,P.Value);
+			for (const auto& P : Rows->Values) Put(*Current.Properties,UaiJson::Name(Group.Key),UaiJson::Name(P.Key),P.Value);
 		return true;
 	}
 
@@ -257,10 +413,11 @@ namespace UE::UAI::AssetEdit
 		if (!Draft.Authored || !Draft.Target.Bindings) return true;
 		for (const auto& G : Draft.Authored->Values) if (const auto* Rows = Object(G.Value)) for (const auto& P : Rows->Values)
 		{
-			const auto* Old = ArrayValue(Get(Object(Get(Draft.Baseline.Get(),G.Key)),P.Key));
+			const FString& PFieldName = UaiJson::Name(P.Key);
+			const auto* Old = ArrayValue(Get(Object(Get(Draft.Baseline.Get(),UaiJson::Name(G.Key))),PFieldName));
 			const auto* Desired = ArrayValue(P.Value);
-			const auto* OriginalBindings = Object(Get(Draft.Target.Bindings.Get(),P.Key));
-			const auto* CurrentBindings = Object(Get(Current.NativeBindings.Get(),P.Key));
+			const auto* OriginalBindings = Object(Get(Draft.Target.Bindings.Get(),PFieldName));
+			const auto* CurrentBindings = Object(Get(Current.NativeBindings.Get(),PFieldName));
 			if (!Old || !Desired || !OriginalBindings) continue;
 			const auto* Retired = Events.RetiredMembers.Find(FName(*P.Key));
 			for (int32 I=0; I<Desired->Num(); ++I)
@@ -275,7 +432,7 @@ namespace UE::UAI::AssetEdit
 					(Draft.NativeMemberProof.IsEmpty() || Draft.NativeMemberProof != NativeMemberProof(Draft.Target.Package)))
 				{
 					Issue = {TEXT("member_identity_unconfirmed"),TEXT("Unreal reloaded this object outside the draft. Re-select the current native member before editing it."),
-						{G.Key,P.Key,TEXT("value"),FString::FromInt(I)}};
+						{UaiJson::Name(G.Key),PFieldName,TEXT("value"),FString::FromInt(I)}};
 					Issue.ArrayKeyParts.Add(3);
 					return false;
 				}
@@ -283,7 +440,7 @@ namespace UE::UAI::AssetEdit
 					!SameDocumentValue(Get(OldBind,TEXT("class")),Get(NewBind,TEXT("class"))))))
 				{
 					Issue = {TEXT("member_replaced"),TEXT("The originally bound native member was removed or replaced. Select the current member before editing it."),
-						{G.Key,P.Key,TEXT("value"),FString::FromInt(I)}};
+						{UaiJson::Name(G.Key),PFieldName,TEXT("value"),FString::FromInt(I)}};
 					Issue.ArrayKeyParts.Add(3);
 					return false;
 				}
@@ -297,10 +454,10 @@ namespace UE::UAI::AssetEdit
 		if (!Draft.Target.Bindings) return;
 		for (const auto& G : Intent.Values) for (const auto& P : G.Value->AsObject()->Values)
 		{
-			const auto* Bindings = Object(Get(Draft.Target.Bindings.Get(),P.Key));
+			const auto* Bindings = Object(Get(Draft.Target.Bindings.Get(),UaiJson::Name(P.Key)));
 			const auto* Items = ArrayValue(P.Value);
 			if (!Bindings || !Items) continue;
-			for (const auto& Old : Bindings->Values) if (!Member(*Items,Old.Key)) MarkMemberRemoved(Draft.Target.Package,FName(*P.Key),Old.Key);
+			for (const auto& Old : Bindings->Values) if (!Member(*Items,UaiJson::Name(Old.Key))) MarkMemberRemoved(Draft.Target.Package,FName(*P.Key),UaiJson::Name(Old.Key));
 		}
 	}
 
@@ -308,8 +465,8 @@ namespace UE::UAI::AssetEdit
 	{
 		FMerge Result{CopyGroups(*Draft.Authored), CopyGroups(Current), MakeShared<FJsonObject>()};
 		TSet<FString> Groups;
-		for (const auto& G : Current.Values) Groups.Add(G.Key);
-		for (const auto& G : Draft.Baseline->Values) Groups.Add(G.Key);
+		for (const auto& G : Current.Values) Groups.Add(UaiJson::Name(G.Key));
+		for (const auto& G : Draft.Baseline->Values) Groups.Add(UaiJson::Name(G.Key));
 		for (const auto& Group : Groups)
 		{
 			const auto* A = Object(Draft.Baseline->TryGetField(Group));
@@ -317,8 +474,8 @@ namespace UE::UAI::AssetEdit
 			const auto* C = Object(Draft.Authored->TryGetField(Group));
 			const auto* Applied = Object(Get(Draft.SavedIntent.Get(), Group));
 			TSet<FString> Names;
-			if (A) for (const auto& P : A->Values) Names.Add(P.Key);
-			if (B) for (const auto& P : B->Values) Names.Add(P.Key);
+			if (A) for (const auto& P : A->Values) Names.Add(UaiJson::Name(P.Key));
+			if (B) for (const auto& P : B->Values) Names.Add(UaiJson::Name(P.Key));
 			for (const FString& Name : Names)
 			{
 				auto Opened = Get(A,Name), Native = Get(B,Name), Desired = Get(C,Name), Saved = Get(Applied,Name);

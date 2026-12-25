@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "CommandEdge/UeAgentCommandProtocol.h"
@@ -819,7 +820,7 @@ bool FUeAgentT85DeformerConnectionWorkspaceTest::RunTest(const FString&)
 				FString& Endpoint = Direction == TEXT("output") ? FromEndpoint : ToEndpoint;
 				if (!Endpoint.IsEmpty()) { AddError(TEXT("ambiguous ordinary test pin")); return false; }
 				HjsonWorkspace::FWorkspaceError EndpointError;
-				if (!HjsonWorkspace::TryFormatGraphAuthoringEndpoint(Pair.Key, Pin->GetStringField(TEXT("alias")), 0,
+				if (!HjsonWorkspace::TryFormatGraphAuthoringEndpoint(UaiJson::Name(Pair.Key), Pin->GetStringField(TEXT("alias")), 0,
 					Direction == TEXT("output") ? HjsonWorkspace::EGraphAuthoringEndpointDirection::Output : HjsonWorkspace::EGraphAuthoringEndpointDirection::Input,
 					Endpoint, EndpointError)) { AddError(EndpointError.GetCode()); return false; }
 			}
@@ -999,7 +1000,7 @@ static bool RunDeformerCheckpoint(FAutomationTestBase& Test, const bool bLate)
 		const auto Node = Item.Value->AsObject();
 		const TSharedPtr<FJsonObject>* Position = nullptr;
 		if (Node->TryGetObjectField(TEXT("pos"), Position) && Position && (*Position)->GetNumberField(TEXT("x")) == 480)
-			RemovedKey = Item.Key;
+			RemovedKey = UaiJson::Name(Item.Key);
 	}
 	if (!Test.TestFalse(TEXT("ordinary layout identifies the dirty node to remove"), RemovedKey.IsEmpty())) return false;
 	Nodes->RemoveField(RemovedKey);

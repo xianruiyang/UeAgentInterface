@@ -18,6 +18,7 @@
 #include "DomainAdapters/NiagaraCompound/UeAgentNiagaraCompoundNativeHook.h"
 #include "Domains/Niagara/Authoring/UeAgentNiagaraStageModuleAuthoring.h"
 #include "Domains/Niagara/UeAgentNiagaraCompileValidation.h"
+#include "Composition/GraphCompound/UeAgentCompileReadback.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "HAL/PlatformTime.h"
@@ -1293,6 +1294,7 @@ namespace UE::UAI::Composition::GraphCompound
 		{
 			const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 			Root->SetStringField(TEXT("target_ref"), TargetRef);
+			UeAgentCompileReadback::Append(*Root, TargetRef);
 			FString Canonical;
 			UE::UAI::Contract::FDiagnostic Error;
 			if (!Json::TryCanonicalize(Root, Canonical, Error))

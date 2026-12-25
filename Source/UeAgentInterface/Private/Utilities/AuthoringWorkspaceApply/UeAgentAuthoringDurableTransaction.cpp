@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringWorkspaceApply/UeAgentAuthoringDurableTransaction.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -501,7 +502,7 @@ bool JsonToJournal(const FString &JournalPath,
   };
   const auto ReadField = [&](const FJsonObject& Object, const TCHAR* Name, EJson Type,
                              const FString& Path, bool bRequired) {
-    const auto* Value = Object.Values.Find(Name);
+    const auto* Value = UaiJson::Find(Object.Values, Name);
     if (!Value && !bRequired) return true;
     if (Value && Value->IsValid() && (*Value)->Type == Type) return true;
     Fail(TEXT("durable_journal_field_invalid"), TEXT("A durable journal field is missing or has the wrong JSON type."),

@@ -1,4 +1,7 @@
 #include "DomainAdapters/DataTableCurveTable/UeAgentTableDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "UeAgentEditDiscovery.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/DataTableCurveTable/UeAgentCurveTableAuthoringApply.h"
 #include "DomainAdapters/DataTableCurveTable/UeAgentCurveTableAuthoringState.h"
 #include "DomainAdapters/DataTableCurveTable/UeAgentDataTableAuthoringApply.h"
@@ -34,10 +37,8 @@ FString NativePath(const FTarget& Target)
 
 bool Failed(const Contract::FDiagnostic& Error, FIssue& Issue)
 {
-	Issue.Code = Error.Code;
-	Issue.Message = Error.PublicMessage;
 	Issue.File = Entry;
-	return false;
+	return NativeDraftError(Issue, Error);
 }
 
 UeAgentDetailsAuthoringService::FCapturePolicy FieldPolicy()
@@ -82,6 +83,10 @@ public:
 	explicit FTableProvider(bool bInCurve) : bCurve(bInCurve) {}
 	FString TypeId() const override { return bCurve ? TEXT("curve_table") : TEXT("data_table"); }
 	const TCHAR* ShardedEntry() const override { return Entry; }
+	TArray<FDocumentCollection> Collections() const override
+	{
+		return {{Entry, {TEXT("rows")}, TEXT("row"), true, {}, true}, FDocumentCollection::Properties(Entry)};
+	}
 	UFactory* Factory() const
 	{
 		if (bCurve) return GetMutableDefault<UCurveTableFactory>();
@@ -148,15 +153,17 @@ public:
 			for (const auto& Cell:Schema->GetObjectField(TEXT("properties"))->Values)
 				Row->SetField(Cell.Key,Cell.Value->AsObject()->TryGetField(TEXT("value")));
 		}
-		FString Name=TEXT("Row");
 		const FObject* Existing=nullptr;
+		TSet<FName> Proposed;
+		if (Draft && Draft->TryGetObjectField(TEXT("rows"),Existing))
+			for (const auto& Pair : (*Existing)->Values) Proposed.Add(FName(*UaiJson::Name(Pair.Key)));
 		auto Has=[&](const FString& Candidate)
 		{
-			if (Draft && Draft->TryGetObjectField(TEXT("rows"),Existing)) return (*Existing)->HasField(Candidate);
 			const FName NativeName(*Candidate);
+			if (Proposed.Contains(NativeName)) return true;
 			return bCurve ? CastChecked<UCurveTable>(Object)->GetRowMap().Contains(NativeName) : CastChecked<UDataTable>(Object)->GetRowMap().Contains(NativeName);
 		};
-		for (int32 Index=2;Has(Name);++Index) Name=TEXT("Row")+FString::FromInt(Index);
+		const FString Name=AvailableKey(TEXT("Row"),{},Has);
 		auto Item=MakeShared<FJsonObject>();
 		bool bTemplate=false;
 		Request.TryGetBoolField(TEXT("template"),bTemplate);
@@ -164,11 +171,9 @@ public:
 		Request.TryGetStringField(TEXT("text"),Filter);
 		if (bTemplate)
 		{
-			auto Recipe=MakeShared<FJsonObject>();
-			Recipe->SetObjectField(Name,Row);
 			const FObject* At=nullptr;
-			if (Request.TryGetObjectField(TEXT("at"),At)) Item->SetObjectField(TEXT("into"),*At);
-			Item->SetObjectField(TEXT("entry"),Recipe);
+			Request.TryGetObjectField(TEXT("at"),At);
+			SetCandidateEntry(*Item,At ? *At : nullptr,Name,Row);
 		}
 		else Item->SetStringField(TEXT("name"),Name);
 		Out=MakeShared<FJsonObject>();

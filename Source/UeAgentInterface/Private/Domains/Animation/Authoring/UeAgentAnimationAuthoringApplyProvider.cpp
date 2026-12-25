@@ -1,5 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringApplyProvider.h"
+#include "UeAgentJsonFields.h"
 
 #include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
 #include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneOutput.h"
@@ -120,18 +121,19 @@ bool ExtractDocument(const EAssetKind Kind,
   if (!Extension.IsValid())
     return true;
   const TSet<FString> DocumentFields = GetDocumentFields(Kind);
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Field :
+  for (const auto& Field :
        Extension->Values) {
+    const FString& FieldName = UaiJson::Name(Field.Key);
     if (Field.Key == TEXT("compile") || Field.Key == TEXT("save"))
       continue;
     if (Kind == EAssetKind::AnimBlueprint && Field.Key == TEXT("blueprint_surfaces"))
       continue;
-    if (!DocumentFields.Contains(Field.Key)) {
+    if (!DocumentFields.Contains(FieldName)) {
       OutError = InputFailure(TEXT("animation_provider_extension_unknown_field"),
           TEXT("This field is not supported by the selected animation asset provider."),
-          *Extension, Field.Key, TEXT("/provider_extension/")
-              + Field.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
-      OutError.ActualValue = MakeShared<FJsonValueString>(Field.Key);
+          *Extension, FieldName, TEXT("/provider_extension/")
+              + FieldName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
+      OutError.ActualValue = MakeShared<FJsonValueString>(FieldName);
       TArray<FString> AllowedFields = DocumentFields.Array();
       AllowedFields.Add(TEXT("compile"));
       AllowedFields.Add(TEXT("save"));
@@ -807,19 +809,21 @@ public:
         return false;
       }
       BlueprintSurfaces = *Surfaces;
+      // Prepare mutates the proposed Blueprint before PublishBlueprint adopts
+      // it on create. Only updates need to replay the mutation on Existing.
       if (!BlueprintSurfaces->Values.IsEmpty() &&
-          (Operation != EOperation::Update ||
+          ((Operation != EOperation::Update && Operation != EOperation::Create) ||
            !ReadBool(Request.Input->ProviderExtension, TEXT("compile"), true) ||
            !ReadBool(Request.Input->ProviderExtension, TEXT("save"), false))) {
         auto Diagnostic = InputFailure(TEXT("animation_blueprint_surfaces_persistent_update_required"),
-            TEXT("Non-empty Blueprint surfaces require update with compile=true and save=true."),
+            TEXT("Non-empty Blueprint surfaces require create or update with compile=true and save=true."),
             *Request.Input->ProviderExtension, TEXT("blueprint_surfaces"), TEXT("/provider_extension/blueprint_surfaces"), PackagePath);
         const auto Actual = MakeShared<FJsonObject>();
         Actual->SetStringField(TEXT("operation"), OperationToString(Operation));
         Actual->SetBoolField(TEXT("compile"), ReadBool(Request.Input->ProviderExtension, TEXT("compile"), true));
         Actual->SetBoolField(TEXT("save"), ReadBool(Request.Input->ProviderExtension, TEXT("save"), false));
         const auto Expected = MakeShared<FJsonObject>();
-        Expected->SetStringField(TEXT("operation"), TEXT("update"));
+        Expected->SetStringField(TEXT("operation"), TEXT("create or update"));
         Expected->SetBoolField(TEXT("compile"), true);
         Expected->SetBoolField(TEXT("save"), true);
         Diagnostic.SourceKind = TEXT("related_input");
@@ -1094,7 +1098,7 @@ TSharedRef<FJsonObject> MakeApplyDocument(const FAssetApplyRequest &Request) {
     Target->SetStringField(TEXT("source_asset_path"), Request.SourceAssetPath);
   TSharedRef<FJsonObject> Extension =
       Request.Document.IsValid()
-          ? MakeShared<FJsonObject>(Request.Document->Values)
+          ? MakeShared<FJsonObject>(*Request.Document)
           : MakeShared<FJsonObject>();
   Extension->SetBoolField(TEXT("compile"), Request.bCompile);
   Extension->SetBoolField(TEXT("save"), Request.bSave);

@@ -111,12 +111,12 @@ Empty-path whole-struct/context sources remain unsupported. For definition data,
 use `attachment_kind="definition_data"`. Omit `parent` for the definition or
 pass an exported slot alias. Each position uses its own native struct metadata
 and StructViewer visibility settings. The definition can have an empty list.
-The intrinsic `Slot` and `Binding` are available at the definition. With
-`attachment_kind="behavior"`, a named description checks class constraints
-on native and unloaded Blueprint classes. Creation checks the actual destination
-element's inline class picker. A read-only list that may match behaviors returns
-`candidate_catalog_incomplete` because an appended array element has no
-Details handle yet. This also applies to an unscoped search that matches behaviors.
+The definition offers `Slot` and `Binding`. Behavior discovery checks ancestry,
+class flags and constraints on the definition or slot. The target menu uses
+a transient copy with an appended entry to inspect the native picker.
+Unloaded Blueprint behavior types use registry metadata. Creation checks
+the selected class on the actual destination element. If the native picker
+cannot be obtained, the menu reports `candidate_catalog_incomplete`.
 
 WorldCondition bindings use the editable condition path, for example
 `SelectionPreconditions.EditableConditions[0].Condition.TagQuery` for a slot's
@@ -197,10 +197,10 @@ An actor target used by `Move To` must have an Actor-compatible `BaseClass`
 the native task and Unreal may select another compatible key.
 
 Create a key by adding a named collection entry with the exact `name` returned by
-the candidate query and optional initial `categories`. Blackboard discovery uses the
-shared derived-Blueprint asset discovery together with loaded native classes and the
-native KeyType picker rules. Query and import resolve the same complete catalog;
-use short `select` fields only to resolve a real same-name ambiguity. The map
+the candidate query and optional initial `categories`. Blackboard discovery uses
+the resident class hierarchy and registry metadata for unloaded Blueprint key
+types. The selected class must pass the native KeyType rules during resolution.
+Use short `select` fields only to resolve a real same-name ambiguity. The map
 key is the new Blackboard entry name. Omit an existing entry to delete it. To replace
 an existing KeyType, retain the map key and metadata and add `candidate: { name: ... }`
 with optional initial `categories`; the new type starts from native defaults.

@@ -1,4 +1,6 @@
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
+#include "Core/Contract/Command/UeAgentCommandLifecyclePolicy.h"
+#include "UeAgentJsonFields.h"
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -61,7 +63,7 @@ namespace UeAgentAuthoringDiagnostics
 			if (!bFound)
 				for (const auto& Child : Scope->Root->Values)
 					if (Child.Key != TEXT("authoring_source"))
-						Pending.Add({Child.Value, TEXT("/") + Token(Child.Key), SourceObject, FString()});
+						Pending.Add({Child.Value, TEXT("/") + Token(UaiJson::Name(Child.Key)), SourceObject, FString()});
 			while (!bFound && !Pending.IsEmpty())
 			{
 				const auto Item = Pending.Pop(EAllowShrinking::No);
@@ -82,7 +84,7 @@ namespace UeAgentAuthoringDiagnostics
 					}
 					for (const auto& Child : ChildObject->Values)
 						if (Child.Key != TEXT("authoring_source"))
-							Pending.Add({Child.Value, Item.Pointer + TEXT("/") + Token(Child.Key), NearestSource, NearestPointer});
+							Pending.Add({Child.Value, Item.Pointer + TEXT("/") + Token(UaiJson::Name(Child.Key)), NearestSource, NearestPointer});
 				}
 				else if (Item.Value->Type == EJson::Array)
 					for (int32 Index = 0; Index < Item.Value->AsArray().Num(); ++Index)
@@ -131,7 +133,7 @@ namespace UeAgentAuthoringDiagnostics
 			if (!Scope->Root) continue;
 			if (!Objects.Contains(Scope->Root)) Objects.Add(Scope->Root, {Scope, FString()});
 			TArray<TPair<TSharedPtr<FJsonValue>, FString>> Pending;
-			for (const auto& Field : Scope->Root->Values) Pending.Emplace(Field.Value, TEXT("/") + Token(Field.Key));
+			for (const auto& Field : Scope->Root->Values) Pending.Emplace(Field.Value, TEXT("/") + Token(UaiJson::Name(Field.Key)));
 			while (!Pending.IsEmpty())
 			{
 				const auto Item = Pending.Pop(EAllowShrinking::No);
@@ -142,7 +144,7 @@ namespace UeAgentAuthoringDiagnostics
 				{
 					const auto& Child = Item.Key->AsObject();
 					if (!Objects.Contains(Child.Get())) Objects.Add(Child.Get(), {Scope, Item.Value});
-					for (const auto& Field : Child->Values) Pending.Emplace(Field.Value, Item.Value + TEXT("/") + Token(Field.Key));
+					for (const auto& Field : Child->Values) Pending.Emplace(Field.Value, Item.Value + TEXT("/") + Token(UaiJson::Name(Field.Key)));
 				}
 				else if (Item.Key->Type == EJson::Array)
 					for (int32 Index = 0; Index < Item.Key->AsArray().Num(); ++Index)
@@ -161,7 +163,7 @@ namespace UeAgentAuthoringDiagnostics
 		};
 		Add(TEXT("/"), Objects.Find(&Object));
 		TArray<TPair<TSharedPtr<FJsonValue>, FString>> Pending;
-		for (const auto& Field : Object.Values) Pending.Emplace(Field.Value, TEXT("/") + Token(Field.Key));
+		for (const auto& Field : Object.Values) Pending.Emplace(Field.Value, TEXT("/") + Token(UaiJson::Name(Field.Key)));
 		while (!Pending.IsEmpty())
 		{
 			const auto Item = Pending.Pop(EAllowShrinking::No);
@@ -170,7 +172,7 @@ namespace UeAgentAuthoringDiagnostics
 			if (Item.Key->Type == EJson::Object && Item.Key->AsObject())
 			{
 				if (!Origin) Origin = Objects.Find(Item.Key->AsObject().Get());
-				for (const auto& Field : Item.Key->AsObject()->Values) Pending.Emplace(Field.Value, Item.Value + TEXT("/") + Token(Field.Key));
+				for (const auto& Field : Item.Key->AsObject()->Values) Pending.Emplace(Field.Value, Item.Value + TEXT("/") + Token(UaiJson::Name(Field.Key)));
 			}
 			else if (Item.Key->Type == EJson::Array)
 				for (int32 Index = 0; Index < Item.Key->AsArray().Num(); ++Index)
@@ -500,8 +502,20 @@ Diagnostic.SourceKind = bMappedField || bNested || (!Field.IsEmpty() && Selected
 		if (Failure.Stage.IsEmpty()) Failure.Stage = TEXT("candidate_resolve");
 		if (Diagnostic.IsEmpty())
 			Failure.PublicMessage = FString::Printf(TEXT("Candidate '%s' could not be selected in %s."), *Name, *Context);
-		Failure.SuggestedFix = FString::Printf(TEXT("Query %s for this target and context%s."),
-			*QueryCommand, Failure.CandidateChoices.IsValid() ? TEXT(", or use the returned choose fields") : TEXT(""));
+		// Resolution can still use an internal palette whose standalone command
+		// is dormant. Recovery must point at the active discovery surface.
+		const auto* Policy = UE::UAI::CommandLifecycle::FindExact(QueryCommand);
+		if (Policy && Policy->Availability != UE::UAI::CommandContract::EUeAgentCommandAvailability::Enabled)
+		{
+			Failure.SuggestedFix = Policy->Reason;
+			if (!Policy->SuccessorCommandIds.IsEmpty())
+				Failure.SuggestedFix = FString::Join(Policy->SuccessorCommandIds, TEXT(", ")) + TEXT(". ") + Failure.SuggestedFix;
+		}
+		else
+		{
+			Failure.SuggestedFix = FString::Printf(TEXT("Query %s for this target and context%s."),
+				*QueryCommand, Failure.CandidateChoices.IsValid() ? TEXT(", or use the returned choose fields") : TEXT(""));
+		}
 		return Failure;
 	}
 

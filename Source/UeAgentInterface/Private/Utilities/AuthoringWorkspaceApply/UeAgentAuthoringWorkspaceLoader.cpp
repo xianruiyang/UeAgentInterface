@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringWorkspaceApply/UeAgentAuthoringWorkspaceLoader.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/UeAgentFileOperationDiagnostic.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -472,13 +473,13 @@ namespace
         };
         if (!Bundle.Document->TryGetStringField(TEXT("schema"), Schema) || Schema != TEXT("uai.virtual_workspace.v1")) {
             BundleFailure(UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("workspace_source_invalid"), TEXT("/schema"),
-                MakeShared<FJsonValueString>(TEXT("uai.virtual_workspace.v1")), Bundle.Document->Values.FindRef(TEXT("schema")),
+                MakeShared<FJsonValueString>(TEXT("uai.virtual_workspace.v1")), UaiJson::FindRef(Bundle.Document->Values, TEXT("schema")),
                 TEXT("workspace_load"), TEXT("The virtual workspace bundle schema is missing or unsupported.")), TEXT("/schema"));
             return false;
         }
         if (!Bundle.Document->TryGetObjectField(TEXT("units"), Units) || !Units || !Units->IsValid()) {
             BundleFailure(UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("workspace_source_invalid"), TEXT("/units"),
-                MakeShared<FJsonValueString>(TEXT("object keyed by relative HJSON path")), Bundle.Document->Values.FindRef(TEXT("units")),
+                MakeShared<FJsonValueString>(TEXT("object keyed by relative HJSON path")), UaiJson::FindRef(Bundle.Document->Values, TEXT("units")),
                 TEXT("workspace_load"), TEXT("The virtual workspace bundle requires a units object.")), TEXT("/units"));
             return false;
         }
@@ -489,9 +490,10 @@ namespace
 		TArray<FDocumentCandidate> Expanded;
         // All units share the same immutable source index. Re-indexing the whole
         // bundle by object identity per unit made multi-unit imports quadratic.
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Units)->Values)
+		for (const auto& Pair : (*Units)->Values)
 		{
-            FString EscapedKey = Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+            const FString& PairName = UaiJson::Name(Pair.Key);
+            FString EscapedKey = PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
             const FString UnitPointer = TEXT("/units/") + EscapedKey;
             const TSharedPtr<FJsonObject> UnitDocument = Pair.Value.IsValid() && Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
             if (!UnitDocument) {
@@ -504,11 +506,11 @@ namespace
 			UeAgentAuthoringWorkspacePaths::FResolvedPath Resolved;
 			UE::UAI::Contract::FDiagnostic ResolveError;
             if (!UeAgentAuthoringWorkspacePaths::ResolveUnderRoot(
-					VirtualRoot, Pair.Key, ResolveOptions, Resolved, ResolveError))
+					VirtualRoot, PairName, ResolveOptions, Resolved, ResolveError))
 			{
                 if (ResolveError.IsEmpty()) ResolveError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("workspace_source_invalid"),
                     TEXT("Resolving the virtual unit path failed without reporting a diagnostic."), TEXT("workspace_load"));
-                ResolveError.CandidateName = Pair.Key;
+                ResolveError.CandidateName = PairName;
                 BundleFailure(MoveTemp(ResolveError), UnitPointer);
 				return false;
 			}
@@ -601,11 +603,12 @@ namespace UeAgentAuthoringWorkspaceLoader
 			{
 				for (const auto& Pair : (*Units)->Values)
 				{
-					FString Path = Pair.Key;
+					const FString& PairName = UaiJson::Name(Pair.Key);
+					FString Path = PairName;
 					FPaths::NormalizeFilename(Path);
 					FPaths::CollapseRelativeDirectories(Path);
 					while (Path.StartsWith(TEXT("./"))) Path.RightChopInline(2);
-					UnitPrefixes.Add(Path, TEXT("/units/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
+					UnitPrefixes.Add(Path, TEXT("/units/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
 				}
 			}
 			if (!Locations.IsEmpty())

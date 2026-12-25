@@ -1,4 +1,5 @@
 #include "DomainAdapters/EditorProject/UeAgentEditorProjectMechanicsBoundary.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/EditorProject/UeAgentEditorProjectQueryMechanics.h"
 
 #include "Composition/SimpleAuthoring/UeAgentSimpleAuthoringRuntimeResolvers.h"
@@ -50,7 +51,7 @@ namespace UE::UAI::DomainAdapters::EditorProject
 					{
 						OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("editor_project_target_read_target_ref_required"),
 							TEXT("Reading an editor project target requires a nonempty string target reference."), TEXT("runtime_factory"));
-						const auto Actual = Params->Values.FindRef(TEXT("target_ref"));
+						const auto Actual = UaiJson::FindRef(Params->Values, TEXT("target_ref"));
 						OutError.SourceKind = TEXT("command_input");
 						OutError.PropertyPath = TEXT("/target_ref");
 						OutError.ActualValue = Actual.IsValid() && Actual->Type == EJson::String
@@ -110,7 +111,7 @@ namespace UE::UAI::DomainAdapters::EditorProject
 							{
 								const FString Key = It.Key().ToString();
 								const TSharedPtr<FJsonValue> Value = MakeShared<FJsonValueString>(It.Value().GetSavedValue());
-								const TSharedPtr<FJsonValue>* Existing = Entries->Values.Find(Key);
+								const TSharedPtr<FJsonValue>* Existing = UaiJson::Find(Entries->Values, Key);
 								if (!Existing)
 								{
 									Entries->SetField(Key, Value);

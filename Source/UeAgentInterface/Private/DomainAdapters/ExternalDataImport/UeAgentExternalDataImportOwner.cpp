@@ -7,7 +7,7 @@
 
 #include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
-#include "Animation/SkinWeightProfile.h"
+#include "Compatibility/UeAgentSkinWeightProfile.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "Core/AssetDurable/UeAgentAssetDurable.h"

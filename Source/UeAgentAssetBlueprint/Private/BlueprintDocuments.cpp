@@ -1,4 +1,11 @@
 #include "BlueprintDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "InputAction.h"
+#include "K2Node_EnhancedInputAction.h"
+#include "K2Node_GetInputActionValue.h"
+#include "Misc/PackageName.h"
+#include "UObject/Package.h"
+#include "UeAgentJsonFields.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Components/ActorComponent.h"
 #include "Components/SceneComponent.h"
@@ -7,6 +14,8 @@
 #include "EdGraph/EdGraphPin.h"
 #include "Engine/Blueprint.h"
 #include "Animation/AnimBlueprint.h"
+#include "Animation/AnimNodeBase.h"
+#include "UObject/UnrealType.h"
 #include "AnimationEditorUtils.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringDocuments.h"
 #include "WidgetBlueprint.h"
@@ -28,7 +37,7 @@ namespace UE::UAI::BlueprintDraft
 		{
 			if (Previous && !Identity.IsEmpty())
 				for (const auto& P : Previous->Values) if (P.Value->Type==EJson::String && P.Value->AsString()==Identity)
-				{ Current->SetStringField(P.Key,Identity); return P.Key; }
+				{ Current->SetStringField(P.Key,Identity); return UaiJson::Name(P.Key); }
 			const FString Base=Name.IsEmpty()?TEXT("Item"):Name;
 			FString Key=Base;
 			for (int32 N=2;Current->HasField(Key) || (Previous && Previous->HasField(Key));++N) Key=Base+TEXT("#")+FString::FromInt(N);
@@ -51,14 +60,15 @@ namespace UE::UAI::BlueprintDraft
 			FString Name=Node.GetNodeTitle(ENodeTitleType::ListView).ToString().Replace(TEXT("\n"),TEXT(" ")).TrimStartAndEnd();
 			return Name.IsEmpty() ? Node.GetClass()->GetName() : Name;
 		}
-		bool CaptureFields(UObject& Owner,bool bDefaults,FObject& Fields,FIssue& Issue)
+		bool CaptureFields(UObject& Owner,bool bDefaults,FObject& Fields,FIssue& Issue,const FStructProperty* Only=nullptr)
 		{
 			UeAgentDetailsAuthoringService::FCapturePolicy Policy;
 			Policy.bShowDefaultsOnly=bDefaults;
+			if (Only) SelectAnimSettings(*CastChecked<UEdGraphNode>(&Owner),*Only,Policy);
 			FObject Native,Definitions;
 			Contract::FDiagnostic Cause;
 			if (!Composition::HjsonImport::CaptureReflectedObjectRecord(Owner,Policy,Native,Definitions,Cause))
-				return Error(Issue,Cause.Code,Cause.PublicMessage);
+				return AssetEdit::NativeDraftError(Issue, Cause);
 			Fields=PropertyRows(*Native,TEXT("type"),TEXT("kind"));
 			return true;
 		}
@@ -80,12 +90,27 @@ namespace UE::UAI::BlueprintDraft
 			End->SetStringField(TEXT("node"),Layout.NodeKeys.FindRef(Pin.GetOwningNode()));
 			End->SetStringField(TEXT("pin"),PinKey(Pin)); return End;
 		}
-		FObject GraphDocument(const FLayout& Layout,const UEdGraph& Graph)
+		FObject GraphDocument(const FLayout& Layout,UEdGraph& Graph,FIssue& Issue)
 		{
 			auto Doc=MakeShared<FJsonObject>(),Nodes=MakeShared<FJsonObject>();
+			// The runtime struct, not the graph editor's transient pin/handler state,
+			// carries non-pin settings. Use the same type test as GetFNodeProperty().
+			TMap<UClass*,const FStructProperty*> RuntimeProperties;
+			const bool bAnim=AnimationEditorUtils::IsAnimGraph(&Graph);
 			for (UEdGraphNode* Node : Graph.Nodes) if (Node)
 			{
 				auto Row=MakeShared<FJsonObject>();
+				if (bAnim)
+				{
+					if (!RuntimeProperties.Contains(Node->GetClass()))
+						RuntimeProperties.Add(Node->GetClass(),AnimNodeProperty(*Node));
+					if (const FStructProperty* Runtime=RuntimeProperties.FindRef(Node->GetClass()))
+					{
+						FObject Fields;
+						if (!CaptureFields(*Node,false,Fields,Issue,Runtime)) return nullptr;
+						if (!Fields->Values.IsEmpty()) Row->SetObjectField(TEXT("properties"),Fields);
+					}
+				}
 				Row->SetStringField(TEXT("class"),Node->GetClass()->GetPathName());
 				Row->SetNumberField(TEXT("x"),Node->NodePosX); Row->SetNumberField(TEXT("y"),Node->NodePosY);
 				if (const auto* Variable=Cast<UK2Node_Variable>(Node)) Row->SetStringField(TEXT("variable"),Variable->GetVarName().ToString());
@@ -128,9 +153,43 @@ FString GraphKind(const UBlueprint& Blueprint,UEdGraph* Graph)
 	return Blueprint.UbergraphPages.Contains(Graph) ? TEXT("event_graph") : TEXT("graph");
 }
 
+const FStructProperty* AnimNodeProperty(const UEdGraphNode& Node)
+{
+	for (TFieldIterator<FStructProperty> It(Node.GetClass()); It; ++It)
+		if (It->Struct->IsChildOf(FAnimNode_Base::StaticStruct())) return *It;
+	return nullptr;
+}
+
+void SelectAnimSettings(const UEdGraphNode& Node,const FStructProperty& Property,UeAgentDetailsAuthoringService::FCapturePolicy& Policy)
+{
+	// UE writes exposed inputs back into this struct. Projecting the same
+	// field twice would also verify a stale value after the pin was changed.
+	TSet<FName> Inputs;
+	for (const UEdGraphPin* Pin:Node.Pins)
+		if (Pin && Pin->Direction==EGPD_Input && !Pin->bOrphanedPin &&
+			(!Pin->bDefaultValueIsIgnored || !Pin->LinkedTo.IsEmpty())) Inputs.Add(Pin->PinName);
+	Policy.IncludeProperty=[Only=&Property](const FProperty* P,const void*,const UObject*) {return P==Only;};
+	const UScriptStruct* Runtime=Property.Struct;
+	Policy.StructFieldFilter=[Runtime,Inputs=MoveTemp(Inputs)](const UScriptStruct* Struct,const FProperty* Field)
+	{
+		return Struct!=Runtime || !Inputs.Contains(Field->GetFName());
+	};
+}
+
+FObject DescribeGraph(const FLayout& Layout,UEdGraph& Graph,FIssue& Issue) {return GraphDocument(Layout,Graph,Issue);}
+
+UEdGraphNode* FLayout::FindNode(const UEdGraph* Graph,const FString& Key) const
+{
+	if (Graph) for (UEdGraphNode* Node:Graph->Nodes)
+		if (Node && NodeKeys.FindRef(Node)==Key) return Node;
+	return nullptr;
+}
+
 FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
+	: bFactorySeed(Target.Create.IsValid())
 	{
 		auto RootIds=MakeShared<FJsonObject>(); Bindings.Add(Entry,RootIds);
+		const FObject AnimFiles=Blueprint.IsA<UAnimBlueprint>() ? Group(RootIds,AnimFieldFiles) : nullptr;
 		FObject GraphIds=Group(RootIds,TEXT("graphs")),ComponentIds=MakeShared<FJsonObject>();
 		Bindings.Add(Components,ComponentIds); Bindings.Add(Defaults,MakeShared<FJsonObject>());
 		auto PreviousRoot=Object(Target.Bindings,Entry),PreviousComponents=Object(Target.Bindings,Components);
@@ -143,8 +202,19 @@ FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
 			const FString GraphKey=ReadableKey(Graph->GetName(),Graph->GraphGuid.ToString(),Object(PreviousRoot,TEXT("graphs")),GraphIds);
 			FString File=TEXT("graphs") / (FPaths::MakeValidFileName(GraphKey)+TEXT(".hjson"));
 			GraphFiles.Add(File,Graph);
+			if (AnimFiles && AnimationEditorUtils::IsAnimGraph(Graph)) AnimFiles->SetBoolField(File,true);
 		FObject Ids=MakeShared<FJsonObject>(),Prev=Object(Target.Bindings,File); Bindings.Add(File,Ids);
-		for (UEdGraphNode* Node : Graph->Nodes) if (Node) NodeKeys.Add(Node,ReadableKey(NodeName(*Node),Node->NodeGuid.ToString(),Prev,Ids));
+		for (UEdGraphNode* Node : Graph->Nodes) if (Node)
+		{
+			NodeKeys.Add(Node,ReadableKey(NodeName(*Node),Node->NodeGuid.ToString(),Prev,Ids));
+			// Both Enhanced Input event and getter nodes derive their pins from
+			// this object. ReconstructNode need not dirty the blueprint package.
+			const UInputAction* Action=nullptr;
+			if (const auto* Event=Cast<UK2Node_EnhancedInputAction>(Node)) Action=Event->InputAction;
+			else if (const auto* Getter=Cast<UK2Node_GetInputActionValue>(Node)) Action=Getter->InputAction;
+			if (Action && !Action->HasAnyFlags(RF_Transient) && Action->GetOutermost()!=GetTransientPackage())
+				Group(Ids,InputSources)->SetBoolField(Action->GetOutermost()->GetName(),true);
+		}
 		}
 	if (USimpleConstructionScript* SCS=Blueprint.SimpleConstructionScript)
 			for (auto* Node : SCS->GetAllNodes()) if (Node)
@@ -154,12 +224,44 @@ FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
 				NodesByKey.Add(Key,Node); ComponentKeys.Add(Node,Key);
 			}
 	}
+	FObject DescribeEntry(const FLayout& Layout,UBlueprint& Blueprint)
+	{
+		auto Doc=MakeShared<FJsonObject>(),Graphs=MakeShared<FJsonObject>(),Members=MakeShared<FJsonObject>();
+		Doc->SetStringField(TEXT("parent"),Blueprint.ParentClass->GetPathName());
+		if (Blueprint.IsA<UAnimBlueprint>()) Doc->SetStringField(TEXT("animation"), AnimationSettingsFile);
+		if (Blueprint.IsA<UWidgetBlueprint>()) Doc->SetStringField(TEXT("widget_tree"),Widgets);
+		else Doc->SetStringField(TEXT("components"),Components);
+		Doc->SetStringField(TEXT("class_defaults"),Defaults);
+		for (const auto& G : Layout.GraphFiles)
+		{
+			auto Row=MakeShared<FJsonObject>();
+			Row->SetStringField(TEXT("name"),G.Value->GetName());
+			Row->SetStringField(TEXT("file"),G.Key);
+			Row->SetStringField(TEXT("kind"),GraphKind(Blueprint,G.Value));
+			Graphs->SetObjectField(FPaths::GetBaseFilename(G.Key),Row);
+		}
+		for (const auto& Variable : Blueprint.NewVariables)
+		{
+			auto Row=MakeShared<FJsonObject>(); Row->SetStringField(TEXT("name"),Variable.VarName.ToString());
+			Row->SetStringField(TEXT("kind"),Variable.VarType.PinCategory.ToString());
+			if (auto* Type=Variable.VarType.PinSubCategoryObject.Get()) Row->SetStringField(TEXT("class"),Type->GetPathName());
+			Row->SetStringField(TEXT("category"),Variable.Category.ToString());
+			Members->SetObjectField(Layout.VariableKeys.FindChecked(Variable.VarName),Row);
+		}
+		Doc->SetObjectField(TEXT("members"),Members); Doc->SetObjectField(TEXT("graphs"),Graphs);
+		return Doc;
+	}
 	bool ReadDocuments(const FTarget& Target,const TSet<FString>* Selection,IShardWriter& Writer,FIssue& Issue)
 	{
 		UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
 		auto* Blueprint=OpenBlueprint(Target,Scratch,Issue);
 		if (!Blueprint) return false;
 		FLayout Layout(*Blueprint,Target);
+		if (!Target.Create && !Selection)
+			for (const auto& File : Layout.Bindings)
+				if (const auto Inputs=Object(File.Value,InputSources))
+					for (const auto& P : Inputs->Values)
+						if (FPackageName::DoesPackageExist(UaiJson::Name(P.Key))) Writer.TrackPackage(UaiJson::Name(P.Key));
 		auto Selected=[&](const FString& File){return !Selection || Selection->Contains(File);};
 		auto* WidgetBlueprint = Cast<UWidgetBlueprint>(Blueprint);
 		auto* AnimBlueprint = Cast<UAnimBlueprint>(Blueprint);
@@ -168,37 +270,12 @@ FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
 			FObject Document;
 			Contract::FDiagnostic Cause;
 			if (!UeAgentAnimationAuthoring::BuildAnimBlueprintSettingsDocument(*AnimBlueprint, Document, Cause))
-				return Error(Issue, Cause.Code, Cause.PublicMessage);
+				return AssetEdit::NativeDraftError(Issue, Cause);
 			if (!Writer.Put(AnimationSettingsFile, Document.ToSharedRef(), nullptr, Issue)) return false;
 		}
 		if (WidgetBlueprint && Selected(Widgets) && !ReadWidgets(*WidgetBlueprint,Target,Writer,Issue)) return false;
-		if (Selected(Entry))
-		{
-			auto Doc=MakeShared<FJsonObject>(),Graphs=MakeShared<FJsonObject>(),Members=MakeShared<FJsonObject>();
-			Doc->SetStringField(TEXT("parent"),Blueprint->ParentClass->GetPathName());
-			if (AnimBlueprint) Doc->SetStringField(TEXT("animation"), AnimationSettingsFile);
-			if (WidgetBlueprint) Doc->SetStringField(TEXT("widget_tree"),Widgets);
-			else Doc->SetStringField(TEXT("components"),Components);
-			Doc->SetStringField(TEXT("class_defaults"),Defaults);
-			for (const auto& G : Layout.GraphFiles)
-			{
-				auto Row=MakeShared<FJsonObject>();
-				Row->SetStringField(TEXT("name"),G.Value->GetName());
-				Row->SetStringField(TEXT("file"),G.Key);
-			Row->SetStringField(TEXT("kind"),GraphKind(*Blueprint,G.Value));
-				Graphs->SetObjectField(FPaths::GetBaseFilename(G.Key),Row);
-			}
-			for (const auto& Variable : Blueprint->NewVariables)
-			{
-				auto Row=MakeShared<FJsonObject>(); Row->SetStringField(TEXT("name"),Variable.VarName.ToString());
-				Row->SetStringField(TEXT("kind"),Variable.VarType.PinCategory.ToString());
-				if (auto* Type=Variable.VarType.PinSubCategoryObject.Get()) Row->SetStringField(TEXT("class"),Type->GetPathName());
-				Row->SetStringField(TEXT("category"),Variable.Category.ToString());
-				Members->SetObjectField(Layout.VariableKeys.FindChecked(Variable.VarName),Row);
-			}
-			Doc->SetObjectField(TEXT("members"),Members); Doc->SetObjectField(TEXT("graphs"),Graphs);
-		if (!Writer.Put(Entry,Doc,Target.Create ? nullptr : Layout.Bindings.FindRef(Entry),Issue)) return false;
-		}
+		if (Selected(Entry) && !Writer.Put(Entry,DescribeEntry(Layout,*Blueprint).ToSharedRef(),
+			Target.Create ? nullptr : Layout.Bindings.FindRef(Entry),Issue)) return false;
 		if (!WidgetBlueprint && Selected(Components))
 		{
 			auto Doc=MakeShared<FJsonObject>(),Rows=MakeShared<FJsonObject>();
@@ -231,7 +308,10 @@ FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
 		if (!Writer.Put(Defaults,Doc,Layout.Bindings.FindRef(Defaults),Issue)) return false;
 		}
 		for (const auto& Graph : Layout.GraphFiles) if (Selected(Graph.Key))
-		if (!Writer.Put(Graph.Key,GraphDocument(Layout,*Graph.Value).ToSharedRef(),Target.Create ? nullptr : Layout.Bindings.FindRef(Graph.Key),Issue)) return false;
+		{
+			const FObject Doc=DescribeGraph(Layout,*Graph.Value,Issue);
+			if (!Doc || !Writer.Put(Graph.Key,Doc.ToSharedRef(),Target.Create ? nullptr : Layout.Bindings.FindRef(Graph.Key),Issue)) return false;
+		}
 		return true;
 	}
 }

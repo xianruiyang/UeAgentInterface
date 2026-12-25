@@ -7,7 +7,7 @@ public class UeAgentAssetBlueprint : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PrivateDependencyModuleNames.AddRange(new[] {
-            "Core", "CoreUObject", "Engine", "Json", "BlueprintGraph", "UnrealEd", "Kismet",
+            "Core", "CoreUObject", "Engine", "Json", "BlueprintGraph", "EnhancedInput", "InputBlueprintNodes", "UnrealEd", "Kismet",
             "UeAgentAssetAuthoring", "UeAgentInterface", "UMG", "UMGEditor", "MovieScene"
         });
         PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "../UeAgentInterface/Private"));

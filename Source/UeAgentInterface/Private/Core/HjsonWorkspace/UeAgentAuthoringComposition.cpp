@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentWorkspacePublication.h"
 #include "Core/HjsonWorkspace/UeAgentMachineBucket.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonValidatedHeader.h"
@@ -91,8 +92,8 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			{
 				const auto Result = MakeShared<FJsonObject>();
 				TArray<FString> Keys;
-				Value->AsObject()->Values.GetKeys(Keys); Keys.Sort();
-				for (const FString& Key : Keys) Result->SetField(Key, OrderedDefinitionIdentity(Value->AsObject()->Values.FindChecked(Key)));
+				UaiJson::GetKeys(Value->AsObject()->Values, Keys); Keys.Sort();
+				for (const FString& Key : Keys) Result->SetField(Key, OrderedDefinitionIdentity(UaiJson::FindChecked(Value->AsObject()->Values, Key)));
 				return MakeShared<FJsonValueObject>(Result);
 			}
 			if (Value->Type == EJson::Array)
@@ -137,7 +138,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					const auto Id = B.FindId(Pair.Key);
 					if (!Id.IsValidId()) return false;
 					const auto& Other = B.Get(Id);
-					if (!Pair.Key.Equals(Other.Key, ESearchCase::CaseSensitive)) return false;
+					if (!FStringView(Pair.Key).Equals(FStringView(Other.Key), ESearchCase::CaseSensitive)) return false;
 					if (Pair.Value == Other.Value) continue;
 					if (!Pair.Value || !Other.Value || !IdenticalDefinitionJson(*Pair.Value, *Other.Value)) return false;
 				}
@@ -228,7 +229,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			for (const auto& Field : Value->AsObject()->Values)
 			{
 				auto Expanded = ExpandPropertyDefinition(Model, Field.Value, OutError,
-					SourceUnit, Pointer + TEXT("/") + EscapeJsonPointerSegment(Field.Key));
+					SourceUnit, Pointer + TEXT("/") + EscapeJsonPointerSegment(UaiJson::Name(Field.Key)));
 				if (!Expanded) return nullptr;
 				Object->SetField(Field.Key, MoveTemp(Expanded));
 			}
@@ -397,15 +398,17 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					// ObjectApply to validate against that actual class.
 					for (const auto& Category : Value->AsObject()->Values)
 					{
+						const FString& CategoryName = UaiJson::Name(Category.Key);
 						if (!Category.Value || Category.Value->Type != EJson::Object) return FailProjection(TEXT("A reflected property category must be an object."));
 						for (const auto& Field : Category.Value->AsObject()->Values)
 						{
+							const FString& FieldName = UaiJson::Name(Field.Key);
 							FString Type;
 							if (!Field.Value || Field.Value->Type != EJson::Object || !Field.Value->AsObject()->TryGetStringField(TEXT("type"), Type)) return FailProjection(TEXT("A reflected property row must declare its type."));
-							const int32 Index = Schema.IndexOfByPredicate([&](const FReadablePropertySchema& Row) { return Row.Category == Category.Key && Row.Name == Field.Key; });
+							const int32 Index = Schema.IndexOfByPredicate([&](const FReadablePropertySchema& Row) { return Row.Category == CategoryName && Row.Name == FieldName; });
 							if (Index == INDEX_NONE)
 							{
-								Schema.Add({Field.Key, Category.Key, Type}); Units.Add(nullptr); Definitions.Add(nullptr);
+								Schema.Add({FieldName, CategoryName, Type}); Units.Add(nullptr); Definitions.Add(nullptr);
 							}
 							else if (Schema[Index].Type != Type)
 							{
@@ -549,12 +552,13 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					if (Field.Key == TEXT("fields") && Field.Value->GetKind() == EUeAgentValueKind::Object)
 						FieldDefinitions = &Field.Value.Get();
 				}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+			for (const auto& Field : Object->Values)
 			{
+				const FString& FieldName = UaiJson::Name(Field.Key);
 				// Matching facts keep the complete canonical codec representation;
 				// ordinary source/text shorthand is only for the editable value.
 				if (bHashSource && Field.Key == TEXT("from")) { Projected->SetField(Field.Key, Field.Value); continue; }
-				if (Field.Key.Equals(TEXT("fields"), ESearchCase::CaseSensitive)
+				if (FieldName.Equals(TEXT("fields"), ESearchCase::CaseSensitive)
 					&& Field.Value.IsValid() && Field.Value->Type == EJson::Object)
 				{
 					// Codec fields are a member map, not a value envelope. A native
@@ -565,7 +569,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 						const FUeAgentCanonicalValue* MemberDefinition = nullptr;
 						if (FieldDefinitions)
 							for (const auto& Candidate : FieldDefinitions->GetObjectItems())
-								if (Candidate.Key.Equals(Member.Key, ESearchCase::CaseSensitive)) { MemberDefinition = &Candidate.Value.Get(); break; }
+								if (Candidate.Key.Equals(UaiJson::Name(Member.Key), ESearchCase::CaseSensitive)) { MemberDefinition = &Candidate.Value.Get(); break; }
 						Members->SetField(Member.Key, ProjectDirectPropertyValue(Member.Value, Model, OutError, MemberDefinition, false, 0, bNativeScope));
                         if (!OutError.IsEmpty()) return nullptr;
 					}
@@ -577,7 +581,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 				{
 					if (Field.Key == TEXT("fields")) ChildDefinition = ValueDefinition;
 					else for (const auto& Candidate : FieldDefinitions->GetObjectItems())
-						if (Candidate.Key.Equals(Field.Key, ESearchCase::CaseSensitive)) { ChildDefinition = &Candidate.Value.Get(); break; }
+						if (Candidate.Key.Equals(FieldName, ESearchCase::CaseSensitive)) { ChildDefinition = &Candidate.Value.Get(); break; }
 				}
 				const FUeAgentCanonicalValue* ChildType = nullptr;
 				if (NativeKind == TEXT("map"))
@@ -928,14 +932,14 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			const auto& Name = FSemanticUnit::FSinglePropertyValue::GetFieldName(Draft.SinglePropertyField);
 			if (Draft.bDirectPropertyValue && Draft.SinglePropertyValue && FStringView(Field).Equals(FStringView(Name), ESearchCase::IgnoreCase))
 				return &Draft.SinglePropertyValue.GetValue();
-			return Draft.Values.Find(Field);
+			return UaiJson::Find(Draft.Values, Field);
 		}
 		bool VisitDraftValues(const FUnitDraft& Draft, TFunctionRef<bool(const FString&, const FUeAgentCanonicalValueRef&)> Visitor) {
 			if (Draft.bDirectPropertyValue && Draft.SinglePropertyValue) {
 				const auto& Key = FSemanticUnit::FSinglePropertyValue::GetFieldName(Draft.SinglePropertyField);
 				return Visitor(Key, Draft.SinglePropertyValue.GetValue());
 			}
-			for (const auto& Pair : Draft.Values) if (!Visitor(Pair.Key, Pair.Value)) return false;
+			for (const auto& Pair : Draft.Values) if (!Visitor(UaiJson::Name(Pair.Key), Pair.Value)) return false;
 			return true;
 		}
 
@@ -1060,7 +1064,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 						{ OutError.SetSourceFailure(TEXT("composition_graph_layout_ambiguous"), FString::Printf(TEXT("Node '%s' has more than one captured layout."), *Alias), Node->UnitId, TEXT("/pos")); return false; }
 						FUeAgentCanonicalValuePtr Position;
 						if ((*Layout)->Values.Num() == 1 && (*Layout)->Values.Contains(TEXT("value")))
-							Position = (*Layout)->Values.FindChecked(TEXT("value"));
+							Position = UaiJson::FindChecked((*Layout)->Values, TEXT("value"));
 						else
 						{
 							TArray<TPair<FString, FUeAgentCanonicalValueRef>> Coordinates;
@@ -1361,20 +1365,21 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					TArray<TPair<FString, FUeAgentCanonicalValueRef>> Fields;
 					for (const auto& Field : Item->Values)
 					{
+						const FString& FieldName = UaiJson::Name(Field.Key);
 						if ((Field.Key == TEXT("name") || Field.Key == TEXT("label"))
-							&& !Contract.ImplicitCapturedFields.Contains(Field.Key)
+							&& !Contract.ImplicitCapturedFields.Contains(FieldName)
 							&& Field.Value->GetKind() == EUeAgentValueKind::String
 							&& Field.Value->GetText() == Alias)
 						{
 							continue;
 						}
-						Fields.Emplace(Field.Key, Field.Value);
+						Fields.Emplace(FieldName, Field.Value);
 					}
 					if (bItemsOwnedByParent)
 					{
 						// The component's machine selectors stay captured; its public
 						// type is context, while new rows use the native candidate name.
-						if (const auto* Class = Item->Values.Find(TEXT("component_class")))
+						if (const auto* Class = UaiJson::Find(Item->Values, TEXT("component_class")))
 							Fields.Emplace(TEXT("class"), *Class);
 					}
 					if (const auto* Children = PropertiesByOwner.Find(Item->UnitId))
@@ -1433,7 +1438,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			for (const FUnitDraft& Draft : Drafts)
 			{
 				if (Draft.SemanticTypeRef != TEXT("uai.semantic.blueprint.graph")) continue;
-				const auto* Header = Draft.Values.Find(TEXT("graph"));
+				const auto* Header = UaiJson::Find(Draft.Values, TEXT("graph"));
 				if (!Header || (*Header)->GetKind() != EUeAgentValueKind::Object) continue;
 				const auto& Fields = (*Header)->GetObjectItems();
 				const auto* Owned = Fields.FindByPredicate([](const auto& F) { return F.Key == TEXT("graph_declaration_owned"); });
@@ -1691,7 +1696,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			};
 			struct FChild
 			{
-				const FString* Key = nullptr;
+				const UaiJson::FKey* Key = nullptr;
 				int32 Parent = INDEX_NONE, ArrayIndex = INDEX_NONE, Node = INDEX_NONE;
 			};
 			struct FVisit
@@ -1712,7 +1717,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 				for (int32 Part = Parts.Num() - 1; Part >= 0; --Part) {
 					const auto& Child = Children[Parts[Part]];
 					Path += TEXT("/");
-					Path += Child.Key ? EscapeJsonPointerSegment(*Child.Key) : FString::FromInt(Child.ArrayIndex);
+					Path += Child.Key ? EscapeJsonPointerSegment(UaiJson::Name(*Child.Key)) : FString::FromInt(Child.ArrayIndex);
 				}
 				return Path;
 			};
@@ -1757,9 +1762,9 @@ bool IsCompositionDependencyPathField(const FString& Key)
 						OutError.SetSourceFailure(TEXT("composition_json_object_invalid"), TEXT("A composition value declares object type but has no object storage."), FString(), PathForLink(Visit.Link));
 						return false;
 					}
-					TArray<const TPair<FString, TSharedPtr<FJsonValue>>*, TInlineAllocator<8>> Fields;
+					TArray<const UaiJson::FMember*, TInlineAllocator<8>> Fields;
 					for (const auto& Field : Object->Values) Fields.Add(&Field);
-					Fields.Sort([](const auto& A, const auto& B) { return A.Key < B.Key; });
+					Fields.Sort([](const auto& A, const auto& B) { return FStringView(A.Key) < FStringView(B.Key); });
 					for (const auto* Field : Fields) Children.Add({&Field->Key, NodeIndex});
 					for (int32 Index = Fields.Num() - 1; Index >= 0; --Index)
 						Stack.Add({Fields[Index]->Value.Get(), FirstChild + Index});
@@ -1821,10 +1826,10 @@ bool IsCompositionDependencyPathField(const FString& Key)
 						const auto& Built = Nodes[Child.Node].Built;
 						if (!Built) {
 							OutError.SetSourceFailure(TEXT("composition_json_child_missing"), TEXT("Object child was not converted before its parent; the input may contain a cyclic reference."),
-								FString(), PathForLink(Node.ParentLink) + TEXT("/") + EscapeJsonPointerSegment(*Child.Key));
+								FString(), PathForLink(Node.ParentLink) + TEXT("/") + EscapeJsonPointerSegment(UaiJson::Name(*Child.Key)));
 							return false;
 						}
-						Items.Emplace(*Child.Key, Built.ToSharedRef());
+						Items.Emplace(UaiJson::Name(*Child.Key), Built.ToSharedRef());
 					}
 					bBuilt = FUeAgentCanonicalValue::TryObject(Items, Resources, Canonical, SemanticError);
 					break;
@@ -1897,7 +1902,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					return false;
 				}
 				TArray<FString> Keys;
-				Object->Values.GetKeys(Keys);
+				UaiJson::GetKeys(Object->Values, Keys);
 				Keys.Sort();
 				for (const FString& Key : Keys)
 				{
@@ -1907,7 +1912,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					}
 					FUeAgentCanonicalValuePtr Canonical;
 					if (!TryCanonicalizeJson(
-						Object->Values.FindChecked(Key),
+						UaiJson::FindChecked(Object->Values, Key),
 						Resources,
 						Canonical,
 						OutError))
@@ -4127,7 +4132,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			const auto Shape = MakeShared<FJsonObject>();
 			Shape->SetBoolField(TEXT("is_object"), Input && Input->Type == EJson::Object);
 			if (Input && Input->Type == EJson::Object) {
-				TArray<FString> Names; Input->AsObject()->Values.GetKeys(Names); Names.Sort();
+				TArray<FString> Names; UaiJson::GetKeys(Input->AsObject()->Values, Names); Names.Sort();
 				TArray<TSharedPtr<FJsonValue>> Fields;
 				for (const auto& Name : Names) Fields.Add(MakeShared<FJsonValueString>(Name));
 				Shape->SetArrayField(TEXT("field_names"), MoveTemp(Fields));
@@ -4216,10 +4221,11 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					{ return FailValueDefinition(TEXT("Value-definition constraints must be an object."), TEXT("/constraints"), Input); }
 					for (const auto& Constraint : (*Constraints)->Values)
 					{
+						const FString& ConstraintName = UaiJson::Name(Constraint.Key);
 						FString Value;
 						if (!Constraint.Value || !Constraint.Value->TryGetString(Value))
-						{ return FailValueDefinition(FString::Printf(TEXT("Constraint '%s' must be a string."), *Constraint.Key), TEXT("/constraints/") + EscapeJsonPointerSegment(Constraint.Key), Input); }
-						FieldDescriptor.Constraints.Add(Constraint.Key, MoveTemp(Value));
+						{ return FailValueDefinition(FString::Printf(TEXT("Constraint '%s' must be a string."), *Constraint.Key), TEXT("/constraints/") + EscapeJsonPointerSegment(ConstraintName), Input); }
+						FieldDescriptor.Constraints.Add(ConstraintName, MoveTemp(Value));
 					}
 				}
 				FieldDescriptor.ValueDefinition = Object->TryGetField(TEXT("value_definition"));
@@ -4276,7 +4282,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 				for (const auto& Field : (*Fields)->Values)
 				{
 					TSharedPtr<FJsonValue> Projected;
-					if (!InternDefinitionChild(Field.Value, Projected, Dependencies, TEXT("/fields/") + EscapeJsonPointerSegment(Field.Key))) return false;
+					if (!InternDefinitionChild(Field.Value, Projected, Dependencies, TEXT("/fields/") + EscapeJsonPointerSegment(UaiJson::Name(Field.Key)))) return false;
 					ProjectedFields->SetField(Field.Key, Projected);
 				}
 				const auto Result = MakeShared<FJsonObject>();
@@ -6271,7 +6277,7 @@ bool IsCompositionDependencyPathField(const FString& Key)
 			const auto& Object = Value->AsObject(); if (!Object) return false;
 			const int32 Count = Object->Values.Num(); Hash.Update(&Count, sizeof(Count));
 			for (const auto& Field : Object->Values) {
-				ObservationString(Hash, Field.Key);
+				ObservationString(Hash, UaiJson::Name(Field.Key));
 				if (!ObservationJson(Hash, Field.Value.Get(), Depth + 1)) return false;
 			}
 			return true;
@@ -9963,11 +9969,11 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		const FJsonValue* Definition = nullptr;
 		bool bHasDefinition = false, bHasValueField = false;
 		for (const auto& Field : Row.Values) {
-			if (Field.Key.Equals(TEXT("type"), ESearchCase::CaseSensitive)) Type = Field.Value.Get();
-			else if (Field.Key.Equals(TEXT("definition"), ESearchCase::CaseSensitive)) {
+			if (FStringView(Field.Key).Equals(TEXT("type"), ESearchCase::CaseSensitive)) Type = Field.Value.Get();
+			else if (FStringView(Field.Key).Equals(TEXT("definition"), ESearchCase::CaseSensitive)) {
 				bHasDefinition = true;
 				Definition = Field.Value.Get();
-			} else if (Field.Key.Equals(TEXT("value"), ESearchCase::CaseSensitive) && Field.Value.Get() == &Value)
+			} else if (FStringView(Field.Key).Equals(TEXT("value"), ESearchCase::CaseSensitive) && Field.Value.Get() == &Value)
 				bHasValueField = true;
 			else return false;
 		}
@@ -11607,7 +11613,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 						if (CompactRow->TryGetObjectField(TEXT("values"), Values)
 							&& Values != nullptr && Values->IsValid())
 						{
-							for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+							for (const auto& Field
 								: (*Values)->Values)
 							{
 								if (Field.Key != TEXT("candidates")
@@ -12621,7 +12627,7 @@ static bool TryGetAggregateMemberFieldSet(const FAuthoringModel& Model, const FU
 		if (!Targets->Values.IsEmpty())
 		{
 			TArray<FString> TargetNames;
-			Targets->Values.GetKeys(TargetNames);
+			UaiJson::GetKeys(Targets->Values, TargetNames);
 			TargetNames.Sort();
 			for (const FString& TargetName : TargetNames)
 			{
@@ -13651,10 +13657,11 @@ static bool TryBuildScopedCommittedPublication(FAuthoringModelRef Model,
 			const TSharedPtr<FJsonObject>* GuideFiles = nullptr;
 			TSet<FString> CheckedBodies;
 			if (Scope.PreviousExampleIndex->TryGetObjectField(TEXT("files"), GuideFiles)) for (const auto& File : (*GuideFiles)->Values) {
+				const FString& FileName = UaiJson::Name(File.Key);
 				const FString Path = File.Value->AsString();
-				if (Scope.ReplacedDocuments.Contains(File.Key) && !Scope.FinalGuidePaths.Contains(Path))
+				if (Scope.ReplacedDocuments.Contains(FileName) && !Scope.FinalGuidePaths.Contains(Path))
 					RemovedFiles.Add(Path);
-				if (RetiredRecipeCandidates.IsEmpty() || Scope.ReplacedDocuments.Contains(File.Key) || CheckedBodies.Contains(Path)) continue;
+				if (RetiredRecipeCandidates.IsEmpty() || Scope.ReplacedDocuments.Contains(FileName) || CheckedBodies.Contains(Path)) continue;
 				if (!PublishedFiles.Contains(Path)) { Error.SetSourceFailure(TEXT("workspace_captured_file_unavailable"), TEXT("A retained guide has no published body."), Path); return false; }
 				CheckedBodies.Add(Path);
 				FUeAgentCanonicalValuePtr Guide; if (!ReadCanonical(Path, Guide)) return false;
@@ -14480,7 +14487,7 @@ static bool TryBuildObservedGuides(FAuthoringModelRef Model, const FString& Root
 					FUeAgentCanonicalValuePtr Canonical;
 					if (!TryCanonicalizeJson(Field.Value, Resources, Canonical, Error)) return false;
 					Patches.FindOrAdd(Location.Key).Add({(Location.Value == TEXT("/") ? FString() : Location.Value)
-						+ TEXT("/") + EscapeJsonPointerSegment(Field.Key), Canonical.ToSharedRef()});
+						+ TEXT("/") + EscapeJsonPointerSegment(UaiJson::Name(Field.Key)), Canonical.ToSharedRef()});
 				}
 			}
 		}

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/UeAgentUObjectProperties.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
@@ -623,12 +624,13 @@ namespace UeAgentUObjectProperties
 			TEXT("element_type"), TEXT("key_type"), TEXT("mapped_type"), TEXT("inner_type"), TEXT("fixed_length"),
 			TEXT("struct_path"), TEXT("allowed_class"), TEXT("enum_path")
 		};
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Descriptor->Values)
+		for (const auto& Field : Descriptor->Values)
 		{
-			if (!AllowedDescriptorFields.Contains(Field.Key))
+			const FString& FieldName = UaiJson::Name(Field.Key);
+			if (!AllowedDescriptorFields.Contains(FieldName))
 			{
 				OutError = PropertyInputFailure(TEXT("unexpected_property_descriptor_field"),
-					TEXT("The property descriptor contains an unsupported field."), Descriptor.Get(), Field.Key, nullptr);
+					TEXT("The property descriptor contains an unsupported field."), Descriptor.Get(), FieldName, nullptr);
 				return false;
 			}
 		}

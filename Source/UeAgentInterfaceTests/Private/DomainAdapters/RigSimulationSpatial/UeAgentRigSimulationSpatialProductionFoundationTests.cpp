@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentContract.h"
 #include "Core/Contract/UeAgentDescriptorRegistry.h"
@@ -76,7 +77,7 @@ namespace
 		FString ComponentName;
 		if (Schema->TryGetStringField(TEXT("component"), ComponentName))
 		{
-			const TSharedPtr<FJsonValue>* Found = Components->Values.Find(ComponentName);
+			const TSharedPtr<FJsonValue>* Found = UaiJson::Find(Components->Values, ComponentName);
 			if (!Found || !Found->IsValid() || (*Found)->Type != EJson::Object)
 			{
 				OutError = TEXT("example_component_missing:") + ComponentName;
@@ -163,14 +164,14 @@ namespace
 			double MinimumProperties = 0.0;
 			Schema->TryGetNumberField(TEXT("minProperties"), MinimumProperties);
 			TArray<FString> Keys;
-			(*Properties)->Values.GetKeys(Keys);
+			UaiJson::GetKeys((*Properties)->Values, Keys);
 			const TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
 			for (const FString& Key : Keys)
 			{
 				if (!Required.Contains(Key)
 					&& Result->Values.Num() >= static_cast<int32>(MinimumProperties)) continue;
 				const TSharedPtr<FJsonValue> PropertySchema =
-					(*Properties)->Values.FindChecked(Key);
+					UaiJson::FindChecked((*Properties)->Values, Key);
 				TSharedPtr<FJsonValue> Value = BuildExampleValue(
 					PropertySchema->AsObject(), Components,
 					Path.IsEmpty() ? Key : Path + TEXT(".") + Key,

@@ -10,6 +10,7 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
+#include "Utilities/AuthoringCore/UeAgentMovieSceneBindingName.h"
 #include "Editor.h"
 #include "Engine/SkeletalMesh.h"
 #include "Animation/Skeleton.h"
@@ -808,7 +809,7 @@ namespace UE::UAI::Composition::TimelineSpatial
 				{
 					for (const FMovieSceneBinding& Binding : MovieScene->GetBindings())
 					{
-						if (Binding.GetName() == BindingName)
+						if (UeAgentTimeline::NativeBindingName(*MovieScene, Binding) == BindingName)
 						{
 							BindingGuid = Binding.GetObjectGuid();
 							++Matches;

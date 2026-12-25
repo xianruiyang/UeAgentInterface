@@ -11,10 +11,12 @@ class FJsonObject;
 class UObject;
 class UPCGGraph;
 class UPCGNode;
+class FObjectPropertyBase;
 
 namespace UE::UAI::QueryOwners::Pcg
 {
 	using FPcgNodeCandidateQueryError = UE::UAI::Contract::FDiagnostic;
+	UEAGENTINTERFACE_API FObjectPropertyBase* FindEditorGraphBinding(UClass* EditorGraphClass);
 	UEAGENTINTERFACE_API bool TryDescribePcgNodeCandidate(UPCGGraph& Target,
 		const CandidateProperties::FRequest& Request, TSharedPtr<FJsonObject>& OutDescription,
 		FPcgNodeCandidateQueryError& OutError);

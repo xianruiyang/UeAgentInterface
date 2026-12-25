@@ -1,4 +1,9 @@
 #include "QueryOwners/AnimationRigGraph/UeAgentAnimationRigGraphCandidateQuery.h"
+#include "Domains/Rigging/UeAgentControlRigAssetAccess.h"
+#include "Misc/EngineVersionComparison.h"
+#include "IControlRigEditorModule.h"
+#include "RigVMCore/RigVMRegistry.h"
+#include "Domains/Rigging/UeAgentRigNativeAccess.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Domains/Rigging/Authoring/UeAgentRigVMNodeAuthoring.h"
 #include "Core/ContentDiscovery/UeAgentReadOnlyCandidateBatch.h"
@@ -13,7 +18,7 @@
 #include "BlueprintNodeSignature.h"
 #include "BlueprintNodeSpawner.h"
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "Core/ContentDiscovery/UeAgentContentDiscovery.h"
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -59,6 +64,7 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			FString Signature;
 			UeAgentAuthoringIdentity::FCanonicalIdentity Identity;
 			FAnimationRigGraphCandidate Candidate;
+			FSoftObjectPath PendingEnum;
 		};
 
 		struct FNativeActionCatalog final
@@ -132,7 +138,7 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 		}
 
 		bool ReadTargetRevision(
-			UControlRigBlueprint& Target,
+			UObject& Target,
 			FString& OutRevision,
 			FAnimationRigGraphCandidateQueryError& OutError)
 		{
@@ -178,8 +184,9 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			return ForwardDiagnostic(OutError, MoveTemp(Diagnostic));
 		}
 
+		template <typename TRig>
 		bool TryPrepareNativeContext(
-			UControlRigBlueprint& Target,
+			TRig& Target,
 			URigVMEdGraph*& OutEditorGraph,
 			FAnimationRigGraphCandidateQueryError& OutError)
 		{
@@ -202,8 +209,13 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 
 			// This is the same public delegate initialization used by the editor.
 			// It does not open an asset window and is required by native spawners.
+			#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			EditorGraph->InitializeFromBlueprint(&Target);
+#else
+			EditorGraph->InitializeFromAsset(FRigVMEditorAssetInterfacePtr(&Target));
+#endif
 
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			UClass* const ActionKey = Target.GetClass();
 			FBlueprintActionDatabase& ActionDatabase =
 				FBlueprintActionDatabase::Get();
@@ -214,6 +226,7 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			{
 				ActionDatabase.RefreshClassActions(ActionKey);
 			}
+#endif
 			OutEditorGraph = EditorGraph;
 			return true;
 		}
@@ -225,6 +238,7 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			FAnimationRigGraphCandidateQueryError& OutError)
 		{
 			FString SpawnerIdentity;
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			if (Spawner.IsA<URigVMEdGraphTemplateNodeSpawner>())
 			{
 				// UE 5.6 passes a delimiterless value to FBlueprintNodeSignature
@@ -253,6 +267,7 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 					+ Notation.ToString();
 			}
 			else
+#endif
 			{
 				const FBlueprintNodeSignature NativeSignature =
 					Spawner.GetSpawnerSignature();
@@ -273,6 +288,42 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			OutSignature = TEXT("action_type=") + Action.GetTypeId().ToString()
 				+ TEXT("|spawner_class=") + Spawner.GetClass()->GetPathName()
 				+ TEXT("|") + SpawnerIdentity;
+			return true;
+		}
+
+		bool DescribeAction(UeAgentPaletteSearch::FCandidate& IdentityCandidate, const FString& OutSignature,
+			FAnimationRigGraphCandidate& OutCandidate, UeAgentAuthoringIdentity::FCanonicalIdentity& OutIdentity,
+			FAnimationRigGraphCandidateQueryError& OutError)
+		{
+			UE::UAI::Contract::FDiagnostic IdentityError;
+			if (IdentityCandidate.Name.IsEmpty())
+			{
+				auto Diagnostic = CandidateDiagnostic(TEXT("animation_rig_graph_candidate_identity_failed"), OutSignature,
+					TEXT("The native RigVM menu action has no readable candidate name."));
+				Diagnostic.ActualValue = MakeShared<FJsonValueString>(IdentityCandidate.Name);
+				Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(TEXT("non-empty readable candidate name"));
+				return ForwardDiagnostic(OutError, MoveTemp(Diagnostic));
+			}
+			if (!UeAgentPaletteSearch::SetCandidateIdentity(
+					TEXT("rigvm_action"),
+					OutSignature,
+					IdentityCandidate.Name,
+					IdentityCandidate,
+					IdentityError))
+			{
+				return ForwardDiagnostic(OutError, CandidateCause(TEXT("animation_rig_graph_candidate_identity_failed"), IdentityCandidate.Name, IdentityError,
+					TEXT("The native RigVM candidate could not be assigned an identity.")), IdentityCandidate.Name);
+			}
+
+			OutCandidate = {};
+			OutIdentity = IdentityCandidate.Identity;
+			OutCandidate.Id = IdentityCandidate.GetPublicId();
+			OutCandidate.Name = IdentityCandidate.Name;
+			OutCandidate.Label = IdentityCandidate.DisplayName;
+			OutCandidate.Kind = CandidateKind;
+			OutCandidate.ActionKind = IdentityCandidate.Type;
+			OutCandidate.Category = IdentityCandidate.CategoryPath;
+			OutCandidate.Summary = IdentityCandidate.Tooltip;
 			return true;
 		}
 
@@ -323,37 +374,14 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			IdentityCandidate.Keywords = Action.GetKeywords().ToString();
 			IdentityCandidate.Type = Spawner->GetClass()->GetPathName();
 			IdentityCandidate.FullName = OutSignature;
-			UE::UAI::Contract::FDiagnostic IdentityError;
-			if (IdentityCandidate.Name.IsEmpty())
-			{
-				auto Diagnostic = CandidateDiagnostic(TEXT("animation_rig_graph_candidate_identity_failed"), OutSignature,
-					TEXT("The native RigVM menu action has no readable candidate name."));
-				Diagnostic.ActualValue = MakeShared<FJsonValueString>(IdentityCandidate.Name);
-				Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(TEXT("non-empty readable candidate name"));
-				return ForwardDiagnostic(OutError, MoveTemp(Diagnostic));
-			}
-			if (!UeAgentPaletteSearch::SetCandidateIdentity(
-					TEXT("rigvm_action"),
-					OutSignature,
-					IdentityCandidate.Name,
-					IdentityCandidate,
-					IdentityError))
-			{
-				return ForwardDiagnostic(OutError, CandidateCause(TEXT("animation_rig_graph_candidate_identity_failed"), Action.GetMenuDescription().ToString(), IdentityError,
-					TEXT("The native RigVM candidate could not be assigned an identity.")), Action.GetMenuDescription().ToString());
-			}
-
-			OutCandidate = {};
-			OutIdentity = IdentityCandidate.Identity;
-			OutCandidate.Id = IdentityCandidate.GetPublicId();
-			OutCandidate.Name = IdentityCandidate.Name;
-			OutCandidate.Label = IdentityCandidate.DisplayName;
-			OutCandidate.Kind = CandidateKind;
-			OutCandidate.ActionKind = IdentityCandidate.Type;
-			OutCandidate.Category = IdentityCandidate.CategoryPath;
-			OutCandidate.Summary = IdentityCandidate.Tooltip;
+			if (!DescribeAction(IdentityCandidate, OutSignature, OutCandidate, OutIdentity, OutError)) return false;
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			OutCandidate.bSupported = !UeAgentRigVMNodeAuthoring::GetSupportedNodeType(*Spawner).IsEmpty();
 			const FString Form = UeAgentRigVMNodeAuthoring::GetSupportedNodeType(*Spawner);
+#else
+			const FString Form = KnownSelection.FindRef(TEXT("form"));
+			OutCandidate.bSupported = UeAgentRigVMNodeAuthoring::IsPersistableForm(Form);
+#endif
 			if (!Form.IsEmpty()) OutCandidate.SelectionFields.Add(TEXT("form"), Form);
 			// Read the native semantic inputs without invoking a spawner or creating a node.
 			if (const FObjectPropertyBase* Property = FindFProperty<FObjectPropertyBase>(
@@ -381,9 +409,9 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			{
 				const auto* Header = Property->ContainerPtrToValuePtr<FRigVMGraphFunctionHeader>(Spawner);
 				if (!Header->Name.IsNone()) OutCandidate.SelectionFields.Add(TEXT("function"), Header->Name.ToString());
-				const FString Library = Header->LibraryPointer.HostObject.GetAssetName();
+				const FString Library = UeAgentRigAccess::HostPath(Header->LibraryPointer).GetAssetName();
 				if (!Library.IsEmpty()) OutCandidate.SelectionFields.Add(TEXT("library"), Library);
-				const FString Source = ContentDiscovery::MakeReadableDiscoveryPath(Header->LibraryPointer.HostObject.ToString());
+				const FString Source = ContentDiscovery::MakeReadableDiscoveryPath(UeAgentRigAccess::HostPath(Header->LibraryPointer).ToString());
 				if (!Source.IsEmpty()) OutCandidate.SelectionFields.Add(TEXT("library_source"), Source);
 			}
 			OutCandidate.WriteSupport = OutCandidate.bSupported
@@ -409,10 +437,17 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			return true;
 		}
 
+		TMap<FString, FString> EnumSelection(const FString& Name, const FString& Path)
+		{
+			return {{TEXT("form"), TEXT("enum")}, {TEXT("enum"), Name},
+				{TEXT("enum_source"), ContentDiscovery::MakeReadableDiscoveryPath(Path)}};
+		}
+
+		template <typename TRig>
 		bool TryBuildNativeCatalog(
-			UControlRigBlueprint& Target,
+			TRig& Target,
 			FNativeActionCatalog& OutCatalog,
-			FAnimationRigGraphCandidateQueryError& OutError)
+			FAnimationRigGraphCandidateQueryError& OutError, const FSoftObjectPath& OnlyEnum = FSoftObjectPath())
 		{
 			OutCatalog = {};
 			if (!TryPrepareNativeContext(
@@ -422,18 +457,22 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			}
 
 			FBlueprintActionContext Context;
-			Context.Blueprints.Add(&Target);
+			if (auto* Blueprint = Cast<UBlueprint>(static_cast<UObject*>(&Target))) Context.Blueprints.Add(Blueprint);
 			Context.Graphs.Add(OutCatalog.EditorGraph);
-			FRigVMActionMenuBuilder MenuBuilder;
-			FRigVMActionMenuUtils::MakeContextMenu(
-				Context, true, 0, MenuBuilder);
-
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			FBlueprintActionFilter Filter(FBlueprintActionFilter::BPFILTER_NoFlags);
 			Filter.Context = Context;
 			Filter.Context.SelectedObjects.Empty();
 			auto AddKnownAction = [&](URigVMEdGraphNodeSpawner* Spawner, UObject* Owner,
+#else
+			auto AddKnownAction = [&](TSharedPtr<URigVMEdGraphNodeSpawner> Source, UObject* Owner,
+#endif
 				const FString& Signature, const TMap<FString, FString>& Selection)
 			{
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+				if (Source) Source->SetRelatedBlueprintClass(Target.GetClass());
+				UBlueprintNodeSpawner* Spawner = Source ? URigVMEdGraphNodeBlueprintSpawner::CreateFromRigVMSpawner(Source) : nullptr;
+#endif
 				if (!Spawner)
 				{
 					auto Diagnostic = CandidateDiagnostic(TEXT("animation_rig_graph_candidate_native_action_invalid"), Signature,
@@ -443,11 +482,25 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 					return ForwardDiagnostic(OutError, MoveTemp(Diagnostic));
 				}
 				TStrongObjectPtr<UBlueprintNodeSpawner> Owned(Spawner);
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 				Spawner->SetRelatedBlueprintClass(Target.GetClass());
 				FBlueprintActionInfo Info(Owner, Spawner);
 				if (Filter.IsFiltered(Info)) return true;
 				Spawner->PrimeDefaultUiSpec(OutCatalog.EditorGraph);
 				const auto Ui = Spawner->GetUiSpec(Context, IBlueprintNodeBinder::FBindingSet());
+#else
+				// The native RigVM spawner supplies a complete signature. Priming a K2
+				// template for a standalone editor graph requires a non-existent UBlueprint.
+				TArray<UObject*> Assets{&Target};
+				// GetExternalVariables already restricts this list to this asset. The 5.9
+				// external-variable constructor leaves its local-scope flag unset.
+				if (Selection.FindRef(TEXT("scope")) == TEXT("external"))
+				{
+					if (Source->URigVMEdGraphNodeSpawner::IsTemplateNodeFilteredOut(Assets, Context.Graphs, Context.Pins)) return true;
+				}
+				else if (Source->IsTemplateNodeFilteredOut(Assets, Context.Graphs, Context.Pins)) return true;
+				const auto& Ui = Spawner->DefaultMenuSignature;
+#endif
 				FNativeActionEntry Entry;
 				Entry.Action = MakeShared<FRigVMActionMenuItem>(Spawner, Ui, IBlueprintNodeBinder::FBindingSet(), Ui.Category);
 				if (!BuildCandidate(*Entry.Action, Entry.Candidate, Entry.Signature, Entry.Identity, OutError, Signature, Selection)) return false;
@@ -455,6 +508,37 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 				OutCatalog.Entries.Add(MoveTemp(Entry));
 				return true;
 			};
+			auto AddEnum = [&](UEnum* Enum)
+			{
+				if (Enum->HasMetaData(TEXT("Hidden")) || Enum->IsEditorOnly() || Enum->IsNative()) return true;
+				const FText Name = FText::FromString(TEXT("Enum ") + Enum->GetName());
+				const auto Selection = EnumSelection(Enum->GetName(), Enum->GetPathName());
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+				return AddKnownAction(URigVMEdGraphEnumNodeSpawner::CreateForEnum(Enum, Name, FText::FromString(TEXT("Enum")), Name),
+#else
+				return AddKnownAction(MakeShared<URigVMEdGraphEnumNodeSpawner>(Enum, Name, FText::FromString(TEXT("Enum")), Name),
+#endif
+					Target.GetClass(), TEXT("enum|") + Enum->GetPathName(), Selection);
+			};
+
+			// An explicit selection needs only its native spawner, never a second menu.
+			if (!OnlyEnum.IsNull())
+			{
+				UEnum* Enum = LoadObject<UUserDefinedEnum>(nullptr, *OnlyEnum.ToString());
+				if (!Enum)
+				{
+					auto Diagnostic = CandidateDiagnostic(TEXT("animation_rig_graph_candidate_enum_load_failed"), OnlyEnum.ToString(),
+						TEXT("The selected enum could not be loaded for native RigVM node creation."));
+					Diagnostic.ActualValue = MakeShared<FJsonValueString>(OnlyEnum.ToString());
+					Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(TEXT("UserDefinedEnum asset"));
+					return ForwardDiagnostic(OutError, MoveTemp(Diagnostic));
+				}
+				OutCatalog.LoadedEnums.Emplace(Enum);
+				return AddEnum(Enum);
+			}
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+			FRigVMActionMenuBuilder MenuBuilder;
+			FRigVMActionMenuUtils::MakeContextMenu(Context, true, 0, MenuBuilder);
 			for (int32 Index = 0; Index < MenuBuilder.GetNumActions(); ++Index)
 			{
 				const TSharedPtr<FEdGraphSchemaAction>& Action =
@@ -488,56 +572,149 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 					return false;
 				}
 			}
+#else
+			// In 5.9 every exposed UObject is the same wrapper class. Read
+			// the native signatures *before* wrapping to avoid aliasing variants.
+			TArray<TSharedRef<URigVMEdGraphNodeSpawner>> Actions;
+			auto& Module = IControlRigEditorModule::Get();
+			const FRigVMEditorAssetInterfacePtr RigAsset(&Target);
+			Module.GetTypeActions(RigAsset, Actions);
+			Module.GetInstanceActions(RigAsset, Actions);
+			TMap<FString, TArray<FName>> Notations;
+			auto& Registry = FRigVMRegistry::Get();
+			for (const FRigVMTemplate& Item : Registry.GetTemplates())
+			{
+				const FName Name = Item.GetNotation();
+				Notations.FindOrAdd(TEXT("RigVMTemplate_") + FString::FromInt(int32(GetTypeHash(Name)))).AddUnique(Name);
+			}
+			TMap<FName, const FRigVMFunction*> Units;
+			for (const FRigVMFunction& Function : Registry.GetFunctions())
+				if (Function.Struct && !Function.GetTemplate()) Units.Add(Function.Struct->GetFName(), &Function);
+
+			for (const auto& Action : Actions)
+			{
+				FString Signature = Action->GetSpawnerSignature();
+				TMap<FString, FString> Select;
+				if (Signature.StartsWith(TEXT("ExternalVariable="))) continue;
+				if (Signature.StartsWith(TEXT("RigUnit=")))
+				{
+					// Enum spawners use the same signature prefix. Their exact
+					// asset declarations are registered separately below.
+					const FString UnitName = Signature.RightChop(8);
+					const auto* Function = Units.FindRef(FName(*UnitName));
+					if (!Function) continue;
+					Select.Add(TEXT("form"), TEXT("unit"));
+					Select.Add(TEXT("unit"), UnitName);
+					Select.Add(TEXT("method"), Function->GetMethodName().ToString());
+					Select.Add(TEXT("unit_source"), ContentDiscovery::MakeReadableDiscoveryPath(Function->Struct->GetPathName()));
+					Signature = TEXT("unit|") + Function->Struct->GetPathName() + TEXT("|") + Function->GetMethodName().ToString();
+				}
+				else if (Signature.StartsWith(TEXT("RigVMTemplate_")))
+				{
+					const auto* Names = Notations.Find(Signature);
+					if (!Names || Names->Num() != 1)
+						return ForwardDiagnostic(OutError, CandidateDiagnostic(TEXT("animation_rig_graph_candidate_template_identity_unavailable"),
+							Action->GetMenuName().ToString(), TEXT("The template signature did not identify a unique registered notation.")));
+					Signature = TEXT("template_notation=") + (*Names)[0].ToString();
+					Select.Add(TEXT("form"), TEXT("template"));
+					Select.Add(TEXT("template"), (*Names)[0].ToString());
+				}
+				else if (Signature.StartsWith(TEXT("RigFunction=")))
+				{
+					Select.Add(TEXT("form"), TEXT("function_reference"));
+					Select.Add(TEXT("function"), Action->GetMenuName().ToString());
+				}
+				else if (Signature.StartsWith(TEXT("InvokeEntryNode=")))
+				{
+					Select.Add(TEXT("form"), TEXT("invoke_entry"));
+					Select.Add(TEXT("entry"), Signature.RightChop(16));
+				}
+				if (!AddKnownAction(Action, Target.GetClass(), Signature, Select)) return false;
+			}
+#endif
 			TArray<FAssetData> EnumAssets;
 			if (!ContentDiscovery::TryCollectTypeAssets(*UUserDefinedEnum::StaticClass(), EnumAssets, OutError)) return false;
 			for (const FAssetData& Asset : EnumAssets)
 			{
-				UEnum* Enum = Cast<UEnum>(Asset.GetAsset());
-				if (!Enum)
-				{
-					auto Diagnostic = CandidateDiagnostic(TEXT("animation_rig_graph_candidate_enum_load_failed"), Asset.GetObjectPathString(),
-						TEXT("An enum discovered by the asset registry could not be loaded for native RigVM node discovery."));
-					Diagnostic.ActualValue = MakeShared<FJsonValueString>(Asset.GetObjectPathString());
-					Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(TEXT("UserDefinedEnum asset"));
-					return ForwardDiagnostic(OutError, MoveTemp(Diagnostic));
-				}
-				OutCatalog.LoadedEnums.Emplace(Enum);
+				if (Asset.GetSoftObjectPath().ResolveObject()) continue;
+				auto& Entry = OutCatalog.Entries.AddDefaulted_GetRef();
+				Entry.PendingEnum = Asset.GetSoftObjectPath();
+				Entry.Signature = TEXT("enum|") + Asset.GetObjectPathString();
+				UeAgentPaletteSearch::FCandidate Description;
+				Description.Kind = CandidateKind;
+				Description.Name = TEXT("Enum ") + Asset.AssetName.ToString();
+				Description.DisplayName = Description.Tooltip = Description.Name;
+				Description.CategoryPath = TEXT("Enum");
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+				Description.Type = URigVMEdGraphEnumNodeSpawner::StaticClass()->GetPathName();
+#else
+				Description.Type = URigVMEdGraphNodeBlueprintSpawner::StaticClass()->GetPathName();
+#endif
+				Description.FullName = Entry.Signature;
+				auto& Candidate = Entry.Candidate;
+				if (!DescribeAction(Description, Entry.Signature, Candidate, Entry.Identity, OutError)) return false;
+				Candidate.SelectionFields = EnumSelection(Asset.AssetName.ToString(), Asset.GetObjectPathString());
+				Candidate.bSupported = true;
+				Candidate.WriteSupport = TEXT("supported");
+				Candidate.SupportReason = TEXT("native_rigvm_node_spawner");
+				Candidate.SupportedOperations = {TEXT("create")};
 			}
 			for (TObjectIterator<UEnum> It; It; ++It)
-			{
-				UEnum* Enum = *It;
-				if (Enum->HasMetaData(TEXT("Hidden")) || Enum->IsEditorOnly() || Enum->IsNative()) continue;
-				const FText Name = FText::FromString(TEXT("Enum ") + Enum->GetName());
-				const TMap<FString, FString> Selection{
-					{TEXT("enum"), Enum->GetName()},
-					{TEXT("enum_source"), ContentDiscovery::MakeReadableDiscoveryPath(Enum->GetPathName())}};
-				if (!AddKnownAction(URigVMEdGraphEnumNodeSpawner::CreateForEnum(Enum, Name, FText::FromString(TEXT("Enum")), Name),
-					Target.GetClass(), TEXT("enum|") + Enum->GetPathName(), Selection)) return false;
-			}
-			if (auto* GeneratedClass = Target.GetRigVMBlueprintGeneratedClass())
+				if (!AddEnum(*It)) return false;
+			UClass* GeneratedClass = nullptr;
+			if constexpr (std::is_same_v<TRig,UControlRigBlueprint>) GeneratedClass=Target.GetRigVMBlueprintGeneratedClass();
+			else GeneratedClass=Target.GetClass();
+			if (GeneratedClass)
 			{
 				auto AddVariable = [&](const FRigVMExternalVariable& Variable, const FRigVMGraphVariableDescription* Local,
 					URigVMGraph* Graph, const FString& Scope, bool bGetter)
 				{
 					const FString Access = bGetter ? TEXT("get") : TEXT("set");
-					const FString TypePath = Variable.TypeObject ? Variable.TypeObject->GetPathName() : FString();
-					const FString Type = TypePath.IsEmpty() ? Variable.TypeName.ToString() : ContentDiscovery::MakeReadableDiscoveryPath(TypePath);
-					const FString ValueType = Variable.bIsArray ? Type + TEXT("[]") : Type;
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+					const UObject* TypeObject = Variable.TypeObject;
+					const FName VariableName = Variable.Name;
+					const FName TypeName = Variable.TypeName;
+					const bool bArray = Variable.bIsArray;
+#else
+					const UObject* TypeObject = Variable.GetCPPTypeObject();
+					const FName VariableName = Variable.GetName();
+					const FName TypeName = Variable.GetBaseCPPType();
+					const bool bArray = Variable.IsArray();
+#endif
+					const FString TypePath = TypeObject ? TypeObject->GetPathName() : FString();
+					const FString Type = TypePath.IsEmpty() ? TypeName.ToString() : ContentDiscovery::MakeReadableDiscoveryPath(TypePath);
+					const FString ValueType = bArray ? Type + TEXT("[]") : Type;
 					const FString Owner = Graph ? Graph->GetPathName() : Target.GetPathName();
 					const FString Signature = FString::Printf(TEXT("variable|%s|%s|%s|%s|%s|%d|%s"),
-						*Owner, *Scope, *Variable.Name.ToString(), *Variable.TypeName.ToString(), *TypePath, Variable.bIsArray, *Access);
+						*Owner, *Scope, *VariableName.ToString(), *TypeName.ToString(), *TypePath, bArray, *Access);
 					const TMap<FString, FString> Selection{
-						{TEXT("variable"), Variable.Name.ToString()}, {TEXT("access"), Access}, {TEXT("scope"), Scope},
-						{TEXT("type"), ValueType}, {TEXT("declaration"), Scope + TEXT(" · ") + Variable.Name.ToString() + TEXT(" : ") + ValueType}};
-					const FText Name = FText::FromName(Variable.Name);
+						{TEXT("form"), TEXT("variable")},
+						{TEXT("variable"), VariableName.ToString()}, {TEXT("access"), Access}, {TEXT("scope"), Scope},
+						{TEXT("type"), ValueType}, {TEXT("declaration"), Scope + TEXT(" · ") + VariableName.ToString() + TEXT(" : ") + ValueType}};
+					const FText Name = FText::FromName(VariableName);
 					const FText Category = FText::FromString(Scope == TEXT("external") ? TEXT("Variables") : Scope == TEXT("input") ? TEXT("Input Arguments") : TEXT("Local Variables"));
 					const FText Tooltip = FText::FromString(FString::Printf(TEXT("%s the value of %s %s"),
-						bGetter ? TEXT("Get") : TEXT("Set"), Scope == TEXT("input") ? TEXT("input") : TEXT("variable"), *Variable.Name.ToString()));
+						bGetter ? TEXT("Get") : TEXT("Set"), Scope == TEXT("input") ? TEXT("input") : TEXT("variable"), *VariableName.ToString()));
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 					URigVMEdGraphVariableNodeSpawner* Spawner = Local
 						? URigVMEdGraphVariableNodeSpawner::CreateFromLocalVariable(&Target, Graph, *Local, bGetter, Name, Category, Tooltip)
 						: URigVMEdGraphVariableNodeSpawner::CreateFromExternalVariable(&Target, Variable, bGetter, Name, Category, Tooltip);
+#else
+					TSharedPtr<URigVMEdGraphVariableNodeSpawner> Spawner = Local
+						? MakeShared<URigVMEdGraphVariableNodeSpawner>(RigAsset, Graph, *Local, bGetter, Name, Category, Tooltip)
+						: MakeShared<URigVMEdGraphVariableNodeSpawner>(RigAsset, Variable, bGetter, Name, Category, Tooltip);
+#endif
 					return AddKnownAction(Spawner, GeneratedClass, Signature, Selection);
 				};
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+				if constexpr (std::is_same_v<TRig,UControlRigEditorAsset>)
+				{
+					for (const auto& Variable : Target.GetExternalVariables(false))
+						if (!AddVariable(Variable, nullptr, nullptr, TEXT("external"), true)
+							|| !AddVariable(Variable, nullptr, nullptr, TEXT("external"), false)) return false;
+				}
+				else
+#endif
 				if (auto* Host = Cast<URigVMHost>(GeneratedClass->GetDefaultObject()))
 				{
 					for (const auto& Variable : Host->GetExternalVariables())
@@ -559,6 +736,23 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 						if (!AddVariable(Variable.ToExternalVariable(), &Variable, Model, TEXT("input"), true)) return false;
 				}
 			}
+			return true;
+		}
+
+		template <typename TRig>
+		bool BindSelectedAction(TRig& Target, const FNativeActionEntry*& Entry, FNativeActionCatalog& Selected,
+			FAnimationRigGraphCandidateQueryError& OutError)
+		{
+			if (Entry->PendingEnum.IsNull()) return true;
+			if (!TryBuildNativeCatalog(Target, Selected, OutError, Entry->PendingEnum)) return false;
+			if (Selected.Entries.Num() != 1 || Selected.Entries[0].Identity.CanonicalKey != Entry->Identity.CanonicalKey)
+			{
+				auto Error = CandidateDiagnostic(TEXT("animation_rig_graph_candidate_enum_unavailable"), Entry->PendingEnum.ToString(),
+					TEXT("The selected enum is unavailable in this RigVM graph context."));
+				Error.CandidateName = Entry->Candidate.Name;
+				return ForwardDiagnostic(OutError, MoveTemp(Error));
+			}
+			Entry = &Selected.Entries[0];
 			return true;
 		}
 
@@ -604,25 +798,32 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 		}
 		UControlRigBlueprint* const Blueprint =
 			Cast<UControlRigBlueprint>(&Target);
-		if (!Blueprint)
+		FNativeActionCatalog Catalog;
+		auto Inspect = [&](auto& Rig)
+		{
+			OutResult.Target = UeAgentRigAccess::Path(Rig);
+			return ReadTargetRevision(Target, OutResult.TargetRevision, OutError) &&
+				TryBuildNativeCatalog(Rig, Catalog, OutError);
+		};
+		if (Blueprint)
+		{
+			if (!Inspect(*Blueprint)) return false;
+		}
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+		else if (auto* Editor = UeAgentRigAccess::Editor(&Target))
+		{
+			if (!Inspect(*Editor)) return false;
+		}
+#endif
+		else
 		{
 			auto Diagnostic = CandidateDiagnostic(TEXT("animation_rig_graph_candidate_target_type_unsupported"), Target.GetClass()->GetPathName(),
-				TEXT("Native RigVM creation candidates require a ControlRigBlueprint asset."));
+				TEXT("Native RigVM creation candidates require an editable Control Rig asset."));
 			Diagnostic.PropertyPath = TEXT("target");
 			Diagnostic.ActualValue = MakeShared<FJsonValueString>(Target.GetClass()->GetName());
 			Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(UControlRigBlueprint::StaticClass()->GetName());
 			Diagnostic.ActualEvidence = MakeShared<FJsonValueString>(Target.GetClass()->GetPathName());
 			return ForwardDiagnostic(OutError, MoveTemp(Diagnostic));
-		}
-		OutResult.Target = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(*Blueprint);
-		if (!ReadTargetRevision(*Blueprint, OutResult.TargetRevision, OutError))
-		{
-			return false;
-		}
-		FNativeActionCatalog Catalog;
-		if (!TryBuildNativeCatalog(*Blueprint, Catalog, OutError))
-		{
-			return false;
 		}
 		OutResult.GraphName = Catalog.EditorGraph->GetName();
 		TArray<int32> MatchedIndices;
@@ -681,16 +882,19 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 		if (!ContentDiscovery::TryResolveNameSelection(Prepared->Names, Name, Select, ResolvedIndex, ResolveError, ContentDiscovery::ENameComparison::IgnoreCase))
 		{
 			return ForwardDiagnostic(OutError, UeAgentAuthoringDiagnostics::CandidateFailure(ResolveError.Code, Name,
-				UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Target), TEXT("Control Rig graph menu"), TEXT("animation_rig_graph.candidates"), ResolveError), Name);
+				UeAgentRigAccess::Path(Target), TEXT("Control Rig graph menu"), TEXT("animation_rig_graph.candidates"), ResolveError), Name);
 		}
 		const FNativeActionEntry* Entry = Prepared->Catalog.Entries.IsValidIndex(ResolvedIndex) ? &Prepared->Catalog.Entries[ResolvedIndex] : nullptr;
 		if (!Entry) return ForwardDiagnostic(OutError, IndexFailure(Name, ResolvedIndex, Prepared->Catalog.Entries.Num()));
+		FNativeActionCatalog Selected;
+		if (!BindSelectedAction(Target, Entry, Selected, OutError)) return false;
 		OutCandidate = Entry->Candidate;
 		return true;
 	}
 
+	template <typename TRig>
 	static bool PerformAnimationRigGraphCandidate(
-		UControlRigBlueprint& Target,
+		TRig& Target,
 		const FString& Name,
 		const FVector2f& Location,
 		URigVMNode*& OutNode,
@@ -726,7 +930,7 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 		}
 
 		FNativeActionCatalog Catalog;
-		FNativeActionEntry* Entry = nullptr;
+		const FNativeActionEntry* Entry = nullptr;
 		if (!TryBuildNativeCatalog(Target, Catalog, OutError))
 		{
 			return false;
@@ -742,22 +946,24 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 			if (!ContentDiscovery::TryResolveNameSelection(Names, Name, Select, ResolvedIndex, ResolveError, ContentDiscovery::ENameComparison::IgnoreCase))
 			{
 				return ForwardDiagnostic(OutError, UeAgentAuthoringDiagnostics::CandidateFailure(ResolveError.Code, Name,
-					UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Target), TEXT("Control Rig graph menu"), TEXT("animation_rig_graph.candidates"), ResolveError), Name);
+					UeAgentRigAccess::Path(Target), TEXT("Control Rig graph menu"), TEXT("animation_rig_graph.candidates"), ResolveError), Name);
 			}
 			Entry = Catalog.Entries.IsValidIndex(ResolvedIndex) ? &Catalog.Entries[ResolvedIndex] : nullptr;
 			if (!Entry) return ForwardDiagnostic(OutError, IndexFailure(Name, ResolvedIndex, Catalog.Entries.Num()));
 		}
+		FNativeActionCatalog Selected;
+		if (!BindSelectedAction(Target, Entry, Selected, OutError)) return false;
 		if (!Entry->Candidate.bSupported)
 		{
 			return ForwardDiagnostic(OutError, Entry->Candidate.SupportDiagnostic);
 		}
-		if (bUnitOnly && Entry->Candidate.ActionKind != URigVMEdGraphUnitNodeSpawner::StaticClass()->GetPathName())
+		if (bUnitOnly && Entry->Candidate.SelectionFields.FindRef(TEXT("form")) != TEXT("unit"))
 		{
 			auto Diagnostic = CandidateDiagnostic(TEXT("animation_rig_graph_candidate_action_kind_unsupported"), Entry->Candidate.ActionKind,
 				TEXT("This creation path requires a RigVM unit-node spawner; the selected candidate uses another action kind."));
 			Diagnostic.CandidateName = Entry->Candidate.Name;
 			Diagnostic.ActualValue = MakeShared<FJsonValueString>(FPackageName::ObjectPathToObjectName(Entry->Candidate.ActionKind));
-			Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(URigVMEdGraphUnitNodeSpawner::StaticClass()->GetName());
+			Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(TEXT("RigVMEdGraphUnitNodeSpawner"));
 			return ForwardDiagnostic(OutError, MoveTemp(Diagnostic));
 		}
 
@@ -837,6 +1043,16 @@ namespace UE::UAI::QueryOwners::AnimationRigGraph
 	{
 		return PerformAnimationRigGraphCandidate(Target, Name, Location, OutNode, OutCandidate, OutError, false, Select);
 	}
+
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	bool TryPerformAnimationRigGraphCandidate(UControlRigEditorAsset& Target,
+		const FString& Name, const FVector2f& Location, URigVMNode*& OutNode,
+		FAnimationRigGraphCandidate& OutCandidate, FAnimationRigGraphCandidateQueryError& OutError,
+		const TMap<FString, FString>& Select)
+	{
+		return PerformAnimationRigGraphCandidate(Target, Name, Location, OutNode, OutCandidate, OutError, false, Select);
+	}
+#endif
 
 	bool TryPerformAnimationRigGraphCandidate(UControlRigBlueprint& Target,
 		const FString& Name, const FVector2f& Location, URigVMUnitNode*& OutNode,

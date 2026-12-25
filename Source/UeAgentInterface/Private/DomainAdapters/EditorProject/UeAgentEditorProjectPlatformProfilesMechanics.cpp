@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DomainAdapters/EditorProject/UeAgentEditorProjectQueryMechanics.h"
+#include "Misc/EngineVersionComparison.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Dom/JsonObject.h"
@@ -304,8 +306,8 @@ namespace UeAgentProductionPipelineOps
 			TEXT("Supply a profile json object or a nonempty json_file path."), TEXT("validation"));
 		OutError.SourceKind = TEXT("command_input");
 		const auto Actual = MakeShared<FJsonObject>();
-		Actual->SetStringField(TEXT("json"), UeAgentJsonDiagnostics::JsonValueTypeToString(Params->Values.FindRef(TEXT("json"))));
-		Actual->SetStringField(TEXT("json_file"), UeAgentJsonDiagnostics::JsonValueTypeToString(Params->Values.FindRef(TEXT("json_file"))));
+		Actual->SetStringField(TEXT("json"), UeAgentJsonDiagnostics::JsonValueTypeToString(UaiJson::FindRef(Params->Values, TEXT("json"))));
+		Actual->SetStringField(TEXT("json_file"), UeAgentJsonDiagnostics::JsonValueTypeToString(UaiJson::FindRef(Params->Values, TEXT("json_file"))));
 		OutError.ActualValue = MakeShared<FJsonValueObject>(Actual);
 		OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("json object or HJSON json_file path"));
 		OutError.ActualValuePresent = true;
@@ -645,7 +647,7 @@ namespace UeAgentProductionPipelineOps
 		if (!Root->TryGetArrayField(TEXT("entries"), Entries) || !Entries)
 		{
 			AddProfileIssue(Issues, TEXT("missing_entries"), TEXT("String Table input requires an entries array."),
-				Root.Get(), TEXT("entries"), ProfileActual(Root->Values.FindRef(TEXT("entries"))),
+				Root.Get(), TEXT("entries"), ProfileActual(UaiJson::FindRef(Root->Values, TEXT("entries"))),
 				MakeShared<FJsonValueString>(TEXT("array")));
 			return false;
 		}
@@ -664,7 +666,7 @@ namespace UeAgentProductionPipelineOps
 			if (!Entry->TryGetStringField(TEXT("key"), Key) || Key.TrimStartAndEnd().IsEmpty())
 			{
 				AddProfileIssue(Issues, TEXT("string_table_key_missing"), TEXT("A String Table entry requires a nonempty key."),
-					Entry.Get(), TEXT("key"), ProfileActual(Entry->Values.FindRef(TEXT("key"))),
+					Entry.Get(), TEXT("key"), ProfileActual(UaiJson::FindRef(Entry->Values, TEXT("key"))),
 					MakeShared<FJsonValueString>(TEXT("nonempty string")));
 			}
 			else if (Keys.Contains(Key))
@@ -681,14 +683,14 @@ namespace UeAgentProductionPipelineOps
 			if (!Entry->TryGetStringField(TEXT("source"), Source))
 			{
 				AddProfileIssue(Issues, TEXT("string_table_source_missing"), TEXT("A String Table entry requires a source string."),
-					Entry.Get(), TEXT("source"), ProfileActual(Entry->Values.FindRef(TEXT("source"))),
+					Entry.Get(), TEXT("source"), ProfileActual(UaiJson::FindRef(Entry->Values, TEXT("source"))),
 					MakeShared<FJsonValueString>(TEXT("string")));
 			}
 			const TSharedPtr<FJsonObject>* Metadata = nullptr;
 			if (Entry->HasField(TEXT("metadata")) && (!Entry->TryGetObjectField(TEXT("metadata"), Metadata) || !Metadata || !Metadata->IsValid()))
 			{
 				AddProfileIssue(Issues, TEXT("metadata_not_object"), TEXT("String Table metadata must be an object."),
-					Entry.Get(), TEXT("metadata"), ProfileActual(Entry->Values.FindRef(TEXT("metadata"))),
+					Entry.Get(), TEXT("metadata"), ProfileActual(UaiJson::FindRef(Entry->Values, TEXT("metadata"))),
 					MakeShared<FJsonValueString>(TEXT("object")));
 			}
 		}
@@ -724,7 +726,7 @@ namespace UeAgentProductionPipelineOps
 		{
 			OutError = AddProfileIssue(Issues, TEXT("missing_asset_path"),
 				TEXT("String Table creation requires an asset path."), Root.Get(), TEXT("asset_path"),
-				ProfileActual(Root->Values.FindRef(TEXT("asset_path"))), MakeShared<FJsonValueString>(TEXT("nonempty asset path")));
+				ProfileActual(UaiJson::FindRef(Root->Values, TEXT("asset_path"))), MakeShared<FJsonValueString>(TEXT("nonempty asset path")));
 			return false;
 		}
 		UStringTable* StringTable = LoadStringTable(AssetPath);
@@ -785,11 +787,17 @@ namespace UeAgentProductionPipelineOps
 				Result->SetStringField(TEXT("status"), bDryRun ? TEXT("planned") : TEXT("applied"));
 				if (!bDryRun && StringTable)
 				{
-					StringTable->GetMutableStringTable()->SetSourceString(Key, Source);
+					#if UE_VERSION_OLDER_THAN(5, 9, 0)
+			StringTable->GetMutableStringTable()->SetSourceString(Key, Source);
+#else
+			const auto Table = StringTable->GetMutableStringTable();
+			const auto Prior = Table->FindEntry(Key);
+			Table->SetSourceString(Key, Source, Prior ? Prior->GetDevNotes() : FString());
+#endif
 					const TSharedPtr<FJsonObject>* Metadata = nullptr;
 					if (Entry->TryGetObjectField(TEXT("metadata"), Metadata) && Metadata && Metadata->IsValid())
 					{
-						for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Metadata)->Values)
+						for (const auto& Pair : (*Metadata)->Values)
 						{
 							FString MetadataValue;
 							if (Pair.Value.IsValid() && Pair.Value->TryGetString(MetadataValue))
@@ -1076,7 +1084,7 @@ namespace UeAgentProductionPipelineOps
 				: Root->HasField(TEXT("categories")) ? TEXT("categories") : TEXT("sections");
 			AddProfileIssue(Issues, TEXT("use_project_settings_required"),
 				TEXT("Project Settings fields must be edited through editor_project.project_settings.update."),
-				Root.Get(), Field, ProfileActual(Root->Values.FindRef(Field)),
+				Root.Get(), Field, ProfileActual(UaiJson::FindRef(Root->Values, Field)),
 				MakeShared<FJsonValueString>(TEXT("localization targets or string_tables")));
 			return false;
 		}
@@ -1099,7 +1107,7 @@ namespace UeAgentProductionPipelineOps
 				{
 					AddProfileIssue(Issues, TEXT("localization_target_config_invalid"),
 						TEXT("A localization target requires a name containing only simple identifier characters."),
-						Target.Get(), TEXT("name"), ProfileActual(Target->Values.FindRef(TEXT("name"))),
+						Target.Get(), TEXT("name"), ProfileActual(UaiJson::FindRef(Target->Values, TEXT("name"))),
 						MakeShared<FJsonValueString>(TEXT("nonempty simple identifier")));
 				}
 				else if (SeenTargets.Contains(Name))
@@ -1721,7 +1729,7 @@ namespace UeAgentProductionPipelineOps
 		if (!Root->TryGetArrayField(TEXT("profiles"), Profiles) || !Profiles)
 		{
 			AddProfileIssue(Issues, TEXT("missing_profiles"), TEXT("Device profile input requires a profiles array."),
-				Root.Get(), TEXT("profiles"), ProfileActual(Root->Values.FindRef(TEXT("profiles"))),
+				Root.Get(), TEXT("profiles"), ProfileActual(UaiJson::FindRef(Root->Values, TEXT("profiles"))),
 				MakeShared<FJsonValueString>(TEXT("array")));
 			return false;
 		}
@@ -1743,7 +1751,7 @@ namespace UeAgentProductionPipelineOps
 			{
 				AddProfileIssue(Issues, TEXT("device_profile_not_found"),
 					TEXT("A device profile requires a name containing only simple identifier characters."),
-					Profile.Get(), TEXT("name"), ProfileActual(Profile->Values.FindRef(TEXT("name"))),
+					Profile.Get(), TEXT("name"), ProfileActual(UaiJson::FindRef(Profile->Values, TEXT("name"))),
 					MakeShared<FJsonValueString>(TEXT("nonempty simple identifier")));
 				continue;
 			}
@@ -1774,21 +1782,22 @@ namespace UeAgentProductionPipelineOps
 			const TSharedPtr<FJsonObject>* CVars = nullptr;
 			if (Profile->TryGetObjectField(TEXT("cvars"), CVars) && CVars && CVars->IsValid())
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*CVars)->Values)
+				for (const auto& Pair : (*CVars)->Values)
 				{
+					const FString& PairName = UaiJson::Name(Pair.Key);
 					FString CVarValue;
-					if (!IsSafeIniKey(Pair.Key))
+					if (!IsSafeIniKey(PairName))
 					{
 						AddProfileIssue(Issues, TEXT("device_profile_cvar_key_invalid"), TEXT("The CVar name contains unsafe INI characters."),
-						CVars->Get(), Pair.Key, MakeShared<FJsonValueString>(Pair.Key),
-						MakeShared<FJsonValueString>(TEXT("safe INI key"))).CandidateName = Pair.Key;
+						CVars->Get(), PairName, MakeShared<FJsonValueString>(PairName),
+						MakeShared<FJsonValueString>(TEXT("safe INI key"))).CandidateName = PairName;
 					}
 					if (!Pair.Value.IsValid() || !Pair.Value->TryGetString(CVarValue) || !IsSafeIniValue(CVarValue))
 					{
 						AddProfileIssue(Issues, TEXT("device_profile_cvar_value_invalid"),
 						TEXT("The CVar value must be a shell-free single-line INI string."),
-						CVars->Get(), Pair.Key, ProfileActual(Pair.Value),
-						MakeShared<FJsonValueString>(TEXT("shell-free single-line INI string"))).CandidateName = Pair.Key;
+						CVars->Get(), PairName, ProfileActual(Pair.Value),
+						MakeShared<FJsonValueString>(TEXT("shell-free single-line INI string"))).CandidateName = PairName;
 					}
 				}
 			}
@@ -1921,7 +1930,7 @@ namespace UeAgentProductionPipelineOps
 				const TSharedPtr<FJsonObject>* CVars = nullptr;
 				if (Profile->TryGetObjectField(TEXT("cvars"), CVars) && CVars && CVars->IsValid())
 				{
-					for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*CVars)->Values)
+					for (const auto& Pair : (*CVars)->Values)
 					{
 						FString Value;
 						Pair.Value->TryGetString(Value);
@@ -1990,7 +1999,7 @@ namespace UeAgentProductionPipelineOps
 		if (!Root->TryGetArrayField(TEXT("groups"), Groups) || !Groups)
 		{
 			AddProfileIssue(Issues, TEXT("missing_groups"), TEXT("Scalability input requires a groups array."),
-				Root.Get(), TEXT("groups"), ProfileActual(Root->Values.FindRef(TEXT("groups"))),
+				Root.Get(), TEXT("groups"), ProfileActual(UaiJson::FindRef(Root->Values, TEXT("groups"))),
 				MakeShared<FJsonValueString>(TEXT("array")));
 			return false;
 		}
@@ -2003,7 +2012,7 @@ namespace UeAgentProductionPipelineOps
 				AddProfileIssue(Issues, TEXT("scalability_section_invalid"),
 					TEXT("A scalability group requires a safe single-line section name containing Quality@."),
 					Group.IsValid() ? Group.Get() : Root.Get(), Group.IsValid() ? TEXT("section") : FString(),
-					ProfileActual(Group.IsValid() ? Group->Values.FindRef(TEXT("section")) : (*Groups)[Index]),
+					ProfileActual(Group.IsValid() ? UaiJson::FindRef(Group->Values, TEXT("section")) : (*Groups)[Index]),
 					MakeShared<FJsonValueString>(TEXT("safe single-line section containing Quality@")),
 					Group.IsValid() ? FString() : TEXT("/groups/") + FString::FromInt(Index));
 			}
@@ -2011,26 +2020,27 @@ namespace UeAgentProductionPipelineOps
 			if (Group.IsValid() && (!Group->TryGetObjectField(TEXT("values"), Values) || !Values || !Values->IsValid()))
 			{
 				AddProfileIssue(Issues, TEXT("scalability_values_invalid"), TEXT("Scalability group values must be an object."),
-					Group.Get(), TEXT("values"), ProfileActual(Group->Values.FindRef(TEXT("values"))),
+					Group.Get(), TEXT("values"), ProfileActual(UaiJson::FindRef(Group->Values, TEXT("values"))),
 					MakeShared<FJsonValueString>(TEXT("object")));
 			}
 			else if (Values && Values->IsValid())
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Values)->Values)
+				for (const auto& Pair : (*Values)->Values)
 				{
+					const FString& PairName = UaiJson::Name(Pair.Key);
 					FString ValueText;
-					if (!IsSafeIniKey(Pair.Key))
+					if (!IsSafeIniKey(PairName))
 					{
 						AddProfileIssue(Issues, TEXT("scalability_key_invalid"), TEXT("The scalability key contains unsafe INI characters."),
-						Values->Get(), Pair.Key, MakeShared<FJsonValueString>(Pair.Key),
-						MakeShared<FJsonValueString>(TEXT("safe INI key"))).CandidateName = Pair.Key;
+						Values->Get(), PairName, MakeShared<FJsonValueString>(PairName),
+						MakeShared<FJsonValueString>(TEXT("safe INI key"))).CandidateName = PairName;
 					}
 					if (!Pair.Value.IsValid() || !Pair.Value->TryGetString(ValueText) || !IsSafeIniValue(ValueText))
 					{
 						AddProfileIssue(Issues, TEXT("scalability_value_invalid"),
 						TEXT("The scalability value must be a single-line INI string without '='."),
-						Values->Get(), Pair.Key, ProfileActual(Pair.Value),
-						MakeShared<FJsonValueString>(TEXT("single-line INI string without '='"))).CandidateName = Pair.Key;
+						Values->Get(), PairName, ProfileActual(Pair.Value),
+						MakeShared<FJsonValueString>(TEXT("single-line INI string without '='"))).CandidateName = PairName;
 					}
 				}
 			}
@@ -2066,12 +2076,12 @@ namespace UeAgentProductionPipelineOps
 				const TSharedPtr<FJsonObject>* Values = nullptr;
 				if (Group->TryGetObjectField(TEXT("values"), Values) && Values && Values->IsValid())
 				{
-					for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Values)->Values)
+					for (const auto& Pair : (*Values)->Values)
 					{
 						FString ValueText;
 						if (Pair.Value.IsValid() && Pair.Value->TryGetString(ValueText))
 						{
-							ValuesMap.Add(Pair.Key, ValueText);
+							ValuesMap.Add(UaiJson::Name(Pair.Key), ValueText);
 						}
 					}
 				}
@@ -2208,7 +2218,7 @@ namespace UeAgentProductionPipelineOps
 		if (!Root->TryGetArrayField(TEXT("files"), Files) || !Files)
 		{
 			AddProfileIssue(Issues, TEXT("missing_files"), TEXT("Platform configuration input requires a files array."),
-				Root.Get(), TEXT("files"), ProfileActual(Root->Values.FindRef(TEXT("files"))),
+				Root.Get(), TEXT("files"), ProfileActual(UaiJson::FindRef(Root->Values, TEXT("files"))),
 				MakeShared<FJsonValueString>(TEXT("array")));
 			return false;
 		}
@@ -2223,7 +2233,7 @@ namespace UeAgentProductionPipelineOps
 				AddProfileIssue(Issues, TEXT("platform_config_file_not_allowed"),
 					TEXT("The file is not allowed for the selected platform configuration."),
 					FileObj.IsValid() ? FileObj.Get() : Root.Get(), FileObj.IsValid() ? TEXT("file") : FString(),
-					ProfileActual(FileObj.IsValid() ? FileObj->Values.FindRef(TEXT("file")) : (*Files)[FileIndex]),
+					ProfileActual(FileObj.IsValid() ? UaiJson::FindRef(FileObj->Values, TEXT("file")) : (*Files)[FileIndex]),
 					PlatformConfigExpectedPaths(Platform),
 					FileObj.IsValid() ? FString() : TEXT("/files/") + FString::FromInt(FileIndex)).CandidateName = Platform;
 			}
@@ -2232,7 +2242,7 @@ namespace UeAgentProductionPipelineOps
 			{
 				AddProfileIssue(Issues, TEXT("platform_config_sections_missing"), TEXT("Each platform configuration file requires a sections array."),
 					FileObj.IsValid() ? FileObj.Get() : Root.Get(), FileObj.IsValid() ? TEXT("sections") : FString(),
-					ProfileActual(FileObj.IsValid() ? FileObj->Values.FindRef(TEXT("sections")) : (*Files)[FileIndex]),
+					ProfileActual(FileObj.IsValid() ? UaiJson::FindRef(FileObj->Values, TEXT("sections")) : (*Files)[FileIndex]),
 					MakeShared<FJsonValueString>(TEXT("array")),
 					FileObj.IsValid() ? FString() : TEXT("/files/") + FString::FromInt(FileIndex));
 				continue;
@@ -2245,7 +2255,7 @@ namespace UeAgentProductionPipelineOps
 				{
 					AddProfileIssue(Issues, TEXT("platform_config_section_name_invalid"), TEXT("The configuration section requires a safe INI name."),
 						Section.IsValid() ? Section.Get() : FileObj.Get(), Section.IsValid() ? TEXT("name") : FString(),
-						ProfileActual(Section.IsValid() ? Section->Values.FindRef(TEXT("name")) : (*Sections)[SectionIndex]),
+						ProfileActual(Section.IsValid() ? UaiJson::FindRef(Section->Values, TEXT("name")) : (*Sections)[SectionIndex]),
 						MakeShared<FJsonValueString>(TEXT("safe INI section name")),
 						Section.IsValid() ? FString() : TEXT("/sections/") + FString::FromInt(SectionIndex));
 					continue;
@@ -2254,25 +2264,26 @@ namespace UeAgentProductionPipelineOps
 				if (!Section->TryGetObjectField(TEXT("values"), Values) || !Values || !Values->IsValid())
 				{
 					AddProfileIssue(Issues, TEXT("platform_config_values_invalid"), TEXT("Configuration section values must be an object."),
-						Section.Get(), TEXT("values"), ProfileActual(Section->Values.FindRef(TEXT("values"))),
+						Section.Get(), TEXT("values"), ProfileActual(UaiJson::FindRef(Section->Values, TEXT("values"))),
 						MakeShared<FJsonValueString>(TEXT("object")));
 					continue;
 				}
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Values)->Values)
+				for (const auto& Pair : (*Values)->Values)
 				{
+					const FString& PairName = UaiJson::Name(Pair.Key);
 					FString ValueText;
-					if (!IsSafeIniKey(Pair.Key))
+					if (!IsSafeIniKey(PairName))
 					{
 						AddProfileIssue(Issues, TEXT("platform_config_key_invalid"), TEXT("The configuration key contains unsafe INI characters."),
-							Values->Get(), Pair.Key, MakeShared<FJsonValueString>(Pair.Key),
-							MakeShared<FJsonValueString>(TEXT("safe INI key"))).CandidateName = Pair.Key;
+							Values->Get(), PairName, MakeShared<FJsonValueString>(PairName),
+							MakeShared<FJsonValueString>(TEXT("safe INI key"))).CandidateName = PairName;
 					}
 					if (!Pair.Value.IsValid() || !Pair.Value->TryGetString(ValueText) || !IsSafeIniValue(ValueText))
 					{
 						AddProfileIssue(Issues, TEXT("platform_config_value_invalid"),
 							TEXT("The configuration value must be a single-line INI string without '='."),
-							Values->Get(), Pair.Key, ProfileActual(Pair.Value),
-							MakeShared<FJsonValueString>(TEXT("single-line INI string without '='"))).CandidateName = Pair.Key;
+							Values->Get(), PairName, ProfileActual(Pair.Value),
+							MakeShared<FJsonValueString>(TEXT("single-line INI string without '='"))).CandidateName = PairName;
 					}
 				}
 			}
@@ -2369,12 +2380,12 @@ namespace UeAgentProductionPipelineOps
 					const TSharedPtr<FJsonObject>* Values = nullptr;
 					if (SectionObj->TryGetObjectField(TEXT("values"), Values) && Values && Values->IsValid())
 					{
-						for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Values)->Values)
+						for (const auto& Pair : (*Values)->Values)
 						{
 							FString ValueText;
 							if (Pair.Value.IsValid() && Pair.Value->TryGetString(ValueText))
 							{
-								ValuesMap.Add(Pair.Key, ValueText);
+								ValuesMap.Add(UaiJson::Name(Pair.Key), ValueText);
 							}
 						}
 					}
@@ -2671,17 +2682,18 @@ bool UE::UAI::DomainAdapters::EditorProject::FEditorProjectQueryMechanics::Devic
 			const TSharedPtr<FJsonObject>* CVars = nullptr;
 			if (Profile->TryGetObjectField(TEXT("cvars"), CVars) && CVars && CVars->IsValid())
 			{
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*CVars)->Values)
+				for (const auto& Pair : (*CVars)->Values)
 				{
+					const FString& PairName = UaiJson::Name(Pair.Key);
 					FString DesiredValue;
 					Pair.Value->TryGetString(DesiredValue);
-					if (!ExistingProfile || !ExistingProfile->CVars.Contains(Pair.Key))
+					if (!ExistingProfile || !ExistingProfile->CVars.Contains(PairName))
 					{
-						AddedCVars.Add(MakeShared<FJsonValueString>(Name + TEXT(":") + Pair.Key));
+						AddedCVars.Add(MakeShared<FJsonValueString>(Name + TEXT(":") + PairName));
 					}
-					else if (ExistingProfile->CVars[Pair.Key] != DesiredValue)
+					else if (ExistingProfile->CVars[PairName] != DesiredValue)
 					{
-						ChangedCVars.Add(MakeShared<FJsonValueString>(Name + TEXT(":") + Pair.Key));
+						ChangedCVars.Add(MakeShared<FJsonValueString>(Name + TEXT(":") + PairName));
 					}
 				}
 			}
@@ -2719,7 +2731,7 @@ bool UE::UAI::DomainAdapters::EditorProject::FEditorProjectQueryMechanics::Devic
 		OutError.SourceKind = TEXT("command_input");
 		OutError.Source.JsonPath = TEXT("/profile");
 		OutError.CandidateName = Profile;
-		OutError.ActualValue = ProfileActual(Params.IsValid() ? Params->Values.FindRef(TEXT("profile")) : nullptr);
+		OutError.ActualValue = ProfileActual(Params.IsValid() ? UaiJson::FindRef(Params->Values, TEXT("profile")) : nullptr);
 		OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("nonempty registered device profile name"));
 		OutError.ActualValuePresent = OutError.ActualValue.IsValid();
 		OutError.ExpectedValuePresent = true;
@@ -2843,7 +2855,7 @@ bool UE::UAI::DomainAdapters::EditorProject::FEditorProjectQueryMechanics::Platf
 	{
 		Profile.Platform = Platform;
 		InputSources.Platform = FPackagingInputField();
-		const auto Actual = Params.IsValid() ? Params->Values.FindRef(TEXT("platform")) : nullptr;
+		const auto Actual = Params.IsValid() ? UaiJson::FindRef(Params->Values, TEXT("platform")) : nullptr;
 		if (Actual.IsValid() && Actual->Type == EJson::String)
 			RecordPackagingField(*Params, TEXT("platform"), InputSources.Platform);
 	}

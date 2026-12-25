@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentPhysicalDefinition.h"
+#include "UeAgentJsonFields.h"
 #include "Dom/JsonObject.h"
 #include "UeAgentAssetEdit.h"
 
@@ -20,7 +21,7 @@ bool ReadLayers(const FJsonObject& Block,FDefinition& Def,AssetEdit::FIssue& Iss
 	if (!Block.TryGetObjectField(TEXT("layers"),Entries))
 		return Bad(nullptr,TEXT("Expected a map keyed by layer id."));
 	TArray<FString> Ids;
-	(*Entries)->Values.GetKeys(Ids);Ids.Sort();
+	UaiJson::GetKeys((*Entries)->Values, Ids);Ids.Sort();
 	using EMode=FSurfaceLayer::EMode;
 	TMap<FString,TArray<FString>> Graph;
 	TMap<FString,FString> Declared;
@@ -35,7 +36,7 @@ bool ReadLayers(const FJsonObject& Block,FDefinition& Def,AssetEdit::FIssue& Iss
 		L.Id=Id;
 		for (const auto& KV:O.Values)
 		{
-			const auto& K=KV.Key;
+			const auto& K=UaiJson::Name(KV.Key);
 			if (K!=TEXT("surface") && K!=TEXT("mode") && K!=TEXT("mass_source") && K!=TEXT("material") &&
 				K!=TEXT("support") && K!=TEXT("covers") && K!=TEXT("elements"))
 				return Bad(*K,TEXT("Unknown physical layer field."));

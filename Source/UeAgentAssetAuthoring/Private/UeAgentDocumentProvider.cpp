@@ -1,7 +1,17 @@
 #include "UeAgentDocumentProvider.h"
+#include "UeAgentEditDiscovery.h"
+#include "UeAgentJsonFields.h"
 
 namespace UE::UAI::AssetEdit
 {
+	void AppendParameterMatches(const FJsonObject& Document, const FString& Root,
+		const FString& File, const FString& Text, TArray<TSharedPtr<FJsonValue>>& Items)
+	{
+		const TSharedPtr<FJsonObject>* Parameters = nullptr;
+		if (!Document.TryGetObjectField(TEXT("parameters"), Parameters)) return;
+		AppendNamedMatches(**Parameters,Root,{File,{TEXT("parameters")},TEXT("parameter"),false,TEXT("name")},Text,Items);
+	}
+
 	TSharedPtr<FJsonValue> ReadDraftValue(const TSharedPtr<FJsonObject>& Root,const TArray<FString>& Key)
 	{
 		if (!Root) return nullptr;
@@ -97,7 +107,7 @@ namespace UE::UAI::AssetEdit
 		if (!Native.Content.Contains(File) && Target.Bindings && Target.Bindings->HasField(File)) Actual.Add({File,{}});
 		for (const auto& File : Native.Content)
 			for (const auto& Key : File.Value->Values)
-				Actual.Add({File.Key,{Key.Key},nullptr,nullptr,Key.Value,Native.Bindings.FindRef(File.Key)});
+				Actual.Add({File.Key,{UaiJson::Name(Key.Key)},nullptr,nullptr,Key.Value,Native.Bindings.FindRef(File.Key)});
 		Edits=MoveTemp(Actual);
 		return true;
 	}
@@ -108,7 +118,7 @@ namespace UE::UAI::AssetEdit
 		// If native changes were prepared in the current call, the domain may add its affected dependents.
 		// For an independently saved package compare its bound documents, preserving authored differences.
 		if (Edits.IsEmpty() && Target.Bindings)
-			for (const auto& File : Target.Bindings->Values) Edits.Add({File.Key,{}});
+			for (const auto& File : Target.Bindings->Values) Edits.Add({UaiJson::Name(File.Key),{}});
 		const FString Entry = ShardedEntry();
 		if (!Edits.ContainsByPredicate([&](const FDocumentEdit& Edit) {
 			return Edit.Key.IsEmpty() && Edit.File.Equals(Entry, ESearchCase::CaseSensitive);
@@ -160,10 +170,12 @@ bool IDocumentProvider::Query(const FTarget& Target,const FJsonObject& Request,c
 	{
 		if (V->Type==EJson::Object)
 		{
-			TArray<FString> Names;V->AsObject()->Values.GetKeys(Names);Names.Sort();
+			TArray<FString> Names;UaiJson::GetKeys(V->AsObject()->Values, Names);Names.Sort();
 			for (const auto& Name:Names) if (Name.Contains(Text))
 			{
-				auto Path=Key;Path.Add(Name);auto Row=MakeShared<FJsonObject>();Row->SetObjectField(TEXT("at"),Address(Path));Items.Add(MakeShared<FJsonValueObject>(Row));
+				auto Path=Key;Path.Add(Name);auto Row=MakeShared<FJsonObject>();Row->SetObjectField(TEXT("at"),Address(Path));
+				Row->SetStringField(TEXT("_kind"),TEXT("field"));
+				Items.Add(MakeShared<FJsonValueObject>(Row));
 			}
 		}
 		else {auto Row=MakeShared<FJsonObject>();Row->SetObjectField(TEXT("at"),Address(Key));Items.Add(MakeShared<FJsonValueObject>(Row));}
@@ -180,10 +192,12 @@ bool IDocumentProvider::Query(const FTarget& Target,const FJsonObject& Request,c
 		};
 		for (const auto& TargetNode:Nodes->Values)
 		{
+			const FString& TargetNodeName = UaiJson::Name(TargetNode.Key);
 			const FObject* Inputs=nullptr;
 			if (TargetNode.Value->Type!=EJson::Object || !TargetNode.Value->AsObject()->TryGetObjectField(TEXT("inputs"),Inputs)) continue;
 			for (const auto& Input:(*Inputs)->Values)
 			{
+				const FString& InputName = UaiJson::Name(Input.Key);
 				const auto From=Input.Value->Type==EJson::Object ? Input.Value->AsObject()->TryGetField(TEXT("from")) : nullptr;
 				if (!From) continue;
 				const auto Sources=From->Type==EJson::Array ? From->AsArray() : TArray<FValue>{From};
@@ -191,8 +205,8 @@ bool IDocumentProvider::Query(const FTarget& Target,const FJsonObject& Request,c
 				{
 					FString SourceNode,SourcePin;
 					if (Link->Type!=EJson::Object || !Link->AsObject()->TryGetStringField(TEXT("node"),SourceNode) || !Link->AsObject()->TryGetStringField(TEXT("pin"),SourcePin)) continue;
-					if (TargetNode.Key==Key[1] && (Key.Num()<3 || (Key[2]==TEXT("inputs") && (Key.Num()<4 || Key[3]==Input.Key)))) Add(TEXT("input_from"),SourceNode,Input.Key);
-					if (SourceNode==Key[1] && (Key.Num()<3 || (Key[2]==TEXT("outputs") && (Key.Num()<4 || Key[3]==SourcePin)))) Add(TEXT("output_to"),TargetNode.Key,SourcePin);
+					if (TargetNodeName==Key[1] && (Key.Num()<3 || (Key[2]==TEXT("inputs") && (Key.Num()<4 || Key[3]==InputName)))) Add(TEXT("input_from"),SourceNode,InputName);
+					if (SourceNode==Key[1] && (Key.Num()<3 || (Key[2]==TEXT("outputs") && (Key.Num()<4 || Key[3]==SourcePin)))) Add(TEXT("output_to"),TargetNodeName,SourcePin);
 				}
 			}
 		}
@@ -203,12 +217,13 @@ bool IDocumentProvider::Query(const FTarget& Target,const FJsonObject& Request,c
 		const auto& Name=Key.Last();
 		for (const auto& Pair:Widgets->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			FString Parent;
 			if (Pair.Value->Type!=EJson::Object || !Pair.Value->AsObject()->TryGetStringField(TEXT("parent"),Parent) || Parent.IsEmpty()) continue;
-			if (Pair.Key!=Name && Parent!=Name) continue;
+			if (PairName!=Name && Parent!=Name) continue;
 			auto Row=MakeShared<FJsonObject>();
-			Row->SetObjectField(TEXT("at"),Address({TEXT("widgets"),Pair.Key==Name ? Parent : Pair.Key}));
-			Row->SetStringField(TEXT("via"),Pair.Key==Name ? TEXT("parent") : TEXT("child"));
+			Row->SetObjectField(TEXT("at"),Address({TEXT("widgets"),PairName==Name ? Parent : PairName}));
+			Row->SetStringField(TEXT("via"),PairName==Name ? TEXT("parent") : TEXT("child"));
 			Items.Add(MakeShared<FJsonValueObject>(Row));
 		}
 	}

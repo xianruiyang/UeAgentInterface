@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Physics/UeAgentMaterialMotion.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Input/UeAgentPhysicalScene.h"
 #include "Domains/Animation/BoneAuthoring/Input/UeAgentBoneNativePhase.h"
 #include "Algo/BinarySearch.h"
@@ -28,7 +29,7 @@ bool FMaterialMotion::Read(FScene& Scene,const FJsonObject& Source)
 		if (!Frame->TryGetObject(Record) || !(*Record)->TryGetArrayField(TEXT("world_cm"),Vertices) ||
 			Vertices->Num()!=Mesh.Nodes.Num()) return Missing(TEXT("expected_all_material_nodes"));
 		FTime T;
-		const auto* At=(*Record)->Values.Find(TEXT("at"));
+		const auto* At=UaiJson::Find((*Record)->Values, TEXT("at"));
 		if (!At || !Scene.ReadTime(*At,T) || (Times.Num() && T<=Times.Last()))
 			return Missing(TEXT("invalid_material_time"));
 		const double H=Times.IsEmpty()?0.:T.AsDouble()-Times.Last().AsDouble();

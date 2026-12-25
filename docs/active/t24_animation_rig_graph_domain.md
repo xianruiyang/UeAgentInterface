@@ -8,14 +8,14 @@ edit its ordinary HJSON files and call `workspace.import_changes()`. For unknown
 
 ## Candidate search boundary
 
-`animation_rig_graph.candidates` currently accepts a ControlRigBlueprint and
-enumerates the native `FRigVMActionMenuBuilder` menu for its default RigVM
-graph in blank context. It initializes the public model-to-editor-graph delegate
-used by the editor, but does not open an asset window. The search result returns
-all matching readable names, including actions without a creation binding.
-Explicit `describe={name, select?}` reports an action's creation support;
-actual creation rejects unsupported actions with their specific reason.
-Only an actual source-enumeration gap makes the catalog incomplete.
+The candidate query uses the target's default RigVM graph in blank context.
+It initializes the editor's public model-to-graph delegate without opening an
+asset window. Unloaded user-defined enumerations are listed by registry name
+and object path. Describing or creating a selected enumeration resolves that
+asset and checks the native node spawner against the graph. Unrelated enum
+assets stay unloaded. Search includes readable names of actions without a
+creation binding. Explicit `describe={name, select?}` reports creation support.
+Creating an unsupported action returns its specific reason.
 Unit, template, variable, enum, function-reference and invoke-entry families have
 stable definitions; creation support is checked on the selected native action.
 

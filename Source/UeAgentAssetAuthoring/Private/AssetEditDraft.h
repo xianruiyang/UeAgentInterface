@@ -13,6 +13,8 @@ namespace UE::UAI::AssetEdit
 		FString Provider;
 		FTarget Target;
 		TSharedPtr<FJsonObject> Baseline;
+		TSharedPtr<FJsonObject> FieldContracts;
+		bool bEngineChanged=false;
 		TArray<uint8> BaselineBytes;
 		TArray<uint8> AuthorBytes;
 		TSharedPtr<FJsonObject> Authored;
@@ -25,11 +27,13 @@ namespace UE::UAI::AssetEdit
 
 	FString DraftRoot();
 	FString DraftPath(const FString& Package);
+	bool TryResolveDraftPath(const FString& Input, FString& Full);
+	void RememberDraftEntry(const FString& Directory, const TCHAR* ShardedEntry);
 	bool ReadDraft(const FString& Directory, FDraft& Draft, const IDraftServices& Services, FIssue& Issue, bool bRecover = false);
 	bool SelectDocument(const FDraft& Draft, const TCHAR* ShardedEntry, const FString& Selection, FString& File, FIssue& Issue);
 bool ResolveDocumentPath(const FString& Input,FString& Directory,FString& File,FIssue& Issue);
 	bool ReadDocument(const FDraft& Draft, const FString& File, const IDraftServices& Codec, TSharedPtr<FJsonObject>& Content, FIssue& Issue,
-		TSharedPtr<FJsonObject>* OutOpened = nullptr);
+		TSharedPtr<FJsonObject>* OutOpened = nullptr, TArray<uint8>* CompactIfClean = nullptr);
 	bool ReadShardBindings(const FDraft& Draft, const FString& File, TSharedPtr<FJsonObject>& Bindings, FIssue& Issue);
 	bool ReadProperties(FDraft& Draft, const IDraftServices& Codec, TSharedPtr<FJsonObject>& Properties, FIssue& Issue);
 	bool Publish(const FDraft& Draft, const FObservation& Observation, const IDraftServices& Codec, FIssue& Issue);

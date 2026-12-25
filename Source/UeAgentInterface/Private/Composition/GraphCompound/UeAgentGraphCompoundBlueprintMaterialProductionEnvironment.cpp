@@ -1,4 +1,5 @@
 #include "Composition/GraphCompound/UeAgentGraphCompoundBlueprintMaterialBindings.h"
+#include "Composition/GraphCompound/UeAgentCompileReadback.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringOperationApply/UeAgentAuthoringPackageReadback.h"
@@ -2480,6 +2481,7 @@ namespace UE::UAI::Composition::GraphCompound
 			const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 			Root->SetStringField(TEXT("target_ref"), TargetRef);
 			Root->SetObjectField(TEXT("operation_stages"), Evidence.ToJsonObject());
+			UeAgentCompileReadback::Append(*Root, TargetRef);
 			FString Canonical;
 			UE::UAI::Contract::FDiagnostic Error;
 			if (!Json::TryCanonicalize(Root, Canonical, Error))
@@ -2501,6 +2503,7 @@ namespace UE::UAI::Composition::GraphCompound
 			(void)ChangeCount;
 			const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 			Root->SetStringField(TEXT("target_ref"), TargetRef);
+			UeAgentCompileReadback::Append(*Root, TargetRef);
 			FString Canonical;
 			UE::UAI::Contract::FDiagnostic Error;
 			if (!Json::TryCanonicalize(Root, Canonical, Error))

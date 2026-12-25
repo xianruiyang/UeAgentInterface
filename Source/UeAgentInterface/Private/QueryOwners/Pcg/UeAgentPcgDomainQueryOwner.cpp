@@ -1,4 +1,5 @@
 #include "QueryOwners/Pcg/UeAgentPcgDomainQueryOwner.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentContractSchema.h"
 #include "Core/Projection/UeAgentProjection.h"
@@ -126,7 +127,7 @@ namespace UE::UAI::QueryOwners::Pcg
 		for (const auto& Field : (*Input)->Values)
 		{
 			if (Field.Key != TEXT("actor") && Field.Key != TEXT("component") && Field.Key != TEXT("max_points_per_data"))
-				return Reject(OutDiagnostic, TEXT("pcg_spatial_input_invalid"), TEXT("/input/") + Field.Key, TEXT("Current native reads accept actor, component and max_points_per_data. Generation identities and fixture frame selectors belong to the retired query contract."));
+				return Reject(OutDiagnostic, TEXT("pcg_spatial_input_invalid"), TEXT("/input/") + UaiJson::Name(Field.Key), TEXT("Current native reads accept actor, component and max_points_per_data. Generation identities and fixture frame selectors belong to the retired query contract."));
 		}
 		FString ActorSelector, ComponentSelector;
 		for (auto Pair : {TPair<const TCHAR*, FString*>(TEXT("actor"), &ActorSelector), TPair<const TCHAR*, FString*>(TEXT("component"), &ComponentSelector)})
@@ -156,7 +157,7 @@ namespace UE::UAI::QueryOwners::Pcg
 				const bool bProfile = Field.Key == TEXT("profile_id");
 				const bool bFlag = Field.Key == TEXT("include_defaults") || Field.Key == TEXT("include_details") || Field.Key == TEXT("include_provenance");
 				if ((!bProfile && !bFlag) || !Field.Value.IsValid() || Field.Value->Type != (bProfile ? EJson::String : EJson::Boolean))
-					return Reject(OutDiagnostic, TEXT("pcg_spatial_projection_invalid"), TEXT("/projection/") + Field.Key, TEXT("profile_id is a string; include_defaults, include_details and include_provenance are booleans."));
+					return Reject(OutDiagnostic, TEXT("pcg_spatial_projection_invalid"), TEXT("/projection/") + UaiJson::Name(Field.Key), TEXT("profile_id is a string; include_defaults, include_details and include_provenance are booleans."));
 			}
 			FString ProfileId = TEXT("compact");
 			bool bDefaults = false, bProvenance = false;

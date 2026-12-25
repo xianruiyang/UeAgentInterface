@@ -178,10 +178,10 @@ namespace UE::UAI::DomainAdapters::Blueprint::Component
 		};
 		FString Target = Query.Target.TrimStartAndEnd();
 		UE::UAI::ContentDiscovery::FContentDiscoveryError TargetError;
-		if (!UE::UAI::DomainAdapters::ContentDiscovery::TryResolveEditorContentReference(Target, TEXT("asset"), TargetError))
+		if (!Query.Proposed && !UE::UAI::DomainAdapters::ContentDiscovery::TryResolveEditorContentReference(Target, TEXT("asset"), TargetError))
 			return ForwardDiagnostic(OutError, TargetError, Target);
 		const FString Parent = Query.Parent.TrimStartAndEnd();
-		UBlueprint* Blueprint = LoadBlueprint(Target, OutError);
+		UBlueprint* Blueprint = Query.Proposed ? Query.Proposed : LoadBlueprint(Target, OutError);
 		if (!Blueprint)
 		{
 			return false;

@@ -1,4 +1,5 @@
 #include "Core/ArtifactPublisher/UeAgentArtifactPublisher.h"
+#include "UeAgentJsonFields.h"
 #include "Core/ArtifactPublisher/UeAgentArtifactPlanBytes.h"
 #include "UeAgentPublicationRename.h"
 #include "Async/ParallelFor.h"
@@ -335,12 +336,12 @@ namespace UE::UAI::ArtifactPublisher
 			const FString& ParentPointer = FString())
 		{
 			SetError(OutError, TEXT("artifact_owner_marker_field_invalid"),
-				Marker->Values.Contains(Key)
+				(UaiJson::Find(Marker->Values, Key) != nullptr)
 					? FString::Printf(TEXT("An export ownership record field must be %s."), *ExpectedType)
 					: TEXT("The export ownership record is missing a required field."), Target);
 			SetPointer(OutError, ParentPointer + TEXT("/") + EscapeJsonPointerSegment(Key));
-			OutError.ActualValuePresent = Marker->Values.Contains(Key);
-			OutError.ActualEvidence = Marker->Values.FindRef(Key);
+			OutError.ActualValuePresent = (UaiJson::Find(Marker->Values, Key) != nullptr);
+			OutError.ActualEvidence = UaiJson::FindRef(Marker->Values, Key);
 			OutError.ExpectedValue = MakeShared<FJsonValueString>(ExpectedType);
 		}
 

@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Rigging/Authoring/UeAgentRiggingAuthoringDocuments.h"
+#include "Domains/Rigging/UeAgentControlRigAssetAccess.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -11,8 +13,11 @@
 #include "Domains/Rigging/Authoring/UeAgentRigVMNodeAuthoring.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigBlueprintFactory.h"
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+#include "ControlRigAssetFactory.h"
+#endif
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 #include "Dom/JsonObject.h"
@@ -299,15 +304,16 @@ bool ValidateFields(const TSharedPtr<const FJsonObject> &Object,
                     const FString& DocumentPointer = FString()) {
   if (!Object.IsValid())
     return true;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : Object->Values) {
-    if (!Allowed.Contains(Pair.Key)) {
+  for (const auto& Pair : Object->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
+    if (!Allowed.Contains(PairName)) {
       TArray<FString> Names = Allowed.Array();
       Names.Sort();
       TArray<TSharedPtr<FJsonValue>> Expected;
       for (const auto& Name : Names) Expected.Add(MakeShared<FJsonValueString>(Name));
-      OutError = InputFailure(Prefix + TEXT("_unknown_field"), TEXT("Unknown field: ") + Pair.Key,
-          *Object, TEXT("/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key),
-          MakeShared<FJsonValueString>(Pair.Key), MakeShared<FJsonValueArray>(MoveTemp(Expected)), TargetPath);
+      OutError = InputFailure(Prefix + TEXT("_unknown_field"), TEXT("Unknown field: ") + PairName,
+          *Object, TEXT("/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName),
+          MakeShared<FJsonValueString>(PairName), MakeShared<FJsonValueArray>(MoveTemp(Expected)), TargetPath);
       UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, DocumentPointer);
       return false;
     }
@@ -489,9 +495,10 @@ TSharedRef<FJsonObject> BuildRigElement(URigHierarchy &Hierarchy,
   return Element;
 }
 
-FString ControlRigTypeName(const UControlRigBlueprint& Blueprint) {
-  return Blueprint.ControlRigType == EControlRigType::RigModule ? TEXT("rig_module")
-      : Blueprint.ControlRigType == EControlRigType::ModularRig ? TEXT("modular_rig") : TEXT("control_rig");
+template <typename TRig>
+FString ControlRigTypeName(const TRig& Blueprint) {
+  return UeAgentRigAccess::RigType(Blueprint) == EControlRigType::RigModule ? TEXT("rig_module")
+      : UeAgentRigAccess::RigType(Blueprint) == EControlRigType::ModularRig ? TEXT("modular_rig") : TEXT("control_rig");
 }
 
 using FControlRigNativeLinks = TMap<FString, TMap<FString, TPair<FString, FString>>>;
@@ -503,7 +510,8 @@ struct FControlRigGraphEditContext {
 };
 using FControlRigGraphEditContexts = TMap<FString, FControlRigGraphEditContext>;
 
-bool BuildControlRigDocument(UControlRigBlueprint &Blueprint,
+template <typename TRig>
+bool BuildControlRigDocument(TRig &Blueprint,
                              TSharedPtr<FJsonObject> &OutDocument,
                              UE::UAI::Contract::FDiagnostic& OutError, FControlRigNativeLinks* OutNativeLinks = nullptr,
                              FControlRigGraphEditContexts* OutGraphContexts = nullptr) {
@@ -516,7 +524,7 @@ bool BuildControlRigDocument(UControlRigBlueprint &Blueprint,
                                : FString());
   TArray<TSharedPtr<FJsonValue>> ShapeLibraries;
   for (const TSoftObjectPtr<UControlRigShapeLibrary> &Library :
-       Blueprint.ShapeLibraries) {
+       UeAgentRigAccess::ShapeLibraries(Blueprint)) {
     ShapeLibraries.Add(
         MakeShared<FJsonValueString>(Library.ToSoftObjectPath().ToString()));
   }
@@ -614,7 +622,7 @@ bool BuildControlRigDocument(UControlRigBlueprint &Blueprint,
     FWorkspaceError AliasError;
     if (!TryBuildGraphAuthoringAliasProjection(NodeAliasInputs, NodeAliases, AliasError)) {
       OutError = AliasError.GetDiagnostic();
-      DescribeNativeProjectionFailure(OutError, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint),
+      DescribeNativeProjectionFailure(OutError, UeAgentRigAccess::Path(Blueprint),
           TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Graph->GetNodePath()));
       return false;
     }
@@ -648,7 +656,7 @@ bool BuildControlRigDocument(UControlRigBlueprint &Blueprint,
       FGraphAuthoringPinAliasProjection PinAliases;
       if (!TryBuildGraphAuthoringPinAliasProjection(PinAliasInputs, PinAliases, AliasError)) {
         OutError = AliasError.GetDiagnostic();
-        DescribeNativeProjectionFailure(OutError, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint),
+        DescribeNativeProjectionFailure(OutError, UeAgentRigAccess::Path(Blueprint),
             TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Graph->GetNodePath()));
         return false;
       }
@@ -670,7 +678,7 @@ bool BuildControlRigDocument(UControlRigBlueprint &Blueprint,
                   : EGraphAuthoringEndpointDirection::Input,
                 VisibleEndpoint, AliasError)) {
           OutError = AliasError.GetDiagnostic();
-          DescribeNativeProjectionFailure(OutError, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint),
+          DescribeNativeProjectionFailure(OutError, UeAgentRigAccess::Path(Blueprint),
               TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Graph->GetNodePath()));
           return false;
         }
@@ -708,7 +716,7 @@ bool BuildControlRigDocument(UControlRigBlueprint &Blueprint,
             TEXT("link_endpoints"), MakeShared<FJsonValueString>(TEXT("authoring aliases for both native link endpoints")),
             MakeShared<FJsonValueObject>(Actual), TEXT("state_capture"),
             TEXT("A native graph connection cannot be represented because an endpoint has no authoring alias."));
-        DescribeNativeProjectionFailure(OutError, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint),
+        DescribeNativeProjectionFailure(OutError, UeAgentRigAccess::Path(Blueprint),
             TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Graph->GetNodePath()) + TEXT("/links"));
         return false;
       }
@@ -741,8 +749,9 @@ bool BuildControlRigDocument(UControlRigBlueprint &Blueprint,
   return true;
 }
 
+template <typename TRig>
 bool ApplyControlRigHierarchy(
-    UControlRigBlueprint &Blueprint,
+    TRig &Blueprint,
     const TSharedPtr<const FJsonObject> &HierarchyObject,
     FMutationStats &OutStats, UE::UAI::Contract::FDiagnostic& OutError) {
   if (!HierarchyObject.IsValid())
@@ -750,13 +759,13 @@ bool ApplyControlRigHierarchy(
   const auto FailInput = [&](const TCHAR* Code, const TCHAR* Reason, const FString& Pointer,
       const TSharedPtr<FJsonValue>& Actual, const FString& Expected) {
     OutError = InputFailure(Code, Reason, *HierarchyObject, Pointer, Actual,
-        MakeShared<FJsonValueString>(Expected), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
+        MakeShared<FJsonValueString>(Expected), UeAgentRigAccess::Path(Blueprint));
     UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, TEXT("/hierarchy"));
     return false;
   };
   if (!ValidateFields(HierarchyObject,
                       {TEXT("transform_space"), TEXT("elements")},
-                      TEXT("control_rig_hierarchy"), OutError, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint), TEXT("/hierarchy")))
+                      TEXT("control_rig_hierarchy"), OutError, UeAgentRigAccess::Path(Blueprint), TEXT("/hierarchy")))
     return false;
   FString Space;
   if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*HierarchyObject,
@@ -785,17 +794,18 @@ bool ApplyControlRigHierarchy(
         Hierarchy ? TEXT("The native Control Rig hierarchy has no editing controller.")
             : TEXT("The Control Rig Blueprint has no native hierarchy."));
     OutError.SourceKind = TEXT("native_result");
-    OutError.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+    OutError.TargetPath = UeAgentRigAccess::Path(Blueprint);
     return false;
   }
 
   TSet<FRigElementKey> Desired;
   TMap<FRigElementKey, ERigBoneType> BoneTypes;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+  for (const auto& Pair :
        (*Elements)->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     const TSharedPtr<FJsonObject> Element =
         Pair.Value.IsValid() && Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
-    const FString InputPointer = TEXT("/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key);
+    const FString InputPointer = TEXT("/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName);
     FString Kind;
     FString Name;
     ERigElementType Type = ERigElementType::None;
@@ -812,14 +822,14 @@ bool ApplyControlRigHierarchy(
       return FailInput(TEXT("control_rig_element_identity_invalid"), TEXT("The element kind is unsupported."),
           InputPointer + TEXT("/kind"), MakeShared<FJsonValueString>(Kind), TEXT("bone, null, control, curve, connector or socket"));
     const FRigElementKey Key(FName(*Name), Type);
-    if (Pair.Key != ElementId(Key) || Desired.Contains(Key)) {
+    if (PairName != ElementId(Key) || Desired.Contains(Key)) {
       return FailInput(TEXT("control_rig_element_key_invalid_or_duplicate"),
-          Pair.Key != ElementId(Key) ? TEXT("The element key does not match its kind and name.")
+          PairName != ElementId(Key) ? TEXT("The element key does not match its kind and name.")
               : TEXT("Another element already declares the same native identity."),
-          InputPointer, MakeShared<FJsonValueString>(Pair.Key),
-          Pair.Key != ElementId(Key) ? ElementId(Key) : TEXT("unique element identity"));
+          InputPointer, MakeShared<FJsonValueString>(PairName),
+          PairName != ElementId(Key) ? ElementId(Key) : TEXT("unique element identity"));
     }
-    const FString ElementPointer = TEXT("/hierarchy/elements/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+    const FString ElementPointer = TEXT("/hierarchy/elements/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
     if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*Element,
         {{TEXT("bone_type"), EJson::String}}, OutError, ElementPointer)) return false;
     if (Element->HasField(TEXT("bone_type"))) {
@@ -831,7 +841,7 @@ bool ApplyControlRigHierarchy(
             MakeShared<FJsonValueString>(Type == ERigElementType::Bone ? StaticEnum<ERigBoneType>()->GetPathName() : TEXT("absent on non-bone elements")),
             MakeShared<FJsonValueString>(BoneTypeText), TEXT("authoring"), Type == ERigElementType::Bone
                 ? TEXT("The selected bone type is not a member of the native enum.") : TEXT("Only bone elements may declare bone_type."));
-        OutError.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+        OutError.TargetPath = UeAgentRigAccess::Path(Blueprint);
         UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Element, TEXT("bone_type"));
         if (OutError.Source.SourceFile.IsEmpty()) UeAgentAuthoringDiagnostics::PrefixDocumentFailure(OutError, ElementPointer);
         return false;
@@ -842,7 +852,7 @@ bool ApplyControlRigHierarchy(
         UeAgentAuthoringDiagnostics::FDiagnostic Diagnostic;
         Diagnostic.Code = TEXT("control_rig_existing_bone_type_read_only");
         Diagnostic.Stage = TEXT("document_prepare");
-        Diagnostic.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+        Diagnostic.TargetPath = UeAgentRigAccess::Path(Blueprint);
         Diagnostic.PropertyPath = TEXT("bone_type");
         Diagnostic.Source.JsonPath = ElementPointer + TEXT("/bone_type");
         Diagnostic.ExpectedValue = MakeShared<FJsonValueString>(StaticEnum<ERigBoneType>()->GetNameStringByValue(static_cast<int64>(ExistingBone->BoneType)));
@@ -886,7 +896,7 @@ bool ApplyControlRigHierarchy(
           TEXT("remove_succeeded"), MakeShared<FJsonValueBoolean>(true), MakeShared<FJsonValueBoolean>(false),
           TEXT("hierarchy_apply"), TEXT("The native hierarchy controller refused to remove the element."));
       OutError.SourceKind = TEXT("native_result");
-      OutError.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+      OutError.TargetPath = UeAgentRigAccess::Path(Blueprint);
       OutError.SemanticPointer = TEXT("/hierarchy/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(ElementId(Key));
       return false;
     }
@@ -895,16 +905,17 @@ bool ApplyControlRigHierarchy(
   TSet<FString> Applied;
   while (Applied.Num() < (*Elements)->Values.Num()) {
     const int32 Before = Applied.Num();
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+    for (const auto& Pair :
          (*Elements)->Values) {
-      if (Applied.Contains(Pair.Key))
+      const FString& PairName = UaiJson::Name(Pair.Key);
+      if (Applied.Contains(PairName))
         continue;
       const TSharedPtr<FJsonObject> Element = Pair.Value->AsObject();
       const auto FailElementField = [&](const TCHAR* Field) {
         const FString Pointer = TEXT("/hierarchy/elements/")
-            + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + TEXT("/") + Field;
+            + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName) + TEXT("/") + Field;
         UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, Pointer);
-        if (OutError.TargetPath.IsEmpty()) OutError.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+        if (OutError.TargetPath.IsEmpty()) OutError.TargetPath = UeAgentRigAccess::Path(Blueprint);
         if (OutError.SourceKind == TEXT("native_result") && OutError.SemanticPointer.IsEmpty())
           OutError.SemanticPointer = Pointer;
         return false;
@@ -923,7 +934,7 @@ bool ApplyControlRigHierarchy(
           Element->TryGetField(TEXT("parent"));
       if (ParentValue.IsValid() && ParentValue->Type != EJson::Null) {
         const TSharedPtr<FJsonObject> ParentObject = ParentValue->Type == EJson::Object ? ParentValue->AsObject() : nullptr;
-        const FString ParentPointer = TEXT("/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + TEXT("/parent");
+        const FString ParentPointer = TEXT("/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName) + TEXT("/parent");
         FString ParentKind;
         FString ParentName;
         ERigElementType ParentType = ERigElementType::None;
@@ -1111,9 +1122,9 @@ bool ApplyControlRigHierarchy(
           if (!Element->TryGetStringField(TEXT("description"), Description)) {
             OutError = InputFailure(TEXT("rigging_description_expected_string"), TEXT("Description must be a string."),
                 *Element, TEXT("/description"), Element->TryGetField(TEXT("description")),
-                MakeShared<FJsonValueString>(TEXT("string")), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
+                MakeShared<FJsonValueString>(TEXT("string")), UeAgentRigAccess::Path(Blueprint));
             UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError,
-                TEXT("/hierarchy/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key));
+                TEXT("/hierarchy/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName));
             return false;
           }
           if (Description != Socket->GetDescription(Hierarchy)) Socket->SetDescription(Description, Hierarchy);
@@ -1132,25 +1143,26 @@ bool ApplyControlRigHierarchy(
             bMissing ? TEXT("The native hierarchy did not create the requested element.")
                 : TEXT("The native hierarchy did not apply the requested parent."));
         OutError.SourceKind = TEXT("native_result");
-        OutError.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
-        OutError.SemanticPointer = TEXT("/hierarchy/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key);
+        OutError.TargetPath = UeAgentRigAccess::Path(Blueprint);
+        OutError.SemanticPointer = TEXT("/hierarchy/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName);
         return false;
       }
-      Applied.Add(Pair.Key);
+      Applied.Add(PairName);
       ++OutStats.HierarchyElements;
     }
     if (Applied.Num() == Before) {
       OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("control_rig_hierarchy_parent_cycle_or_missing_parent"),
           TEXT("The remaining hierarchy elements have unresolved parent dependencies."), TEXT("hierarchy_apply"));
-      OutError.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+      OutError.TargetPath = UeAgentRigAccess::Path(Blueprint);
       for (const auto& Pending : (*Elements)->Values) {
-        if (Applied.Contains(Pending.Key)) continue;
+        const FString& PendingName = UaiJson::Name(Pending.Key);
+        if (Applied.Contains(PendingName)) continue;
         const auto PendingElement = Pending.Value->AsObject();
         auto Error = InputFailure(TEXT("control_rig_hierarchy_parent_unresolved"),
             TEXT("This parent is unavailable; the remaining dependencies contain a missing parent or a cycle."),
-            *HierarchyObject, TEXT("/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pending.Key) + TEXT("/parent"),
+            *HierarchyObject, TEXT("/elements/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PendingName) + TEXT("/parent"),
             PendingElement->TryGetField(TEXT("parent")),
-            MakeShared<FJsonValueString>(TEXT("existing parent or acyclic dependency on another declared element")), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
+            MakeShared<FJsonValueString>(TEXT("existing parent or acyclic dependency on another declared element")), UeAgentRigAccess::Path(Blueprint));
         UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(Error, TEXT("/hierarchy"));
         OutError.Diagnostics.Add(MoveTemp(Error));
       }
@@ -1160,13 +1172,14 @@ bool ApplyControlRigHierarchy(
   return true;
 }
 
-bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
+template <typename TRig>
+bool ApplyControlRigGraphs(TRig &Blueprint,
                            const TSharedPtr<const FJsonObject> &GraphsObject,
                            FMutationStats &OutStats, UE::UAI::Contract::FDiagnostic& OutError,
                            const FControlRigGraphEditContexts& GraphContexts) {
   if (!GraphsObject.IsValid())
     return true;
-  const FString LogicalTarget = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+  const FString LogicalTarget = UeAgentRigAccess::Path(Blueprint);
   const auto FailInput = [&](const TCHAR* Code, const TCHAR* Reason, const FString& Pointer,
       const TSharedPtr<FJsonValue>& Actual, const FString& Expected) {
     OutError = InputFailure(Code, Reason, *GraphsObject, Pointer, Actual,
@@ -1193,7 +1206,7 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
     return false;
   };
   if (!ValidateFields(GraphsObject, {TEXT("position_space"), TEXT("graphs")},
-                      TEXT("control_rig_graphs"), OutError, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint), TEXT("/graphs")))
+                      TEXT("control_rig_graphs"), OutError, UeAgentRigAccess::Path(Blueprint), TEXT("/graphs")))
     return false;
   if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*GraphsObject,
       {{TEXT("position_space"), EJson::String}, {TEXT("graphs"), EJson::Object}}, OutError, TEXT("/graphs"))) return false;
@@ -1215,32 +1228,33 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
   TSet<const URigVMNode*> AddedNodes;
   TMap<FString, FString> LegacySourcePointers;
   LegacySourcePointers.Add(TEXT("/"), TEXT("/graphs"));
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &GraphPair :
+  for (const auto& GraphPair :
        (*Graphs)->Values) {
+    const FString& GraphPairName = UaiJson::Name(GraphPair.Key);
     const TSharedPtr<FJsonObject> Graph =
         GraphPair.Value.IsValid() && GraphPair.Value->Type == EJson::Object ? GraphPair.Value->AsObject() : nullptr;
-    const FString RelativeGraphPointer = TEXT("/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPair.Key);
+    const FString RelativeGraphPointer = TEXT("/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPairName);
     if (!Graph.IsValid())
       return FailInput(TEXT("control_rig_graph_invalid"), TEXT("Each graph must be an object."),
           RelativeGraphPointer, GraphPair.Value, TEXT("object"));
     if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*Graph,
         {{TEXT("nodes"), EJson::Object}, {TEXT("links"), EJson::Array}}, OutError,
-        TEXT("/graphs/graphs/") + GraphPair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")))) return false;
+        TEXT("/graphs/graphs/") + GraphPairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")))) return false;
     const FString LegacyGraphPath = FString::Printf(TEXT("/graphs/%d"), LegacyGraphs.Num());
-    const FString GraphPointer = TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPair.Key);
-    const auto* GraphContext = GraphContexts.Find(GraphPair.Key);
+    const FString GraphPointer = TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPairName);
+    const auto* GraphContext = GraphContexts.Find(GraphPairName);
     const auto* Connections = GraphContext ? &GraphContext->Connections : nullptr;
     LegacySourcePointers.Add(LegacyGraphPath, GraphPointer);
     URigVMGraph *NativeGraph = nullptr;
     for (URigVMGraph *Candidate : Blueprint.GetAllModels()) {
-      if (Candidate && Candidate->GetNodePath() == GraphPair.Key) {
+      if (Candidate && Candidate->GetNodePath() == GraphPairName) {
         NativeGraph = Candidate;
         break;
       }
     }
     if (!NativeGraph) {
       return FailNative(TEXT("control_rig_graph_not_found"), TEXT("The Blueprint has no native graph matching this identity."),
-          GraphPointer, TEXT("graph"), MakeShared<FJsonValueString>(GraphPair.Key),
+          GraphPointer, TEXT("graph"), MakeShared<FJsonValueString>(GraphPairName),
           MakeShared<FJsonValueString>(TEXT("existing native graph")));
     }
     using namespace UE::UAI::HjsonWorkspace;
@@ -1252,7 +1266,7 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
     FWorkspaceError AliasError;
     if (!TryBuildGraphAuthoringAliasProjection(NodeAliasInputs, NodeAliases, AliasError)) {
       OutError = AliasError.GetDiagnostic();
-      DescribeNativeProjectionFailure(OutError, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint),
+      DescribeNativeProjectionFailure(OutError, UeAgentRigAccess::Path(Blueprint),
           GraphPointer);
       return false;
     }
@@ -1270,13 +1284,14 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
     Graph->TryGetObjectField(TEXT("nodes"), Nodes);
     if (Nodes && Nodes->IsValid()) {
       for (const auto &NodePair : (*Nodes)->Values) {
-        if (NodeAliases.SourceIdByAlias.Contains(NodePair.Key))
+        const FString& NodePairName = UaiJson::Name(NodePair.Key);
+        if (NodeAliases.SourceIdByAlias.Contains(NodePairName))
           continue;
         const TSharedPtr<FJsonObject> Node =
             NodePair.Value.IsValid() && NodePair.Value->Type == EJson::Object
                 ? NodePair.Value->AsObject() : nullptr;
-        const FString NodePointer = GraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePair.Key);
-        const FString RelativeNodePointer = RelativeGraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePair.Key);
+        const FString NodePointer = GraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePairName);
+        const FString RelativeNodePointer = RelativeGraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePairName);
         const TSharedPtr<FJsonObject> *Candidate = nullptr;
         FString CandidateName;
         UE::UAI::HjsonWorkspace::DomainAuthoring::FDomainHjsonCandidateSelector CandidateSelector;
@@ -1310,7 +1325,7 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
           const auto* DefaultGraph = Blueprint.GetDefaultModel();
           return FailInput(TEXT("control_rig_candidate_requires_default_graph"),
               TEXT("Candidate actions can create nodes only in the Blueprint's default RigVM graph."),
-              RelativeNodePointer + TEXT("/candidate"), MakeShared<FJsonValueString>(GraphPair.Key),
+              RelativeNodePointer + TEXT("/candidate"), MakeShared<FJsonValueString>(GraphPairName),
               DefaultGraph ? DefaultGraph->GetNodePath() : TEXT("available default RigVM graph"));
         }
         FVector2D Position = FVector2D::ZeroVector;
@@ -1328,7 +1343,7 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
                                                   FVector2f(Position), Added,
                                                   ResolvedCandidate, CandidateError, CandidateSelector.Select);
         else if (URigVMController* Controller = Blueprint.GetController(NativeGraph)) {
-          Added = UeAgentRigVMNodeAuthoring::CreateNode(Blueprint, *Controller, *Node, NodePair.Key, Position, OutError);
+          Added = UeAgentRigVMNodeAuthoring::CreateNode(Blueprint, *Controller, *Node, NodePairName, Position, OutError);
           bCreated = Added != nullptr;
           if (!bCreated) {
             return QualifyNodeFailure(*Node, NodePointer);
@@ -1365,8 +1380,8 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
           return false;
         }
         AddedNodes.Add(Added);
-        NodeAliases.SourceIdByAlias.Add(NodePair.Key, Added->GetName());
-        NodeAliases.AliasBySourceId.Add(Added->GetName(), NodePair.Key);
+        NodeAliases.SourceIdByAlias.Add(NodePairName, Added->GetName());
+        NodeAliases.AliasBySourceId.Add(Added->GetName(), NodePairName);
       }
     }
     TMap<FString, FString> VisibleEndpointByNative;
@@ -1416,28 +1431,29 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
       }
     }
     TSharedRef<FJsonObject> LegacyGraph = MakeShared<FJsonObject>();
-    LegacyGraph->SetStringField(TEXT("name"), GraphPair.Key);
+    LegacyGraph->SetStringField(TEXT("name"), GraphPairName);
     TArray<TSharedPtr<FJsonValue>> LegacyNodes;
     TSet<FString> DesiredNodeNames;
     if (Graph->TryGetObjectField(TEXT("nodes"), Nodes) && Nodes &&
         Nodes->IsValid()) {
-      for (const TPair<FString, TSharedPtr<FJsonValue>> &NodePair :
+      for (const auto& NodePair :
            (*Nodes)->Values) {
+        const FString& NodePairName = UaiJson::Name(NodePair.Key);
         const TSharedPtr<FJsonObject> Node =
             NodePair.Value.IsValid() && NodePair.Value->Type == EJson::Object ? NodePair.Value->AsObject() : nullptr;
         if (!Node.IsValid())
           return FailInput(TEXT("control_rig_graph_node_invalid"), TEXT("Each graph node must be an object."),
-              RelativeGraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePair.Key),
+              RelativeGraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePairName),
               NodePair.Value, TEXT("node definition object"));
         TSharedRef<FJsonObject> LegacyNode = CloneObject(Node);
         const FString LegacyNodePointer = LegacyGraphPath + FString::Printf(TEXT("/nodes/%d"), LegacyNodes.Num());
-        const FString NodePointer = GraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePair.Key);
+        const FString NodePointer = GraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePairName);
         LegacySourcePointers.Add(LegacyNodePointer, NodePointer);
         LegacyNode->RemoveField(TEXT("authoring_source"));
-        const FString *NativeNodeName = NodeAliases.SourceIdByAlias.Find(NodePair.Key);
+        const FString *NativeNodeName = NodeAliases.SourceIdByAlias.Find(NodePairName);
         if (!NativeNodeName) {
           return FailNative(TEXT("control_rig_graph_node_alias_unknown"), TEXT("The node alias has no native identity after node preparation."),
-              NodePointer, TEXT("node_alias"), MakeShared<FJsonValueString>(NodePair.Key),
+              NodePointer, TEXT("node_alias"), MakeShared<FJsonValueString>(NodePairName),
               MakeShared<FJsonValueString>(TEXT("alias bound to a native node")));
         }
         LegacyNode->SetStringField(TEXT("name"), *NativeNodeName);
@@ -1459,7 +1475,8 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
             {{TEXT("pin_defaults"), EJson::Object}}, OutError)) return QualifyNodeFailure(*Node, NodePointer);
         if (Node->TryGetObjectField(TEXT("pin_defaults"), PinDefaults) && PinDefaults && PinDefaults->IsValid()) {
           TSharedRef<FJsonObject> NativeDefaults = MakeShared<FJsonObject>();
-          for (const TPair<FString, TSharedPtr<FJsonValue>> &DefaultPair : (*PinDefaults)->Values) {
+          for (const auto& DefaultPair : (*PinDefaults)->Values) {
+            const FString& DefaultPairName = UaiJson::Name(DefaultPair.Key);
             URigVMNode *NativeNode = nullptr;
             for (URigVMNode *CandidateNode : NativeGraph->GetNodes()) {
               if (CandidateNode && CandidateNode->GetName() == *NativeNodeName) {
@@ -1488,17 +1505,17 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
               DescribeNativeProjectionFailure(OutError, LogicalTarget, NodePointer);
               return false;
             }
-            const FString *NativePinPath = PinAliases.SourceIdByAlias.Find(DefaultPair.Key);
+            const FString *NativePinPath = PinAliases.SourceIdByAlias.Find(DefaultPairName);
             if (!NativePinPath) {
               return FailInput(TEXT("control_rig_graph_pin_alias_unknown"), TEXT("The requested pin alias does not exist on this node."),
-                  RelativeGraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePair.Key)
-                      + TEXT("/pin_defaults/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(DefaultPair.Key),
-                  MakeShared<FJsonValueString>(DefaultPair.Key), TEXT("existing pin alias"));
+                  RelativeGraphPointer + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NodePairName)
+                      + TEXT("/pin_defaults/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(DefaultPairName),
+                  MakeShared<FJsonValueString>(DefaultPairName), TEXT("existing pin alias"));
             }
             NativeDefaults->SetField(*NativePinPath, DefaultPair.Value);
             LegacySourcePointers.Add(LegacyNodePointer + TEXT("/pin_defaults/")
                 + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(*NativePinPath),
-                NodePointer + TEXT("/pin_defaults/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(DefaultPair.Key));
+                NodePointer + TEXT("/pin_defaults/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(DefaultPairName));
           }
           LegacyNode->SetObjectField(TEXT("pin_defaults"), NativeDefaults);
         }
@@ -1642,7 +1659,7 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
     for (auto Failure : Issues) {
       if (Failure.IsEmpty() || Failure.Severity == UE::UAI::Contract::ESeverity::Info || Failure.Code == TEXT("json_unknown_field")) continue;
       if (Failure.Stage.IsEmpty()) Failure.Stage = TEXT("graph_apply");
-      if (Failure.TargetPath.IsEmpty()) Failure.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+      if (Failure.TargetPath.IsEmpty()) Failure.TargetPath = UeAgentRigAccess::Path(Blueprint);
       LocateGenerated(Failure);
       if (Failure.Code == TEXT("graph_connection_intent_not_retained"))
         UeAgentAuthoringDiagnostics::ReportConsistencyWarning(Failure);
@@ -1654,17 +1671,22 @@ bool ApplyControlRigGraphs(UControlRigBlueprint &Blueprint,
   return true;
 }
 
-bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
+template <typename TRig>
+bool ApplyControlRigDocument(TRig &Blueprint,
                              const TSharedPtr<const FJsonObject> &InputDocument,
                              FMutationStats &OutStats, UE::UAI::Contract::FDiagnostic& OutError,
                              const TSharedPtr<const FJsonObject>& CapturedDocument) {
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
   FRigVMBlueprintCompileScope CompileScope(&Blueprint);
+#else
+  FRigVMBlueprintCompileScope CompileScope{FRigVMEditorAssetInterfacePtr(&Blueprint)};
+#endif
   const auto Document = CloneObject(ConstCastSharedPtr<FJsonObject>(InputDocument));
   if (!ValidateFields(InputDocument,
                       {TEXT("rig_type"), TEXT("preview_mesh"),
                        TEXT("shape_libraries"), TEXT("hierarchy"),
                        TEXT("graphs"), TEXT("variables")},
-                      TEXT("control_rig_document"), OutError, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint)))
+                      TEXT("control_rig_document"), OutError, UeAgentRigAccess::Path(Blueprint)))
     return false;
   FString PreviewMesh;
   if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*Document,
@@ -1677,7 +1699,7 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
     UeAgentAuthoringDiagnostics::FDiagnostic Diagnostic;
     Diagnostic.Code = TEXT("control_rig_type_is_native_state");
     Diagnostic.Stage = TEXT("document_prepare");
-    Diagnostic.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+    Diagnostic.TargetPath = UeAgentRigAccess::Path(Blueprint);
     Diagnostic.PropertyPath = TEXT("rig_type");
     Diagnostic.Source.JsonPath = TEXT("/rig_type");
     Diagnostic.PublicMessage = TEXT("rig_type reports the native rig class/module state. Changing it requires a native rig conversion, which can rebuild the hierarchy and graphs; it is not a document property assignment.");
@@ -1702,11 +1724,12 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
     TSharedPtr<FJsonObject> NativeDocument;
     if (!BuildControlRigDocument(Blueprint, NativeDocument, OutError, &NativeLinks, &GraphContexts)) return false;
     for (const auto& GraphPair : (*DesiredGraphs)->Values) {
+      const FString& GraphPairName = UaiJson::Name(GraphPair.Key);
       const TSharedPtr<FJsonObject>* BeforeGraph = nullptr;
       const auto Graph = GraphPair.Value.IsValid() && GraphPair.Value->Type == EJson::Object
           ? GraphPair.Value->AsObject() : nullptr;
       if (!Graph || !(*CapturedGraphs)->TryGetObjectField(GraphPair.Key, BeforeGraph)) continue;
-      auto& GraphContext = GraphContexts.FindOrAdd(GraphPair.Key);
+      auto& GraphContext = GraphContexts.FindOrAdd(GraphPairName);
       auto& Context = GraphContext.Connections;
       Context.bHasResolvedIntent = true;
       UE::UAI::HjsonWorkspace::FGraphAuthoringConnectionContext BeforeLinks, RequestedLinks;
@@ -1727,14 +1750,14 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
       CollectLinks(*Graph, RequestedLinks);
       Context.UnchangedConnections = BeforeLinks.UnchangedConnections.Intersect(RequestedLinks.UnchangedConnections);
       // Freeze and apply deletions before hierarchy/variable callbacks rebuild pins.
-      if (const auto* NativeGraphLinks = NativeLinks.Find(GraphPair.Key))
+      if (const auto* NativeGraphLinks = NativeLinks.Find(GraphPairName))
         for (URigVMGraph* NativeGraph : Blueprint.GetAllModels()) {
-          if (!NativeGraph || NativeGraph->GetNodePath() != GraphPair.Key) continue;
+          if (!NativeGraph || NativeGraph->GetNodePath() != GraphPairName) continue;
           auto* Controller = Blueprint.GetController(NativeGraph);
           if (!Controller) {
             OutError = NativeDocumentFailure(TEXT("control_rig_graph_controller_missing"), TEXT("The native graph controller is unavailable while applying link removals."),
-                UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint),
-                TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPair.Key),
+                UeAgentRigAccess::Path(Blueprint),
+                TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPairName),
                 MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
             return false;
           }
@@ -1744,8 +1767,8 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
               if (!Controller->BreakLink(Link.Value.Key, Link.Value.Value, false, false)) {
                 TArray<TSharedPtr<FJsonValue>> Endpoints{MakeShared<FJsonValueString>(Link.Value.Key), MakeShared<FJsonValueString>(Link.Value.Value)};
                 OutError = NativeDocumentFailure(TEXT("control_rig_graph_remove_link_failed"), TEXT("The native controller failed to remove the requested graph connection."),
-                    UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint),
-                    TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPair.Key) + TEXT("/links"),
+                    UeAgentRigAccess::Path(Blueprint),
+                    TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPairName) + TEXT("/links"),
                     MakeShared<FJsonValueArray>(Endpoints), MakeShared<FJsonValueNull>());
                 return false;
               }
@@ -1755,6 +1778,7 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
       const TSharedPtr<FJsonObject>* Nodes = nullptr;
       if ((*BeforeGraph)->TryGetObjectField(TEXT("nodes"), BeforeNodes) && Graph->TryGetObjectField(TEXT("nodes"), Nodes))
         for (const auto& Node : (*Nodes)->Values) {
+          const FString& NodeName = UaiJson::Name(Node.Key);
           const TSharedPtr<FJsonObject>* BeforeNode = nullptr;
           if (Node.Value.IsValid() && Node.Value->Type == EJson::Object
               && (*BeforeNodes)->TryGetObjectField(Node.Key, BeforeNode)) {
@@ -1764,13 +1788,13 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
             Desired->RemoveField(TEXT("authoring_source"));
             using UE::UAI::StateSemantic::CanonicalJson::AreJsonValuesEquivalent;
             if (AreJsonValuesEquivalent(MakeShared<FJsonValueObject>(Before), MakeShared<FJsonValueObject>(Desired)))
-              GraphContext.UnchangedNodes.Add(Node.Key);
+              GraphContext.UnchangedNodes.Add(NodeName);
             auto MutableNode = Node.Value->AsObject();
             UE::UAI::HjsonWorkspace::ProjectGraphAuthoringPinDefaultChanges(**BeforeNode, *MutableNode);
             // Native creation descriptors in an unchanged node are context too.
             for (URigVMGraph* NativeGraph : Blueprint.GetAllModels()) {
-              if (!NativeGraph || NativeGraph->GetNodePath() != GraphPair.Key) continue;
-              if (URigVMNode* NativeNode = NativeGraph->FindNodeByName(FName(*GraphContext.NodeAliases.SourceIdByAlias.FindRef(Node.Key)))) {
+              if (!NativeGraph || NativeGraph->GetNodePath() != GraphPairName) continue;
+              if (URigVMNode* NativeNode = NativeGraph->FindNodeByName(FName(*GraphContext.NodeAliases.SourceIdByAlias.FindRef(NodeName)))) {
                 FJsonObject Definition;
                 UeAgentRigVMNodeAuthoring::CaptureDefinition(Blueprint, *NativeNode, Definition);
                 for (const auto& Field : Definition.Values)
@@ -1791,8 +1815,8 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
             &Blueprint, Preview, TEXT("provider_extension.preview_mesh"),
             Issues)) {
       OutError = UeAgentAuthoringDiagnostics::MakeIssuesFailure(
-          TEXT("control_rig_preview_apply_failed"), Issues, TEXT("preview_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
-      UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Document, TEXT("preview_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint), TEXT("preview_mesh"));
+          TEXT("control_rig_preview_apply_failed"), Issues, TEXT("preview_apply"), UeAgentRigAccess::Path(Blueprint));
+      UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Document, TEXT("preview_apply"), UeAgentRigAccess::Path(Blueprint), TEXT("preview_mesh"));
       return false;
     }
   }
@@ -1806,8 +1830,8 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
             &Blueprint, ShapeReferences,
             TEXT("provider_extension.shape_libraries"), Issues)) {
       OutError = UeAgentAuthoringDiagnostics::MakeIssuesFailure(
-          TEXT("control_rig_shape_library_apply_failed"), Issues, TEXT("shape_library_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
-      UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Document, TEXT("shape_library_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint), TEXT("shape_libraries"));
+          TEXT("control_rig_shape_library_apply_failed"), Issues, TEXT("shape_library_apply"), UeAgentRigAccess::Path(Blueprint));
+      UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Document, TEXT("shape_library_apply"), UeAgentRigAccess::Path(Blueprint), TEXT("shape_libraries"));
       return false;
     }
   }
@@ -1816,7 +1840,7 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
       !ApplyControlRigHierarchy(Blueprint, Hierarchy ? *Hierarchy : nullptr,
                                 OutStats, OutError)) {
     UeAgentAuthoringDiagnostics::LocateFailure(OutError, *InputDocument,
-        TEXT("document_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
+        TEXT("document_apply"), UeAgentRigAccess::Path(Blueprint));
     return false;
   }
   const TSharedPtr<FJsonObject> *Variables = nullptr;
@@ -1851,29 +1875,30 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
         Stats, TEXT("/variables"));
     if (UeAgentControlRigOps::HasBlockingIssue(Issues)) {
       OutError = UeAgentAuthoringDiagnostics::MakeIssuesFailure(
-          TEXT("control_rig_variable_apply_failed"), Issues, TEXT("variable_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
-      UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Document, TEXT("variable_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint), TEXT("variables"));
+          TEXT("control_rig_variable_apply_failed"), Issues, TEXT("variable_apply"), UeAgentRigAccess::Path(Blueprint));
+      UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Document, TEXT("variable_apply"), UeAgentRigAccess::Path(Blueprint), TEXT("variables"));
       return false;
     }
   }
   // A native variable/hierarchy change may have removed graph nodes. Do not
   // recreate untouched snapshot rows; an explicit edit of a removed node conflicts.
   if (DesiredGraphs) for (const auto& GraphPair : (*DesiredGraphs)->Values) {
-    const auto* Context = GraphContexts.Find(GraphPair.Key);
+    const FString& GraphPairName = UaiJson::Name(GraphPair.Key);
+    const auto* Context = GraphContexts.Find(GraphPairName);
     const auto Graph = GraphPair.Value.IsValid() && GraphPair.Value->Type == EJson::Object ? GraphPair.Value->AsObject() : nullptr;
     const TSharedPtr<FJsonObject>* Nodes = nullptr;
     if (!Context || !Graph || !Graph->TryGetObjectField(TEXT("nodes"), Nodes)) continue;
     for (URigVMGraph* NativeGraph : Blueprint.GetAllModels()) {
-      if (!NativeGraph || NativeGraph->GetNodePath() != GraphPair.Key) continue;
+      if (!NativeGraph || NativeGraph->GetNodePath() != GraphPairName) continue;
       for (const auto& Identity : Context->NodeAliases.SourceIdByAlias) {
         if (NativeGraph->FindNodeByName(FName(*Identity.Value)) || !(*Nodes)->HasField(Identity.Key)) continue;
         if (!Context->UnchangedNodes.Contains(Identity.Key)) {
           OutError = InputFailure(TEXT("control_rig_node_removed_by_native_edit"),
               TEXT("A native hierarchy or variable edit removed this node, but the document also explicitly edits it."),
-              *InputDocument, TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPair.Key)
+              *InputDocument, TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(GraphPairName)
                   + TEXT("/nodes/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Identity.Key),
               MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true),
-              UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
+              UeAgentRigAccess::Path(Blueprint));
           OutError.SourceKind = TEXT("related_input");
           OutError.Stage = TEXT("graph_apply");
           return false;
@@ -1887,7 +1912,7 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
       !ApplyControlRigGraphs(Blueprint, Graphs ? *Graphs : nullptr, OutStats,
                              OutError, GraphContexts)) {
     UeAgentAuthoringDiagnostics::LocateFailure(OutError, *InputDocument,
-        TEXT("graph_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
+        TEXT("graph_apply"), UeAgentRigAccess::Path(Blueprint));
     return false;
   }
   for (URigVMGraph* NativeGraph : Blueprint.GetAllModels()) {
@@ -1900,12 +1925,17 @@ bool ApplyControlRigDocument(UControlRigBlueprint &Blueprint,
           auto Warning = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("graph_connection_removal_not_retained"), TEXT("connection"),
               MakeShared<FJsonValueNull>(), MakeShared<FJsonValueArray>(MoveTemp(Endpoints)), TEXT("rigging_connection_observation"),
               TEXT("The connection requested for removal is still present after applying the graph."));
-          DescribeNativeProjectionFailure(Warning, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint),
+          DescribeNativeProjectionFailure(Warning, UeAgentRigAccess::Path(Blueprint),
               TEXT("/graphs/graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(NativeGraph->GetNodePath()) + TEXT("/links"));
           UeAgentAuthoringDiagnostics::ReportConsistencyWarning(Warning);
         }
   }
-  UeAgentControlRigOps::MarkControlRigModified(&Blueprint);
+  #if !UE_VERSION_OLDER_THAN(5, 9, 0)
+  if constexpr (std::is_same_v<TRig, UControlRigEditorAsset>)
+    static_cast<URigVMEditorAsset&>(Blueprint).MarkAssetAsModified();
+  else
+#endif
+    UeAgentControlRigOps::MarkControlRigModified(&Blueprint);
   return true;
 }
 
@@ -2139,7 +2169,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
     for (const auto& Pair : (*SeedGoals)->Values) {
       if (!Pair.Value || Pair.Value->Type != EJson::Object) {
         OutError = InputFailure(TEXT("ik_rig_goal_invalid"), TEXT("Each IK goal must be an object."), *Document,
-            TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key),
+            TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Pair.Key)),
             Pair.Value, MakeShared<FJsonValueString>(TEXT("goal object")), TargetPath);
         return false;
       }
@@ -2207,13 +2237,14 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
   if (Document->TryGetObjectField(TEXT("goals"), Goals) && Goals &&
       Goals->IsValid()) {
     TSet<FName> Desired;
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : (*Goals)->Values)
+    for (const auto& Pair : (*Goals)->Values)
       Desired.Add(FName(*Pair.Key));
     for (UIKRigEffectorGoal *Goal : Controller->GetAllGoals())
       if (Goal && !Desired.Contains(Goal->GoalName))
         RemovedGoals.Add(Goal->GoalName);
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+    for (const auto& Pair :
          (*Goals)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       const TSharedPtr<FJsonObject> GoalObject =
           Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
       FString BoneName;
@@ -2226,7 +2257,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
         const FString Field = !GoalObject.IsValid() ? FString() : bBoneString ? TEXT("transform_space") : TEXT("bone_name");
         OutError = InputFailure(TEXT("ik_rig_goal_invalid"),
             Field == TEXT("transform_space") ? TEXT("Goal transform_space must be character_global.") : TEXT("A goal must provide a string bone_name."),
-            *Document, TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key)
+            *Document, TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName)
                 + (Field.IsEmpty() ? FString() : TEXT("/") + Field),
             Field.IsEmpty() ? Pair.Value : GoalObject->TryGetField(Field),
             MakeShared<FJsonValueString>(Field == TEXT("transform_space") ? TEXT("character_global") : TEXT("string")), TargetPath);
@@ -2238,7 +2269,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
         if (CreatedGoal != GoalName) {
           OutError = NativeDocumentFailure(TEXT("ik_rig_goal_create_failed"),
               TEXT("The native controller did not create the requested goal for bone '") + BoneName + TEXT("'."),
-              TargetPath, TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key),
+              TargetPath, TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName),
               MakeShared<FJsonValueString>(CreatedGoal.ToString()), MakeShared<FJsonValueString>(GoalName.ToString()));
           return false;
         }
@@ -2248,7 +2279,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
           !Controller->SetGoalBone(GoalName, RequestedBone)) {
         OutError = NativeDocumentFailure(TEXT("ik_rig_goal_bone_apply_failed"),
             TEXT("The native controller rejected the requested goal bone."), TargetPath,
-            TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + TEXT("/bone_name"),
+            TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName) + TEXT("/bone_name"),
             MakeShared<FJsonValueString>(Controller->GetBoneForGoal(GoalName).ToString()),
             MakeShared<FJsonValueString>(RequestedBone.ToString()));
         return false;
@@ -2260,7 +2291,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
         if (!DecodeStruct(TBaseStructure<FTransform>::Get(), TransformValue,
                           &Transform, &Rig, OutError)) {
           LocateDocumentValueFailure(OutError, *Document,
-              TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + TEXT("/current_transform"), TargetPath);
+              TEXT("/goals/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName) + TEXT("/current_transform"), TargetPath);
           return false;
         }
         Controller->SetGoalCurrentTransform(GoalName, Transform);
@@ -2444,7 +2475,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
     }
     if (Seen.Num() != (*Solvers)->Values.Num()) {
       TArray<FString> Missing;
-      for (const auto& Pair : (*Solvers)->Values) if (!Seen.Contains(Pair.Key)) Missing.Add(Pair.Key);
+      for (const auto& Pair : (*Solvers)->Values) if (!Seen.Contains(UaiJson::Name(Pair.Key))) Missing.Add(UaiJson::Name(Pair.Key));
       Missing.Sort();
       OutError = InputFailure(TEXT("ik_rig_solver_order_mismatch"), TEXT("solver_order omits these solver IDs: ") + FString::Join(Missing, TEXT(", ")),
           *Document, TEXT("/solver_order"), Document->TryGetField(TEXT("solver_order")),
@@ -2457,7 +2488,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
   if (Document->TryGetObjectField(TEXT("chains"), Chains) && Chains &&
       Chains->IsValid()) {
     TSet<FName> Desired;
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : (*Chains)->Values)
+    for (const auto& Pair : (*Chains)->Values)
       Desired.Add(FName(*Pair.Key));
     TArray<FName> Remove;
     for (const FBoneChain &Chain : Controller->GetRetargetChains())
@@ -2465,20 +2496,21 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
         Remove.Add(Chain.ChainName);
     for (const FName Name : Remove)
       Controller->RemoveRetargetChain(Name);
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+    for (const auto& Pair :
          (*Chains)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       const TSharedPtr<FJsonObject> Chain =
           Pair.Value.IsValid() && Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
       if (!Chain.IsValid()) {
         OutError = InputFailure(TEXT("ik_rig_chain_invalid"), TEXT("Each retarget chain must be an object."),
-            *Document, TEXT("/chains/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key),
+            *Document, TEXT("/chains/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName),
             Pair.Value, MakeShared<FJsonValueString>(TEXT("chain object")), TargetPath);
         return false;
       }
       if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*Chain,
           {{TEXT("start_bone"), EJson::String}, {TEXT("end_bone"), EJson::String},
            {TEXT("goal"), EJson::String}}, OutError,
-          TEXT("/chains/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")))) return false;
+          TEXT("/chains/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")))) return false;
       const FName Name(*Pair.Key);
       const FBoneChain* ExistingChain = Controller->GetRetargetChains().FindByPredicate(
           [Name](const FBoneChain& Candidate) { return Candidate.ChainName == Name; });
@@ -2493,7 +2525,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
           (!ChainGoalsBefore.Contains(Name) || ChainGoalsBefore.FindChecked(Name) != FName(*Goal))) {
         OutError = InputFailure(TEXT("ik_rig_deleted_goal_has_edited_chain_reference"),
             TEXT("The chain explicitly references a goal removed by this document."), *Document,
-            TEXT("/chains/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + TEXT("/goal"),
+            TEXT("/chains/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName) + TEXT("/goal"),
             MakeShared<FJsonValueString>(Goal), MakeShared<FJsonValueString>(TEXT("a retained goal or an unchanged native relation")), TargetPath);
         OutError.SourceKind = TEXT("related_input");
         return false;
@@ -2502,7 +2534,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
         const FName CreatedChain = Controller->AddRetargetChain(Name, FName(*Start), FName(*End), FName(*Goal));
         if (CreatedChain != Name) {
           OutError = NativeDocumentFailure(TEXT("ik_rig_chain_create_failed"), TEXT("The native controller did not create the requested retarget chain."),
-              TargetPath, TEXT("/chains/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key),
+              TargetPath, TEXT("/chains/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName),
               MakeShared<FJsonValueString>(CreatedChain.ToString()), MakeShared<FJsonValueString>(Name.ToString()));
           return false;
         }
@@ -2520,7 +2552,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
               : Controller->SetRetargetChainStartBone(Name, Requested))) {
             const auto* ActualChain = Controller->GetRetargetChainByName(Name);
             OutError = NativeDocumentFailure(TEXT("ik_rig_chain_apply_failed"), TEXT("The native controller rejected the requested retarget chain endpoint."),
-                TargetPath, TEXT("/chains/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + TEXT("/") + Field,
+                TargetPath, TEXT("/chains/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName) + TEXT("/") + Field,
                 ActualChain ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>((bEnd ? ActualChain->EndBone.BoneName : ActualChain->StartBone.BoneName).ToString())) : nullptr,
                 MakeShared<FJsonValueString>(Requested.ToString()));
             return false;
@@ -2529,7 +2561,7 @@ bool ApplyIKRigDocument(UIKRigDefinition &Rig,
       }
       UE::UAI::Contract::FSourceLocation GoalSource;
       if (!UeAgentAuthoringDiagnostics::FScopedSourceLocations::Locate(*Chain, TEXT("goal"), GoalSource))
-        GoalSource.JsonPath = TEXT("/chains/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")) + TEXT("/goal");
+        GoalSource.JsonPath = TEXT("/chains/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")) + TEXT("/goal");
       if (!UeAgentIKAssetOps::ApplyRetargetChainGoal(*Controller, Name,
           FName(*Goal), OutError, GoalSource, TargetPath)) {
         return false;
@@ -2748,12 +2780,13 @@ bool ApplyRetargetPoseSide(UIKRetargeterController &Controller,
   }
   TSet<FName> RequestedNames;
   for (const auto& Pair : (*Poses)->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     const FName Name(*Pair.Key);
     if (RequestedNames.Contains(Name)) {
       OutError = RetargetPoseInputFailure(TEXT("ik_retargeter_pose_identity_duplicate"),
           FString::Printf(TEXT("Pose name '%s' duplicates another pose under native name comparison."), *Pair.Key),
-          SidePointer + TEXT("/poses/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
-          MakeShared<FJsonValueString>(Pair.Key), TEXT("unique native pose name"), TargetPath);
+          SidePointer + TEXT("/poses/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
+          MakeShared<FJsonValueString>(PairName), TEXT("unique native pose name"), TargetPath);
       return false;
     }
     RequestedNames.Add(Name);
@@ -2778,9 +2811,10 @@ bool ApplyRetargetPoseSide(UIKRetargeterController &Controller,
       return false;
     }
   }
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : (*Poses)->Values) {
+  for (const auto& Pair : (*Poses)->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     const FString PosePointer = SidePointer + TEXT("/poses/")
-        + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+        + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
     const TSharedPtr<FJsonObject> Pose =
         Pair.Value.IsValid() && Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
     if (!Pose.IsValid()) {
@@ -2801,14 +2835,14 @@ bool ApplyRetargetPoseSide(UIKRetargeterController &Controller,
         Controller.CreateRetargetPose(PoseName, Side).IsNone()) {
       OutError = RetargetPoseInputFailure(TEXT("ik_retargeter_pose_create_failed"),
           FString::Printf(TEXT("The native retargeter rejected creation of pose '%s'."), *Pair.Key),
-          PosePointer, MakeShared<FJsonValueString>(Pair.Key), TEXT("creatable pose name"), TargetPath);
+          PosePointer, MakeShared<FJsonValueString>(PairName), TEXT("creatable pose name"), TargetPath);
       OutError.Stage = TEXT("native_apply");
       return false;
     }
     if (!Controller.SetCurrentRetargetPose(PoseName, Side)) {
       OutError = RetargetPoseInputFailure(TEXT("ik_retargeter_pose_select_failed"),
           FString::Printf(TEXT("The native retargeter could not select pose '%s'."), *Pair.Key),
-          PosePointer, MakeShared<FJsonValueString>(Pair.Key), TEXT("selectable pose name"), TargetPath);
+          PosePointer, MakeShared<FJsonValueString>(PairName), TEXT("selectable pose name"), TargetPath);
       OutError.Stage = TEXT("native_apply");
       return false;
     }
@@ -2831,19 +2865,20 @@ bool ApplyRetargetPoseSide(UIKRetargeterController &Controller,
         {{TEXT("bone_rotations"), EJson::Object}}, OutError, PosePointer)) return false;
     if (Pose->TryGetObjectField(TEXT("bone_rotations"), Rotations) &&
         Rotations && Rotations->IsValid()) {
-      for (const TPair<FString, TSharedPtr<FJsonValue>> &Rotation :
+      for (const auto& Rotation :
            (*Rotations)->Values) {
+        const FString& RotationName = UaiJson::Name(Rotation.Key);
         FQuat Quat = FQuat::Identity;
         if (!DecodeStruct(TBaseStructure<FQuat>::Get(), Rotation.Value, &Quat,
                           &Owner, OutError)) {
           UeAgentAuthoringDiagnostics::PrefixDocumentFailure(OutError, PosePointer + TEXT("/bone_rotations/")
-              + Rotation.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
+              + RotationName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")));
           return false;
         }
         const FName Bone(*Rotation.Key);
         Requested.BoneRotations.Add(Bone, Quat);
-        Requested.DiagnosticSource.BoneRotations.Add(Bone, RetargetPoseInputSource(**Rotations, Rotation.Key,
-            PosePointer + TEXT("/bone_rotations/") + Rotation.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))));
+        Requested.DiagnosticSource.BoneRotations.Add(Bone, RetargetPoseInputSource(**Rotations, RotationName,
+            PosePointer + TEXT("/bone_rotations/") + RotationName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))));
         if (!UeAgentIKAssetOps::ApplyRetargetPoseRotation(Controller, Side, Bone, Quat, OutError, Requested.DiagnosticSource))
           return false;
       }
@@ -3027,7 +3062,7 @@ bool ApplyIKRetargeterDocument(UIKRetargeter &Retargeter,
     }
     if (Seen.Num() != (*Ops)->Values.Num()) {
       TArray<FString> Missing;
-      for (const auto& Pair : (*Ops)->Values) if (!Seen.Contains(Pair.Key)) Missing.Add(Pair.Key);
+      for (const auto& Pair : (*Ops)->Values) if (!Seen.Contains(UaiJson::Name(Pair.Key))) Missing.Add(UaiJson::Name(Pair.Key));
       Missing.Sort();
       OutError = InputFailure(TEXT("ik_retargeter_op_order_mismatch"), TEXT("op_order omits these op IDs: ") + FString::Join(Missing, TEXT(", ")),
           *Document, TEXT("/op_order"), Document->TryGetField(TEXT("op_order")),
@@ -3151,8 +3186,9 @@ bool ApplyIKRetargeterDocument(UIKRetargeter &Retargeter,
   if (Document->TryGetObjectField(TEXT("mappings"), Mappings) && Mappings &&
       Mappings->IsValid()) {
     Controller->AutoMapChains(EAutoMapChainType::Clear, true);
-    for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair :
+    for (const auto& Pair :
          (*Mappings)->Values) {
+      const FString& PairName = UaiJson::Name(Pair.Key);
       const TSharedPtr<FJsonObject> Mapping =
           Pair.Value.IsValid() && Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
       FString Op;
@@ -3161,20 +3197,20 @@ bool ApplyIKRetargeterDocument(UIKRetargeter &Retargeter,
       if (!Mapping.IsValid() || !Mapping->TryGetStringField(TEXT("op"), Op) ||
           !Mapping->TryGetStringField(TEXT("target_chain"), Target) ||
           !Mapping->TryGetStringField(TEXT("source_chain"), Source) ||
-          Pair.Key != Op + TEXT(":") + Target) {
+          PairName != Op + TEXT(":") + Target) {
         FString Field;
         if (Mapping.IsValid()) for (const TCHAR* Candidate : {TEXT("op"), TEXT("target_chain"), TEXT("source_chain")})
           if (!Mapping->HasTypedField<EJson::String>(Candidate)) { Field = Candidate; break; }
         const bool bKeyMismatch = Mapping.IsValid() && Field.IsEmpty();
         OutError = InputFailure(TEXT("ik_retargeter_mapping_invalid"),
             bKeyMismatch ? TEXT("The mapping key must equal op + ':' + target_chain.") : TEXT("A mapping must be an object with string op, target_chain and source_chain fields."),
-            *Document, TEXT("/mappings/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + (Field.IsEmpty() ? FString() : TEXT("/") + Field),
-            bKeyMismatch ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(Pair.Key)) : (Field.IsEmpty() ? Pair.Value : Mapping->TryGetField(Field)),
+            *Document, TEXT("/mappings/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName) + (Field.IsEmpty() ? FString() : TEXT("/") + Field),
+            bKeyMismatch ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(PairName)) : (Field.IsEmpty() ? Pair.Value : Mapping->TryGetField(Field)),
             MakeShared<FJsonValueString>(bKeyMismatch ? Op + TEXT(":") + Target : (Field.IsEmpty() ? TEXT("mapping object") : TEXT("string"))), TargetPath);
         return false;
       }
       if (!UeAgentIKAssetOps::ApplyRetargetChainMapping(*Controller,
-          FName(*Source), FName(*Target), FName(*Op), OutError, MappingDiagnosticSource(*Mapping, Pair.Key))) return false;
+          FName(*Source), FName(*Target), FName(*Op), OutError, MappingDiagnosticSource(*Mapping, PairName))) return false;
       ++OutStats.Mappings;
     }
   }
@@ -3207,7 +3243,7 @@ bool ApplyIKRetargeterDocument(UIKRetargeter &Retargeter,
       if (!UeAgentIKAssetOps::VerifyRetargetChainMapping(*Controller,
           FName(*Mapping->GetStringField(TEXT("source_chain"))),
           FName(*Mapping->GetStringField(TEXT("target_chain"))),
-          FName(*Mapping->GetStringField(TEXT("op"))), OutError, MappingDiagnosticSource(*Mapping, Pair.Key))) return false;
+          FName(*Mapping->GetStringField(TEXT("op"))), OutError, MappingDiagnosticSource(*Mapping, UaiJson::Name(Pair.Key)))) return false;
     }
   }
   for (const auto& Pair : RequestedSourcePoses)
@@ -3236,7 +3272,13 @@ FString ToObjectPath(const FString &PackagePath) {
 UObject *LoadAsset(const EAssetKind Kind, const FString &InPath) {
   switch (Kind) {
   case EAssetKind::ControlRig:
-    return UeAgentControlRigOps::LoadControlRigBlueprint(InPath);
+    {
+      auto* Asset = UeAgentControlRigOps::LoadAssetObject(InPath);
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+      if (Cast<UControlRigRuntimeAsset>(Asset)) return Asset;
+#endif
+      return Cast<UControlRigBlueprint>(Asset);
+    }
   case EAssetKind::IKRig:
     return UeAgentIKAssetOps::LoadIKRig(InPath);
   case EAssetKind::IKRetargeter:
@@ -3263,6 +3305,13 @@ UObject *CreateFactorySeed(const EAssetKind Kind, UObject *Outer,
   UClass *AssetClass = nullptr;
   switch (Kind) {
   case EAssetKind::ControlRig:
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+    if (GetDefault<UControlRigAssetFactory>()->CanCreateNew()) {
+      Factory = NewObject<UControlRigAssetFactory>();
+      AssetClass = UControlRigRuntimeAsset::StaticClass();
+      break;
+    }
+#endif
     Factory = NewObject<UControlRigBlueprintFactory>();
     AssetClass = UControlRigBlueprint::StaticClass();
     break;
@@ -3315,6 +3364,10 @@ bool BuildDocument(const EAssetKind Kind, UObject &Asset,
   case EAssetKind::ControlRig:
     if (UControlRigBlueprint *Blueprint = Cast<UControlRigBlueprint>(&Asset))
       return FinishCapture(BuildControlRigDocument(*Blueprint, OutDocument, OutError));
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+    if (auto* Blueprint = UeAgentRigAccess::Editor(&Asset))
+      return FinishCapture(BuildControlRigDocument(*Blueprint, OutDocument, OutError));
+#endif
     break;
   case EAssetKind::IKRig:
     if (UIKRigDefinition *Rig = Cast<UIKRigDefinition>(&Asset))
@@ -3348,6 +3401,10 @@ bool ApplyDocument(const EAssetKind Kind, UObject &Asset,
   case EAssetKind::ControlRig:
     if (UControlRigBlueprint *Blueprint = Cast<UControlRigBlueprint>(&Asset))
       return FinishApply(ApplyControlRigDocument(*Blueprint, Document, OutStats, OutError, CapturedDocument));
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+    if (auto* Blueprint = UeAgentRigAccess::Editor(&Asset))
+      return FinishApply(ApplyControlRigDocument(*Blueprint, Document, OutStats, OutError, CapturedDocument));
+#endif
     break;
   case EAssetKind::IKRig:
     if (UIKRigDefinition *Rig = Cast<UIKRigDefinition>(&Asset))
@@ -3374,6 +3431,15 @@ bool ApplyDocument(const EAssetKind Kind, UObject &Asset,
 bool CompileAsset(const EAssetKind Kind, UObject &Asset, UE::UAI::Contract::FDiagnostic& OutError) {
   OutError.Reset();
   if (Kind == EAssetKind::ControlRig) {
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+    if (auto* Editor = UeAgentRigAccess::Editor(&Asset)) {
+      FCompilerResultsLog CompilerLog = static_cast<URigVMEditorAsset&>(*Editor).CompileBlueprint();
+      if (CompilerLog.NumErrors == 0) return true;
+      OutError = UeAgentAuthoringDiagnostics::MakeCompileFailure(
+          TEXT("control_rig_compile_failed"), Asset.GetPathName(), CompilerLog, nullptr);
+      return false;
+    }
+#endif
     UControlRigBlueprint *Blueprint = Cast<UControlRigBlueprint>(&Asset);
     if (!Blueprint) {
       OutError = AssetTypeFailure(TEXT("control_rig_compile_target_invalid"), TEXT("compile"), EAssetKind::ControlRig, Asset);

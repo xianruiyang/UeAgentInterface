@@ -1,4 +1,5 @@
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentSequenceCapture.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentActiveControlOverlay.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -185,10 +186,12 @@ private:
 		TSharedPtr<FJsonObject> Metadata;
 		FActiveControlOverlay Overlay;
 		TSharedPtr<EditorCapture::FAsyncCaptureFrame, ESPMode::ThreadSafe> Readback;
+		double SubmitTime = 0.;
 	};
 	static constexpr int32 MaxInFlight = 3;
 	TArray<FPendingFrame, TInlineAllocator<MaxInFlight>> PendingFrames;
 	double LoadSeconds = 0, PrepareSeconds = 0;
+	double ReadbackAge = 0, CopySeconds = 0;
 	double JumpSeconds = 0, ObserveSeconds = 0, CameraSeconds = 0, DispatchSeconds = 0, EncodeSeconds = 0;
 	FFrameSheetBuilder FrameSheet;
 	FIntPoint FrameSheetTileSize = FIntPoint::ZeroValue;
@@ -214,7 +217,7 @@ bool FSequenceFrameCapture::Prepare(FDiagnostic& OutError)
 {
 	if (!TryGetString(Ctx.Params, TEXT("asset_path"), AssetPath) || AssetPath.IsEmpty())
 	{
-		const auto* Value = Ctx.Params.IsValid() ? Ctx.Params->Values.Find(TEXT("asset_path")) : nullptr;
+		const auto* Value = Ctx.Params.IsValid() ? UaiJson::Find(Ctx.Params->Values, TEXT("asset_path")) : nullptr;
 		OutError = Input(TEXT("missing_asset_path"), TEXT("Sequence capture requires a non-empty asset_path."),
 			TEXT("sequence_capture"), TEXT("/asset_path"), Value ? *Value : nullptr, MakeShared<FJsonValueString>(TEXT("non-empty level sequence asset path")));
 		return false;
@@ -403,7 +406,7 @@ bool FSequenceFrameCapture::PrepareRender(FDiagnostic& OutError)
 	RequestedTarget = Target;
 	if (Target != TEXT("viewport") && Target != TEXT("camera") && Target != TEXT("sequence_camera"))
 	{
-		const auto* Value = Ctx.Params->Values.Find(TEXT("target"));
+		const auto* Value = UaiJson::Find(Ctx.Params->Values, TEXT("target"));
 		OutError = Input(TEXT("invalid_target"), TEXT("The sequence capture target is unsupported."),
 			TEXT("sequence_capture"), TEXT("/target"), Value ? *Value : nullptr, MakeShared<FJsonValueString>(TEXT("viewport, camera or sequence_camera")));
 		return false;
@@ -417,7 +420,7 @@ bool FSequenceFrameCapture::PrepareRender(FDiagnostic& OutError)
 	}
 	if (Format != TEXT("png") && Format != TEXT("jpg") && Format != TEXT("webp"))
 	{
-		const auto* Value = Ctx.Params->Values.Find(TEXT("format"));
+		const auto* Value = UaiJson::Find(Ctx.Params->Values, TEXT("format"));
 		OutError = Input(TEXT("unsupported_format"), TEXT("The sequence capture image format is unsupported."),
 			TEXT("sequence_capture"), TEXT("/format"), Value ? *Value : nullptr, MakeShared<FJsonValueString>(TEXT("png, jpg/jpeg or webp")));
 		return false;
@@ -729,6 +732,7 @@ bool FSequenceFrameCapture::CaptureFrame(const FLevelSequenceFrameRequest& Reque
 	{
 		FPendingFrame Pending;
 		if (!EditorCapture::FCaptureSurface::SubmitTarget(*RenderTarget.Get(), Pending.Readback, OutError)) return false;
+		Pending.SubmitTime = FPlatformTime::Seconds();
 		Pending.Metadata = MoveTemp(OutFrameObject);
 		Pending.Overlay = MoveTemp(Overlay);
 		PendingFrames.Add(MoveTemp(Pending));
@@ -785,7 +789,7 @@ bool FSequenceFrameCapture::CompleteFrame(const TSharedPtr<FJsonObject>& OutFram
 	{
 		OutPath = FViewportCapture::MakeShotPath(Format);
 		if (!UE::UAI::DomainAdapters::CaptureMediaLongJob::FCaptureImageProcessing::WriteCompressedImage(ResizedPixels, ResizedSize, Format, Quality,
-			OutPath, OutError, true, &EncodedPngs))
+			OutPath, OutError, bDebugControls || ShotSize != ResizedSize, &EncodedPngs))
 		{
 			return false;
 		}
@@ -854,7 +858,10 @@ bool FSequenceFrameCapture::Tick(TSharedPtr<FJsonObject>& OutData, bool& bOutCom
 		auto& Head = PendingFrames[0];
 		TArray<FColor> Pixels;
 		FIntPoint Size;
-		if (!Head.Readback->Take(Pixels, Size, OutError)) break;
+		double Copy = 0.;
+		if (!Head.Readback->Take(Pixels, Size, OutError, &Copy)) break;
+		CopySeconds += Copy;
+		ReadbackAge += FPlatformTime::Seconds() - Head.SubmitTime;
 		if (!OutError.IsEmpty() || !CompleteFrame(Head.Metadata, MoveTemp(Pixels), Size, Head.Overlay, OutError)) return false;
 		PendingFrames.RemoveAt(0, 1, EAllowShrinking::No);
 	}
@@ -866,8 +873,8 @@ bool FSequenceFrameCapture::Tick(TSharedPtr<FJsonObject>& OutData, bool& bOutCom
 		if (!CaptureFrame(FrameRequests[Index], Index, OutError)) return false;
 	}
 	if (CapturedFrames.Num() < FrameRequests.Num()) return true;
-	UE_LOG(LogTemp, Display, TEXT("UAI sequence frames=%d load_ms=%.3f prepare_ms=%.3f jump_ms=%.3f observe_ms=%.3f camera_ms=%.3f dispatch_ms=%.3f encode_ms=%.3f"),
-		CapturedFrames.Num(), LoadSeconds*1000., PrepareSeconds*1000., JumpSeconds*1000., ObserveSeconds*1000., CameraSeconds*1000., DispatchSeconds*1000., EncodeSeconds*1000.);
+	UE_LOG(LogTemp, Display, TEXT("UAI sequence frames=%d load_ms=%.3f prepare_ms=%.3f jump_ms=%.3f observe_ms=%.3f camera_ms=%.3f dispatch_ms=%.3f encode_ms=%.3f copy_ms=%.3f mean_pending_ms=%.3f"),
+		CapturedFrames.Num(), LoadSeconds*1000., PrepareSeconds*1000., JumpSeconds*1000., ObserveSeconds*1000., CameraSeconds*1000., DispatchSeconds*1000., EncodeSeconds*1000., CopySeconds*1000., ReadbackAge*1000./FMath::Max(1,CapturedFrames.Num()));
 	OutData = MakeShared<FJsonObject>();
 	bOutComplete = Finish(OutData, OutError);
 	return bOutComplete;

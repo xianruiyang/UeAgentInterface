@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "SparseVolumeTexture/SparseVolumeTexture.h"
 #include "SparseVolumeTexture/SparseVolumeTextureData.h"
 #include "SparseVolumeTexture/ISparseVolumeTextureStreamingManager.h"
@@ -32,7 +33,7 @@ TSharedPtr<FJsonObject> FindSvtProperty(const TSharedPtr<FJsonObject>& Object, c
 	{
 		if (Field.Value->Type != EJson::Object) continue;
 		const auto Child = Field.Value->AsObject();
-		if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+		if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 		if (auto Found = FindSvtProperty(Child, Name)) return Found;
 	}
 	return nullptr;

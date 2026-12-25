@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/UeAgentSimpleAuthoringComposition.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentContractJson.h"
 #include "DomainAdapters/AssetDataSimpleEffect/UeAgentAssetDataSimpleEffectCapabilities.h"
@@ -389,8 +390,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				OutError.TargetPath = Descriptor.GetDomainId();
 				OutError.PropertyPath = TEXT("/input_schema");
 				const TSharedRef<FJsonObject> Shape = MakeShared<FJsonObject>();
-				Shape->SetStringField(TEXT("properties_type"), UeAgentJsonDiagnostics::JsonValueTypeToString(Root->Values.FindRef(TEXT("properties"))));
-				Shape->SetStringField(TEXT("oneOf_type"), UeAgentJsonDiagnostics::JsonValueTypeToString(Root->Values.FindRef(TEXT("oneOf"))));
+				Shape->SetStringField(TEXT("properties_type"), UeAgentJsonDiagnostics::JsonValueTypeToString(UaiJson::FindRef(Root->Values, TEXT("properties"))));
+				Shape->SetStringField(TEXT("oneOf_type"), UeAgentJsonDiagnostics::JsonValueTypeToString(UaiJson::FindRef(Root->Values, TEXT("oneOf"))));
 				Shape->SetNumberField(TEXT("object_variant_count"), Variants.Num());
 				OutError.ActualValue = MakeShared<FJsonValueObject>(Shape);
 				OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("properties object or at least one object variant"));
@@ -416,17 +417,16 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					OutError.SourceKind = TEXT("native_result");
 					OutError.TargetPath = Descriptor.GetDomainId();
 					OutError.PropertyPath = TEXT("/input_schema") + Entry.Pointer + TEXT("/properties");
-					OutError.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(Variant->Values.FindRef(TEXT("properties"))));
+					OutError.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(UaiJson::FindRef(Variant->Values, TEXT("properties"))));
 					OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("object"));
 					return false;
 				}
 				const TSet<FString> Required =
 					RequiredFields(Variant);
-				for (const TPair<
-					FString,
-					TSharedPtr<FJsonValue>>& Pair :
+				for (const auto& Pair :
 					(*Properties)->Values)
 				{
+					const FString& PairName = UaiJson::Name(Pair.Key);
 					const TSharedPtr<FJsonObject>* PropertySchema =
 						nullptr;
 					if (!Pair.Value.IsValid()
@@ -441,16 +441,16 @@ namespace UE::UAI::Composition::SimpleAuthoring
 						OutError.SourceKind = TEXT("native_result");
 						OutError.TargetPath = Descriptor.GetDomainId();
 						OutError.PropertyPath = TEXT("/input_schema") + Entry.Pointer + TEXT("/properties/")
-							+ Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+							+ PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 						OutError.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(Pair.Value));
 						OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("object"));
 						return false;
 					}
-					SchemasByName.FindOrAdd(Pair.Key).Add(
+					SchemasByName.FindOrAdd(PairName).Add(
 						*PropertySchema);
-					if (Required.Contains(Pair.Key))
+					if (Required.Contains(PairName))
 					{
-						RequiredCountByName.FindOrAdd(Pair.Key)
+						RequiredCountByName.FindOrAdd(PairName)
 							+= 1;
 					}
 				}

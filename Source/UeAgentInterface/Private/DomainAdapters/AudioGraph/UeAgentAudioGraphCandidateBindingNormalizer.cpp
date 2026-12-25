@@ -90,7 +90,7 @@ namespace UE::UAI::DomainAdapters::AudioGraph
 			{
 				return false;
 			}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+			for (const auto& Field
 				: Candidate->Values)
 			{
 				if (Field.Key != TEXT("name") && Field.Key != TEXT("select"))

@@ -1,11 +1,12 @@
 #include "Composition/GraphCompound/UeAgentGraphCompoundRigIkProduction.h"
+#include "Domains/Rigging/UeAgentRigNativeAccess.h"
 #include "Misc/ScopeExit.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Animation/Skeleton.h"
 #include "ControlRig.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigBlueprintFactory.h"
 #include "ControlRigGizmoLibrary.h"
 #include "Core/ContentDiscovery/UeAgentContentDiscovery.h"
@@ -1244,7 +1245,7 @@ namespace UE::UAI::Composition::GraphCompound
 				if (bPresent)
 				{
 					Value->SetStringField(TEXT("mesh_ref"),
-						Library->Shapes[Index].StaticMesh.ToSoftObjectPath().ToString());
+						UeAgentRigAccess::ShapeAsset(Library->Shapes[Index]).ToSoftObjectPath().ToString());
 					Value->SetStringField(TEXT("material_ref"),
 						Library->DefaultMaterial.ToSoftObjectPath().ToString());
 					Value->SetNumberField(TEXT("order_index"), Index);

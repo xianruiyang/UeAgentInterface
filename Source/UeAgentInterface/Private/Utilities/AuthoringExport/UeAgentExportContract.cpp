@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringExport/UeAgentExportContract.h"
+#include "UeAgentJsonFields.h"
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -213,11 +214,12 @@ namespace
 		}
 		TSet<FString> Allowed;
 		for (const TCHAR* Field : AllowedFields) Allowed.Add(Field);
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+		for (const auto& Pair : Object->Values)
 		{
-			if (!Allowed.Contains(Pair.Key))
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			if (!Allowed.Contains(PairName))
 			{
-				OutError = MakeValueFailure(TEXT("export_contract_unknown_field"), Pair.Key, nullptr, nullptr,
+				OutError = MakeValueFailure(TEXT("export_contract_unknown_field"), PairName, nullptr, nullptr,
 					TEXT("export_contract"), TEXT("The export contract section does not accept this field."));
 				UeAgentAuthoringDiagnostics::PrefixDocumentFailure(OutError, Path, true);
 				OutError.ActualValuePresent = true;

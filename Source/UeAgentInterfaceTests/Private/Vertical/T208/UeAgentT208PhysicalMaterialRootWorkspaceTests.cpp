@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "Dom/JsonObject.h"
 #include "HAL/FileManager.h"
@@ -22,7 +23,7 @@ TSharedPtr<FJsonObject> FindPhysicalMaterialProperty(const TSharedPtr<FJsonObjec
 	{
 		if (Field.Value->Type != EJson::Object) continue;
 		const auto Child = Field.Value->AsObject();
-		if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+		if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 		if (auto Found = FindPhysicalMaterialProperty(Child, Name)) return Found;
 	}
 	return nullptr;

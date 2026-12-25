@@ -39,6 +39,12 @@ native members; omission is not deletion. Null/default/removal support follows
 the actual native type and operation contract, rather than an unused second
 field-intent registry. Errors retain the original source and field.
 
+For a declared asset input, the creation draft resolves a package path to its
+same-named object path when the asset registry or resident object confirms the
+declared class. Opening a new draft, matching an existing creation request and
+applying the draft use that identity. Explicit object names, ordinary strings,
+factory selectors and unresolved inputs retain their original values.
+
 ## Reflected editable values
 
 The common editable-property capture separates editable values from complete
@@ -66,6 +72,12 @@ Workspace consumers of compact values enable the common completion mode at
 their actual property-apply boundary. The independent typed apply contract
 remains strict by default. This common value contract does not establish that
 every domain has connected its root and nested property paths.
+
+For drafts with `kind` and `value` property rows, keep the exported row
+shape when editing an inline object. Single-field import restores native
+`type` declarations on rows inside `owned_object.properties` through the
+same conversion as whole records. This includes owned objects in arrays.
+Ordinary data members called `kind` or `type` keep their names.
 
 Definition-owned leaf values retain their complete business shape during
 compact projection. Container elements carry their own value definitions through

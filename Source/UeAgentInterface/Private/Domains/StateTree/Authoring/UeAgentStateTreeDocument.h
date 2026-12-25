@@ -14,6 +14,14 @@ namespace UE::UAI::Composition::HjsonImport { class FPreparedAuthoringImport; st
 
 namespace UeAgentStateTreeAuthoring
 {
+	// Shared by draft import and the semantic authoring projection.
+	bool BuildDraftTreeItem(UStateTree& Tree, const FString& Key, const TSharedPtr<FJsonObject>& Source,
+		const FGuid& Receiver, const FString& Field, const FString& Output, TSharedPtr<FJsonObject>& Item,
+		TSharedPtr<FJsonObject>& Parameters, UE::UAI::Contract::FDiagnostic& Diagnostic);
+	bool UpdateDraftBindingPaths(const TSharedPtr<FJsonObject>& Item, const TSharedPtr<FJsonObject>& Prior,
+		bool& bChanged, UE::UAI::Contract::FDiagnostic& Diagnostic);
+	bool ResolveDraftBindings(UStateTree& Tree, const TSharedPtr<FJsonValue>& Document,
+		const TMap<FString,FString>& Changed, FString& Key, UE::UAI::Contract::FDiagnostic& Diagnostic);
 	// Captures native defaults for an already resolved candidate; does not mutate the target.
 	bool BuildTreeItemDefaults(UStateTree& Target, const FString& Name, const FString& Kind,
 		const UStruct* Type, FString Placement, TSharedPtr<FJsonObject>& Item,

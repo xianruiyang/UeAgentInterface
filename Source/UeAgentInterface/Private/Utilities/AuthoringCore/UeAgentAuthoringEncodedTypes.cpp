@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
 #include "Dom/JsonObject.h"
@@ -303,14 +304,15 @@ namespace UeAgentAuthoringEncodedTypes
 				TMap<FString, TSharedPtr<FJsonValue>> Omitted;
 				for (const auto& Field : Object->Values)
 				{
+					const FString& FieldName = UaiJson::Name(Field.Key);
 					const auto Value = Project(Field.Value);
-					const auto* Policy = Policies.Find(Field.Key);
+					const auto* Policy = Policies.Find(FieldName);
 					const bool bOmit = Policy && (*Policy == EFieldEmission::NativeDefault
 						|| (*Policy == EFieldEmission::NonEmptyObject && Value && Value->Type == EJson::Object && Value->AsObject()->Values.IsEmpty()));
 					if (bOmit || Value != Field.Value)
 					{
 						if (!Result) { Result = MakeShared<FJsonObject>(); Result->Values = Object->Values; }
-						if (bOmit) { Result->RemoveField(Field.Key); Omitted.Add(Field.Key, Field.Value); }
+						if (bOmit) { Result->RemoveField(Field.Key); Omitted.Add(FieldName, Field.Value); }
 						else Result->SetField(Field.Key, Value);
 					}
 				}

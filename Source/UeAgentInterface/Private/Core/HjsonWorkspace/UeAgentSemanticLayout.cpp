@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentSemanticLayout.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentSemanticPublicReferences.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
 #include "Core/HjsonWorkspace/UeAgentCommittedWorkspaceDelta.h"
@@ -391,7 +392,7 @@ namespace UE::UAI::HjsonWorkspace
 						FUeAgentCanonicalValueRef>& Item :
 						Visit.Value->GetObjectItems())
 					{
-						if (Object->Values.Contains(Item.Key))
+						if (UaiJson::Find(Object->Values, Item.Key))
 						{
 							OutError = Contract::FDiagnostic::Failure(TEXT("semantic_object_key_duplicate"),
 								TEXT("A canonical object contains the same field name more than once."), TEXT("semantic_projection"));
@@ -473,14 +474,15 @@ namespace UE::UAI::HjsonWorkspace
 			{
 				const TSharedPtr<FJsonObject> Source = Value->AsObject();
 				const TSharedRef<FJsonObject> Projected = MakeShared<FJsonObject>();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+				for (const auto& Field
 					: Source->Values)
 				{
+					const FString& FieldName = UaiJson::Name(Field.Key);
 					TSharedPtr<FJsonValue> ProjectedValue = Field.Value;
 					ProjectPublicRefs(ProjectedValue, PublicRefs);
-					const FString* PublicKey = FindProjectedReference(PublicRefs, Field.Key);
+					const FString* PublicKey = FindProjectedReference(PublicRefs, FieldName);
 					Projected->SetField(
-						PublicKey == nullptr ? Field.Key : *PublicKey,
+						PublicKey == nullptr ? FieldName : *PublicKey,
 						MoveTemp(ProjectedValue));
 				}
 				Value = MakeShared<FJsonValueObject>(Projected);
@@ -2161,7 +2163,7 @@ namespace UE::UAI::HjsonWorkspace
 		if (Storage->InlinePropertyValue) {
 			return Visitor(FSinglePropertyValue::GetFieldName(Storage->InlinePropertyField), Storage->InlinePropertyValue.GetValue());
 		}
-		for (const auto& Pair : *Storage->Values) if (!Visitor(Pair.Key, Pair.Value)) return false;
+		for (const auto& Pair : *Storage->Values) if (!Visitor(UaiJson::Name(Pair.Key), Pair.Value)) return false;
 		return true;
 	}
 	bool FSemanticUnit::HasInlinePropertyValue() const { return Storage->InlinePropertyValue.IsSet(); }

@@ -1,4 +1,5 @@
 #include "Domains/SmartObject/Authoring/UeAgentSmartObjectDocument.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
@@ -164,7 +165,7 @@ namespace UeAgentSmartObjectAuthoring
 			for (const auto& Pair : Document->AsObject()->GetObjectField(TEXT("items"))->Values) {
 				const auto Item = Pair.Value->AsObject();
 				if (Text(Item, TEXT("kind")) == TEXT("binding"))
-					BindingItems.Emplace(Item->GetIntegerField(TEXT("index")), TPair<FString, TSharedPtr<FJsonObject>>(Pair.Key, Item));
+					BindingItems.Emplace(Item->GetIntegerField(TEXT("index")), TPair<FString, TSharedPtr<FJsonObject>>(UaiJson::Name(Pair.Key), Item));
 			}
 			if (BindingItems.IsEmpty()) return true;
 			// Exact replay validates proposed storage without notifying or changing the asset.
@@ -298,12 +299,13 @@ namespace UeAgentSmartObjectAuthoring
 		TArray<FOwnedItemRemovalCandidate> Candidates;
 		for (const auto& Pair : BeforeItems->Values)
 		{
-			if (!DesiredItems->HasField(Pair.Key)) { RemovedOwners.Add(Pair.Key); continue; }
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			if (!DesiredItems->HasField(Pair.Key)) { RemovedOwners.Add(PairName); continue; }
 			const auto Item = Pair.Value->AsObject();
 			const FString Kind = Text(Item, TEXT("kind"));
 			// Only native containment participates in cascading deletion.
 			if (Kind == TEXT("behavior") || Kind == TEXT("definition_data"))
-				Candidates.Add({Pair.Key, Text(Item, TEXT("parent"))});
+				Candidates.Add({PairName, Text(Item, TEXT("parent"))});
 		}
 		const auto ItemState = [](const TSharedPtr<FJsonValue>& Value) {
 			if (!Value || Value->Type != EJson::Object || !Value->AsObject()->HasField(TEXT("authoring_source"))) return Value;
@@ -320,9 +322,10 @@ namespace UeAgentSmartObjectAuthoring
 		for (const FString& Removed : RemovedItems) DesiredItems->RemoveField(Removed);
 		for (const auto& Pair : DesiredItems->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object) {
 				OutError = DocumentFailure(TEXT("smart_object_document_item_invalid"), TEXT("Each desired definition item must be an object."),
-					ItemPointer(Pair.Key), Pair.Value, MakeShared<FJsonValueString>(TEXT("object"))); return false;
+					ItemPointer(PairName), Pair.Value, MakeShared<FJsonValueString>(TEXT("object"))); return false;
 			}
 			const auto Item = Pair.Value->AsObject();
 			FString Linked;
@@ -331,7 +334,7 @@ namespace UeAgentSmartObjectAuthoring
 			if (!BeforeItems->TryGetObjectField(Pair.Key, Previous) || Text(*Previous, TEXT("linked_slot")) != Linked)
 				return ItemFailure(OutError, TEXT("smart_object_slot_link_target_invalid"),
 					TEXT("The edited slot link points to an item absent from the desired definition."),
-					*Item, Pair.Key, TEXT("linked_slot"), Item->TryGetField(TEXT("linked_slot")), MakeShared<FJsonValueString>(TEXT("retained slot item")));
+					*Item, PairName, TEXT("linked_slot"), Item->TryGetField(TEXT("linked_slot")), MakeShared<FJsonValueString>(TEXT("retained slot item")));
 		}
 		return true;
 	}
@@ -369,21 +372,22 @@ namespace UeAgentSmartObjectAuthoring
 		TMap<FString, FString> OrderOwners, BehaviorTypes;
 		for (const auto& Pair : Items->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object) {
 				OutError = DocumentFailure(TEXT("smart_object_document_item_invalid"), TEXT("Each definition item must be an object."),
-					ItemPointer(Pair.Key), Pair.Value, MakeShared<FJsonValueString>(TEXT("object"))); return false;
+					ItemPointer(PairName), Pair.Value, MakeShared<FJsonValueString>(TEXT("object"))); return false;
 			}
 			const auto Item = Pair.Value->AsObject();
 			const FString Kind = Text(Item, TEXT("kind")), Parent = Text(Item, TEXT("parent"));
 			const auto Reject = [&](const TCHAR* Code, const FString& Reason, const FString& Field, TSharedPtr<FJsonValue> Expected) {
-				return ItemFailure(OutError, Code, Reason, *Item, Pair.Key, Field, Item->TryGetField(Field), MoveTemp(Expected));
+				return ItemFailure(OutError, Code, Reason, *Item, PairName, Field, Item->TryGetField(Field), MoveTemp(Expected));
 			};
-			if (Text(Item, TEXT("id")) != Pair.Key)
+			if (Text(Item, TEXT("id")) != PairName)
 				return Reject(TEXT("smart_object_document_identity_mismatch"), TEXT("The item id differs from its containing document key."),
 					TEXT("id"), MakeShared<FJsonValueString>(TEXT("identity of the containing item")));
 			int32 Index = 0;
 			if (!UeAgentAuthoringJsonFields::ReadInt32Field(*Item, TEXT("index"), Index, OutError)) {
-				LocateItemFailure(OutError, *Item, Pair.Key, TEXT("index")); return false;
+				LocateItemFailure(OutError, *Item, PairName, TEXT("index")); return false;
 			}
 			if (!Item->HasField(TEXT("index")) || Index < 0)
 				return Reject(TEXT("smart_object_document_order_invalid"), TEXT("The item index must be a present, non-negative integer."),
@@ -391,7 +395,7 @@ namespace UeAgentSmartObjectAuthoring
 			if (Kind == TEXT("settings") || Kind == TEXT("parameters"))
 			{
 				FGuid NativeId;
-				if (Pair.Key != (Kind == TEXT("settings") ? TEXT("root") : TEXT("parameters")))
+				if (PairName != (Kind == TEXT("settings") ? TEXT("root") : TEXT("parameters")))
 					return Reject(TEXT("smart_object_document_root_identity_invalid"), TEXT("Settings and parameters must retain their fixed document key."),
 						TEXT("kind"), MakeShared<FJsonValueString>(Kind == TEXT("settings") ? TEXT("root item") : TEXT("parameters item")));
 				if (!FGuid::Parse(Text(Item, TEXT("native_id")), NativeId))
@@ -406,7 +410,7 @@ namespace UeAgentSmartObjectAuthoring
 				if (Kind != TEXT("behavior"))
 				{
 					FGuid NativeId;
-					if (!FGuid::Parse(Pair.Key, NativeId))
+					if (!FGuid::Parse(PairName, NativeId))
 						return Reject(TEXT("smart_object_document_identity_invalid"), TEXT("A slot or definition-data item requires a GUID document identity."),
 							TEXT("id"), MakeShared<FJsonValueString>(TEXT("valid GUID")));
 				}
@@ -439,7 +443,7 @@ namespace UeAgentSmartObjectAuthoring
 				if (Kind == TEXT("behavior"))
 				{
 					const FString Name = Text(Item, TEXT("object_name"));
-					if (Pair.Key != TEXT("behavior:") + Parent + TEXT(":") + FString::FromInt(Index))
+					if (UaiJson::Name(Pair.Key) != TEXT("behavior:") + Parent + TEXT(":") + FString::FromInt(Index))
 						return Reject(TEXT("smart_object_document_behavior_identity_invalid"), TEXT("The behavior identity must match its parent and index."),
 							TEXT("index"), MakeShared<FJsonValueString>(TEXT("index encoded in the behavior identity")));
 					if (ClassPath.IsEmpty())
@@ -481,7 +485,7 @@ namespace UeAgentSmartObjectAuthoring
 				if (Order.Contains(Index))
 					return Reject(TEXT("smart_object_document_order_duplicate"), TEXT("Sibling items of the same kind cannot use the same index."),
 						TEXT("index"), MakeShared<FJsonValueString>(TEXT("unused sibling index")));
-				Order.Add(Index); OrderOwners.FindOrAdd(Group, Pair.Key);
+				Order.Add(Index); OrderOwners.FindOrAdd(Group, PairName);
 			}
 			const TSharedPtr<FJsonObject>* Properties = nullptr;
 			if (Item->TryGetObjectField(TEXT("properties"), Properties))
@@ -489,7 +493,7 @@ namespace UeAgentSmartObjectAuthoring
 				TArray<TSharedPtr<FJsonValue>> Descriptors;
 				if (!UeAgentDetailsAuthoringService::DecodePropertiesDocument(*Properties, Descriptors, OutError)) {
 					UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, TEXT("/properties"));
-					LocateItemFailure(OutError, *Item, Pair.Key, FString()); return false;
+					LocateItemFailure(OutError, *Item, PairName, FString()); return false;
 				}
 			}
 		}
@@ -519,7 +523,7 @@ namespace UeAgentSmartObjectAuthoring
 		if (!CaptureDefinition(Definition, Before, OutError)) return false;
 		const auto Items = Document->AsObject()->GetObjectField(TEXT("items"));
 		TArray<FString> Keys;
-		Items->Values.GetKeys(Keys);
+		UaiJson::GetKeys(Items->Values, Keys);
 		Keys.Sort([&](const FString& A, const FString& B) {
 			const int32 Left = Items->GetObjectField(A)->GetIntegerField(TEXT("index"));
 			const int32 Right = Items->GetObjectField(B)->GetIntegerField(TEXT("index"));

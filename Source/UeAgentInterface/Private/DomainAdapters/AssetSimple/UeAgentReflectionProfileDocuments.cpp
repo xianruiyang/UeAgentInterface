@@ -1,4 +1,6 @@
 #include "DomainAdapters/AssetSimple/UeAgentReflectionProfileDocuments.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringRegistration.h"
 #include "DomainAdapters/AssetSimple/UeAgentProfileItemLayout.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceDraftLayout.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
@@ -43,7 +45,7 @@ FWriteResult FReflectionDraftWrite::Commit()
 	else
 	{
 		Result.State=Native.bRollbackSucceeded ? TEXT("restored") : Native.Diagnostic.MutationStarted.Get(false) ? TEXT("unknown") : TEXT("not_started");
-		Result.Issue={Native.Diagnostic.Code,Native.Diagnostic.PublicMessage};
+		AssetEdit::NativeDraftError(Result.Issue, Native.Diagnostic);
 		if (Request.TypeId==TEXT("sequence")) Sequence::Animation::LocateIssue(Native.Diagnostic,Result.Issue);
 	}
 	return Result;
@@ -92,6 +94,24 @@ public:
 		return true;
 	}
 	const TCHAR* ShardedEntry() const override {return *Entry;}
+	TArray<FDocumentCollection> Collections() const override
+	{
+		const FString& StateField=Profile.ProfileStateField;
+		TArray<FDocumentCollection> Result{FDocumentCollection::Properties(PropertiesFile,{})};
+		if (UsesAiGraph() || Profile.TypeId==TEXT("deformer_graph"))
+			Result.Add({Entry,{StateField,TEXT("nodes")},TEXT("node"),true,TEXT("name"),UsesAiGraph()});
+		else if (UsesItemLayout())
+			Result.Add({Entry,{StateField,TEXT("items")},TEXT("item"),Profile.TypeId==TEXT("smart_object"),TEXT("name"),true});
+		else if (Profile.TypeId==TEXT("sequence"))
+			Result.Append({
+				{Entry,{StateField,TEXT("bindings")},TEXT("binding"),false,TEXT("name")},
+				{Entry,{StateField,TEXT("root_tracks")},TEXT("track"),true,TEXT("name")},
+				{Entry,{StateField,TEXT("bindings"),TEXT("*"),TEXT("tracks")},TEXT("track"),true,TEXT("name")},
+				{Entry,{StateField,TEXT("root_tracks"),TEXT("*"),TEXT("sections")},TEXT("section"),true,TEXT("name"),true},
+				{Entry,{StateField,TEXT("bindings"),TEXT("*"),TEXT("tracks"),TEXT("*"),TEXT("sections")},TEXT("section"),true,TEXT("name"),true}
+			});
+		return Result;
+	}
 	bool Supports(const UClass& Class) const override {return Properties->Supports(Class);}
 	FObject CreationCandidate(const FString& Folder) const override {return Properties->CreationCandidate(Folder);}
 	bool MatchesCreation(const FJsonObject& Create) const override {return Properties->MatchesCreation(Create);}
@@ -100,6 +120,12 @@ public:
 
 	bool CaptureDocuments(const FTarget& Target,const TSet<FString>* Selection,IShardWriter& Writer,FIssue& Issue) const override
 	{
+		// The blackboard's editable key rows and the reflected Keys/Parent
+		// fields share native state. Read both views for the same merge so
+		// a successful edit never leaves the other document one save behind.
+		if (Selection && Profile.TypeId==TEXT("blackboard")
+			&& (Selection->Contains(Entry) || Selection->Contains(PropertiesFile)))
+			Selection=nullptr;
 		if (!Selection || Selection->Contains(PropertiesFile))
 		{
 			FObservation Fields;
@@ -255,8 +281,7 @@ public:
 		FAssetApplyResult Preview;
 		if (!CheckAssetDraft(Request,Preview))
 		{
-			Issue.Code=Preview.Diagnostic.Code;
-			Issue.Message=Preview.Diagnostic.PublicMessage;
+			AssetEdit::NativeDraftError(Issue, Preview.Diagnostic);
 			if (AnimationDocument) Sequence::Animation::LocateIssue(Preview.Diagnostic,Issue);
 			return false;
 		}
@@ -307,6 +332,16 @@ public:
 		{
 			Out=UeAgentDeformerAuthoring::GraphDocument::Candidates(Request,Draft);
 			return true;
+		}
+		if (UsesItemLayout() && Request.TryGetStringField(TEXT("want"),Want) && Want==TEXT("addable")
+			&& Key.Num()>=2 && Key[0]==Profile.ProfileStateField && Key[1]==TEXT("items")
+			&& ((Profile.TypeId==TEXT("state_tree") && Key.Num()==5 && Key[3]==TEXT("properties"))
+				|| (Profile.TypeId==TEXT("smart_object") && Key.Num()<=4)))
+		{
+			FObject Document;
+			FProfileItemLayout Items;
+			if (!ReadBusiness(Target,Document,Items,Issue)) return false;
+			return Items.Find(Request,Key,Out,Issue);
 		}
 		if (UsesAiGraph() && Request.TryGetStringField(TEXT("want"),Want) && Want==TEXT("addable") &&
 			(Key.Num()==2 || Key.Num()==4) && Key[0]==TEXT("graph") && Key[1]==TEXT("nodes"))
@@ -374,6 +409,8 @@ bool UsesAiGraph() const {return Profile.TypeId==TEXT("behavior_tree") || Profil
 bool ReadBusiness(const FTarget& Target,FObject& Result,FProfileItemLayout& Items,FIssue& Issue,FObject* NativeSequence=nullptr,AiBehavior::FAiGraphDraftLayout* AiGraph=nullptr,FObject* OptimusBindings=nullptr) const
 	{
 		Contract::FDiagnostic Error;
+		// A saved workspace can be applied in a fresh process before OpenNative runs.
+		if (!RegisterAuthoring(Error)) {Issue={Error.Code,Error.PublicMessage};return false;}
 		const auto Seed=Target.Create ? Declare(Target,Issue) : nullptr;
 		auto* Asset=Seed ? Seed->Object() : Target.Create ? nullptr : LoadAsset(Profile,Target.Package,Error);
 		if (!Asset) {if (!Error.IsEmpty()) Issue={Error.Code,Error.PublicMessage};return false;}
@@ -395,6 +432,7 @@ bool ReadBusiness(const FTarget& Target,FObject& Result,FProfileItemLayout& Item
 				const FObject* Prior=nullptr;
 				if (!Target.Create && Target.Bindings) Target.Bindings->TryGetObjectField(Entry,Prior);
 				FObject View;
+				Items.NativeOwner.Reset(Asset);
 				Items.Project(State->AsObject(),Prior ? *Prior : nullptr,View);
 				Result->SetObjectField(Profile.ProfileStateField,View);
 			}
@@ -404,7 +442,7 @@ bool ReadBusiness(const FTarget& Target,FObject& Result,FProfileItemLayout& Item
 				const FObject* Prior=nullptr;
 				if (!Target.Create && Target.Bindings) Target.Bindings->TryGetObjectField(Entry,Prior);
 				FObject View;
-				(AiGraph ? *AiGraph : Local).Project(State->AsObject(),Prior ? *Prior : nullptr,View);
+				(AiGraph ? *AiGraph : Local).Project(*Asset,State->AsObject(),Prior ? *Prior : nullptr,View);
 				Result->SetObjectField(Profile.ProfileStateField,View);
 			}
 			else if (bVisible && State && Profile.TypeId==TEXT("deformer_graph"))

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentPropertyReadScope.h"
 #include "Utilities/AuthoringCore/UeAgentPropertyIdentityBinding.h"
 
@@ -212,7 +213,7 @@ TSharedPtr<FJsonValue> CloneJsonValue(const TSharedPtr<FJsonValue> &Value) {
         if (!Identity || ActiveObjects.Contains(Identity))
           return nullptr;
         ActiveObjects.Add(Identity);
-        Frame.Source->AsObject()->Values.GetKeys(Frame.ObjectKeys);
+        UaiJson::GetKeys(Frame.Source->AsObject()->Values, Frame.ObjectKeys);
       } else {
         const TArray<TSharedPtr<FJsonValue>> *Identity =
             &Frame.Source->AsArray();
@@ -370,7 +371,7 @@ enum class EStableTaskType : uint8 {
 struct FStableTask {
     EStableTaskType Type = EStableTaskType::Value;
     TSharedPtr<FJsonValue> JsonValue;
-    const FString *Key = nullptr;
+    const UaiJson::FKey *Key = nullptr;
     const FJsonObject *ObjectIdentity = nullptr;
     const TArray<TSharedPtr<FJsonValue>> *ArrayIdentity = nullptr;
   };
@@ -384,7 +385,7 @@ void AppendStableJson(const TSharedPtr<FJsonValue> &Value, TSink &Out) {
   while (!Stack.IsEmpty()) {
     FStableTask Task = Stack.Pop(EAllowShrinking::No);
     if (Task.Type == EStableTaskType::Key) {
-      AppendStableKey(*Task.Key, Out);
+      AppendStableKey(UaiJson::Name(*Task.Key), Out);
       continue;
     }
     if (Task.Type == EStableTaskType::ExitObject) {
@@ -448,20 +449,20 @@ void AppendStableJson(const TSharedPtr<FJsonValue> &Value, TSink &Out) {
       Exit.Type = EStableTaskType::ExitObject;
       Exit.ObjectIdentity = Identity;
       Stack.Add(MoveTemp(Exit));
-      // The root value owns every object throughout this synchronous walk.
-      // Sort borrowed keys with the original FString comparator/order; do not
-      // copy each key and then allocate another escaped key task string.
-      TArray<const FString *> Keys;
-      Keys.Reserve(Identity->Values.Num());
-      for (const auto &Pair : Identity->Values) Keys.Add(&Pair.Key);
-      Keys.Sort([](const FString &Left, const FString &Right) { return Left < Right; });
-      for (int32 Index = Keys.Num() - 1; Index >= 0; --Index) {
-        const FString &Key = *Keys[Index];
-        Stack.Add(
-            {EStableTaskType::Value, Identity->TryGetField(Key)});
+      // The original object owns its member storage throughout this walk.
+      // Sort borrowed members, never the address of a converted temporary name.
+      TArray<const UaiJson::FMember *> Members;
+      Members.Reserve(Identity->Values.Num());
+      for (const auto &Pair : Identity->Values) Members.Add(&Pair);
+      Members.Sort([](const UaiJson::FMember &Left, const UaiJson::FMember &Right) {
+        return FStringView(Left.Key) < FStringView(Right.Key);
+      });
+      for (int32 Index = Members.Num() - 1; Index >= 0; --Index) {
+        const auto &Member = *Members[Index];
+        Stack.Add({EStableTaskType::Value, Member.Value});
         FStableTask KeyTask;
         KeyTask.Type = EStableTaskType::Key;
-        KeyTask.Key = &Key;
+        KeyTask.Key = &Member.Key;
         Stack.Add(MoveTemp(KeyTask));
       }
       break;
@@ -565,10 +566,11 @@ bool SameStableJson(const TSharedPtr<FJsonValue>& Left, const TSharedPtr<FJsonVa
       if (X->Values.Num() != Y->Values.Num()) return false;
       ActiveA.Add(X); ActiveB.Add(Y); Pending.Add({A, B, true});
       for (const auto& Field : X->Values) {
-        const auto Id = Y->Values.FindId(Field.Key);
+        const auto& FieldName = Field.Key;
+        const auto Id = Y->Values.FindId(FieldName);
         if (!Id.IsValidId()) return false;
         const auto& Other = Y->Values.Get(Id);
-        if (!Field.Key.Equals(Other.Key, ESearchCase::CaseSensitive)) return false;
+        if (!FStringView(FieldName).Equals(FStringView(Other.Key), ESearchCase::CaseSensitive)) return false;
         Pending.Add({Field.Value.Get(), Other.Value.Get()});
       }
       break;

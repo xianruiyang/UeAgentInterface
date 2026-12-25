@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 
+class UBlueprint;
 namespace UE::UAI::DomainAdapters::Blueprint::Component
 {
 	using FUeAgentBlueprintComponentMechanicsError = UE::UAI::Contract::FDiagnostic;
@@ -13,6 +14,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Component
 		FString Target;
 		FString Parent;
 		FString Query;
+		UBlueprint* Proposed = nullptr;
 	};
 
 	UEAGENTINTERFACE_API bool TryQueryBlueprintComponentCandidates(

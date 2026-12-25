@@ -420,7 +420,7 @@ namespace UE::UAI::OperationOwners::ExternalImport::SkinWeight
 					LexToString(Receipt.GetStatus()));
 				Payload->SetStringField(TEXT("target_ref"), Spec.TargetRef);
 			const TSharedPtr<FJsonObject> Readback = ReadbackJson(Context->Readback);
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Readback->Values)
+			for (const auto& Field : Readback->Values)
 			{
 				Payload->SetField(Field.Key, Field.Value);
 			}

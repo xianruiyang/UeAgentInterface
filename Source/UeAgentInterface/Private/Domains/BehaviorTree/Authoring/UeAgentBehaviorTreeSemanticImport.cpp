@@ -1,4 +1,5 @@
 #include "Domains/BehaviorTree/Authoring/UeAgentBehaviorTreeGraphDocument.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -243,7 +244,7 @@ namespace UeAgentBehaviorTreeAuthoring
 						FString Id;
 						if (Row.Value && Row.Value->Type == EJson::Object && Row.Value->AsObject()->TryGetStringField(TEXT("id"), Id) && Id == NativeNodeId)
 						{
-							Alias = Row.Key;
+							Alias = UaiJson::Name(Row.Key);
 							const TSharedPtr<FJsonObject>* VisibleNodes = nullptr;
 							if (Visible->TryGetObjectField(TEXT("nodes"), VisibleNodes)) Value = (*VisibleNodes)->TryGetField(Alias);
 							break;
@@ -313,21 +314,21 @@ namespace UeAgentBehaviorTreeAuthoring
 					TEXT("/edges"), Graph->TryGetField(TEXT("edges")), MakeShared<FJsonValueString>(TEXT("object")));
 			TMap<FString, FString> NativeByRef;
 			TArray<FString> OrderedRefs;
-			(*Rows)->Values.GetKeys(OrderedRefs);
+			UaiJson::GetKeys((*Rows)->Values, OrderedRefs);
 			for (const FString& Ref : OrderedRefs)
-				if (!(*Rows)->Values[Ref].IsValid() || (*Rows)->Values[Ref]->Type != EJson::Object)
+				if (!UaiJson::FindChecked((*Rows)->Values, Ref).IsValid() || UaiJson::FindChecked((*Rows)->Values, Ref)->Type != EJson::Object)
 					return Fail(TEXT("behavior_tree_semantic_node_invalid"), TEXT("A graph node declaration must be an object."), GraphUnit,
-						TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Ref), (*Rows)->Values[Ref], MakeShared<FJsonValueString>(TEXT("object")));
+						TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Ref), UaiJson::FindChecked((*Rows)->Values, Ref), MakeShared<FJsonValueString>(TEXT("object")));
 			OrderedRefs.StableSort([&](const FString& Left, const FString& Right) {
 				FString LeftParent, RightParent;
-				(*Rows)->Values[Left]->AsObject()->TryGetStringField(TEXT("parent"), LeftParent);
-				(*Rows)->Values[Right]->AsObject()->TryGetStringField(TEXT("parent"), RightParent);
+				UaiJson::FindChecked((*Rows)->Values, Left)->AsObject()->TryGetStringField(TEXT("parent"), LeftParent);
+				UaiJson::FindChecked((*Rows)->Values, Right)->AsObject()->TryGetStringField(TEXT("parent"), RightParent);
 				return LeftParent.IsEmpty() && !RightParent.IsEmpty();
 			});
 			TStrongObjectPtr<UBehaviorTreeGraph> ProspectiveGraph;
 			for (const FString& Ref : OrderedRefs)
 			{
-				const auto Pair = TPair<FString, TSharedPtr<FJsonValue>>(Ref, (*Rows)->Values.FindChecked(Ref));
+				const auto Pair = TPair<FString, TSharedPtr<FJsonValue>>(Ref, UaiJson::FindChecked((*Rows)->Values, Ref));
 				const FString NodePointer = TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Ref);
 				const auto Source = Pair.Value->AsObject();
 				FString Operation;
@@ -519,14 +520,15 @@ namespace UeAgentBehaviorTreeAuthoring
 			// Every graph item, including owned attachments, participates in the common desired set.
 			for (const auto& Pair : (*Rows)->Values)
 			{
-				const FString* Id = NativeByRef.Find(Pair.Key);
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				const FString* Id = NativeByRef.Find(PairName);
 				if (!Id) continue;
 				FString Parent;
 				if (Pair.Value->AsObject()->TryGetStringField(TEXT("parent"), Parent) && !Parent.IsEmpty())
 				{
 					const FString* ParentId = NativeByRef.Find(Parent);
 					if (!ParentId) return Fail(TEXT("behavior_tree_semantic_parent_unresolved"), TEXT("The parent reference does not identify an available node in this graph."), GraphUnit,
-						TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key) + TEXT("/parent"),
+						TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(PairName) + TEXT("/parent"),
 						MakeShared<FJsonValueString>(Parent), MakeShared<FJsonValueString>(TEXT("available graph node reference")));
 					Desired->GetObjectField(*Id)->SetStringField(TEXT("parent"), *ParentId);
 					if (OutReferenceBindings)
@@ -536,7 +538,7 @@ namespace UeAgentBehaviorTreeAuthoring
 			TArray<TSharedPtr<FJsonValue>> Connections;
 			for (const auto& Pair : (*Edges)->Values)
 			{
-				const FString EdgePointer = TEXT("/edges/") + HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key);
+				const FString EdgePointer = TEXT("/edges/") + HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Pair.Key));
 				if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object)
 					return Fail(TEXT("behavior_tree_semantic_connection_invalid"), TEXT("A graph connection must be an object."), GraphUnit,
 						EdgePointer, Pair.Value, MakeShared<FJsonValueString>(TEXT("object")));
@@ -591,6 +593,7 @@ namespace UeAgentBehaviorTreeAuthoring
 			}
 			for (const auto& Pair : Existing->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				const auto Before = Pair.Value->AsObject();
 				bool bInjected = false;
 				if (!Before->TryGetBoolField(TEXT("injected"), bInjected) || !bInjected) continue;
@@ -598,15 +601,15 @@ namespace UeAgentBehaviorTreeAuthoring
 				Before->TryGetStringField(TEXT("parent"), Parent);
 				if (!Desired->HasField(Parent) && !Desired->HasField(Pair.Key)) continue;
 				const auto Difference = StateSemantic::CanonicalJson::CompareJsonValues(Pair.Value, Desired->TryGetField(Pair.Key),
-					TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key));
-				if (!Difference.bEquivalent) return RejectInjected(Difference, GraphUnit, Pair.Key);
+					TEXT("/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(PairName));
+				if (!Difference.bEquivalent) return RejectInjected(Difference, GraphUnit, PairName);
 			}
 			Document->SetObjectField(TEXT("nodes"), Desired);
 			Document->SetArrayField(TEXT("connections"), MoveTemp(Connections));
 			Prepared.GetWorkspace()->ProjectValueSources(GraphUnit.GetUnitId(), TEXT("/blackboard"), GraphPointer + TEXT("/blackboard"), Sources);
 			FString Blackboard;
 			if (Graph->TryGetStringField(TEXT("blackboard"), Blackboard)) Document->SetStringField(TEXT("blackboard"), Blackboard);
-			else if (const auto* Field = Graph->Values.Find(TEXT("blackboard")); Field && (*Field)->Type == EJson::Null)
+			else if (const auto* Field = UaiJson::Find(Graph->Values, TEXT("blackboard")); Field && (*Field)->Type == EJson::Null)
 				Document->SetStringField(TEXT("blackboard"), FString());
 			// Compare the full native candidate before converting existing property
 			// snapshots into the sparse apply document.
@@ -659,12 +662,13 @@ namespace UeAgentBehaviorTreeAuthoring
 		}
 		for (const auto& Pair : FullDocument->GetObjectField(TEXT("nodes"))->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			if (Pair.Value->AsObject()->GetStringField(TEXT("node_class")) != UBehaviorTreeGraphNode_CompositeDecorator::StaticClass()->GetPathName()) continue;
-			const FString GraphId = TEXT("decorator:") + Pair.Key;
+			const FString GraphId = TEXT("decorator:") + PairName;
 			if (DesiredOwned->HasField(GraphId)) continue;
 			if (ExistingOwned->HasField(GraphId)) return FailNative(TEXT("behavior_tree_semantic_owned_graph_missing"), TEXT("A retained decorator node is missing its existing owned graph in the desired model."), GraphId);
 			TSharedPtr<FJsonObject> DefaultGraph;
-			if (!BuildDefaultOwnedGraphDocument(Pair.Key, DefaultGraph, Detail)) { OutError.SetFailure(Detail); return false; }
+			if (!BuildDefaultOwnedGraphDocument(PairName, DefaultGraph, Detail)) { OutError.SetFailure(Detail); return false; }
 			DesiredOwned->SetObjectField(GraphId, DefaultGraph);
 		}
 		FullDocument->SetObjectField(TEXT("owned_graphs"), DesiredOwned);

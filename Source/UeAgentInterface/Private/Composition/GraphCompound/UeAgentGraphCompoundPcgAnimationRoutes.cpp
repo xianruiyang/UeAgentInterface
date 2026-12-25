@@ -1,4 +1,5 @@
 #include "Composition/GraphCompound/UeAgentGraphCompoundPcgAnimationRoutes.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Composition/GraphCompound/UeAgentGraphCompoundLifecycleResultContract.h"
@@ -610,9 +611,9 @@ namespace UE::UAI::Composition::GraphCompound
 			const TSet<FString>& Excluded)
 		{
 			const TSharedRef<FJsonObject> Copy = MakeShared<FJsonObject>();
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object.Values)
+			for (const auto& Pair : Object.Values)
 			{
-				if (!Excluded.Contains(Pair.Key))
+				if (!Excluded.Contains(UaiJson::Name(Pair.Key)))
 				{
 					Copy->SetField(Pair.Key, Pair.Value);
 				}
@@ -872,7 +873,7 @@ namespace UE::UAI::Composition::GraphCompound
 			FString ValuePointer = InputPointer;
 			if (ValuePointer.IsEmpty())
 				for (const auto& Field : Object->Values)
-					if (Field.Value == JsonValue) { ValuePointer = TEXT("/") + Field.Key; break; }
+					if (Field.Value == JsonValue) { ValuePointer = TEXT("/") + UaiJson::Name(Field.Key); break; }
 			InputPointers.Add(SemanticId, ValuePointer.IsEmpty() ? TEXT("/") : ValuePointer);
 			FUeAgentCanonicalValuePtr Proposed;
 			if (Intent != EChangeIntent::Delete
@@ -940,7 +941,7 @@ namespace UE::UAI::Composition::GraphCompound
 				if (!AddJsonEdit(
 						SemanticId, EGraphCompoundElementKind::Property,
 						EChangeIntent::Update,
-						Parameter->Values.FindChecked(TEXT("value"))))
+						UaiJson::FindChecked(Parameter->Values, TEXT("value"))))
 				{
 					return false;
 				}
@@ -953,7 +954,7 @@ namespace UE::UAI::Composition::GraphCompound
 		{
 			const TSharedRef<FJsonObject> Definition = MakeShared<FJsonObject>();
 			Definition->SetStringField(TEXT("asset_kind"), Profile.GetTargetKind());
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+			for (const auto& Pair : Object->Values)
 			{
 				if (Pair.Key != TEXT("asset_name")
 					&& Pair.Key != TEXT("package_path"))
@@ -1005,7 +1006,7 @@ namespace UE::UAI::Composition::GraphCompound
 					}
 				}
 				const TSharedPtr<FJsonValue>* Proposed =
-					Edit->Values.Find(TEXT("value"));
+					UaiJson::Find(Edit->Values, TEXT("value"));
 				if (Intent != EChangeIntent::Delete && !Proposed)
 					return FailInput(TEXT("graph_compound_edit_value_missing"),
 						TEXT("A non-delete graph edit requires a value."), TEXT("value"),
@@ -1060,7 +1061,7 @@ namespace UE::UAI::Composition::GraphCompound
 				if (!AddJsonEdit(
 						TEXT("binding:graph_source"), EGraphCompoundElementKind::Binding,
 						EChangeIntent::Update,
-						Object->Values.FindChecked(TEXT("graph_ref")))
+						UaiJson::FindChecked(Object->Values, TEXT("graph_ref")))
 					|| !AddParameters(TEXT("overrides")))
 				{
 					return false;
@@ -1214,7 +1215,7 @@ namespace UE::UAI::Composition::GraphCompound
 						TEXT("property:concrete_source_class"),
 						EGraphCompoundElementKind::Property,
 						EChangeIntent::Update,
-						Object->Values.FindChecked(TEXT("concrete_class_ref"))))
+						UaiJson::FindChecked(Object->Values, TEXT("concrete_class_ref"))))
 				{
 					return false;
 				}
@@ -1263,7 +1264,7 @@ namespace UE::UAI::Composition::GraphCompound
 						TEXT("property:retarget_root"),
 						EGraphCompoundElementKind::Property,
 						EChangeIntent::Update,
-						Object->Values.FindChecked(TEXT("retarget_root")))
+						UaiJson::FindChecked(Object->Values, TEXT("retarget_root")))
 					|| !AddItemArray(TEXT("goals"), TEXT("name"),
 						TEXT("item:ik_goal:"), EGraphCompoundElementKind::Item)
 					|| !AddItemArray(TEXT("solvers"), TEXT("solver_ref"),
@@ -1289,12 +1290,12 @@ namespace UE::UAI::Composition::GraphCompound
 						TEXT("binding:source_ik_rig"),
 						EGraphCompoundElementKind::Binding,
 						EChangeIntent::Update,
-						Object->Values.FindChecked(TEXT("source_ik_rig_ref")))
+						UaiJson::FindChecked(Object->Values, TEXT("source_ik_rig_ref")))
 					|| !AddJsonEdit(
 						TEXT("binding:target_ik_rig"),
 						EGraphCompoundElementKind::Binding,
 						EChangeIntent::Update,
-						Object->Values.FindChecked(TEXT("target_ik_rig_ref")))
+						UaiJson::FindChecked(Object->Values, TEXT("target_ik_rig_ref")))
 					|| !AddItemArray(TEXT("chain_mappings"), TEXT("target_chain"),
 						TEXT("binding:chain_mapping:"),
 						EGraphCompoundElementKind::Binding))
@@ -1318,7 +1319,7 @@ namespace UE::UAI::Composition::GraphCompound
 							EGraphCompoundElementKind::Property,
 							SnapshotContainsSemanticId(Snapshot.Get(), SemanticId)
 								? EChangeIntent::Update : EChangeIntent::Create,
-							Setting->Values.FindChecked(TEXT("value"))))
+							UaiJson::FindChecked(Setting->Values, TEXT("value"))))
 					{
 						return false;
 					}

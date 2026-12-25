@@ -634,6 +634,7 @@ namespace UeAgentBlueprintAuthoring
 		class FAssetLifecycle final : public IReflectionOperationLifecycle
 		{
 		public:
+			TFunction<void(UBlueprint&,const TMap<const UEdGraphNode*,FString>&)> Inspect;
 			virtual bool PrepareLifecycle(
 				const FPrepareRequest& Request,
 				TUniquePtr<IReflectionOperationLifecycleState>& OutState,
@@ -848,6 +849,7 @@ namespace UeAgentBlueprintAuthoring
 					return false;
 				}
 
+				if (ValidationTarget && Inspect) Inspect(*ValidationTarget,Mutation->GetProposedKeys());
 				TArray<UBlueprint*> DependentBlueprints;
 				TArray<AActor*> AffectedActors;
 				if (Operation == EOperation::Update && Existing
@@ -1055,7 +1057,8 @@ namespace UeAgentBlueprintAuthoring
 			FAssetApplyResult& OutResult,
 			const FString& RequestId, bool bCompactValues = false,
 			TFunction<bool(FOperationFailure&)> FinalReadback = {},
-			const TSharedPtr<IDurablePackageStager>& PackageStager = nullptr, bool bPreflightOnly = false)
+			const TSharedPtr<IDurablePackageStager>& PackageStager = nullptr, bool bPreflightOnly = false,
+			TFunction<void(UBlueprint&,const TMap<const UEdGraphNode*,FString>&)> Inspect = {})
 		{
 			OutResult = FAssetApplyResult();
 			OutResult.Status = TEXT("failed");
@@ -1120,7 +1123,17 @@ namespace UeAgentBlueprintAuthoring
 			{
 				UeAgentAuthoringOperationApply::ERegistrationResult Registered;
 				UE::UAI::Contract::FDiagnostic RegistrationError;
-				if (!LocalProviders.RegisterProvider(MakeApplyProvider(true), Registered, RegistrationError))
+				auto LocalProvider=MakeApplyProvider(true);
+				if (bPreflightOnly && Inspect)
+				{
+					auto Lifecycle=MakeShared<FAssetLifecycle>();
+					Lifecycle->Inspect=MoveTemp(Inspect);
+					UeAgentAuthoringObjectApply::FOptions Options;
+					Options.bAllowDomainAuthorizedOwners=true;
+					Options.bCompactValues=true;
+					LocalProvider=MakeShared<FReflectionApplyProvider>(ApplyProviderId, Lifecycle, Options);
+				}
+				if (!LocalProviders.RegisterProvider(LocalProvider, Registered, RegistrationError))
 				{ OutResult.Phase = TEXT("preflight"); OutResult.Diagnostic = RegistrationError; return false; }
 				Providers = &LocalProviders;
 			}
@@ -1204,7 +1217,7 @@ namespace UeAgentBlueprintAuthoring
 				MakeApplyDocument(Request), TEXT("inline://blueprint-asset-apply")),
 			Request.AssetPath,
 			OutResult,
-			RequestId, Request.bCompactValues, Request.FinalReadback, Request.PackageStager, Request.bPreflightOnly);
+			RequestId, Request.bCompactValues, Request.FinalReadback, Request.PackageStager, Request.bPreflightOnly, Request.InspectProposed);
 	}
 
 	bool ApplyAssetWorkspace(

@@ -1,8 +1,18 @@
 # T16 Animation Blueprint Domain
 
-Use `asset.open` on the Animation Blueprint or its creation candidate, supplying the requested skeleton or template choice. Locate K2 nodes on their draft graph or pin with `asset.find`. Animation Layer interfaces have their own native factory. The state-machine prototype menu retains its context and class settings.
+## Editing an Animation Blueprint
 
-## Existing workspace carrier and domain mechanics
+Use `asset.open` for an existing asset. When creating one, pass the Animation Blueprint candidate and its factory inputs to the same method. For a bound asset supply `create.inputs.skeleton` as a Skeleton object path. For a registered Skeleton, its package path and its same-named object path identify the same factory input when opening, resuming and applying a creation draft. The factory also accepts `parent` and `preview_skeletal_mesh`. For a Skeleton-independent template set `template` to true and omit the Skeleton and preview mesh.
+
+Read `blueprint.hjson` for the graph file names. The class settings live in `animation.hjson` and the AnimInstance defaults in `defaults.hjson`. Look up addable nodes at the chosen graph's `["nodes"]` or at a pin. Use the returned candidate and optional selection verbatim. An Animation Blueprint can be created with edits to its factory graphs in the initial `asset.apply`. Reopen after creation to obtain the current keys and editable details.
+
+For an existing node use its `inputs` for links and exposed pin defaults. For settings not exposed on pins, inspect the reflected runtime struct under `nodes.<key>.properties.<category>.<field>.value.fields`. Use the actual keys from this graph. For example, a Two Bone IK node exposes `IKBone.fields.BoneName` there. An asset player can expose a single asset reference. Preserve the surrounding struct when changing one member. Save the draft, apply, inspect the compile status and check the saved value with `asset.find` using `source="ue"` or reopen the graph file. A draft containing the intended value alone does not establish runtime behavior.
+
+The graph provider selects the editable struct derived from `FAnimNode_Base` using the same test as the native graph editor. Identity remains scoped to the selected graph. The mutation goes through the shared reflected property projection, node reconstruction, pin updates, compilation and package persistence. The proposed object already contains the prepared graph on create. An update replays it on the existing object. The presence of an action in a native menu does not guarantee support for state-machine topology changes.
+
+## Earlier workspace format and domain mechanics
+
+The following notes describe the earlier workspace and native provider contracts. The public SDK workflow above supersedes the workspace commands and document envelopes below.
 
 Ordinary Blueprint-family workspaces always include a `graph_declarations` map.
 Add a readable graph name with `{ graph_kind: "function_graph" }` in that existing

@@ -1,4 +1,5 @@
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingSolidPatch.h"
+#include "UeAgentJsonFields.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 
@@ -53,7 +54,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry::Solid
 			if (Current && Current->Type == EJson::Object)
 			{
 				const TSharedPtr<FJsonObject>& Obj = Current->AsObject();
-				FValue Child = Obj->Values.FindRef(Key);
+				FValue Child = UaiJson::FindRef(Obj->Values, Key);
 				if (!Child && !(Depth + 1 == Keys.Num() && Op == TEXT("set")))
 				{ Error = TEXT("Missing field: ") + Key; return false; }
 				if (!ApplyAt(Child, Keys, Depth + 1, Op, Value, Error)) return false;
@@ -97,7 +98,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry::Solid
 				Key.ReplaceInline(TEXT("~0"), TEXT("~"));
 				if (Key.IsEmpty()) { Error = TEXT("Empty path component in ") + Path; return false; }
 			}
-			if (!ApplyAt(Root, Keys, 0, Op, Change->AsObject()->Values.FindRef(TEXT("value")), Error))
+			if (!ApplyAt(Root, Keys, 0, Op, UaiJson::FindRef(Change->AsObject()->Values, TEXT("value")), Error))
 			{ Error = Path + TEXT(": ") + Error; return false; }
 		}
 		return true;

@@ -13,6 +13,10 @@
 #include "StateTreeAnyEnum.h"
 #include "StateTreeDelegate.h"
 #include "StateTreeEditorData.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+#include "StateTreeBindingQuery.h"
+#endif
 #include "StateTreeEditorModule.h"
 #include "StateTreePropertyRefHelpers.h"
 #include "StateTreePropertyRef.h"
@@ -44,6 +48,7 @@ namespace
 		TSharedRef<IDetailPropertyChildrenCustomizationHandler> Native;
 	};
 
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 	const UScriptStruct* StructRefBase(const FProperty& Property)
 	{
 		const FString& Name = Property.GetMetaData(TEXT("BaseStruct"));
@@ -135,6 +140,30 @@ namespace
 		};
 		Walk(Walk, Desc.Struct, FString());
 	}
+#else
+	void VisitNativeFunctionOptions(UStateTreeEditorData& Data, const FPropertyBindingPath& Target,
+		TFunctionRef<void(const UScriptStruct&, const FString&)> Visit)
+	{
+		namespace BindingQuery = UE::StateTree::Editor::Bindings;
+		// IDs for function templates are distinct from the instance IDs of stored bindings.
+		// Resolve the template to its node type, not to its instance-data type.
+		TMap<FGuid, const UScriptStruct*> Templates;
+		static_cast<const IStateTreeEditorPropertyBindingsOwner&>(Data).EnumerateBindablePropertyFunctionNodes(
+			[&](const UScriptStruct* Node, const FStateTreeBindableStructDesc& Desc, const FStateTreeDataView)
+			{
+				if (Node) Templates.Add(Desc.ID, Node);
+				return EStateTreeVisitor::Continue;
+			});
+		for (const FStateTreeBindingEndpoint& Option : BindingQuery::GetBindingOptions(Data, Target))
+		{
+			const FPropertyBindingPath& Source = Option.BindingPath;
+			const UScriptStruct* Node = Templates.FindRef(Source.GetStructID());
+			if (!Node || !BindingQuery::CanUseBindingSource(Data, Source, Target)) continue;
+			if (BindingQuery::CanBind(Data, FStateTreePropertyPathBinding(Source, Target, false)).bSuccess)
+				Visit(*Node, BindingQuery::PathToScriptString(Source));
+		}
+	}
+#endif
 }
 
 bool VisitStateTreeFunctionMenu(UStateTreeEditorData& Data, FGuid Owner, const FString& TargetPath,
@@ -151,6 +180,10 @@ bool VisitStateTreeFunctionMenu(UStateTreeEditorData& Data, FGuid Owner, const F
 			if (Failure.IsEmpty()) Failure = TEXT("The receiving field does not resolve on this StateTree item.");
 			return false;
 		}
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+		VisitNativeFunctionOptions(Data, Requested, Visit);
+		return true;
+#endif
 	}
 	auto& Editor = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
 	const auto Details = Editor.CreateDetailView(FDetailsViewArgs());
@@ -190,6 +223,9 @@ bool VisitStateTreeFunctionMenu(UStateTreeEditorData& Data, FGuid Owner, const F
 			Found = true;
 			if (Extension->IsPropertyExtendable(Container->GetClass(), *Handle))
 			{
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+				VisitNativeFunctionOptions(Data, Path, Visit);
+#else
 				TArray<TInstancedStruct<FPropertyBindingBindableStructDescriptor>> Accessible;
 				Data.GetBindableStructs(Path.GetStructID(), Accessible);
 				static_cast<const IStateTreeEditorPropertyBindingsOwner&>(Data).EnumerateBindablePropertyFunctionNodes([&](const UScriptStruct* Node, const FStateTreeBindableStructDesc& Desc, const FStateTreeDataView Source)
@@ -205,6 +241,7 @@ bool VisitStateTreeFunctionMenu(UStateTreeEditorData& Data, FGuid Owner, const F
 					Outputs(Desc, Source, *Handle->GetProperty(), Value, bDirect, [&](const FString& Output) { Visit(*Node, Output); });
 					return EStateTreeVisitor::Continue;
 				});
+#endif
 			}
 			if (bScoped) return true;
 		}

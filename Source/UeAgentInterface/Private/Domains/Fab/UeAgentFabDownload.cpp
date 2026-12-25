@@ -1,4 +1,5 @@
 #include "Domains/Fab/UeAgentFabDownload.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 #include "Core/StateSemantic/UeAgentStateSemantic.h"
 
@@ -448,10 +449,15 @@ bool FDownload::Tick(bool CancelRequested)
             { S.Fail(Error(TEXT("fab_manifest_invalid"), TEXT("Fab's content manifest or distribution sources are invalid."), S.Record.Name)); return true; }
             for (const auto& Path : Manifest->GetBuildFileList())
             {
-                FSHAHash Hash;
-                if (!IsSafeRelativeFile(Path) || !Manifest->GetFileHash(Path, Hash))
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION < 9
+                FSHAHash LegacyHash;
+                const FSHAHash* Hash = Manifest->GetFileHash(Path, LegacyHash) ? &LegacyHash : nullptr;
+#else
+                const FSHAHash* Hash = Manifest->GetFileSHA1Hash(Path);
+#endif
+                if (!IsSafeRelativeFile(Path) || !Hash)
                 { S.Fail(Error(TEXT("fab_manifest_path_invalid"), TEXT("The manifest contains an unsafe or unverifiable file path: ") + Path, S.Record.Name)); return true; }
-                S.Record.Files.Add({Path, Manifest->GetFileSize(Path), Hash.ToString()});
+                S.Record.Files.Add({Path, Manifest->GetFileSize(Path), Hash->ToString()});
             }
             if (S.Record.Files.IsEmpty()) { S.Fail(Error(TEXT("fab_manifest_empty"), TEXT("The content manifest has no files."), S.Record.Name)); return true; }
             BuildPatchServices::FBuildInstallerConfiguration Config({BuildPatchServices::FInstallerAction::MakeInstall(Manifest.ToSharedRef())});

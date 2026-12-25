@@ -45,7 +45,7 @@ namespace UE::UAI::Module::CommandRegistration::WorldSpatial
 				TEXT("asset_persisted_state")};
 			Result.InputFields = {
 				Field(TEXT("target"), TEXT("string"), true,
-					TEXT("Persisted World name from content search, or its exact package.object path, that will own the Actor.")),
+					TEXT("Saved World from content search, its package or its package.object path.")),
 				Field(TEXT("category"), TEXT("string"), false,
 					TEXT("Optional exact native Place Actors category handle or display name.")),
 				Field(TEXT("query"), TEXT("string"), false,
@@ -81,7 +81,7 @@ namespace UE::UAI::Module::CommandRegistration::WorldSpatial
 			Result.Purpose.SideEffectGuidance =
 				TEXT("Read-only; it opens no editor window, selects nothing and creates no Actor.");
 			Result.Purpose.MinimumExample =
-				TEXT("client.world.actor_candidates(target='/Game/Maps/MyMap.MyMap', query='Cube')");
+				TEXT("client.world.actor_candidates(target='/Game/Maps/MyMap', query='Cube')");
 			Result.Purpose.RelatedFlows = {
 				TEXT("query.content.search"),
 				TEXT("content_graph.import_workspace"),

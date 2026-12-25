@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneSelectedSource.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentSkeletonDefinition.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
@@ -95,7 +96,7 @@ bool PrepareOutputs(ULevelSequence &Sequence, const FJsonObject &Document, TCons
 	auto& Plans=Outputs->Plans;
 	auto& Grids=Outputs->Grids;
 	TArray<FString> Names;
-	(*Rows)->Values.GetKeys(Names);
+	UaiJson::GetKeys((*Rows)->Values, Names);
 	Names.Sort();
 	const auto *BatchDefinitions = Output::FSelectedBatch::Get();
 	TMap<FString, TArray<FString>> Consumers, References;

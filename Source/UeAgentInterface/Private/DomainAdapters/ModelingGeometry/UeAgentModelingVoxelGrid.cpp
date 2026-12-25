@@ -1,4 +1,5 @@
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingVoxelGrid.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/Contract/UeAgentCommandJson.h"
@@ -733,7 +734,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry::VoxelGrid
 			{
 				OutError = ModelingCondition(TEXT("voxel_grid_sidecar_contract_invalid"), bSchemaString ? TEXT("The voxel legacy sidecar uses an unsupported storage schema.") : Root->HasField(TEXT("schema")) ? TEXT("The legacy sidecar schema marker must be a string.") : TEXT("The legacy sidecar has no schema marker."), TEXT("/storage_schema_supported"), false, true);
 				OutError.Source.JsonPath = TEXT("/schema");
-				OutError.ActualEvidence = Root->Values.FindRef(TEXT("schema"));
+				OutError.ActualEvidence = UaiJson::FindRef(Root->Values, TEXT("schema"));
 				OutError.ExpectedEvidence = MakeShared<FJsonValueString>(FString(LegacySidecarSchemaV2) + TEXT(" or ") + LegacySidecarSchema);
 				return false;
 			}
@@ -742,7 +743,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry::VoxelGrid
 			{
 				OutError = ModelingCondition(TEXT("voxel_grid_sidecar_contract_invalid"), bGridIdString ? TEXT("The legacy sidecar grid identity differs from the managed grid identity.") : Root->HasField(TEXT("grid_id")) ? TEXT("The legacy sidecar grid identity must be a string.") : TEXT("The legacy sidecar has no managed grid identity."), TEXT("/grid_identity_matches"), false, true);
 				OutError.Source.JsonPath = TEXT("/grid_id");
-				OutError.ActualEvidence = Root->Values.FindRef(TEXT("grid_id"));
+				OutError.ActualEvidence = UaiJson::FindRef(Root->Values, TEXT("grid_id"));
 				OutError.ExpectedEvidence = MakeShared<FJsonValueString>(Session.GridId);
 				return false;
 			}
@@ -760,7 +761,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry::VoxelGrid
 			{
 				OutError = ModelingCondition(TEXT("voxel_grid_sidecar_contract_invalid"), TEXT("The legacy sidecar managed revision must be a non-negative signed 64-bit integer."), TEXT("/managed_revision_valid"), false, true);
 				OutError.Source.JsonPath = TEXT("/revision");
-				OutError.ActualEvidence = Root->Values.FindRef(TEXT("revision"));
+				OutError.ActualEvidence = UaiJson::FindRef(Root->Values, TEXT("revision"));
 				OutError.ExpectedEvidence = MakeShared<FJsonValueString>(TEXT("non-negative signed 64-bit integer"));
 				return false;
 			}
@@ -1002,7 +1003,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry::VoxelGrid
 				}
 				OutError = ModelingCondition(TEXT("voxel_grid_expected_revision_required"), Params.IsValid() && Params->HasField(TEXT("expected_revision")) ? TEXT("The managed voxel expected revision is not a finite signed 64-bit integer.") : TEXT("The managed voxel operation is missing its expected revision."), TEXT("/managed_revision_valid"), false, true, Session.Actor.IsValid() ? Session.Actor->GetPathName() : FString());
 				OutError.SourceKind = TEXT("command_input"); OutError.Source.JsonPath = TEXT("/expected_revision");
-				OutError.ActualEvidence = Params.IsValid() ? Params->Values.FindRef(TEXT("expected_revision")) : nullptr;
+				OutError.ActualEvidence = Params.IsValid() ? UaiJson::FindRef(Params->Values, TEXT("expected_revision")) : nullptr;
 				OutError.ExpectedEvidence = MakeShared<FJsonValueString>(TEXT("finite signed 64-bit integer"));
 				return false;
 			}

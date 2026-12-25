@@ -1,4 +1,5 @@
 #include "Utilities/UeAgentStructuredJsonFormatter.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -206,12 +207,12 @@ FString FUeAgentStructuredJsonFormatter::FormatObject(const TSharedPtr<FJsonObje
 
 	FString Out = TEXT("{");
 	int32 Index = 0;
-	for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+	for (const auto& Pair : Object->Values)
 	{
 		const bool bHasMore = Index < Object->Values.Num() - 1;
 		Out += TEXT("\n");
 		Out += Padding(Level + 1);
-		Out += UeAgentEscapeJsonString(Pair.Key);
+		Out += UeAgentEscapeJsonString(UaiJson::Name(Pair.Key));
 		Out += TEXT(": ");
 		Out += FormatValue(Pair.Value, Level + 1);
 		if (bHasMore)
@@ -282,7 +283,7 @@ bool FUeAgentStructuredJsonFormatter::CanInlineValue(const TSharedPtr<FJsonValue
 		{
 			return false;
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+		for (const auto& Pair : Object->Values)
 		{
 			if (!CanInlineValue(Pair.Value, Level, Depth + 1))
 			{
@@ -325,7 +326,7 @@ bool FUeAgentStructuredJsonFormatter::HasExposedArrayProperty(const TSharedPtr<F
 		return false;
 	}
 
-	for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+	for (const auto& Pair : Object->Values)
 	{
 		if (Pair.Value.IsValid() && Pair.Value->Type == EJson::Array)
 		{
@@ -353,7 +354,7 @@ int32 FUeAgentStructuredJsonFormatter::CountExposedProperties(const TSharedPtr<F
 		{
 			return 1;
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+		for (const auto& Pair : Object->Values)
 		{
 			if (Pair.Value.IsValid() && Pair.Value->Type == EJson::Object)
 			{
@@ -413,13 +414,13 @@ FString FUeAgentStructuredJsonFormatter::InlineValue(const TSharedPtr<FJsonValue
 		}
 		FString Out = TEXT("{");
 		int32 Index = 0;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+		for (const auto& Pair : Object->Values)
 		{
 			if (Index > 0)
 			{
 				Out += TEXT(", ");
 			}
-			Out += UeAgentEscapeJsonString(Pair.Key);
+			Out += UeAgentEscapeJsonString(UaiJson::Name(Pair.Key));
 			Out += TEXT(": ");
 			Out += InlineValue(Pair.Value);
 			++Index;

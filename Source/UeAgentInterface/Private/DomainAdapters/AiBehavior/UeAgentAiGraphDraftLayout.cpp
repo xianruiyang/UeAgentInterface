@@ -1,13 +1,18 @@
 #include "DomainAdapters/AiBehavior/UeAgentAiGraphDraftLayout.h"
+#include "UeAgentJsonFields.h"
+#include "UeAgentEditDiscovery.h"
+#include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "QueryOwners/AiBehavior/UeAgentAiBehaviorCandidateQuery.h"
 #include "Domains/BehaviorTree/Authoring/UeAgentBehaviorTreeGraphDocument.h"
 #include "Domains/EQS/Authoring/UeAgentEqsGraphDocument.h"
 #include "Domains/BehaviorTree/Authoring/UeAgentBehaviorTreeNativeGraph.h"
 #include "Domains/EQS/Authoring/UeAgentEqsNativeGraph.h"
 #include "BehaviorTree/BehaviorTree.h"
+#include "BehaviorTreeGraph.h"
 #include "BehaviorTreeGraphNode.h"
 #include "BehaviorTreeGraphNode_Root.h"
 #include "EnvironmentQuery/EnvQuery.h"
+#include "EnvironmentQueryGraph.h"
 #include "EnvironmentQueryGraphNode.h"
 #include "EnvironmentQueryGraphNode_Root.h"
 #include "EdGraph/EdGraphPin.h"
@@ -88,8 +93,8 @@ void ProjectGraph(const FObject& Native,const FObject& Previous,const FObject& M
 	if (const auto Prior=Child(Previous,TEXT("nodes")))
 		for (const auto& Pair:Prior->Values)
 			if (Pair.Value->Type==EJson::String && Nodes->HasField(Pair.Value->AsString()))
-			{ById.Add(Pair.Value->AsString(),Pair.Key);Names->SetField(Pair.Key,Pair.Value);}
-	TArray<FString> Ids;Nodes->Values.GetKeys(Ids);Ids.Sort();
+			{ById.Add(Pair.Value->AsString(),UaiJson::Name(Pair.Key));Names->SetField(Pair.Key,Pair.Value);}
+	TArray<FString> Ids;UaiJson::GetKeys(Nodes->Values, Ids);Ids.Sort();
 	for (const auto& Id:Ids)
 	{
 		if (ById.Contains(Id)) continue;
@@ -131,15 +136,135 @@ void ProjectGraph(const FObject& Native,const FObject& Previous,const FObject& M
 		}
 	}
 }
-bool ResolveGraph(const FObject& Native,const FObject& Edited,const FObject& Map,FObject& Result,AssetEdit::FIssue& Issue)
+// The public graph accepts either a full asset.find entry or a readable
+// selector. Resolve both to the same native shape before assigning node IDs.
+bool ExpandSelector(UObject& Asset,const FString& OwnedId,const FObject& Row,
+	const FObject& Parent,AssetEdit::FIssue& Issue)
 {
-	const auto Old=Child(Native,TEXT("nodes")),Rows=Child(Edited,TEXT("nodes")),Names=Group(Map,TEXT("nodes"));
-	if (!Rows) return Invalid(Issue,TEXT("The graph requires a named node collection."));
+	using namespace QueryOwners::AiBehavior;
+	HjsonWorkspace::DomainAuthoring::FDomainHjsonCandidateSelector Selector;
+	HjsonWorkspace::FWorkspaceError ParseError;
+	if (!HjsonWorkspace::DomainAuthoring::TryReadCandidateSelector(
+		Child(Row,TEXT("candidate")),TEXT("/candidate"),Selector,ParseError))
+	{
+		const auto& Detail=ParseError.GetDiagnostic();
+		Issue={Detail.Code,Detail.PublicMessage};return false;
+	}
+	auto* Tree=Cast<UBehaviorTree>(&Asset);
+	FAiBehaviorCandidateContext Context;
+	Context.TargetPath=Asset.GetPathName();
+	Context.AttachmentKind=Str(Row,TEXT("attachment_kind"));
+	Context.ParentAlias=Str(Row,TEXT("parent"));
+	Contract::FDiagnostic Error;
+	TStrongObjectPtr<UEdGraph> TemporaryGraph;
+	TStrongObjectPtr<UAIGraphNode> ProspectiveParent;
+	if (!OwnedId.IsEmpty())
+	{
+		if (!Tree || !Context.ParentAlias.IsEmpty() || !Context.AttachmentKind.IsEmpty())
+			return Invalid(Issue,TEXT("An owned decorator graph node cannot be an attachment."));
+		UeAgentBehaviorTreeAuthoring::FGraphCapture Capture;
+		if (!UeAgentBehaviorTreeAuthoring::CaptureGraph(*Tree,Capture,Error))
+		{Issue={Error.Code,Error.PublicMessage};return false;}
+		for (const auto& Owned:Capture.OwnedGraphs)
+			if (Owned.Id==OwnedId) Context.Graph=const_cast<UEdGraph*>(Owned.NativeGraph);
+		if (!Context.Graph) return Invalid(Issue,TEXT("Create the decorator first, then select a node in its owned graph."));
+	}
+	else if (!Context.ParentAlias.IsEmpty())
+	{
+		const FString ClassPath=Str(Parent,TEXT("node_class"));
+		UClass* Class=ClassPath.IsEmpty() ? nullptr : LoadClass<UAIGraphNode>(nullptr,*ClassPath);
+		if (!Class || Class->HasAnyClassFlags(CLASS_Abstract) ||
+			!(Tree ? Class->IsChildOf<UBehaviorTreeGraphNode>() : Class->IsChildOf<UEnvironmentQueryGraphNode>()))
+			return Invalid(Issue,TEXT("Select a top-level attachment parent in the same graph."));
+		// Use a transient representative under the target graph, even when the
+		// parent is itself part of this edit. Do not register it in the graph.
+		UEdGraph* Graph=Tree ? Tree->BTGraph : CastChecked<UEnvQuery>(&Asset)->EdGraph;
+		if (!Graph)
+		{
+			TemporaryGraph.Reset(NewObject<UEdGraph>(GetTransientPackage(),
+				Tree ? UBehaviorTreeGraph::StaticClass() : UEnvironmentQueryGraph::StaticClass(),NAME_None,RF_Transient));
+			Graph=TemporaryGraph.Get();
+		}
+		ProspectiveParent.Reset(NewObject<UAIGraphNode>(Graph,Class,NAME_None,RF_Transient));
+		Context.Parent=ProspectiveParent.Get();
+	}
+	FAiBehaviorCandidate Candidate;
+	if (!TryResolveAiBehaviorCandidate(Asset,Selector.Name,{},Candidate,Error,Selector.Select,Context))
+	{
+		Issue={Error.Code,Error.PublicMessage};Issue.Desired=Row->TryGetField(TEXT("candidate"));
+		Issue.Current=Error.ExpectedValue;return false;
+	}
+	if (!Candidate.bSupported || Candidate.GraphNodeType.IsEmpty())
+		return Invalid(Issue,TEXT("Select a creatable graph node for this context."));
+	Row->RemoveField(TEXT("candidate"));
+	Row->SetStringField(TEXT("candidate_name"),Selector.Name);
+	Row->SetStringField(TEXT("node_class"),Candidate.GraphNodeType);
+	Row->SetStringField(TEXT("payload_class"),Candidate.PayloadType);
+	auto Select=MakeShared<FJsonObject>();
+	for (const auto& Field:Selector.Select) Select->SetStringField(Field.Key,Field.Value);
+	Row->SetObjectField(TEXT("candidate_select"),Select);
+	if (!Candidate.LogicMode.IsEmpty())
+	{
+		Row->SetStringField(TEXT("logic"),Candidate.LogicMode);
+		if (!Row->HasField(TEXT("input_count"))) Row->SetNumberField(TEXT("input_count"),Candidate.DefaultInputCount);
+	}
+	if (!Tree && Parent)
+	{
+		if (!Row->HasField(TEXT("enabled"))) Row->SetBoolField(TEXT("enabled"),true);
+		if (!Row->HasField(TEXT("order"))) Row->SetNumberField(TEXT("order"),0);
+	}
+	return true;
+}
+
+bool ResolveGraph(UObject& Asset,const FObject& Native,const FObject& Edited,const FObject& Map,
+	FObject& Result,AssetEdit::FIssue& Issue,const FString& OwnedId={},const FString& OwnerAlias={})
+{
+	const auto Old=Child(Native,TEXT("nodes")),SourceRows=Child(Edited,TEXT("nodes")),Names=Group(Map,TEXT("nodes"));
+	if (!SourceRows) return Invalid(Issue,TEXT("The graph requires a named node collection."));
+	auto Rows=MakeShared<FJsonObject>(*SourceRows);
+	// Resolve graph-level actions first so attachment order in the file is immaterial.
+	for (bool bAttachment:{false,true}) for (const auto& Pair:SourceRows->Values)
+	{
+		if (Pair.Value->Type!=EJson::Object) return Invalid(Issue,TEXT("Each node requires an object."));
+		const auto Source=Pair.Value->AsObject();
+		const FString Parent=Str(Source,TEXT("parent"));
+		if ((!Parent.IsEmpty())!=bAttachment) continue;
+		const bool bRoot=OwnedId.IsEmpty() && Str(Source,TEXT("role"))==TEXT("root");
+		if (!bRoot && !Source->HasField(TEXT("candidate"))) continue;
+		FObject Row=MakeShared<FJsonObject>(*Source);
+		const FString Alias=UaiJson::Name(Pair.Key);
+		if (bRoot)
+		{
+			if (bAttachment || Row->HasField(TEXT("candidate"))) return Invalid(Issue,TEXT("A graph root has no candidate or parent."));
+			Row->RemoveField(TEXT("role"));
+			Row->SetStringField(TEXT("node_class"),(Asset.IsA<UBehaviorTree>() ?
+				UBehaviorTreeGraphNode_Root::StaticClass() : UEnvironmentQueryGraphNode_Root::StaticClass())->GetPathName());
+		}
+		else if (!AssetEdit::NormalizeCandidateChoice(Row,Issue) ||
+			!ExpandSelector(Asset,OwnedId,Row,bAttachment ? Child(Rows,Parent) : nullptr,Issue))
+		{
+			Issue.Key={TEXT("graph")};
+			if (!OwnedId.IsEmpty()) {Issue.Key.Add(TEXT("owned_graphs"));Issue.Key.Add(OwnerAlias);}
+			Issue.Key.Append({TEXT("nodes"),Alias,TEXT("candidate")});
+			return false;
+		}
+		if (!Row->HasField(TEXT("pos")))
+		{
+			auto Pos=MakeShared<FJsonObject>();
+			for (const TCHAR* Axis:{TEXT("x"),TEXT("y")})
+			{
+				if (auto Coordinate=Row->TryGetField(Axis)) Pos->SetField(Axis,Coordinate);
+				else Pos->SetNumberField(Axis,0);
+				Row->RemoveField(Axis);
+			}
+			Row->SetObjectField(TEXT("pos"),Pos);
+		}
+		Rows->SetObjectField(Alias,Row);
+	}
 	Result=MakeShared<FJsonObject>(*Native);
 	auto New=MakeShared<FJsonObject>();
 	for (const auto& Pair:Rows->Values)
 	{
-		if (Pair.Value->Type!=EJson::Object) return Invalid(Issue,TEXT("Each node requires an object."));
 		if (!Names->HasField(Pair.Key))
 		{
 			const auto Class=Str(Pair.Value->AsObject(),TEXT("node_class"));
@@ -152,7 +277,7 @@ bool ResolveGraph(const FObject& Native,const FObject& Edited,const FObject& Map
 	for (const auto& Pair:Rows->Values)
 	{
 		const auto Authored=Pair.Value->AsObject();
-		const auto Id=Str(Names,Pair.Key);
+		const auto Id=Str(Names,UaiJson::Name(Pair.Key));
 		auto Previous=Child(Old,Id);
 		auto Item=Previous ? MakeShared<FJsonObject>(*Previous) : MakeShared<FJsonObject>();
 		Item->RemoveField(TEXT("inputs"));
@@ -160,9 +285,14 @@ bool ResolveGraph(const FObject& Native,const FObject& Edited,const FObject& Map
 		for (const auto& Field:Authored->Values)
 		{
 			if (Field.Key==TEXT("inputs") || Field.Key==TEXT("outputs")) continue;
-			for (const auto* Hidden:MachineFields) if (Field.Key==Hidden) return Invalid(Issue,TEXT("Edit the readable native graph fields."));
+			for (const auto* Hidden:MachineFields) if (UaiJson::Name(Field.Key)==Hidden) return Invalid(Issue,TEXT("Edit the readable native graph fields."));
 			Item->SetField(Field.Key,Field.Value);
 		}
+		// WriteDraftValue copies only the edited path. Do not replay a shared
+		// snapshot on a structural edit. Changed/new snapshots are projected
+		// against their actual payloads after native node creation.
+		if (Previous && Item->TryGetField(TEXT("properties"))==Previous->TryGetField(TEXT("properties")))
+			Item->RemoveField(TEXT("properties"));
 		const auto Parent=Str(Authored,TEXT("parent"));
 		if (!Parent.IsEmpty())
 		{
@@ -174,7 +304,8 @@ bool ResolveGraph(const FObject& Native,const FObject& Edited,const FObject& Map
 		if (!Inputs) continue;
 		for (const auto& Input:Inputs->Values)
 		{
-			const auto Field=Child(Inputs,Input.Key);
+			const FString& InputName = UaiJson::Name(Input.Key);
+			const auto Field=Child(Inputs,InputName);
 			auto From=Field ? Field->TryGetField(TEXT("from")) : nullptr;
 			if (!From || From->Type==EJson::Null) continue;
 			const FItems Sources=From->Type==EJson::Array ? From->AsArray() : FItems{From};
@@ -185,7 +316,7 @@ bool ResolveGraph(const FObject& Native,const FObject& Edited,const FObject& Map
 				if (!Rows->HasField(Node) || !EndpointRow->HasTypedField<EJson::String>(TEXT("pin"))) return Invalid(Issue,TEXT("A graph input needs a source node and pin."));
 				auto Edge=MakeShared<FJsonObject>();
 				Edge->SetObjectField(TEXT("from"),Endpoint(Str(Names,Node),Str(EndpointRow,TEXT("pin"))));
-				Edge->SetObjectField(TEXT("to"),Endpoint(Id,Input.Key)); Edges.Add(MakeShared<FJsonValueObject>(Edge));
+				Edge->SetObjectField(TEXT("to"),Endpoint(Id,InputName)); Edges.Add(MakeShared<FJsonValueObject>(Edge));
 			}
 		}
 	}
@@ -196,12 +327,13 @@ bool ResolveGraph(const FObject& Native,const FObject& Edited,const FObject& Map
 		auto NewOwned=MakeShared<FJsonObject>();
 		if (auto Owned=Child(Edited,TEXT("owned_graphs"))) for (const auto& Pair:Owned->Values)
 		{
-			const FString OwnerId=Str(Names,Pair.Key),Id=TEXT("decorator:")+OwnerId;
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			const FString OwnerId=Str(Names,PairName),Id=TEXT("decorator:")+OwnerId;
 			FObject Before=Child(OldOwned,Id),Graph;
 			Contract::FDiagnostic Error;
 			if (!Before && !UeAgentBehaviorTreeAuthoring::BuildDefaultOwnedGraphDocument(OwnerId,Before,Error))
 			{Issue={Error.Code,Error.PublicMessage};return false;}
-			if (Pair.Value->Type!=EJson::Object || !ResolveGraph(Before,Pair.Value->AsObject(),Group(Group(Map,TEXT("owned_graphs")),Pair.Key),Graph,Issue)) return false;
+			if (Pair.Value->Type!=EJson::Object || !ResolveGraph(Asset,Before,Pair.Value->AsObject(),Group(Group(Map,TEXT("owned_graphs")),PairName),Graph,Issue,Id,PairName)) return false;
 			NewOwned->SetObjectField(Id,Graph);
 		}
 		Result->SetObjectField(TEXT("owned_graphs"),NewOwned);
@@ -218,14 +350,15 @@ bool FAiGraphDraftLayout::Read(UObject& Asset,FValue& Native,AssetEdit::FIssue& 
 	if (!Ok) Issue={Error.Code,Error.PublicMessage};
 	return Ok;
 }
-void FAiGraphDraftLayout::Project(const FObject& Graph,const FObject& Previous,FObject& Visible)
+void FAiGraphDraftLayout::Project(UObject& Asset,const FObject& Graph,const FObject& Previous,FObject& Visible)
 {
+	NativeOwner.Reset(&Asset);
 	Native=Graph;Visible=MakeShared<FJsonObject>();ProjectGraph(Native,Previous,Bindings,Visible);
 }
 bool FAiGraphDraftLayout::Resolve(const FObject& Edited,FValue& Value,AssetEdit::FIssue& Issue)
 {
 	FObject Resolved;
-	if (!ResolveGraph(Native,Edited,Bindings,Resolved,Issue)) return false;
+	if (!ResolveGraph(*NativeOwner.Get(),Native,Edited,Bindings,Resolved,Issue)) return false;
 	Value=MakeShared<FJsonValueObject>(Resolved);
 	return true;
 }

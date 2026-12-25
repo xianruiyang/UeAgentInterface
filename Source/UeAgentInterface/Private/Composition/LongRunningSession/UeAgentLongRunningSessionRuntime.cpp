@@ -1,4 +1,5 @@
 #include "Composition/LongRunningSession/UeAgentLongRunningSessionRuntime.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -505,7 +506,7 @@ namespace UE::UAI::Composition::LongRunningSession
 			// hash every value, re-sort its parent, or render paths on success.
 			struct FWork final
 			{
-				using FPair = TPair<FString,TSharedPtr<FJsonValue>>;
+				using FPair = UaiJson::FMember;
 				const FJsonValue* Value;
 				TArray<const FPair*> Keys;
 				int32 Next = 0;
@@ -516,7 +517,7 @@ namespace UE::UAI::Composition::LongRunningSession
 						const auto& Fields = Value->AsObject()->Values;
 						Keys.Reserve(Fields.Num());
 						for (const auto& Pair : Fields) Keys.Add(&Pair);
-						Keys.Sort([](const FPair& A,const FPair& B){ return A.Key < B.Key; });
+						Keys.Sort([](const FPair& A,const FPair& B){ return FStringView(A.Key).Compare(FStringView(B.Key), ESearchCase::CaseSensitive) < 0; });
 					}
 				}
 			};
@@ -530,7 +531,7 @@ namespace UE::UAI::Composition::LongRunningSession
 					const auto& Parent = Work[Depth];
 					const int32 Id = Parent.Next-1;
 					Result += TEXT("/");
-					Result += Parent.Value->Type == EJson::Array ? FString::FromInt(Id) : PathKey(Parent.Keys[Id]->Key);
+					Result += Parent.Value->Type == EJson::Array ? FString::FromInt(Id) : PathKey(UaiJson::Name(Parent.Keys[Id]->Key));
 				}
 				return Result;
 			};
@@ -597,7 +598,7 @@ namespace UE::UAI::Composition::LongRunningSession
 					TArray<TPair<FString, FUeAgentCanonicalValueRef>> Items;
 					Items.Reserve(Count);
 					for (int32 Id = 0; Id < Count; ++Id)
-						Items.Emplace(Current.Keys[Id]->Key, Built[First+Id].ToSharedRef());
+						Items.Emplace(UaiJson::Name(Current.Keys[Id]->Key), Built[First+Id].ToSharedRef());
 					bConverted = FUeAgentCanonicalValue::TryObject(Items, Resources, Converted, StateError);
 					break;
 				}

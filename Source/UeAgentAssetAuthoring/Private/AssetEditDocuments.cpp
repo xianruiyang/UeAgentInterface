@@ -1,4 +1,7 @@
 #include "AssetEditDocuments.h"
+#include "HAL/FileManager.h"
+#include "Misc/Paths.h"
+#include "UeAgentJsonFields.h"
 #include "AssetEditMerge.h"
 
 namespace UE::UAI::AssetEdit
@@ -29,17 +32,32 @@ namespace UE::UAI::AssetEdit
 			// same descendants at every level on the way to a changed leaf.
 			if (Opened == Desired) return true;
 			const bool bObjects = Opened && Opened->Type == EJson::Object && Desired && Desired->Type == EJson::Object;
+			// Both the expanded and compact reflection records represent one
+			// editable value. Do not split structs into implementation subfields.
 			if (bObjects && Key.Num() >= 3 && Key[Key.Num()-3] == TEXT("properties")
-				&& Opened->AsObject()->HasField(TEXT("kind")) && Opened->AsObject()->HasField(TEXT("value")))
+				&& Opened->AsObject()->HasField(TEXT("value"))
+				&& (Opened->AsObject()->HasField(TEXT("kind")) || Opened->AsObject()->HasField(TEXT("type"))))
 			{
 				const auto Before = Opened->AsObject(), After = Desired->AsObject();
 				for (const auto& Field : After->Values)
 					if (Field.Key != TEXT("value") && !SameDocumentValue(Before->TryGetField(Field.Key),Field.Value))
-					{ Issue = {TEXT("immutable_field"),TEXT("A native field declaration cannot be changed."),Key}; Issue.File=File; return false; }
+					{
+						Issue = {TEXT("immutable_field"),TEXT("A native field declaration cannot be changed."),Key};
+						Issue.File=File;
+						Issue.Key.Add(UaiJson::Name(Field.Key));
+						DescribeInvalidField(Issue, Field.Value, Before->TryGetField(Field.Key));
+						return false;
+					}
 				const auto Value = After->TryGetField(TEXT("value"));
 				if (!Value || SameDocumentValue(Before->TryGetField(TEXT("value")),Value)) return true;
 				if (Before->HasField(TEXT("editable")) && !Before->GetBoolField(TEXT("editable")))
-				{ Issue={TEXT("read_only_field"),TEXT("The selected native field is read-only."),Key}; Issue.File=File; return false; }
+				{
+					Issue={TEXT("read_only_field"),TEXT("The selected native field is read-only."),Key};
+					Issue.File=File;
+					Issue.Key.Add(TEXT("value"));
+					DescribeInvalidField(Issue, Value, Before->TryGetField(TEXT("value")));
+					return false;
+				}
 				Key.Add(TEXT("value"));
 				Out.Add({File,Key,Before->TryGetField(TEXT("value")),Value,nullptr,Bindings});
 				Key.Pop(EAllowShrinking::No);
@@ -56,7 +74,7 @@ namespace UE::UAI::AssetEdit
 			}
 			for (const auto& Field : Desired->AsObject()->Values)
 			{
-				Key.Add(Field.Key);
+				Key.Add(UaiJson::Name(Field.Key));
 				if (!Collect(File,Key,Opened->AsObject()->TryGetField(Field.Key),Field.Value,Bindings,Out,Issue)) return false;
 				Key.Pop(EAllowShrinking::No);
 			}
@@ -64,10 +82,49 @@ namespace UE::UAI::AssetEdit
 		}
 	}
 
+	bool GatherDeclaredChildren(FDraft& Draft,const IRootProvider& Provider,const IDraftServices& Services,
+		TMap<FString,FEditedDocument>& Documents,FIssue& Issue,const FString* Selection)
+	{
+		const auto* Entry=Provider.ShardedEntry();
+		if (!Entry) return true;
+		auto* Declaration=Documents.Find(Entry);
+		if (!Declaration || !Declaration->Authored || !Declaration->Opened) return true;
+		TMap<FString,TSharedPtr<FJsonObject>> Requested;
+		if (!Provider.DeclaredChildren(*Declaration->Opened,*Declaration->Authored,Requested,Issue)) return false;
+		const auto Bound=Draft.Baseline->GetObjectField(TEXT("documents"));
+		for (const auto& Pair:Requested)
+		{
+			const auto& File=Pair.Key;
+			if (Selection && *Selection!=File) continue;
+			if (Bound->HasField(File) || Documents.Contains(File) || File.IsEmpty() || File.Contains(TEXT(".."))
+				|| !FPaths::IsRelative(File) || !File.EndsWith(TEXT(".hjson")) || !Pair.Value)
+			{
+				Issue={TEXT("ambiguous_shard"),TEXT("Choose an unused relative document name for the declared member.")};
+				Issue.File=File;
+				return false;
+			}
+			FEditedDocument Doc;
+			Doc.Opened=Pair.Value;
+			Doc.bNew=true;
+			if (IFileManager::Get().FileExists(*(Draft.Directory/File)))
+			{
+				TOptional<TArray<uint8>> Author;
+				if (!Services.ReadCandidate(Draft.Directory,File,FIoHash{},Author,Issue)) return false;
+				if (!Author) {Issue={TEXT("draft_source_changed"),TEXT("The declared file changed during reading.")};Issue.File=File;return false;}
+				Doc.AuthorBytes=MoveTemp(Author.GetValue());
+				if (!DecodeEditedDocument(Doc,File,Services,Issue)) {Issue.File=File;return false;}
+			}
+			else Doc.Authored=MakeShared<FJsonObject>(*Doc.Opened);
+			Documents.Add(File,MoveTemp(Doc));
+		}
+		return true;
+	}
+
 	static bool SelectDocumentIntents(FDraft& Draft,const IRootProvider& Provider,const IDraftServices& Services,
 		const FJsonObject& Request,FDocumentPlan& Plan,TArray<FDocumentEdit>& Effective,FIssue& Issue)
 	{
 	if (!ReadEditedDocuments(Draft,Services,Plan.Documents,Issue,Plan.SelectedFiles.IsEmpty() ? nullptr : &Plan.SelectedFiles)) return false;
+		if (!GatherDeclaredChildren(Draft,Provider,Services,Plan.Documents,Issue)) return false;
 		for (const auto& Pair : Plan.Documents)
 		{
 			TArray<FString> Key;
@@ -101,12 +158,19 @@ namespace UE::UAI::AssetEdit
 		TArray<FDocumentEdit> Effective;
 		if (!SelectDocumentIntents(Draft,Provider,Services,Request,Plan,Effective,Issue)) return false;
 		if (!Draft.Target.Create && Effective.IsEmpty()) return Provider.PrepareRelated(Draft.Target,Plan.SelectedFiles,Write,Issue);
-		return Provider.PrepareEdits(Draft.Target,Effective,Write,Issue);
+		if (!Provider.PrepareEdits(Draft.Target,Effective,Write,Issue))
+		{
+			LocateEditError(Issue, Effective);
+			return false;
+		}
+		for (const auto& Edit : Effective) Plan.Feedback.Select(Edit.File, Edit.Key);
+		return true;
 	}
 
 	bool IsAssetDraftDirectory(const FString& Directory)
 	{
-		return !Directory.IsEmpty() && FPaths::IsUnderDirectory(FPaths::ConvertRelativePathToFull(Directory),DraftRoot());
+		FString Full;
+		return TryResolveDraftPath(Directory, Full);
 	}
 
 	bool ReadDocumentIntents(const FString& Directory,const FString& Package,const IRootProvider& Provider,
@@ -164,6 +228,7 @@ namespace UE::UAI::AssetEdit
 				!Provider.ChangesSince(Draft.Target,Draft.Directory,Packages,Plan.Edits,Issue)) return false;
 		}
 		if (!Plan.Edits.IsEmpty() && !Provider.ObserveAffected(Draft.Target,Plan.Edits,Issue)) return false;
+		if (bAfterCommit) Plan.Feedback.Observe(Plan.Edits, Plan.Documents);
 		const double Observed=FPlatformTime::Seconds();
 		TSet<FString> Extra;
 		for (const auto& E : Plan.Edits) if (!Plan.Documents.Contains(E.File)) Extra.Add(E.File);
@@ -208,6 +273,8 @@ namespace UE::UAI::AssetEdit
 			else Doc->bRetire=true;
 			continue;
 		}
+			if (Doc && Doc->bNew && Edit.Current)
+				Draft.Baseline->GetObjectField(TEXT("documents"))->SetBoolField(Edit.File,true);
 			if (!Doc && Edit.Current && !Edit.Key.IsEmpty())
 			{
 				FEditedDocument Added;
@@ -302,19 +369,21 @@ namespace UE::UAI::AssetEdit
 		if (Draft.SavedIntent)
 			for (const auto& Doc : Draft.SavedIntent->Values)
 			{
+				const FString& DocName = UaiJson::Name(Doc.Key);
 				const TSharedPtr<FJsonObject>* Actors=nullptr;
 				if (Doc.Value->Type!=EJson::Object) continue;
 				if (Doc.Value->AsObject()->TryGetObjectField(TEXT("actors"),Actors))
-					for (const auto& Actor : (*Actors)->Values) Plan.Edits.Add({Doc.Key,{TEXT("actors"),Actor.Key}});
+					for (const auto& Actor : (*Actors)->Values) Plan.Edits.Add({DocName,{TEXT("actors"),UaiJson::Name(Actor.Key)}});
 				else for (const auto& Field : Doc.Value->AsObject()->Values)
 					if (Field.Value->Type==EJson::Object) for (const auto& Part : Field.Value->AsObject()->Values)
-						Plan.Edits.Add({Doc.Key,{Field.Key,Part.Key}});
+						Plan.Edits.Add({DocName,{UaiJson::Name(Field.Key),UaiJson::Name(Part.Key)}});
 			}
 		if (!bPublish) return true;
 		if (Plan.Edits.IsEmpty() && Packages.IsEmpty() && !Draft.SavedIntent) { Provider.AcceptChanges(Draft.Target,Draft.Directory); return true; }
 		TSet<FString> Files;
 		for (const auto& E : Plan.Edits) Files.Add(E.File);
 		if (!ReadEditedDocuments(Draft,Services,Plan.Documents,Issue,&Files)) return false;
+		if (Draft.SavedIntent && !GatherDeclaredChildren(Draft,Provider,Services,Plan.Documents,Issue)) return false;
 		for (auto& E : Plan.Edits)
 			if (const auto* Doc=Plan.Documents.Find(E.File))
 			{

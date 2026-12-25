@@ -1,4 +1,5 @@
 #include "Utilities/AuthoringCore/UeAgentAuthoringObjectMetadata.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -28,6 +29,7 @@ TSharedPtr<FJsonObject> Read(const UObject& Object) {
 bool ApplyDesired(UObject& Object, const FJsonObject& Desired, UE::UAI::Contract::FDiagnostic& Error) {
   TMap<FName, FString> Values;
   for (const auto& Pair : Desired.Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
     const FName Key(*Pair.Key);
     FString Value;
     if (Key.IsNone() || !IsAuthoringKey(Key) || Values.Contains(Key) ||
@@ -37,8 +39,8 @@ bool ApplyDesired(UObject& Object, const FJsonObject& Desired, UE::UAI::Contract
           : Values.Contains(Key) ? TEXT("Metadata names must be unique under Unreal's case-insensitive name comparison.")
           : TEXT("A metadata value must be a string.");
       Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("object_metadata_name_or_string_invalid"), Reason, TEXT("object_metadata"));
-      Error.CandidateName = Pair.Key;
-      Error.SemanticPointer = TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+      Error.CandidateName = PairName;
+      Error.SemanticPointer = TEXT("/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
       Error.PropertyPath = Error.SemanticPointer;
       if (!Key.IsNone() && IsAuthoringKey(Key) && !Values.Contains(Key)) {
         Error.ExpectedValue = MakeShared<FJsonValueString>(TEXT("string"));
@@ -48,7 +50,7 @@ bool ApplyDesired(UObject& Object, const FJsonObject& Desired, UE::UAI::Contract
         Error.ActualValue = MakeShared<FJsonValueString>(Kind);
         Error.ActualValuePresent = Pair.Value.IsValid();
       }
-      UeAgentAuthoringDiagnostics::LocateAuthoringSource(Error, Desired, Pair.Key);
+      UeAgentAuthoringDiagnostics::LocateAuthoringSource(Error, Desired, PairName);
       return false;
     }
     Values.Add(Key, MoveTemp(Value));

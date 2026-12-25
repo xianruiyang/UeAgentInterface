@@ -1,4 +1,5 @@
 #include "DomainAdapters/AnimationRigGraph/UeAgentAnimationRigGraphDomainMechanics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -809,7 +810,7 @@ namespace UE::UAI::DomainAdapters::AnimationRigGraph
 							if (!GraphPair.Value.IsValid() || GraphPair.Value->Type != EJson::Object) continue;
 							const auto Graph = GraphPair.Value->AsObject();
 							const FString GraphPointer = TEXT("/graphs/graphs/")
-								+ GraphPair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+								+ UaiJson::Name(GraphPair.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 							Prepared.GetWorkspace()->AttachDocumentPropertySources(
 								Change.GetIdentity().GetCanonicalKey(), GraphPointer,
 								Projection.DocumentSourceBindings, *Graph, FString());
@@ -819,7 +820,7 @@ namespace UE::UAI::DomainAdapters::AnimationRigGraph
 							{
 								if (!NodePair.Value.IsValid() || NodePair.Value->Type != EJson::Object) continue;
 								const FString NodePointer = GraphPointer + TEXT("/nodes/")
-									+ NodePair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+									+ UaiJson::Name(NodePair.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
 								Prepared.GetWorkspace()->AttachDocumentPropertySources(
 									Change.GetIdentity().GetCanonicalKey(), NodePointer,
 									Projection.DocumentSourceBindings, *NodePair.Value->AsObject());

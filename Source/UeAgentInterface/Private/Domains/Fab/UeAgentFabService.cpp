@@ -1,4 +1,6 @@
 #include "Domains/Fab/UeAgentFabService.h"
+#include "Runtime/Launch/Resources/Version.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Fab/UeAgentFabImport.h"
 #include "Framework/Docking/TabManager.h"
 #include "Widgets/Docking/SDockTab.h"
@@ -328,7 +330,7 @@ public:
             return false;
         }
         FWebBrowserInitSettings Init;
-        Init.ProductVersion = TEXT("UE_5.6");
+        Init.ProductVersion = FString::Printf(TEXT("UE_%d.%d"), ENGINE_MAJOR_VERSION, ENGINE_MINOR_VERSION);
         Module.CustomInitialize(Init);
         FCreateBrowserWindowSettings Settings;
         Settings.InitialURL = TEXT("about:blank");
@@ -395,7 +397,7 @@ public:
             return;
         }
         if (Kind != TEXT("result")) return;
-        const TSharedPtr<FJsonValue>* Data = Message->Values.Find(TEXT("data"));
+        const TSharedPtr<FJsonValue>* Data = UaiJson::Find(Message->Values, TEXT("data"));
         if (!Data || !Data->IsValid())
         {
             FinishError(Failure(TEXT("fab_response_changed"), TEXT("Fab returned an unexpected response shape.")));

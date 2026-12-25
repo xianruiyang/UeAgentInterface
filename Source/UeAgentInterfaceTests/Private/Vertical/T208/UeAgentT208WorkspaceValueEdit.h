@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Dom/JsonObject.h"
+#include "UeAgentJsonFields.h"
 #include "Dom/JsonValue.h"
 
 namespace UE::UAI::Tests::WorkspaceValueEdit
@@ -27,7 +28,7 @@ inline int32 ReplaceNamedLeaf(const TSharedPtr<FJsonValue>& Value, const FString
     { Object->SetField(TEXT("value"), PreserveValueWrapper(Object->TryGetField(TEXT("value")), Replacement)); return 1; }
     for (auto& Field : Object->Values)
     {
-        if (Field.Key == Name)
+        if (UaiJson::Name(Field.Key) == Name)
         {
             if (Field.Value->Type == EJson::Object && Field.Value->AsObject()->HasField(TEXT("value")))
             {

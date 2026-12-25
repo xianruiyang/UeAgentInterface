@@ -19,7 +19,6 @@
 #include "SClassViewer.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
-#include "UObject/UObjectIterator.h"
 #include "UObject/UnrealType.h"
 
 namespace UeAgentAuthoringObjectApply
@@ -69,6 +68,7 @@ namespace UeAgentAuthoringObjectApply
 		int32 Index = INDEX_NONE;
 		bool bScratchOwner = false;
 		bool bNativeFactory = false;
+		bool bDetailsPicker = false;
 		~FImpl()
 		{
 			if (bScratchOwner && Provider && Owner.IsValid())
@@ -127,6 +127,7 @@ namespace UeAgentAuthoringObjectApply
 				return false;
 			}
 			Picker = StaticCastSharedRef<SClassViewer>(PropertyCustomizationHelpers::MakeEditInlineObjectClassPicker(Element.ToSharedRef(), FOnClassPicked()));
+			bDetailsPicker = true;
 			return true;
 		}
 		bool InitializeNativePicker(FDiagnostic& Error)
@@ -377,26 +378,63 @@ namespace UeAgentAuthoringObjectApply
 			Error.ExpectedValue = MakeShared<FJsonValueString>(TEXT("native class picker"));
 			return false;
 		}
+		using namespace UE::UAI::ContentDiscovery;
 		auto* Base = Impl->ObjectProperty->PropertyClass.Get();
-		if (!UE::UAI::ContentDiscovery::TryLoadDerivedBlueprintClasses(*Base, Impl->LoadedClasses, Error)) return false;
-		for (TObjectIterator<UClass> It; It; ++It)
+		TArray<FClassMetadata> Pending;
+		if (!TryCollectUnloadedBlueprintMetadata(*Base, Pending, Error)) return false;
+		auto AddCandidate = [&](const FClassMetadata& Metadata, UClass* Class)
 		{
-			// Match ClassViewer's loaded class tree before applying its picker filter.
-			if (It->HasAnyClassFlags(CLASS_Deprecated | CLASS_NewerVersionExists | CLASS_Hidden)
-				|| FBlueprintSupport::IsClassPlaceholder(*It)
-				|| FKismetEditorUtilities::IsClassABlueprintSkeleton(*It)) continue;
-			if (!It->IsChildOf(Base) || !Allows(*It)) continue;
-			FOwnedClassCandidate Candidate;
-			Candidate.Class = *It; Candidate.Selection.Name = It->GetDisplayNameText().ToString();
-			Candidate.Selection.Identity = It->GetPathName();
-			Candidate.Selection.Select.Add(TEXT("source"), It->ClassGeneratedBy ? It->ClassGeneratedBy->GetName() : FPackageName::GetShortName(It->GetOutermost()->GetName()));
-			Candidate.Selection.Select.Add(TEXT("class"), It->GetName());
-			Candidate.Selection.Select.Add(TEXT("class_source"), UE::UAI::ContentDiscovery::MakeReadableDiscoveryPath(It->GetPathName()));
-			Candidates.Add(MoveTemp(Candidate));
+			auto& Candidate = Candidates.AddDefaulted_GetRef();
+			Candidate.Class = Class;
+			Candidate.Selection.Name = Metadata.DisplayName;
+			Candidate.Selection.Identity = Metadata.Path.ToString();
+			Candidate.Selection.Select.Add(TEXT("source"), Metadata.SourceName);
+			Candidate.Selection.Select.Add(TEXT("class"), Metadata.Path.GetAssetName().ToString());
+			Candidate.Selection.Select.Add(TEXT("class_source"), MakeReadableDiscoveryPath(Candidate.Selection.Identity));
+		};
+
+		constexpr EClassFlags Excluded = CLASS_Deprecated | CLASS_NewerVersionExists | CLASS_Hidden;
+		for (const auto& Item : Pending)
+		{
+			// The Details picker also checks owner/interface metadata at selection time.
+			if (!Item.MatchesFlags(Excluded)) continue;
+			if (Impl->bDetailsPicker && !Item.MatchesFlags(CLASS_Abstract | CLASS_HideDropDown, CLASS_EditInlineNew)) continue;
+			if (Impl->bDetailsPicker && !Item.NativeParent.IsNull())
+			{
+				const UClass* Parent = FindObject<UClass>(nullptr, *Item.NativeParent.ToString());
+				const UObject* Outer = Impl->DetailsOwner.IsValid() ? Impl->DetailsOwner.Get() : Impl->Owner.Get();
+				if (Parent && Parent->ClassWithin && Outer && !Outer->IsA(Parent->ClassWithin)) continue;
+			}
+			AddCandidate(Item, nullptr);
+		}
+		for (UClass* Class : LoadedClassHierarchy(*Base))
+		{
+			if (Class->HasAnyClassFlags(Excluded)
+				|| FBlueprintSupport::IsClassPlaceholder(Class) || FKismetEditorUtilities::IsClassABlueprintSkeleton(Class)
+				|| !Allows(Class)) continue;
+			AddCandidate(ReadLoadedClassMetadata(*Class), Class);
 		}
 		Candidates.Sort([](const auto& A, const auto& B) { return A.Selection.Name == B.Selection.Name ? A.Selection.Identity < B.Selection.Identity : A.Selection.Name < B.Selection.Name; });
 		return true;
 	}
+	UClass* FNativeOwnedCreationContext::Resolve(const UE::UAI::ContentDiscovery::FNameSelectionEntry& Selection,
+		FDiagnostic& Error) const
+	{
+		UClass* Class = UE::UAI::ContentDiscovery::ResolveSelectedClass(*Impl->ObjectProperty->PropertyClass.Get(),
+			Selection.Identity, Error);
+		if (!Class) return nullptr;
+		if (!Allows(Class) || Class->HasAnyClassFlags(CLASS_Deprecated | CLASS_NewerVersionExists | CLASS_Hidden)
+			|| FBlueprintSupport::IsClassPlaceholder(Class) || FKismetEditorUtilities::IsClassABlueprintSkeleton(Class))
+		{
+			Error = FDiagnostic::Failure(TEXT("owned_candidate_not_allowed"),
+				TEXT("The selected class is not allowed by the native picker for this owner and property."), TEXT("owned_object_creation"));
+			Error.TargetPath = Selection.Identity;
+			return nullptr;
+		}
+		Impl->LoadedClasses.Emplace(Class);
+		return Class;
+	}
+
 	UObject* FNativeOwnedCreationContext::Create(UClass* Class, FDiagnostic& Error)
 	{
 		if (!Allows(Class))

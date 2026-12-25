@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/HjsonWorkspace/UeAgentKeyedItemAuthoringProjection.h"
 #include "Utilities/UeAgentReadableName.h"
@@ -957,7 +958,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 			const auto Row = MakeShared<FJsonObject>();
 			Row->SetStringField(TEXT("alias"), Alias);
 			for (const auto& Field : Pin->Values)
-				if (Field.Key != TEXT("name") && !IsMachineField(Field.Key))
+				if (Field.Key != TEXT("name") && !IsMachineField(UaiJson::Name(Field.Key)))
 					Row->SetField(Field.Key, Field.Value);
 			Visible.Add(MakeShared<FJsonValueObject>(Row));
 			if (OutAliasBySelector)
@@ -986,7 +987,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 			if (Alias.IsEmpty()) continue;
 			auto Value = MakeShared<FJsonObject>();
 			for (const auto& Field : Default->Values)
-				if (Field.Key != TEXT("pin_name") && !IsMachineField(Field.Key))
+				if (Field.Key != TEXT("pin_name") && !IsMachineField(UaiJson::Name(Field.Key)))
 					Value->SetField(Field.Key, Field.Value);
 			Visible->SetObjectField(Alias, Value);
 		}
@@ -1085,16 +1086,16 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 		}
 
 		OutRow = MakeShared<FJsonObject>();
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : (*Values)->Values)
+		for (const auto& Field : (*Values)->Values)
 		{
 			if (Field.Key == TEXT("graph") && Field.Value.IsValid()
 				&& Field.Value->Type == EJson::Object)
 			{
 				TSharedRef<FJsonObject> VisibleGraph = MakeShared<FJsonObject>();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& GraphField
+				for (const auto& GraphField
 					: Field.Value->AsObject()->Values)
 				{
-					if (!IsMachineField(GraphField.Key))
+					if (!IsMachineField(UaiJson::Name(GraphField.Key)))
 					{
 						VisibleGraph->SetField(GraphField.Key, GraphField.Value);
 					}
@@ -1102,7 +1103,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 				OutRow->SetObjectField(Field.Key, VisibleGraph);
 			}
 			else if (Field.Key != TEXT("nodes") && Field.Key != TEXT("edges")
-				&& !IsMachineField(Field.Key))
+				&& !IsMachineField(UaiJson::Name(Field.Key)))
 			{
 				OutRow->SetField(Field.Key, Field.Value);
 			}
@@ -1119,7 +1120,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 		TMap<FString, FString> AliasByNodeId;
 		TMap<FString, TMap<FString, FString>> PinAliasesByNodeId;
 		TArray<FString> NodeAliases;
-		(*Nodes)->Values.GetKeys(NodeAliases);
+		UaiJson::GetKeys((*Nodes)->Values, NodeAliases);
 		NodeAliases.Sort();
 		for (const FString& Alias : NodeAliases)
 		{
@@ -1145,7 +1146,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 				AliasByNodeId.Add(NodeId, Alias);
 			}
 			TSharedRef<FJsonObject> VisibleSpec = MakeShared<FJsonObject>();
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : (*Spec)->Values)
+			for (const auto& Field : (*Spec)->Values)
 			{
 				if (Field.Key == TEXT("pin_interface") && Field.Value.IsValid()
 					&& Field.Value->Type == EJson::Object)
@@ -1160,7 +1161,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 				}
 				else if (Field.Key != TEXT("pin_interface")
 					&& Field.Key != TEXT("candidate_context")
-					&& !IsMachineField(Field.Key))
+					&& !IsMachineField(UaiJson::Name(Field.Key)))
 				{
 					VisibleSpec->SetField(Field.Key, Field.Value);
 				}
@@ -1199,7 +1200,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 				return Fail(OutError, TEXT("composition_graph_parent_unresolved"),
 					!Spec->HasTypedField<EJson::String>(TEXT("parent")) ? TEXT("Captured parent reference must be a string.") : TEXT("Captured parent reference does not resolve to a node."),
 					UnitId,
-					TEXT("/nodes/") + EscapeJsonPointerSegment(Pair.Key) + TEXT("/parent"),
+					TEXT("/nodes/") + EscapeJsonPointerSegment(UaiJson::Name(Pair.Key)) + TEXT("/parent"),
 					nullptr,
 					nullptr,
 					true);
@@ -1228,7 +1229,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 					return Fail(OutError, TEXT("composition_graph_node_reference_unresolved"),
 						!Reference.Value.IsValid() || Reference.Value->Type != EJson::String ? TEXT("Captured node reference must be a string.") : TEXT("Captured node reference does not resolve to a node."),
 						UnitId,
-						TEXT("/graph/node_references/") + EscapeJsonPointerSegment(Reference.Key),
+						TEXT("/graph/node_references/") + EscapeJsonPointerSegment(UaiJson::Name(Reference.Key)),
 						nullptr,
 						nullptr,
 						true);
@@ -1271,7 +1272,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 				true);
 		}
 		TArray<FString> EdgeKeys;
-		(*Edges)->Values.GetKeys(EdgeKeys);
+		UaiJson::GetKeys((*Edges)->Values, EdgeKeys);
 		EdgeKeys.Sort();
 		TArray<TSharedPtr<FJsonValue>> Connections;
 		auto TryFormatCapturedEndpoint = [&](const FString& NodeId,
@@ -1375,10 +1376,10 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 			if (OutConnectionContext && (*Edge)->TryGetStringField(TEXT("operation"), EdgeOperation)
 				&& EdgeOperation == TEXT("update"))
 				OutConnectionContext->UnchangedConnections.Add(FromEndpoint + TEXT("\n") + ToEndpoint);
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : (*Edge)->Values)
+			for (const auto& Field : (*Edge)->Values)
 			{
 				if (Field.Key != TEXT("from") && Field.Key != TEXT("to")
-					&& !IsMachineField(Field.Key))
+					&& !IsMachineField(UaiJson::Name(Field.Key)))
 				{
 					Connection->SetField(Field.Key, Field.Value);
 				}
@@ -1511,7 +1512,7 @@ bool TryBuildGraphModelNodeAliases(const FAuthoringModel& Model, const FString& 
 				for (const auto& Item : (*Collection)->Values)
 				{
 					if (!Item.Value.IsValid() || Item.Value->Type != EJson::Object) continue;
-					FString Token = Item.Key;
+					FString Token = UaiJson::Name(Item.Key);
 					Token.ReplaceInline(TEXT("~"), TEXT("~0"));
 					Token.ReplaceInline(TEXT("/"), TEXT("~1"));
 					Workspace->AttachInlinePropertySources(UnitId,

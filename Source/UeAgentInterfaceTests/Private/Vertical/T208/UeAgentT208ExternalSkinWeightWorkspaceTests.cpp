@@ -2,7 +2,7 @@
 #include "AssetExportTask.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Animation/Skeleton.h"
-#include "Animation/SkinWeightProfile.h"
+#include "Compatibility/UeAgentSkinWeightProfile.h"
 #include "Rendering/SkeletalMeshModel.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Engine/SkeletalMesh.h"

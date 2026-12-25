@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Sound/SoundClass.h"
 #include "SoundClassGraph/SoundClassGraph.h"
 #include "SoundClassGraph/SoundClassGraphNode.h"
@@ -23,7 +24,7 @@ int32 EditSoundClassField(const TSharedPtr<FJsonObject>& Object, const FString& 
 	int32 Count = 0;
 	for (auto& Field : Object->Values)
 	{
-		if (Field.Key == Name)
+		if (UaiJson::Name(Field.Key) == Name)
 		{
 			if (Field.Value->Type == EJson::Object && Field.Value->AsObject()->HasField(TEXT("value")))
 				Field.Value->AsObject()->SetField(TEXT("value"), Value);

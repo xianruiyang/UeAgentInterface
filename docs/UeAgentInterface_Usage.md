@@ -93,11 +93,42 @@ query/export -> choose one command -> execute -> settle/save -> independent read
 资产使用 CLI 和 SDK 共用的三条合同。
 
 1. 已知 UE 资产可直接 `asset.open(at=...)`。需要定位已有对象、真实关系、填写规则或原生候选时用 `asset.find`，返回的位置可以直接复用。
-2. 新建时在目标目录查询 `want="addable"`，将候选的 `create` 及必需输入交给 `asset.open`。此时只生成草稿。
-3. 编辑返回的绝对 `draft` 目录中的业务文件，调用 `asset.apply(drafts=[draft])` 保存。检查用 `mode="check"`，预览配置可单独选 `scope="preview"`。
+2. 新建时在目标目录查询 `want="addable", template=True`，按实际类型和 `select` 选择模板，将完整的 `create` 和 `needs` 指明的输入交给 `asset.open`。此时只生成草稿。模板列表仅含已接入的工厂，可能有多项。只有未接入工厂命中时，返回空列表和 `pending`，省略 `template` 可浏览完整菜单。
+3. 编辑返回的 `draft` 目录中的业务文件，调用 `asset.apply(drafts=[draft])` 保存。`open`、`find` 和 `apply` 都接受草稿绝对目录或相对于当前 UE 项目的 `tmp/uai-drafts/…`，不以编辑器进程的工作目录为基准。原有文件选择范围、草稿归属和基线检查不变。只检查用 `mode="check"`，预览配置可单独选 `scope="preview"`。
 4. C++ 领域负责原生构造、通知、保存和读回。冲突或失败按结果中的位置和实际包状态继续。机器基线由服务端维护。
 
-蓝图节点和组件的新增候选从图、引脚或 SCS 父组件上的 `asset.find` 取得。复制既有 Niagara 模板并完成编译使用 `niagara.asset.duplicate`。查询独立的原生图结构、属性存在状态或引脚接口使用 `content_graph.compound` 的 `section/options`，返回按节分组的条目。字段选择、状态层与求值边界见 [ContentGraph 查询合同](active/t06_non_hjson_query_migration.md)。
+### 定位、填写与结果
+
+- 从资产或草稿根按业务键、名称或 `where.kind` 找已声明的集合。蓝图支持图、成员、组件及各图节点，材质支持节点或实例参数，Niagara 支持发射器、阶段、模块、渲染器及绑定，表按 `row` 找行。查分组属性用 `where={"kind":"field","category":"分组名"}`，可省略类别。关卡从根或 `level.hjson` 按实例名或标签跨分片查找，也可用 `where={"kind":"actor"}` 列举。
+- 已声明节点集合的图可用 `where={"kind":"pin"}` 直接查输入、输出引脚。按名称查询未命中对象和字段时也会查这些引脚。取 `at.file`、`at.key` 区分所属图和节点，数组下标保持数字类型。只检索草稿或 UE 对应视图实际列出的通道。未要求布局时新节点可省略坐标，保留已有节点的位置。
+- 带搜索词的同名引脚在同一文件的当前结果页内有不同上游来源时，可附 `via`。其中键是同节点上的一个输入，值是它直接相连的上游节点键。只选各项都有单一来源且能区分最多上游的一项。它只是定位线索，不代替完整连线，不保证全局唯一。没有可区分的输入时不附带。
+- 集合可声明来源资产字段，例如 Niagara 发射器的 `source` 和模块的 `script`。来源资产名或完整对象路径命中时，`source_name` 给出来源名，`at.key` 仍指向本地实例。显式子文件和键限定查询范围，任意文本值和引用关系另查。
+- 同名项按返回的 `at.file` 和 `at.key` 区分，可直接传命中项继续查。默认读已打开的草稿，未提交变化可带 `edit`。显式 `source="ue"` 读取当前对象。选用 `want="addable", template=True` 在实际图、引脚、父组件或集合取候选，把 `entry` 合入 `into` 指定的集合。候选名称按查询来源避开已占用的键，查询不预留名字。在同一批添加多个对象时，按草稿中已有的键消歧并同步引用。
+- 空列表先看 `miss.reason`。需要选择所属对象时，取 `choices[].at` 直接查候选，或在 `choices[].find_owner_at` 查已有对象后把选中的命中传给 `addable`。范围过窄可用 `wider_at`，页码超出时看 `last_page`，分类或类型过滤可核对 `seen_kinds`。缺少查询能力、`pending` 或 `unexamined` 表示还没有该范围的结论。
+- 首次保存蓝图前可从根、`members` 或 `graphs` 查 `want="addable", template=true`。变量写 `kind`，新图采用候选提供的 `document`。函数入口由 UE 创建，首个执行输入的 `from` 引用该函数键及 `then` 引脚。在新图的节点集合和父组件处分别查询候选。成员、组件、节点和连线可同次提交。声明有误时仍可查声明规则，实际提交会按文件和键报告错误。
+- UE 5.9 中，未绑定引脚的蓝图节点模板查找可识别省略空格的原生显示名。能确认唯一的静态函数库动作时只构造匹配项，返回的候选和 HJSON 仍用原生公开名称。存在命名冲突、额外选择条件或上下文依赖时沿用原生查找和消歧。宽泛浏览、按引脚查找和按已有候选提交的语义保持不变。
+- 对实际字段查 `want="rules"`，用 `source="draft"` 看拟编辑值，`source="ue"` 读当前对象。类型、枚举、容器元素、对象类、界面提示和硬边界按原生声明及当前实例取得。界面提示不构成硬边界。`condition` 和 `depends_on` 说明条件与控制值，`enabled` 和 `editable` 的含义分别是当前是否启用、草稿是否可写。按意图在同一批次提交开关和受控值，UAI 按依赖重新查询。对 Niagara 还要区分栈内覆盖、启用、绑定和继承。
+- `asset.apply` 先看 `status`、`issues` 和 `warnings`。出错时按 `at`、行列和原生校验提供的 `expected`、`actual`、`choices`、`fix` 修改草稿。大值可能只返回类型。保留用户选择，不自动改写或放宽校验。
+- 按包核对 `readback[]` 的 `state`。有实际编辑时，`edits` 是有效修改项数，`observed` 最多列出三个从提交后原生读回中确认的地址，含短值、类型或确认缺失的 `absent`。缺项或仅有类型时按需单查。条件字段看 `effects`，`expected` 是预期，`saved` 是已存值。即使已存，`enabled=false` 时仍可能由上游决定，核对 `effective_source`。
+- 这些地址涉及已有图时，`graphs[文件名]` 可提供原生读回的 `nodes`、`links` 和 `same_ids`。前两项统计节点及输入端连线。最后一项对照草稿打开基线和保存后的整张图，只有全部节点的键与唯一有效 GUID 一一对应且未改变时为 true。未绑定、重复、无效标识或缺乏基线时不推断，字段缺失不代表通过。连线端点及业务值另行核对。
+- 重开旧稿时只合并有依据的作者差量。字段移除、类型、条件、来源、单位改变且无法安全合并时，保留意图并按具体定位处理。显式选择解决冲突时以本次 `current` 为准，原生值又改变则重新确认。预览配置独立应用，截图不提交草稿。
+
+### 保存后的编译状态
+
+对实际写入的蓝图、Control Rig、材质及 Niagara，按 `readback[].asset` 匹配包，读取 `result.compile_status`。在同批写入结束时解析资产并读取原生状态，不额外发起编译。只检查、未改动、仅预览及缺少读回字段都不能据此判断编译成功。部分保存时按已写入的包分别核对。独立的 `niagara.compile_refresh_settle` 在结果根返回同名字段。
+
+| 状态 | 含义 |
+| --- | --- |
+| `up_to_date` / `up_to_date_with_warnings` | 受检范围已通过 / 通过但有警告 |
+| `pending` / `being_created` / `stale` / `dirty` | 仍在处理或当前状态未更新 |
+| `error` / `unknown` / `unavailable` | 原生错误、状态未知或没有可读取的资源 |
+| `inherited` / `not_applicable` | 材质实例借用父级资源，或定义本身不持有独立的编译结果 |
+
+材质只检查当前活跃平台的资源。Niagara 系统的 `compile_scripts` 是受检脚本数，包含系统及启用发射器的可编译脚本。独立发射器在临时系统中的编译不能证明各使用方已经更新。需要原生错误、警告与观察范围时查 `content_graph.diagnostics`。
+
+### 原生对象与版本
+
+5.9 的 Control Rig 由实际工厂及对象类型区分旧蓝图、独立运行资产和编辑对象。StateTree 函数使用候选给出的输出名和绑定位置，SmartObject 按根或槽位提供不同模板。复制既有 Niagara 模板并完成编译使用 `niagara.asset.duplicate`。查询独立的原生图结构、属性存在状态或引脚接口使用 `content_graph.compound` 的 `section/options`，返回按节分组的条目。查询已加载对象或可加载资产来源时向 `reference.origin_resolve` 提供 `target.source="ue_object"` 和 `target.full_name`。字段选择和状态层见 [ContentGraph 查询合同](active/t06_non_hjson_query_migration.md)，引擎支持范围见[原生模块说明](../EnginePatches/README.md)。
 
 已有旧格式目录、项目设置和显式外部文件输入继续使用各自的 workspace handle，其布局和恢复规则见下列分册。
 

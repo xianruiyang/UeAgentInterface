@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Input/UeAgentPhysicalLoads.h"
+#include "UeAgentJsonFields.h"
 #include "Algo/BinarySearch.h"
 #include "Dom/JsonObject.h"
 
@@ -180,10 +181,11 @@ bool FLoadProgram::Bind(FScene& Scene)
 	auto Edge=[&](FRational T) { if (T>Begin && T<End) Edges.Add(T); };
 	for (const auto& K:(*Fields)->Values)
 	{
+		const FString& KFieldName = UaiJson::Name(K.Key);
 		const TSharedPtr<FJsonObject>* Spec=nullptr;
-		if (!K.Value->TryGetObject(Spec)) return Scene.Bad(K.Key,TEXT("fields"),TEXT("Expected a source definition."));
+		if (!K.Value->TryGetObject(Spec)) return Scene.Bad(KFieldName,TEXT("fields"),TEXT("Expected a source definition."));
 		auto& S=Sources.AddDefaulted_GetRef();
-		S.Name=K.Key;
+		S.Name=KFieldName;
 		if (!Loads::ParseSource(Scene,S,**Spec)) return false;
 		Edge(S.Begin);
 		if (S.Kind!=ELoadType::Impulse) Edge(S.End);

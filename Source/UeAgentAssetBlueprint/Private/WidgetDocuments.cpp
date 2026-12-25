@@ -1,4 +1,7 @@
 #include "BlueprintDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "UeAgentEditDiscovery.h"
+#include "UeAgentJsonFields.h"
 #include "Animation/WidgetAnimation.h"
 #include "Blueprint/WidgetTree.h"
 #include "Components/PanelSlot.h"
@@ -8,6 +11,7 @@
 #include "Core/ContentDiscovery/UeAgentDraftCandidateSelector.h"
 #include "Domains/UMG/Authoring/UeAgentUmgAnimationState.h"
 #include "Domains/UMG/Authoring/UeAgentUmgAuthoringState.h"
+#include "Misc/ScopeExit.h"
 #include "QueryOwners/UmgWidget/UeAgentUmgWidgetQueryOwner.h"
 #include "WidgetBlueprint.h"
 #include "UObject/Package.h"
@@ -27,7 +31,7 @@ bool PutFields(UObject& Owner, const FObject& Row, FIssue& Issue)
 {
 	FObject Values, Definitions;
 	Contract::FDiagnostic Cause;
-	if (!Composition::HjsonImport::CaptureReflectedObjectRecord(Owner,FieldsFor(Owner),Values,Definitions,Cause)) return Error(Issue,Cause.Code,Cause.PublicMessage);
+	if (!Composition::HjsonImport::CaptureReflectedObjectRecord(Owner,FieldsFor(Owner),Values,Definitions,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 	Row->SetObjectField(TEXT("properties"), Values);
 	return true;
 }
@@ -60,7 +64,7 @@ bool SetWidgetField(UObject& Object, const FObject& Record, const TArray<FString
 	TArray<FValue> Values;
 	if (Record->TryGetArrayField(TEXT("properties"),Prior)) Values=*Prior;
 	Contract::FDiagnostic Cause;
-	if (!Composition::HjsonImport::ProjectObjectFieldEdit(Object,Path[1],Path[0],Value,FieldsFor(Object),Values,Cause)) return Error(Issue,Cause.Code,Cause.PublicMessage);
+	if (!Composition::HjsonImport::ProjectObjectFieldEdit(Object,Path[1],Path[0],Value,FieldsFor(Object),Values,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 	Record->SetArrayField(TEXT("properties"),Values);
 	return true;
 }
@@ -74,7 +78,7 @@ bool PutNewProperties(UObject& Object, const FObject& Authored, const FObject& R
 		{
 			const FObject* Row=nullptr;
 			if (!Field.Value->TryGetObject(Row)) return Error(Issue,TEXT("widget_property_invalid"),TEXT("A property must contain its typed value."));
-			if (!SetWidgetField(Object,Record,{Category.Key,Field.Key,TEXT("value")},(*Row)->TryGetField(TEXT("value")),Issue)) return false;
+			if (!SetWidgetField(Object,Record,{UaiJson::Name(Category.Key),UaiJson::Name(Field.Key),TEXT("value")},(*Row)->TryGetField(TEXT("value")),Issue)) return false;
 		}
 	}
 	return true;
@@ -115,44 +119,55 @@ bool ReadWidgets(UWidgetBlueprint& BP,const FTarget& Target,IShardWriter& Writer
 		if (!Animation) continue;
 		FObject Scene;
 		Contract::FDiagnostic Cause;
-		if (!UeAgentUmgAuthoring::TryReadAnimationState(*Animation,Target.Package,Scene,Cause)) return Error(Issue,Cause.Code,Cause.PublicMessage);
+		if (!UeAgentUmgAuthoring::TryReadAnimationState(*Animation,Target.Package,Scene,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 		Animations->SetObjectField(Animation->GetName(),Scene);
 	}
 	Document->SetObjectField(TEXT("bindings"),Bindings);
 	Document->SetObjectField(TEXT("animations"),Animations);
 	return Writer.Put(Widgets,Document,Target.Create ? nullptr : TSharedPtr<FJsonObject>(Ids),Issue);
 }
-bool WidgetChoices(UWidgetBlueprint& BP,const FJsonObject& Request,FObject& Out,FIssue& Issue)
+bool WidgetChoices(UWidgetBlueprint& BP,const FJsonObject& Request,FObject& Out,FIssue& Issue,const FJsonObject* Draft)
 {
 	using namespace QueryOwners::UmgWidget;
 	FUmgWidgetCandidateQueryResult Catalog;
 	Contract::FDiagnostic Cause;
-	if (!TryQueryUmgWidgetCandidates(BP,{},Catalog,Cause)) return Error(Issue,Cause.Code,Cause.PublicMessage);
+	if (!TryQueryUmgWidgetCandidates(BP,{},Catalog,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 	TArray<ContentDiscovery::FNameSelectionEntry> Choices;
 	for (const auto& Widget:Catalog.Candidates) Choices.Add({Widget.Name,Widget.Id,Widget.SelectionFields});
 	FString Search=String(Request,TEXT("text"));
 	bool Template=false;Request.TryGetBoolField(TEXT("template"),Template);
+	TSet<FName> Proposed;
+	const FObject* Existing=nullptr;
+	if (Template && Draft && Draft->TryGetObjectField(TEXT("widgets"),Existing))
+		for (const auto& Pair : (*Existing)->Values)
+		{
+			Proposed.Add(FName(*Pair.Key));
+			FString Label;
+			if (Pair.Value->Type==EJson::Object && Pair.Value->AsObject()->TryGetStringField(TEXT("name"),Label))
+				Proposed.Add(FName(*Label));
+		}
 	TArray<FValue> Result;
 	for (int32 I=0;I<Catalog.Candidates.Num();++I)
 	{
 		const auto& Widget=Catalog.Candidates[I];
 		if (!Widget.bSupported || (!Widget.Name.Contains(Search) && !Widget.Label.Contains(Search) && !Widget.ClassPath.Contains(Search))) continue;
 		FObject Selector;
-		if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Selector,Cause)) return Error(Issue,Cause.Code,Cause.PublicMessage);
+		if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Selector,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 		FObject Item=Selector;
 		if (Template)
 		{
-			FString Name=FSoftClassPath(Widget.ClassPath).GetAssetName();
-			const FString Base=Name;
-			for (int32 Index=2;BP.WidgetTree->FindWidget(FName(*Name));++Index) Name=Base+FString::FromInt(Index);
-			auto Row=MakeShared<FJsonObject>(), Recipe=MakeShared<FJsonObject>();
+			const FString Name=AssetEdit::AvailableKey(FSoftClassPath(Widget.ClassPath).GetAssetName(),{},[&](const FString& Id)
+			{
+				const FName Key(*Id);
+				return Proposed.Contains(Key) || BP.WidgetTree->FindWidget(Key)!=nullptr;
+			});
+			auto Row=MakeShared<FJsonObject>();
 			Row->SetObjectField(TEXT("candidate"),Selector); Row->SetStringField(TEXT("name"),Name);
 			if (UWidget* Root=BP.WidgetTree->RootWidget) Row->SetStringField(TEXT("parent"),Root->GetName());
-			Recipe->SetObjectField(Name,Row);
 			Item=MakeShared<FJsonObject>();
-			Item->SetObjectField(TEXT("entry"),Recipe);
 			const FObject* At=nullptr;
-			if (Request.TryGetObjectField(TEXT("at"),At)) Item->SetObjectField(TEXT("into"),*At);
+			Request.TryGetObjectField(TEXT("at"),At);
+			AssetEdit::SetCandidateEntry(*Item,At ? *At : nullptr,Name,Row);
 		}
 		Result.Add(MakeShared<FJsonValueObject>(Item));
 	}
@@ -164,7 +179,16 @@ bool PrepareWidgetEdits(UWidgetBlueprint& BP,const TArray<FDocumentEdit>& Edits,
 	for (const auto& Edit:Edits)
 	{
 		if (Edit.File!=Widgets) continue;
-		Issue.File=Widgets; Issue.Key=Edit.Key;
+		// Native field conversion can replace the diagnostic. Attach the
+		// selected widget path to the failure, not to a previous successful row.
+		ON_SCOPE_EXIT
+		{
+			if (!Issue.Code.IsEmpty())
+			{
+				Issue.File = Widgets;
+				if (Issue.Key.IsEmpty()) Issue.Key = Edit.Key;
+			}
+		};
 		const auto& Key=Edit.Key;
 		if (Key.Num()<2) return Error(Issue,TEXT("widget_member_required"),TEXT("Select a named widget, binding or animation."));
 		const FString& Name=Key[1];
@@ -179,7 +203,9 @@ bool PrepareWidgetEdits(UWidgetBlueprint& BP,const TArray<FDocumentEdit>& Edits,
 				if (IsRemoved(Edit.Desired)) {Row->SetStringField(TEXT("operation"),TEXT("remove"));continue;}
 				const FObject* Input=nullptr;
 				if (!Edit.Desired->TryGetObject(Input)) return Error(Issue,TEXT("widget_record_required"),TEXT("A new widget requires a native class or palette candidate."));
-				Row->Values=(*Input)->Values;
+				auto Declaration=*Input;
+				if (!AssetEdit::NormalizeCandidateChoice(Declaration,Issue)) return false;
+				Row->Values=Declaration->Values;
 				Row->SetStringField(TEXT("operation"),Widget ? TEXT("update") : TEXT("create"));
 				if (!Row->HasField(TEXT("name"))) Row->SetStringField(TEXT("name"),Name);
 				const FObject* Properties=nullptr;
@@ -218,7 +244,7 @@ bool PrepareWidgetEdits(UWidgetBlueprint& BP,const TArray<FDocumentEdit>& Edits,
 				{
 					FObject Original;
 					Contract::FDiagnostic Cause;
-					if (!UeAgentUmgAuthoring::TryReadAnimationState(*Anim,BP.GetOutermost()->GetName(),Original,Cause)) return Error(Issue,Cause.Code,Cause.PublicMessage);
+					if (!UeAgentUmgAuthoring::TryReadAnimationState(*Anim,BP.GetOutermost()->GetName(),Original,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 					Row->Values=Original->Values; break;
 				}
 			}

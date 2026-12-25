@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/PCG/Authoring/UeAgentPCGAuthoringApplyProvider.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Dom/JsonObject.h"
@@ -139,17 +140,18 @@ bool ValidateExtensionFields(const TSharedPtr<const FJsonObject> &Extension,
   OutError.Reset();
   if (!Extension.IsValid())
     return true;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Field :
+  for (const auto& Field :
        Extension->Values) {
+    const FString& FieldName = UaiJson::Name(Field.Key);
     if (Field.Key != TEXT("graph") && Field.Key != TEXT("replace_nodes") &&
         Field.Key != TEXT("compile") && Field.Key != TEXT("save") &&
         Field.Key != TEXT("preserve_existing_nodes")) {
       OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("pcg_provider_extension_unknown_field"),
           TEXT("The PCG provider extension contains an unsupported field."), TEXT("authoring_apply"));
-      OutError.PropertyPath = Field.Key;
-      OutError.ActualValue = MakeShared<FJsonValueString>(Field.Key);
+      OutError.PropertyPath = FieldName;
+      OutError.ActualValue = MakeShared<FJsonValueString>(FieldName);
       OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("graph, replace_nodes, preserve_existing_nodes, compile or save"));
-      UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Extension, Field.Key);
+      UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Extension, FieldName);
       return false;
     }
   }
@@ -165,7 +167,7 @@ bool GraphDocumentHasNodeProperties(
       !Document->TryGetObjectField(TEXT("nodes"), Nodes) || !Nodes ||
       !Nodes->IsValid())
     return false;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : (*Nodes)->Values) {
+  for (const auto& Pair : (*Nodes)->Values) {
     const TSharedPtr<FJsonObject> Node =
         Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
     const TArray<TSharedPtr<FJsonValue>> *Properties = nullptr;

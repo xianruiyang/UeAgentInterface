@@ -1,4 +1,5 @@
 #include "DomainAdapters/EditorProjectSimpleEffect/UeAgentEditorProjectSimpleEffectCapabilities.h"
+#include "UeAgentJsonFields.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 
 #include "Core/Contract/UeAgentContractJson.h"
@@ -815,11 +816,12 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 					PayloadKind(Value), MakeShared<FJsonValueString>(TEXT("object"))));
 			for (const auto& Pair : Value->AsObject()->Values)
 			{
-				const FString EntryPath = Path + TEXT("/") + PayloadPointerPart(Pair.Key);
-				if (!IsSafeText(Pair.Key))
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				const FString EntryPath = Path + TEXT("/") + PayloadPointerPart(PairName);
+				if (!IsSafeText(PairName))
 					return Fail(OutError, CapsValueFailure(TEXT("editor_project_config_entry_invalid"),
 						TEXT("Configuration keys must be non-empty, trimmed and contain no line breaks."), EntryPath,
-						MakeShared<FJsonValueString>(Pair.Key), MakeShared<FJsonValueString>(TEXT("non-empty trimmed single-line key"))));
+						MakeShared<FJsonValueString>(PairName), MakeShared<FJsonValueString>(TEXT("non-empty trimmed single-line key"))));
 				if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::String)
 					return Fail(OutError, CapsValueFailure(TEXT("editor_project_config_entry_invalid"),
 						TEXT("Each configuration entry value must be a string."), EntryPath,
@@ -1019,11 +1021,12 @@ namespace UE::UAI::DomainAdapters::EditorProjectSimpleEffect
 				{
 					for (const auto& Pair : (*Metadata)->Values)
 					{
-						const FString MetadataPath = ItemPath + TEXT("/metadata/") + PayloadPointerPart(Pair.Key);
-						if (!IsSafeText(Pair.Key))
+						const FString& PairName = UaiJson::Name(Pair.Key);
+						const FString MetadataPath = ItemPath + TEXT("/metadata/") + PayloadPointerPart(PairName);
+						if (!IsSafeText(PairName))
 							return Fail(OutError, CapsValueFailure(TEXT("editor_project_string_table_metadata_invalid"),
 								TEXT("String table metadata names must be non-empty, trimmed and contain no line breaks."), MetadataPath,
-								MakeShared<FJsonValueString>(Pair.Key), MakeShared<FJsonValueString>(TEXT("non-empty trimmed single-line name"))));
+								MakeShared<FJsonValueString>(PairName), MakeShared<FJsonValueString>(TEXT("non-empty trimmed single-line name"))));
 						if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::String)
 							return Fail(OutError, CapsValueFailure(TEXT("editor_project_string_table_metadata_invalid"),
 								TEXT("String table metadata values must be strings."), MetadataPath,

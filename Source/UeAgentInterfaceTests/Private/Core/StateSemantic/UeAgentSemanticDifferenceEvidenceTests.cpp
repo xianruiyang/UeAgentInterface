@@ -361,7 +361,7 @@ namespace
 			{
 				return false;
 			}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field :
+			for (const auto& Field :
 				ExpectedObject->Values)
 			{
 				const FUeAgentCanonicalValueRef* ActualField =
@@ -494,7 +494,7 @@ namespace
 		{
 			return false;
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& KindRow :
+		for (const auto& KindRow :
 			Case->GetObjectField(TEXT("expected_kinds"))->Values)
 		{
 			const FUeAgentCanonicalValuePtr At =

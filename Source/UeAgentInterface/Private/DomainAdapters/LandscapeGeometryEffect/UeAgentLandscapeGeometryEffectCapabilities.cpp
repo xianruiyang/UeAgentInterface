@@ -1,4 +1,5 @@
 #include "DomainAdapters/LandscapeGeometryEffect/UeAgentLandscapeGeometryEffectCapabilities.h"
+#include "UeAgentJsonFields.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 
 #include "Core/Contract/UeAgentContractJson.h"
@@ -94,7 +95,7 @@ namespace UE::UAI::DomainAdapters::LandscapeGeometryEffect
 
 		TSharedPtr<FJsonValue> JsonField(const TSharedPtr<FJsonObject>& Object, const FString& Field)
 		{
-			const auto* Value = Object.IsValid() ? Object->Values.Find(Field) : nullptr;
+			const auto* Value = Object.IsValid() ? UaiJson::Find(Object->Values, Field) : nullptr;
 			return Value ? *Value : nullptr;
 		}
 

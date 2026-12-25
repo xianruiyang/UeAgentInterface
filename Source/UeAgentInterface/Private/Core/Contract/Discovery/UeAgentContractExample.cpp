@@ -1,4 +1,5 @@
 #include "Core/Contract/Discovery/UeAgentContractExample.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -130,7 +131,7 @@ namespace UE::UAI::Contract
 					TEXT("Automatic example generation does not support allOf composition."), ChildPath(SchemaPath, TEXT("allOf")));
 			}
 			if (const TSharedPtr<FJsonValue>* Constant =
-				Schema->Values.Find(TEXT("const")))
+				UaiJson::Find(Schema->Values, TEXT("const")))
 			{
 				OutValue = *Constant;
 				return OutValue.IsValid() || Fail(OutError, TEXT("contract_example_value_invalid"),
@@ -383,7 +384,7 @@ namespace UE::UAI::Contract
 			case EJson::Object:
 			{
 				TArray<FString> Keys;
-				Value->AsObject()->Values.GetKeys(Keys);
+				UaiJson::GetKeys(Value->AsObject()->Values, Keys);
 				Keys.Sort();
 				TArray<FString> Fields;
 				for (const FString& Key : Keys)
@@ -395,7 +396,7 @@ namespace UE::UAI::Contract
 							KeyLiteral,
 							OutError)
 						|| !TryPythonLiteral(
-							Value->AsObject()->Values[Key],
+							UaiJson::FindChecked(Value->AsObject()->Values, Key),
 							Literal,
 							OutError))
 					{
@@ -442,10 +443,24 @@ namespace UE::UAI::Contract
 			if (OutError.Stage.IsEmpty()) OutError.Stage = TEXT("contract_example");
 			return false;
 		}
+		return TryFormatContractExample(Schema, FUeAgentContractValue(MoveTemp(CandidateJson)),
+			OutCanonicalInstance, OutPythonLiteral, OutError);
+	}
+
+	bool TryFormatContractExample(
+		const FUeAgentContractSchema& Schema,
+		FUeAgentContractValue Candidate,
+		FUeAgentContractValue& OutCanonicalInstance,
+		FString& OutPythonLiteral,
+		UE::UAI::Contract::FDiagnostic& OutError)
+	{
+		OutCanonicalInstance = FUeAgentContractValue(FString());
+		OutPythonLiteral.Reset();
+		OutError.Reset();
 		TOptional<FUeAgentContractValue> Canonical;
 		FUeAgentContractSchemaError ValidationError;
 		if (!Schema.TryValidateAndCanonicalize(
-				FUeAgentContractValue(MoveTemp(CandidateJson)),
+				MoveTemp(Candidate),
 				[](
 					const int64,
 					const FString&,

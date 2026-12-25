@@ -214,7 +214,7 @@ bool StageConfigSection(const FConfigFile& Config, const FString& Section,
 	FConfigFile Staged(Config);
 	// An empty removed section must still be selected so UpdateSections removes
 	// its old text instead of silently preserving the old keys.
-	Staged.FindOrAddSection(Section);
+	Staged.FindOrAddConfigSection(Section);
 	TSet<FString> ChangedSections;
 	ChangedSections.Add(Section);
 	return StageMergedSections(Staged, ChangedSections, Existing, StagingPath, Error);

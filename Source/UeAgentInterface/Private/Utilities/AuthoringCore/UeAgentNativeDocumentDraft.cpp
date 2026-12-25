@@ -1,4 +1,5 @@
 #include "Utilities/AuthoringCore/UeAgentNativeDocumentDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "AssetToolsModule.h"
 #include "Core/HjsonWorkspace/UeAgentDraftServices.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
@@ -98,6 +99,7 @@ bool FNativeDocumentDraft::QueryWithRootProperties(const FTarget& Target, const 
 	// A live field query needs the domain's filtered root properties, never the
 	// animation samples, stage graph or rig hierarchy. Keep draft values local.
 	FJsonObject Live;
+	UObject* RuleOwner = nullptr;
 	TSharedPtr<IDraftDeclaration> Seed;
 	if (!Draft)
 	{
@@ -108,6 +110,7 @@ bool FNativeDocumentDraft::QueryWithRootProperties(const FTarget& Target, const 
 			return IDocumentProvider::Query(Target, Request, Key, Draft, Out, Issue);
 		auto* Object = Native(Target, Seed, Issue);
 		if (!Object || !CaptureRootProperties(*Object, Live, Policy, Issue)) return false;
+		RuleOwner = Object;
 		Draft = &Live;
 	}
 	if (!IDocumentProvider::Query(Target, Request, Key, Draft, Out, Issue)) return false;
@@ -125,7 +128,10 @@ bool FNativeDocumentDraft::QueryWithRootProperties(const FTarget& Target, const 
 	}
 	const bool bEditable = UeAgentAuthoringReflection::IsEditableDeclaration(Field, AssetClass)
 		|| (Policy.AuthorizeProperty && Policy.AuthorizeProperty(Field));
-	auto Rule = ReflectedFieldRule(*Field, *Row, bEditable);
+	const TSharedPtr<FJsonObject>* Groups = nullptr;
+	Draft->TryGetObjectField(TEXT("properties"), Groups);
+	auto Rule = ReflectedFieldRule(*Field, *Row, bEditable,
+		{AssetClass, Groups ? Groups->Get() : nullptr, RuleOwner, &Request, &Key, !RuleOwner});
 	// Preserve the public HJSON spelling, including collisions in definition names.
 	for (const TCHAR* Name : {TEXT("type"), TEXT("definition")})
 		if (const auto Value = Row->TryGetField(Name)) Rule->SetField(Name, Value);
@@ -140,9 +146,7 @@ bool FNativeDocumentDraft::CaptureRootProperties(UObject& Object, FJsonObject& D
 	TSharedPtr<FJsonObject> Properties, Definitions;
 	if (!Composition::HjsonImport::CaptureReflectedObjectRecord(Object, Policy, Properties, Definitions, Error))
 	{
-		Issue.Code = Error.Code;
-		Issue.Message = Error.PublicMessage;
-		return false;
+		return NativeDraftError(Issue, Error);
 	}
 	Document.SetObjectField(TEXT("properties"), Properties);
 	return true;
@@ -172,8 +176,8 @@ bool FNativeDocumentDraft::CollectRootPropertyEdits(UObject& Object, const TShar
 		if (!Composition::HjsonImport::ProjectObjectFieldEdit(Object, Key[2], Key[1], ReadDraftValue(Edited, Path),
 			Policy, Changes, Error))
 		{
-			Issue = {Error.Code, Error.PublicMessage, Key};
-			return false;
+			Issue.Key = Key;
+			return NativeDraftError(Issue, Error);
 		}
 	}
 	Edited->RemoveField(TEXT("properties"));
@@ -188,18 +192,23 @@ bool FNativeDocumentDraft::PrepareEdits(const FTarget& Target, const TArray<FDoc
 	if (!Object || !Read(*Object, Target, Document, Issue)) return false;
 	for (const auto& Edit : Edits)
 	{
-		Issue.File = Edit.File;
-		Issue.Key = Edit.Key;
 		if (Edit.File != File || Edit.Key.IsEmpty())
 		{
+			Issue.File = Edit.File;
+			Issue.Key = Edit.Key;
 			Issue.Code = TEXT("invalid_document_address");
 			Issue.Message = TEXT("Select a field in the native authoring document.");
 			return false;
 		}
 		WriteDraftValue(Document, Edit.Key, Edit.Desired);
 	}
-		if (Plan(*Object, Target, Document.ToSharedRef(), Edits, Out, Issue)) return true;
-		if (Issue.File.IsEmpty()) Issue.File = File;
-		return false;
+	// Preparation concerns the whole document. Only the provider can attribute
+	// an aggregated failure to a specific edit when there are multiple changes.
+	Issue.File = File;
+	if (Edits.Num() == 1) Issue.Key = Edits[0].Key;
+	else Issue.Key.Reset();
+	if (Plan(*Object, Target, Document.ToSharedRef(), Edits, Out, Issue)) return true;
+	if (Issue.File.IsEmpty()) Issue.File = File;
+	return false;
 }
 }

@@ -18,6 +18,8 @@ namespace UeAgentSmartObjectAuthoring
 	// Root, slot and new-item defaults share the native condition compilation boundary.
 	bool InitializeConditionQuery(FWorldConditionQueryDefinition& Query, const UObject& Owner,
 		const FString& PropertyPath, UE::UAI::Contract::FDiagnostic& OutError);
+	bool BuildDraftDefinitionItem(USmartObjectDefinition& Asset, const FString& Key, const TSharedPtr<FJsonObject>& Source, const FGuid& Slot,
+		TSharedPtr<FJsonObject>& Item, UE::UAI::Contract::FDiagnostic& Error);
 	UEAGENTINTERFACE_API bool BuildDefinitionItemDefaults(USmartObjectDefinition& Context,
 		const FString& Label, const FString& Kind, UStruct* Type, TSharedPtr<FJsonObject>& OutItem,
 		UE::UAI::Contract::FDiagnostic& OutError, const TSharedPtr<FJsonObject>& InitialCategories = nullptr,

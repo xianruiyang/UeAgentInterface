@@ -3,6 +3,7 @@
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentBrushBuilderActorFactory.h"
 
 #include "AssetRegistry/AssetData.h"
+#include "Builders/CubeBuilder.h"
 #include "Components/BrushComponent.h"
 #include "Dom/JsonValue.h"
 #include "Editor.h"
@@ -12,6 +13,7 @@
 #include "Model.h"
 #include "Engine/Polys.h"
 #include "Engine/World.h"
+#include "GameFramework/Volume.h"
 #include "Materials/Material.h"
 #include "Misc/ScopeExit.h"
 #include "RenderingThread.h"
@@ -27,7 +29,10 @@ UUeAgentBrushBuilderActorFactory::UUeAgentBrushBuilderActorFactory()
 
 bool UUeAgentBrushBuilderActorFactory::CanCreateActorFrom(const FAssetData& AssetData, FText& OutErrorMsg)
 {
-	const UClass* BuilderClass = Cast<UClass>(AssetData.GetAsset());
+	// The placement subsystem probes every factory, including this one, with
+	// arbitrary assets. A builder has to be a class, not an instance asset.
+	const UClass* BuilderClass = AssetData.IsValid() && AssetData.IsInstanceOf(UClass::StaticClass())
+		? Cast<UClass>(AssetData.GetAsset()) : nullptr;
 	if (!BuilderClass || !BuilderClass->IsChildOf(UBrushBuilder::StaticClass())
 		|| BuilderClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
 	{
@@ -50,7 +55,9 @@ AActor* UUeAgentBrushBuilderActorFactory::SpawnActor(UObject* Asset, ULevel* Lev
 			TEXT("Native brush placement requires an Editor, target level and brush-builder class."), TEXT("candidate_apply"));
 		return nullptr;
 	}
-	ABrush* Brush = Cast<ABrush>(Super::SpawnActor(Asset, Level, Transform, SpawnParameters));
+	FActorSpawnParameters BrushParameters(SpawnParameters);
+	if (PlacementGuid.IsValid()) BrushParameters.OverrideActorGuid = PlacementGuid;
+	ABrush* Brush = Cast<ABrush>(Super::SpawnActor(Asset, Level, Transform, BrushParameters));
 	if (!Brush)
 	{
 		CreationDiagnostic = UE::UAI::Contract::FDiagnostic::Failure(
@@ -95,6 +102,29 @@ AActor* UUeAgentBrushBuilderActorFactory::SpawnActor(UObject* Asset, ULevel* Lev
 	Brush->Brush->BuildBound();
 	Brush->ReregisterAllComponents();
 	return Brush;
+}
+
+bool UUeAgentBrushBuilderActorFactory::InitializeClassVolume(AVolume& Volume)
+{
+	// Class placement bypasses UActorFactoryBoxVolume::PostSpawnActor. Size and
+	// navigation notifications cannot give an empty brush any geometry.
+	if (Volume.Brush || (Volume.GetBrushComponent() && Volume.GetBrushComponent()->Brush))
+	{
+		return true;
+	}
+	if (!Volume.GetBrushComponent()) return false;
+	UCubeBuilder* Builder = NewObject<UCubeBuilder>(GetTransientPackage(), NAME_None, RF_Transactional);
+	if (!Builder) return false;
+	const FTransform Transform = Volume.GetActorTransform();
+	const bool bWasHidden = Volume.IsHidden();
+	const FVector Pivot = GEditor ? GEditor->GetPivotLocation() : FVector::ZeroVector;
+	ON_SCOPE_EXIT { if (GEditor) GEditor->SetPivot(Pivot, false, true); };
+	UActorFactory::CreateBrushForVolumeActor(&Volume, Builder);
+	// The editor builder can snap, reveal and move the work brush.
+	Volume.SetActorTransform(Transform, false, nullptr, ETeleportType::TeleportPhysics);
+	Volume.SetActorHiddenInGame(bWasHidden);
+	return Volume.Brush && Volume.Brush->Polys && !Volume.Brush->Polys->Element.IsEmpty()
+		&& Volume.GetBrushComponent()->Brush == Volume.Brush;
 }
 
 bool UUeAgentBrushBuilderActorFactory::SettleLevel(ULevel& Level,

@@ -1,4 +1,5 @@
 #include "Domains/Material/Authoring/UeAgentMaterialInstanceAuthoring.h"
+#include "Misc/EngineVersionComparison.h"
 
 #include "DomainAdapters/MaterialNiagaraGraph/UeAgentMaterialNiagaraGraphNativeHook.h"
 #include "Dom/JsonObject.h"
@@ -583,6 +584,7 @@ namespace UeAgentMaterialAuthoring
 			|| !CaptureValue(Owner, Layers, TEXT("Blends"), BlendValues, Definition, OutError)) return false;
 		TArray<TSharedPtr<FJsonValue>> Rows;
 		TArray<int32> Order;
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 		TMap<int32, int32> ParentIndices;
 		if (!Layers.Tree.IsEmpty())
 		{
@@ -598,6 +600,9 @@ namespace UeAgentMaterialAuthoring
 			VisitChildren(INDEX_NONE);
 		}
 		else for (int32 Index = 0; Index < Layers.Layers.Num(); ++Index) Order.Add(Index);
+#else
+		for (int32 Index = 0; Index < Layers.Layers.Num(); ++Index) Order.Add(Index);
+#endif
 		for (const int32 Index : Order)
 		{
 			FString Key;
@@ -606,6 +611,7 @@ namespace UeAgentMaterialAuthoring
 			{ OutError = Error.GetDiagnostic(); return false; }
 			auto Row = MakeShared<FJsonObject>();
 			Row->SetStringField(TEXT("instance"), Key);
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			if (!Layers.Tree.IsEmpty())
 			{
 				const int32 Parent = ParentIndices.FindChecked(Index);
@@ -618,6 +624,7 @@ namespace UeAgentMaterialAuthoring
 					Row->SetStringField(TEXT("parent"), ParentKey);
 				}
 			}
+#endif
 			Row->SetStringField(TEXT("name"), Layers.GetLayerName(Index).ToString());
 			Row->SetBoolField(TEXT("enabled"), Layers.GetLayerVisibility(Index));
 			Row->SetField(TEXT("layer"), LayerValues->AsArray()[Index]);
@@ -653,9 +660,11 @@ namespace UeAgentMaterialAuthoring
 			if (!OutError.IsEmpty()) UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Value->AsObject());
 		};
 		After = Before;
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 		// This derived graph contains transient callers from the previous stack.
 		// A copied desired stack must build its own callers after publication.
 		After.RuntimeGraphCache.Reset();
+#endif
 		{
 			const auto Desired = Value->AsObject()->TryGetField(TEXT("layers"));
 			if (!Desired || Desired->Type != EJson::Array) {
@@ -691,9 +700,9 @@ namespace UeAgentMaterialAuthoring
 			{
 				OutError = LayerFailure(TEXT("material_layer_stack_background_required"),
 					Bindings.IsEmpty() ? TEXT("A material layer stack must retain a background layer.")
-					    : TEXT("The first authored layer must retain the existing background layer Entry0."),
+					    : TEXT("The first authored layer must retain the existing background layer Entry1."),
 					0, TEXT("instance"), Bindings.IsEmpty() ? nullptr : Desired->AsArray()[0]->AsObject()->TryGetField(TEXT("instance")),
-					MakeShared<FJsonValueString>(Before.Layers.Num() ? TEXT("Entry0") : TEXT("background layer")));
+					MakeShared<FJsonValueString>(Before.Layers.Num() ? TEXT("Entry1") : TEXT("background layer")));
 				return false;
 			}
 			TArray<int32> SourceIndices;
@@ -779,6 +788,7 @@ namespace UeAgentMaterialAuthoring
 				[&DecodeSources](const FString& Pointer) { return UeAgentAuthoringDiagnostics::FScopedSourceLocations::ResolveProjection(DecodeSources, Pointer); });
 			if (!DecodeValue(After, TEXT("Layers"), DecodeDocument->TryGetField(TEXT("Layers")), OutError)
 				|| !DecodeValue(After, TEXT("Blends"), DecodeDocument->TryGetField(TEXT("Blends")), OutError)) return false;
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			if (!After.Tree.IsEmpty())
 			{
 				// Payload arrays have been reconciled above. Rebuild only their native
@@ -828,6 +838,18 @@ namespace UeAgentMaterialAuthoring
 				}
 				After.Tree = MoveTemp(Topology.Tree);
 			}
+#else
+			// UE 5.9 exposes a flat native stack. An old nested draft cannot
+			// be flattened without silently changing which layers are blended.
+			for (int32 Index = 0; Index < ParentKeys.Num(); ++Index)
+			{
+				if (ParentKeys[Index].IsEmpty()) continue;
+				OutError = LayerFailure(TEXT("material_layer_parent_not_supported_by_native_tree"),
+					TEXT("The installed material stack has no nested layers. Keep the original draft or choose a flat stack."),
+					Index, TEXT("parent"), MakeShared<FJsonValueString>(ParentKeys[Index]), MakeShared<FJsonValueNull>());
+				return false;
+			}
+#endif
 			for (int32 Index = 0; Index < After.Layers.Num(); ++Index)
 			{
 				const int32 Source = Bindings[Index].CapturedIndex;

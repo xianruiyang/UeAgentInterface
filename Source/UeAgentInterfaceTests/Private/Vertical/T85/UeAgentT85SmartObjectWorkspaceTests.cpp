@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Annotations/SmartObjectSlotEntranceAnnotation.h"
@@ -319,8 +320,9 @@ bool FUeAgentT85SmartObjectWorkspaceTest::RunTest(const FString& Parameters)
 	FString RootName, OriginalSlotName;
 	for (const auto& Pair : Rows->Values)
 	{
-		if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) == TEXT("settings")) RootName = Pair.Key;
-		if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) == TEXT("slot")) OriginalSlotName = Pair.Key;
+		const FString& PairName = UaiJson::Name(Pair.Key);
+		if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) == TEXT("settings")) RootName = PairName;
+		if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) == TEXT("slot")) OriginalSlotName = PairName;
 	}
 	if (RootName.IsEmpty() || OriginalSlotName.IsEmpty()) return false;
 	TSharedPtr<FJsonValue> FixedBefore, FixedAfter;
@@ -365,7 +367,7 @@ bool FUeAgentT85SmartObjectWorkspaceTest::RunTest(const FString& Parameters)
 	if (!ReadRows(StructureDocument, Rows)) return false;
 	FString ExistingBehaviorName;
 	for (const auto& Pair : Rows->Values)
-		if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) == TEXT("behavior")) ExistingBehaviorName = Pair.Key;
+		if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) == TEXT("behavior")) ExistingBehaviorName = UaiJson::Name(Pair.Key);
 	if (ExistingBehaviorName.IsEmpty()) return false;
 	Rows->GetObjectField(ExistingBehaviorName)->SetStringField(TEXT("parent"), TEXT("Additional"));
 	if (!WriteRows(StructureDocument)) return false;
@@ -383,7 +385,7 @@ bool FUeAgentT85SmartObjectWorkspaceTest::RunTest(const FString& Parameters)
 	for (const auto& Pair : Rows->Values)
 	{
 		FString Parent; Pair.Value->AsObject()->TryGetStringField(TEXT("parent"), Parent);
-		if (Parent == TEXT("Additional")) RemovedChildren.Add(Pair.Key);
+		if (Parent == TEXT("Additional")) RemovedChildren.Add(UaiJson::Name(Pair.Key));
 	}
 	for (const auto& Child : RemovedChildren) Rows->RemoveField(Child);
 	Rows->RemoveField(TEXT("Additional"));
@@ -476,7 +478,7 @@ bool FUeAgentT85SmartObjectWorkspaceTest::RunTest(const FString& Parameters)
 	const FString BindingName = BindingCandidate->Name;
 	if (!ReadRows(StructureDocument, Rows)) return false;
 	FString ParametersName;
-	for (const auto& Pair : Rows->Values) if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) == TEXT("parameters")) ParametersName = Pair.Key;
+	for (const auto& Pair : Rows->Values) if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) == TEXT("parameters")) ParametersName = UaiJson::Name(Pair.Key);
 	auto NewBindingRow = [&](const FString& SourcePath, const FString& TargetPath) {
 		const auto Row = MakeShared<FJsonObject>(); Row->SetStringField(TEXT("name"), BindingName);
 		Row->SetStringField(TEXT("source"), ParametersName); Row->SetStringField(TEXT("target"), OriginalSlotName);
@@ -485,7 +487,7 @@ bool FUeAgentT85SmartObjectWorkspaceTest::RunTest(const FString& Parameters)
 	auto FindBindingRow = [&](const FString& TargetPath) {
 		for (const auto& Pair : Rows->Values) {
 			FString Path; Pair.Value->AsObject()->TryGetStringField(TEXT("target_path"), Path);
-			if (Path == TargetPath) return Pair.Key;
+			if (Path == TargetPath) return UaiJson::Name(Pair.Key);
 		} return FString();
 	};
 	auto RejectRows = [&](const FString& ExpectedCode) {
@@ -720,7 +722,7 @@ bool FUeAgentT85SmartObjectWorkspaceTest::RunTest(const FString& Parameters)
 		Rows->SetObjectField(LinkedTargetName, Row);
 	};
 	auto FindLinkRow = [&]() {
-		for (const auto& Pair : Rows->Values) if (Pair.Value->AsObject()->HasField(TEXT("linked_slot"))) return Pair.Key;
+		for (const auto& Pair : Rows->Values) if (Pair.Value->AsObject()->HasField(TEXT("linked_slot"))) return UaiJson::Name(Pair.Key);
 		return FString();
 	};
 	auto FindNativeLink = [](const USmartObjectDefinition* Actual) -> const FSmartObjectSlotLinkAnnotation* {
@@ -764,7 +766,7 @@ bool FUeAgentT85SmartObjectWorkspaceTest::RunTest(const FString& Parameters)
 	bool FrozenLink = false;
 	for (const auto& Pair : LinkFrozen->AsObject()->GetObjectField(TEXT("items"))->Values) {
 		if (!Pair.Value->AsObject()->HasField(TEXT("linked_slot"))) continue;
-		LinkItemId = Pair.Key;
+		LinkItemId = UaiJson::Name(Pair.Key);
 		for (const auto& Property : Pair.Value->AsObject()->GetObjectField(TEXT("properties"))->GetArrayField(TEXT("properties"))) {
 			if (!Property->AsObject()->GetStringField(TEXT("property_path")).EndsWith(TEXT(".LinkedSlot"))) continue;
 			FSmartObjectSlotReference Ref;

@@ -1,4 +1,5 @@
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Utilities/UeAgentPropertyValueCodec.h"
@@ -75,17 +76,18 @@ namespace UeAgentAuthoringJsonFields
         for (const auto& Field : Fields) Declared.Add(Field.Name);
         for (const auto& Pair : Object.Values)
         {
-            if (Declared.Contains(Pair.Key)) continue;
+            const FString& PairName = UaiJson::Name(Pair.Key);
+            if (Declared.Contains(PairName)) continue;
             UeAgentAuthoringDiagnostics::FDiagnostic Failure;
             Failure.Code = TEXT("hjson_document_field_unknown");
             Failure.Stage = TEXT("input_decode");
-            Failure.PropertyPath = Pair.Key;
+            Failure.PropertyPath = PairName;
             Failure.PublicMessage = TEXT("This field is not declared by the native record.");
             TArray<TSharedPtr<FJsonValue>> Allowed;
             for (const auto& Field : Fields) Allowed.Add(MakeShared<FJsonValueString>(Field.Name));
             Failure.ExpectedValue = MakeShared<FJsonValueArray>(MoveTemp(Allowed));
-            Failure.ActualValue = MakeShared<FJsonValueString>(Pair.Key);
-            Failure.SemanticPointer = Prefix + TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+            Failure.ActualValue = MakeShared<FJsonValueString>(PairName);
+            Failure.SemanticPointer = Prefix + TEXT("/") + PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
             UeAgentAuthoringDiagnostics::LocateAuthoringSource(Failure, Object, *Pair.Key);
             Failures.Append(Failure);
         }

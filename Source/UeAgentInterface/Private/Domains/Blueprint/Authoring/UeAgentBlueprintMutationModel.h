@@ -6,6 +6,7 @@
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 class FJsonObject;
+class UEdGraphNode;
 class UBlueprint;
 class AActor;
 struct FEdGraphPinType;
@@ -59,6 +60,7 @@ namespace UeAgentBlueprintAuthoring
 		FPreparedBlueprintMutation(const FPreparedBlueprintMutation&) = delete;
 		FPreparedBlueprintMutation& operator=(const FPreparedBlueprintMutation&) = delete;
 
+		const TMap<const UEdGraphNode*,FString>& GetProposedKeys() const;
 		static bool Prepare(
 			UBlueprint& ScratchBlueprint,
 			const TSharedPtr<const FJsonObject>& ProviderExtension,

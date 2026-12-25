@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentCatalogWorkspaceAssembler.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -202,7 +203,7 @@ namespace
 			if (!Request.Placement->TryGetObjectField(Field, Map) || !Map || !*Map)
 				return Fail(Failure, FieldFailure(Request.Placement, Field, TEXT("catalog_placement_contract_mismatch"), TEXT("The catalog binding map must be an object of strings."), MakeShared<FJsonValueString>(TEXT("object of strings"))));
 			TArray<FString> Keys; Expected.GenerateKeyArray(Keys);
-			for (const auto& Pair : (*Map)->Values) Keys.AddUnique(Pair.Key); Keys.Sort();
+			for (const auto& Pair : (*Map)->Values) Keys.AddUnique(UaiJson::Name(Pair.Key)); Keys.Sort();
 			for (const auto& Key : Keys) {
 				const FString* Wanted = Expected.Find(Key); FString Actual;
 				if (Wanted && (*Map)->TryGetStringField(Key, Actual) && Actual == *Wanted) continue;
@@ -302,14 +303,15 @@ bool BuildVirtualWorkspace(
 	}
 	if (!PlacementMatchesBinding(Request, Binding, OutFailure)) return false;
 
-	for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Request.Seed->Values)
+	for (const auto& Pair : Request.Seed->Values)
 	{
-		if (!Binding.SeedBindings.Contains(Pair.Key))
+		const FString& PairName = UaiJson::Name(Pair.Key);
+		if (!Binding.SeedBindings.Contains(PairName))
 		{
 			TArray<FString> Names; Binding.SeedBindings.GenerateKeyArray(Names); Names.Sort();
 			TArray<TSharedPtr<FJsonValue>> Allowed; for (const auto& Name : Names) Allowed.Add(MakeShared<FJsonValueString>(Name));
-			auto Error = FieldFailure(Request.Seed, Pair.Key, TEXT("catalog_seed_field_unknown"), TEXT("The catalog seed contains an undeclared field."), MakeShared<FJsonValueArray>(Allowed));
-			Error.ActualValue = MakeShared<FJsonValueString>(Pair.Key); return Fail(OutFailure, MoveTemp(Error));
+			auto Error = FieldFailure(Request.Seed, PairName, TEXT("catalog_seed_field_unknown"), TEXT("The catalog seed contains an undeclared field."), MakeShared<FJsonValueArray>(Allowed));
+			Error.ActualValue = MakeShared<FJsonValueString>(PairName); return Fail(OutFailure, MoveTemp(Error));
 		}
 	}
 	for (const FString& Field : Binding.RequiredSeedFields)

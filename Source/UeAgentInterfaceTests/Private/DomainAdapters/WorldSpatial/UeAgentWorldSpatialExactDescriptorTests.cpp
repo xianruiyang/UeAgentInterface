@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentContractJson.h"
 #include "Core/Contract/UeAgentContractSchema.h"
@@ -106,7 +107,7 @@ namespace
 					return nullptr;
 				}
 				const TSharedPtr<FJsonValue>* Definition =
-					Components->Values.Find(ComponentName);
+					UaiJson::Find(Components->Values, ComponentName);
 				if (!Definition || !Definition->IsValid())
 				{
 					OutError = TEXT("fixture_component_missing:")
@@ -136,7 +137,7 @@ namespace
 				OutError = TEXT("fixture_schema_object_invalid");
 				return nullptr;
 			}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+			for (const auto& Pair
 				: Object->Values)
 			{
 				TSharedPtr<FJsonValue> ExpandedField = ExpandValue(
@@ -301,7 +302,7 @@ namespace
 					bAdditional)
 					&& !bAdditional);
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+		for (const auto& Pair
 			: Object->Values)
 		{
 			CheckClosedObjectSchemas(

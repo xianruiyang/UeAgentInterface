@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringOperationApply/UeAgentAuthoringDirectApply.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/AuthoringOperationApply/UeAgentAuthoringObjectApplyProvider.h"
 #include "Utilities/AuthoringOperationApply/UeAgentAuthoringOperationCoordinator.h"
@@ -206,7 +207,7 @@ namespace
 			{
 				Fail(TEXT("Direct property apply requires a non-empty target path string."), TEXT("target.path"));
 				OutFailure.Diagnostic.Source.JsonPath = TEXT("/target/path");
-				OutFailure.Diagnostic.ActualValue = Request.Input->Target->Values.FindRef(TEXT("path"));
+				OutFailure.Diagnostic.ActualValue = UaiJson::FindRef(Request.Input->Target->Values, TEXT("path"));
 				OutFailure.Diagnostic.ActualValuePresent = Request.Input->Target->HasField(TEXT("path"));
 				return false;
 			}

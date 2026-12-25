@@ -1,13 +1,17 @@
 #pragma once
 #include "AssetEditDraft.h"
+#include "AssetEditFeedback.h"
 
 namespace UE::UAI::AssetEdit
 {
+	bool GatherDeclaredChildren(FDraft& Draft,const IRootProvider& Provider,const IDraftServices& Services,
+		TMap<FString,FEditedDocument>& Documents,FIssue& Issue,const FString* Selection=nullptr);
 	struct FDocumentPlan
 	{
 		TMap<FString,FEditedDocument> Documents;
 		TArray<FDocumentEdit> Edits;
 		TSet<FString> SelectedFiles;
+		FEditFeedback Feedback;
 	};
 	bool PlanDocuments(FDraft& Draft, const IRootProvider& Provider, const IDraftServices& Services,
 		const FJsonObject& Request, FDocumentPlan& Plan, TUniquePtr<IPreparedWrite>& Write, FIssue& Issue);

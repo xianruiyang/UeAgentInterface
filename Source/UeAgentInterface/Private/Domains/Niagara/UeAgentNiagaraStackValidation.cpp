@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Niagara/UeAgentNiagaraStackValidation.h"
+#include "Domains/Niagara/Authoring/UeAgentNiagaraStageModuleAuthoring.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 
@@ -165,17 +166,19 @@ void CollectInheritedInputs(UNiagaraSystem& System, TMap<UNiagaraNodeFunctionCal
 	}
 }
 
-bool InspectInputSource(UNiagaraNodeFunctionCall& Module, const FString& Name, bool bReset,
-		bool& bInheritedModule, bool& bDiffersFromBase, bool& bHasLocalOverride, FInputChoices* Choices)
+namespace
+{
+	template<typename Visitor>
+	void VisitModuleInputs(UNiagaraNodeFunctionCall& Module, Visitor&& Visit)
 	{
 		auto* System = Module.GetTypedOuter<UNiagaraSystem>();
-		if (!System) return false;
+		if (!System) return;
 		const auto Model = CreateSystemViewModel(*System, ENiagaraSystemViewModelEditMode::SystemAsset, true);
-		for (const auto& Handle : Model->GetEmitterHandleViewModels())
+		if (!Model) return;
+		auto Inspect = [&](UNiagaraStackViewModel* Stack, bool bHasParent)
 		{
-			auto* Stack = Handle->GetEmitterStackViewModel();
 			auto* Root = Stack ? Stack->GetRootEntry() : nullptr;
-			if (!Root) continue;
+			if (!Root) return false;
 			TArray<UNiagaraStackModuleItem*> Modules;
 			Root->GetUnfilteredChildrenOfType(Modules, true);
 			for (auto* Item : Modules)
@@ -185,31 +188,77 @@ bool InspectInputSource(UNiagaraNodeFunctionCall& Module, const FString& Name, b
 				for (auto* Input : Inputs)
 				{
 					if (&Input->GetInputFunctionCallNode() != &Module) continue;
-					const auto& InputName = Input->GetInputParameterHandle();
-					if (InputName.GetParameterHandleString().ToString() != Name && InputName.GetName().ToString() != Name) continue;
-					const auto* Emitter = Handle->GetEmitterHandle();
-					const auto* Data = Emitter ? Emitter->GetEmitterData() : nullptr;
-					bInheritedModule = &Item->GetModuleNode() == &Module && Item->GetIsInherited() && Data && Data->GetParent().Emitter;
-					bDiffersFromBase = bInheritedModule && Input->CanResetToBase();
-					bHasLocalOverride = Input->CanReset();
-					if (Choices)
-					{
-						TSet<UNiagaraStackFunctionInput::FNiagaraAvailableParameterInfo> Parameters;
-						UNiagaraStackFunctionInput::FGetAvailableParameterArgs Args;
-						Args.bIncludeConversionScripts = false;
-						Input->GetAvailableParameters(Parameters, Args);
-						for (const auto& Parameter : Parameters)
-							if (!Parameter.ConversionScript) Choices->Parameters.Add(Parameter.Variable.GetName().ToString());
-						Choices->Parameters.Sort();
-						Input->GetAvailableDynamicInputs(Choices->DynamicInputs);
-					}
-					if (bReset && bDiffersFromBase) Input->ResetToBase();
-					else if (bReset && !bInheritedModule && bHasLocalOverride) Input->Reset();
-					return true;
+					const bool bParent = bHasParent && &Item->GetModuleNode() == &Module && Item->GetIsInherited();
+					if (Visit(Input, bParent)) return true; // Reset can invalidate all entries.
 				}
 			}
+			return false;
+		};
+		if (Inspect(Model->GetSystemStackViewModel(), false)) return;
+		for (const auto& Handle : Model->GetEmitterHandleViewModels())
+		{
+			const auto* Emitter = Handle->GetEmitterHandle();
+			const auto* Data = Emitter ? Emitter->GetEmitterData() : nullptr;
+			if (Inspect(Handle->GetEmitterStackViewModel(), Data && Data->GetParent().Emitter)) return;
 		}
-		return false;
+	}
+
+	void ReadChoices(UNiagaraStackFunctionInput* Input, FInputChoices* Choices)
+	{
+		TSet<UNiagaraStackFunctionInput::FNiagaraAvailableParameterInfo> Parameters;
+		UNiagaraStackFunctionInput::FGetAvailableParameterArgs Args;
+		Args.bIncludeConversionScripts = false;
+		Input->GetAvailableParameters(Parameters, Args);
+		for (const auto& Parameter : Parameters)
+			if (!Parameter.ConversionScript) Choices->Parameters.Add(Parameter.Variable.GetName().ToString());
+		Choices->Parameters.Sort();
+		Input->GetAvailableDynamicInputs(Choices->DynamicInputs);
+	}
+}
+
+	void InspectModuleInputs(UNiagaraNodeFunctionCall& Module, TMap<FString, FInputState>& Out,
+		const FString& ChoiceName, FInputChoices* Choices)
+	{
+		Out.Reset();
+		VisitModuleInputs(Module, [&](UNiagaraStackFunctionInput* Input, bool bParent)
+		{
+			const auto& Handle = Input->GetInputParameterHandle();
+			const FString Key = Handle.GetParameterHandleString().ToString();
+			auto& State = Out.FindOrAdd(Key);
+			State.bParent = bParent;
+			State.bDiffers = bParent && Input->CanResetToBase();
+			State.bLocal = Input->CanReset();
+			if (!ChoiceName.IsEmpty() && Key.Contains(ChoiceName))
+				State.Observed = UeAgentNiagaraStageModuleAuthoring::ReadStackValue(*Input);
+			State.bStatic = Input->IsStaticParameter();
+			State.bVisible = !Input->GetIsHidden() && (!Input->GetHasVisibleCondition() || Input->GetVisibleConditionEnabled());
+			State.bEditable = State.bVisible && (!Input->GetHasEditCondition() || Input->GetEditConditionEnabled());
+			if (auto Var = Input->GetEditConditionVariable(); Var.IsSet()) State.EditSwitch = Var->GetName().ToString();
+			if (auto Var = Input->GetVisibleConditionVariable(); Var.IsSet()) State.VisibleSwitch = Var->GetName().ToString();
+			if (Choices && (Key == ChoiceName || Handle.GetName().ToString() == ChoiceName)) ReadChoices(Input, Choices);
+			return false;
+		});
+	}
+
+	bool InspectInputSource(UNiagaraNodeFunctionCall& Module, const FString& Name, bool bReset,
+		bool& bInheritedModule, bool& bDiffersFromBase, bool& bHasLocalOverride, FInputChoices* Choices)
+	{
+		bool bFound = false;
+		VisitModuleInputs(Module, [&](UNiagaraStackFunctionInput* Input, bool bParent)
+		{
+			const auto& InputName = Input->GetInputParameterHandle();
+			if (InputName.GetParameterHandleString().ToString() != Name && InputName.GetName().ToString() != Name) return false;
+			bInheritedModule = bParent;
+			bDiffersFromBase = bParent && Input->CanResetToBase();
+			bHasLocalOverride = Input->CanReset();
+			if (Choices) ReadChoices(Input, Choices);
+			if (bReset && bDiffersFromBase) Input->ResetToBase();
+			else if (bReset && !bInheritedModule && bHasLocalOverride) Input->Reset();
+			bFound = true;
+			return true;
+		});
+		return bFound || UeAgentNiagaraStageModuleAuthoring::InspectInlineSwitch(
+			Module, Name, bReset, bInheritedModule, bDiffersFromBase, bHasLocalOverride);
 	}
 
 	UE::UAI::Contract::FDiagnostic FResult::GetFailure(bool bIncludeWarnings) const

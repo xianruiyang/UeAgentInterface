@@ -17,6 +17,7 @@
 #include "Materials/MaterialFunctionInterface.h"
 #include "Materials/MaterialInterface.h"
 #include "MaterialShared.h"
+#include "Compatibility/UeAgentMaterialResource.h"
 #include "NiagaraEmitter.h"
 #include "NiagaraScript.h"
 #include "NiagaraSystem.h"
@@ -37,7 +38,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 			FDiagnosticCollector(FUeAgentContentGraphCapture& InCapture, FUeAgentContentGraphReadError& InError)
 				: Capture(InCapture), Error(InError) {}
 
-			void AddSource(const FString& Source, const FString& Status, const FString& Scope,
+			TSharedRef<FJsonObject> AddSource(const FString& Source, const FString& Status, const FString& Scope,
 				const FString& Context, const FString& StateOwner = FString())
 			{
 				TSharedRef<FJsonObject> Row = MakeShared<FJsonObject>();
@@ -47,6 +48,7 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 				Row->SetStringField(TEXT("context"), Context);
 				Row->SetStringField(TEXT("owner"), StateOwner.IsEmpty() ? Capture.Owner->GetPathName() : StateOwner);
 				Sources.Add(MakeShared<FJsonValueObject>(Row));
+				return Row;
 			}
 
 			bool Add(const FString& Source, const FString& Owner, const FString& Severity,
@@ -189,17 +191,25 @@ namespace UE::UAI::DomainAdapters::ContentGraphRead
 			{
 				for (int32 Quality = 0; Quality < EMaterialQualityLevel::Num; ++Quality)
 				{
-					const FMaterialResource* Resource = Material->GetMaterialResource(
+					const FMaterialResource* Resource = UeAgentMaterialResource::Find(*Material,
 						static_cast<ERHIFeatureLevel::Type>(Feature), static_cast<EMaterialQualityLevel::Type>(Quality));
 					if (!Resource || Seen.Contains(Resource)) continue;
 					Seen.Add(Resource);
 					const FString Scope = FString::Printf(TEXT("Existing resource: feature=%d, quality=%d; %s"),
 						static_cast<int32>(Resource->GetFeatureLevel()), static_cast<int32>(Resource->GetQualityLevel()), *Material->GetPathName());
 					const UMaterialInterface* ResourceOwner = Resource->GetMaterialInterface();
-					Collector.AddSource(TEXT("material_compile"), Resource->IsCompilationFinished()
-						? TEXT("observed") : TEXT("pending"), Scope,
+					const auto State = UeAgentMaterialResource::Observe(*Resource);
+					auto Source = Collector.AddSource(TEXT("material_compile"),
+						State == UeAgentMaterialResource::ECompileState::Pending ? TEXT("pending") : TEXT("observed"), Scope,
 						Owner.IsA<UMaterialFunctionInterface>() ? TEXT("preview_material_resource") : TEXT("material_resource"),
 						ResourceOwner ? ResourceOwner->GetPathName() : Material->GetPathName());
+					Source->SetStringField(TEXT("compile_status"), UeAgentMaterialResource::CompileStatus(State));
+					if (const auto* Map = Resource->GetGameThreadShaderMap(); Map && !Map->IsCompilationFinalized())
+					{
+						Source->SetBoolField(TEXT("shader_map_finalized"), false);
+						Source->SetBoolField(TEXT("shader_set_complete"), Resource->IsGameThreadShaderMapComplete());
+						Source->SetBoolField(TEXT("shader_map_compiling"), Map->GetCompilingId() != 0);
+					}
 					TArray<TSharedPtr<FJsonValue>> Expressions;
 					for (const UMaterialExpression* Expression : Resource->GetErrorExpressions())
 						if (Expression) Expressions.Add(MakeShared<FJsonValueString>(Expression->GetPathName()));

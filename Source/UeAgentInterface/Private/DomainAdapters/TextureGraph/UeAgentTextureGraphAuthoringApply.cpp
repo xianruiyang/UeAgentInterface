@@ -1,4 +1,5 @@
 #include "DomainAdapters/TextureGraph/UeAgentTextureGraphAuthoringApply.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "DomainAdapters/TextureGraph/UeAgentTextureGraphDomainMechanics.h"
@@ -904,16 +905,17 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 		for (const auto& Field : Graph->Values)
 			if (Field.Key != TEXT("nodes") && Field.Key != TEXT("connections"))
 			{ Error = TextureApplyFact(Target, TEXT("texture_graph_initial_graph_field_unsupported"), TEXT("The initial TextureGraph graph only accepts nodes and connections fields."),
-				TEXT("/root/graph/") + HjsonWorkspace::EscapeJsonPointerSegment(Field.Key), MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueString>(TEXT("nodes or connections")), TEXT("related_input")); return false; }
+				TEXT("/root/graph/") + HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Field.Key)), MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)), MakeShared<FJsonValueString>(TEXT("nodes or connections")), TEXT("related_input")); return false; }
 		const TSharedPtr<FJsonObject>* Nodes = nullptr;
 		if (!Graph->TryGetObjectField(TEXT("nodes"), Nodes) || !Nodes)
 		{ Error = TextureApplyFact(Target, TEXT("texture_graph_initial_nodes_invalid"), TEXT("The initial TextureGraph nodes field must be an object."),
 			TEXT("/root/graph/nodes"), TextureApplyShape(Graph->TryGetField(TEXT("nodes"))), MakeShared<FJsonValueString>(TEXT("object")), TEXT("related_input")); return false; }
 		for (const auto& Entry : (*Nodes)->Values)
 		{
+			const FString& EntryName = UaiJson::Name(Entry.Key);
 			if (Entry.Value->Type != EJson::Object)
 			{ Error = TextureApplyFact(Target, TEXT("texture_graph_initial_node_invalid"), TEXT("Each initial TextureGraph node must be an object."),
-				TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Entry.Key), TextureApplyShape(Entry.Value), MakeShared<FJsonValueString>(TEXT("object")), TEXT("related_input")); return false; }
+				TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(EntryName), TextureApplyShape(Entry.Value), MakeShared<FJsonValueString>(TEXT("object")), TEXT("related_input")); return false; }
 			for (const auto& Field : Entry.Value->AsObject()->Values)
 			{
 				if (Field.Key == TEXT("name") || Field.Key == TEXT("candidate")) continue;
@@ -923,27 +925,28 @@ namespace UE::UAI::DomainAdapters::TextureGraph
 					if (!UeAgentDetailsAuthoringService::NormalizePropertyPayload(Field.Value, Properties, Error))
 					{
 						UeAgentAuthoringDiagnostics::PrefixDocumentFailure(Error,
-							TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Entry.Key) + TEXT("/properties"));
+							TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(EntryName) + TEXT("/properties"));
 						return false;
 					}
 					continue;
 				}
 				if (Field.Key != TEXT("inputs") || Field.Value->Type != EJson::Object)
 				{ Error = TextureApplyFact(Target, TEXT("texture_graph_initial_node_field_unsupported"), TEXT("An initial TextureGraph node accepts name, candidate, properties and an inputs object."),
-					TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Entry.Key) + TEXT("/") + HjsonWorkspace::EscapeJsonPointerSegment(Field.Key), TextureApplyShape(Field.Value), MakeShared<FJsonValueString>(TEXT("name, candidate, properties or inputs object")), TEXT("related_input")); return false; }
+					TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(EntryName) + TEXT("/") + HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Field.Key)), TextureApplyShape(Field.Value), MakeShared<FJsonValueString>(TEXT("name, candidate, properties or inputs object")), TEXT("related_input")); return false; }
 				for (const auto& Input : Field.Value->AsObject()->Values)
 				{
+					const FString& InputName = UaiJson::Name(Input.Key);
 					if (Input.Value->Type != EJson::Object)
 					{ Error = TextureApplyFact(Target, TEXT("texture_graph_initial_input_invalid"), TEXT("Each initial TextureGraph input must be an object."),
-						TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Entry.Key) + TEXT("/inputs/") + HjsonWorkspace::EscapeJsonPointerSegment(Input.Key), TextureApplyShape(Input.Value), MakeShared<FJsonValueString>(TEXT("object")), TEXT("related_input")); return false; }
+						TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(EntryName) + TEXT("/inputs/") + HjsonWorkspace::EscapeJsonPointerSegment(InputName), TextureApplyShape(Input.Value), MakeShared<FJsonValueString>(TEXT("object")), TEXT("related_input")); return false; }
 					const auto InputObject = Input.Value->AsObject();
 					if (!InputObject->HasField(TEXT("value")) || (InputObject->HasField(TEXT("alias")) && !InputObject->HasTypedField<EJson::String>(TEXT("alias"))))
 					{ Error = TextureApplyFact(Target, TEXT("texture_graph_initial_input_value_required"), TEXT("An initial TextureGraph input requires a value and a string alias when supplied."),
-						TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Entry.Key) + TEXT("/inputs/") + HjsonWorkspace::EscapeJsonPointerSegment(Input.Key) + (!InputObject->HasField(TEXT("value")) ? TEXT("/value") : TEXT("/alias")), TextureApplyShape(InputObject->TryGetField(!InputObject->HasField(TEXT("value")) ? TEXT("value") : TEXT("alias"))), MakeShared<FJsonValueString>(!InputObject->HasField(TEXT("value")) ? TEXT("value") : TEXT("string")), TEXT("related_input")); return false; }
+						TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(EntryName) + TEXT("/inputs/") + HjsonWorkspace::EscapeJsonPointerSegment(InputName) + (!InputObject->HasField(TEXT("value")) ? TEXT("/value") : TEXT("/alias")), TextureApplyShape(InputObject->TryGetField(!InputObject->HasField(TEXT("value")) ? TEXT("value") : TEXT("alias"))), MakeShared<FJsonValueString>(!InputObject->HasField(TEXT("value")) ? TEXT("value") : TEXT("string")), TEXT("related_input")); return false; }
 					for (const auto& InputField : Input.Value->AsObject()->Values)
 						if (InputField.Key != TEXT("alias") && InputField.Key != TEXT("value"))
 						{ Error = TextureApplyFact(Target, TEXT("texture_graph_initial_input_field_unsupported"), TEXT("An initial TextureGraph input only accepts value and alias fields."),
-							TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(Entry.Key) + TEXT("/inputs/") + HjsonWorkspace::EscapeJsonPointerSegment(Input.Key) + TEXT("/") + HjsonWorkspace::EscapeJsonPointerSegment(InputField.Key), MakeShared<FJsonValueString>(InputField.Key), MakeShared<FJsonValueString>(TEXT("value or alias")), TEXT("related_input")); return false; }
+							TEXT("/root/graph/nodes/") + HjsonWorkspace::EscapeJsonPointerSegment(EntryName) + TEXT("/inputs/") + HjsonWorkspace::EscapeJsonPointerSegment(InputName) + TEXT("/") + HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(InputField.Key)), MakeShared<FJsonValueString>(UaiJson::Name(InputField.Key)), MakeShared<FJsonValueString>(TEXT("value or alias")), TEXT("related_input")); return false; }
 				}
 			}
 		}

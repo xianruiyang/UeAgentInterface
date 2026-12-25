@@ -1,0 +1,24 @@
+--- a/Engine/Plugins/FX/Niagara/Source/Niagara/Private/NiagaraScript.cpp
++++ b/Engine/Plugins/FX/Niagara/Source/Niagara/Private/NiagaraScript.cpp
+@@ -15,6 +15,7 @@
+ #include "Misc/Compression.h"
+ #include "Misc/CoreMiscDefines.h"
+ #include "Misc/FileHelper.h"
++#include "Misc/ScopeExit.h"
+ #include "Misc/ScopeLock.h"
+ #include "Misc/SecureHash.h"
+ #include "Modules/ModuleManager.h"
+@@ -3090,6 +3091,13 @@
+ 			return;
+ 		}
+ 
++		// This synchronous request owns the duplicate. A DDC hit returns early,
++		// and a miss has consumed the job result before this scope exits.
++		ON_SCOPE_EXIT
++		{
++			RequestDuplicateData->ReleaseCompilationCopies();
++		};
++
+ 		const FString ScriptPathName = GetPathName();
+ 
+ 		// check the ddc first

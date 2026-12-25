@@ -1664,7 +1664,7 @@ namespace UeAgentBlueprintOps
 
 	static FString MakeVisiblePointKey(const FString& Scope, const FVector2D& Point)
 	{
-		return FString::Printf(TEXT("%s|%d|%d"), *Scope, FMath::RoundToInt(Point.X), FMath::RoundToInt(Point.Y));
+		return FString::Printf(TEXT("%s|%d|%d"), *Scope, FMath::RoundToInt32(Point.X), FMath::RoundToInt32(Point.Y));
 	}
 
 	static bool PointsNearlyEqual(const FVector2D& A, const FVector2D& B)

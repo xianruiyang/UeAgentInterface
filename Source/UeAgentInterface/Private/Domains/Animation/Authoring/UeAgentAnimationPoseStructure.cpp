@@ -1,4 +1,7 @@
 #include "Domains/Animation/Authoring/UeAgentAnimationPoseStructure.h"
+#include "UeAgentJsonFields.h"
+#include "UeAgentDraftBindings.h"
+#include "Serialization/MemoryWriter.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
 
 #include "Animation/PoseAsset.h"
@@ -59,6 +62,87 @@ UeAgentDetailsAuthoringService::FCapturePolicy PosePolicy() {
     return true;
   };
   return Policy;
+}
+
+// During a single edit UE reads the scratch instance and the reloaded
+// package repeatedly. Check the actual source arrays on every read, including
+// after package replacement. Do not use object identity or dirty state here.
+// These are exactly the nested fields selected by PosePolicy above.
+struct FPoseProjection : UE::UAI::AssetEdit::IDraftBatchData {
+  struct FRecord {
+    TArray64<uint8> Source;
+    TSharedPtr<FJsonObject> Rows;
+    TSharedPtr<FJsonObject> Definitions;
+  };
+  // At most the before and proposed observations, destroyed with the batch.
+  TArray<FRecord, TInlineAllocator<2>> Recent;
+
+  static bool ReadSource(const FPoseDataContainer& Data, TArray64<uint8>& Bytes) {
+    const auto* Type = FPoseDataContainer::StaticStruct();
+    const auto* Names = FindFProperty<FArrayProperty>(Type, TEXT("PoseFNames"));
+    const auto* Tracks = FindFProperty<FArrayProperty>(Type, TEXT("Tracks"));
+    const auto* Curves = FindFProperty<FArrayProperty>(Type, TEXT("Curves"));
+    const auto* Poses = FindFProperty<FArrayProperty>(Type, TEXT("Poses"));
+    if (!Names || !Tracks || !Curves || !Poses) return false;
+    FMemoryWriter64 Writer(Bytes);
+    const auto Count = [&](int32 N) { Writer << N; };
+    for (const auto* Field : {Names, Tracks}) {
+      const auto& Values = *Field->ContainerPtrToValuePtr<TArray<FName>>(&Data);
+      Count(Values.Num());
+      for (FName N : Values) { FString Value = N.ToString(); Writer << Value; }
+    }
+    const auto& CurveValues = *Curves->ContainerPtrToValuePtr<TArray<FAnimCurveBase>>(&Data);
+    Count(CurveValues.Num());
+    for (const auto& Curve : CurveValues) {
+      FString Name = Curve.GetName().ToString();
+      int32 Flags = Curve.GetCurveTypeFlags();
+      Writer << Name << Flags;
+    }
+    const auto& Samples = *Poses->ContainerPtrToValuePtr<TArray<FPoseData>>(&Data);
+    Count(Samples.Num());
+    for (const auto& Pose : Samples) {
+      Count(Pose.SourceCurveData.Num());
+      for (float Value : Pose.SourceCurveData) Writer << Value;
+      Count(Pose.SourceLocalSpacePose.Num());
+      for (const auto& Transform : Pose.SourceLocalSpacePose) {
+        auto T = Transform.GetTranslation();
+        auto R = Transform.GetRotation();
+        auto S = Transform.GetScale3D();
+        Writer << T.X << T.Y << T.Z << R.X << R.Y << R.Z << R.W << S.X << S.Y << S.Z;
+      }
+    }
+    return !Writer.IsError();
+  }
+  static TSharedPtr<FJsonObject> Copy(const TSharedPtr<FJsonObject>& Source) {
+    TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
+    FJsonObject::Duplicate(Source, Result);
+    return Result;
+  }
+};
+
+bool ProjectPoseSource(UPoseAsset& Asset, FPoseDataContainer& Data, TSharedPtr<FJsonObject>& Properties,
+    TSharedPtr<FJsonObject>& Definitions, UE::UAI::Contract::FDiagnostic& Error) {
+  TArray64<uint8> Source;
+  FPoseProjection* Cache = nullptr;
+  if (auto* Batch = UE::UAI::AssetEdit::FDraftBindings::Current();
+      Batch && FPoseProjection::ReadSource(Data, Source)) {
+    auto& Slot = Batch->Data(TEXT("Animation.PoseDataProjection"));
+    if (!Slot) Slot = MakeShared<FPoseProjection>();
+    Cache = static_cast<FPoseProjection*>(Slot.Get());
+    for (const auto& Record : Cache->Recent) {
+      if (Record.Source != Source) continue;
+      Properties = FPoseProjection::Copy(Record.Rows);
+      Definitions = FPoseProjection::Copy(Record.Definitions);
+      return true;
+    }
+  }
+  if (!UE::UAI::Composition::HjsonImport::CaptureReflectedStructRecord(*FPoseDataContainer::StaticStruct(), &Data, Asset,
+      {TEXT("PoseFNames"), TEXT("Tracks"), TEXT("Poses"), TEXT("Curves")}, PosePolicy(), Properties, Definitions, Error)) return false;
+  if (Cache) {
+    if (Cache->Recent.Num() == 2) Cache->Recent.RemoveAt(0);
+    Cache->Recent.Add(FPoseProjection::FRecord{MoveTemp(Source), FPoseProjection::Copy(Properties), FPoseProjection::Copy(Definitions)});
+  }
+  return true;
 }
 
 FPoseDataContainer* Container(UPoseAsset& Asset) {
@@ -169,8 +253,7 @@ TSharedPtr<FJsonObject> ReadPoseStructure(UPoseAsset& Asset, UE::UAI::Contract::
     return nullptr;
   }
   TSharedPtr<FJsonObject> Properties, Definitions;
-  if (!UE::UAI::Composition::HjsonImport::CaptureReflectedStructRecord(*FPoseDataContainer::StaticStruct(), Data, Asset,
-      {TEXT("PoseFNames"), TEXT("Tracks"), TEXT("Poses"), TEXT("Curves")}, PosePolicy(), Properties, Definitions, Error)) return nullptr;
+  if (!ProjectPoseSource(Asset, *Data, Properties, Definitions, Error)) return nullptr;
   auto Document = MakeShared<FJsonObject>();
   Document->SetObjectField(TEXT("pose_data"), Properties);
   Document->SetObjectField(TEXT("pose_data_definitions"), Definitions);
@@ -213,9 +296,24 @@ bool ApplyPoseStructure(UPoseAsset& Asset, const TSharedPtr<const FJsonObject>& 
     Options.bAllowDomainAuthorizedOwners = true;
     Options.AuthorizeProperty = Policy.AuthorizeProperty;
     Options.bEmitEditorNotifications = false;
+    // Restrict the editable template only when the incoming record selects
+    // known whole fields. Unknown rows still use the full schema and diagnostics.
+    const TArray<FString> Fields{TEXT("PoseFNames"), TEXT("Tracks"), TEXT("Poses"), TEXT("Curves")};
+    TArray<FString> Selected;
+    for (const auto& Category : (*Properties)->Values) {
+      if (!Category.Value || Category.Value->Type != EJson::Object || Category.Value->AsObject()->Values.IsEmpty()) {
+        Selected = Fields;
+        break;
+      }
+      for (const auto& Row : Category.Value->AsObject()->Values) {
+        const FString Name = UaiJson::Name(Row.Key);
+        if (!Fields.Contains(Name)) { Selected = Fields; break; }
+        Selected.AddUnique(Name);
+      }
+    }
     UeAgentAuthoringObjectApply::FPreparedApply Prepared;
     if (!UE::UAI::Composition::HjsonImport::PrepareReflectedStructRecord(*FPoseDataContainer::StaticStruct(), Data, Asset,
-        {TEXT("PoseFNames"), TEXT("Tracks"), TEXT("Poses"), TEXT("Curves")}, Policy, *Properties, Options, Prepared, Error)) {
+        Selected.IsEmpty() ? Fields : Selected, Policy, *Properties, Options, Prepared, Error)) {
       UeAgentDetailsAuthoringService::LocateReadablePropertyFailure(Error,
           MakeShared<FJsonValueObject>(*Properties), TEXT("/pose_data"));
       return false;

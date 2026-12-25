@@ -1,0 +1,23 @@
+--- a/Engine/Plugins/PCG/Source/PCG/Private/Data/PCGLandscapeSplineData.cpp
++++ b/Engine/Plugins/PCG/Source/PCG/Private/Data/PCGLandscapeSplineData.cpp
+@@ -126,8 +126,18 @@
+ 	{
+ 		GetInterpPointAtDistance(ClampedSegmentIndex, Distance, PointIndex, /*bComputeAlpha=*/true, Alpha);
+ 
+-		// If our RightPoint ends up being on the next segment, clamp it back to the current segment.
+-		PointIndex = FMath::Clamp(PointIndex, 0, SecondToLastPointIndex);
++		// At the exact end the reparameterization lookup returns the last
++		// sample as the left point with alpha zero. Moving that interval back
++		// by one also moves the desired endpoint to the right side of it.
++		if (PointIndex > SecondToLastPointIndex)
++		{
++			PointIndex = SecondToLastPointIndex;
++			Alpha = 1.0;
++		}
++		else
++		{
++			PointIndex = FMath::Max(0, PointIndex);
++		}
+ 	}
+ 	else if(ClampedSegmentIndex < SegmentIndex)
+ 	{

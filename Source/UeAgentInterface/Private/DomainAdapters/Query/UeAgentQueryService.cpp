@@ -1,4 +1,5 @@
 #include "DomainAdapters/Query/UeAgentQueryService.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -92,14 +93,17 @@ namespace UE::UAI::DomainAdapters::Query
 			{TEXT("world.nav_connectivity"), TEXT("world.nav_connectivity"), TEXT("world_nav_connectivity"), false, false, FString(), TEXT("world_nav_connectivity")},
 			{TEXT("world.nav_find_path"), TEXT("world.nav_find_path"), TEXT("world_nav_find_path"), false, false, FString(), TEXT("world_nav_find_path")},
 			{TEXT("world.nav_project_point"), TEXT("world.nav_project_point"), TEXT("world_nav_project_point"), false, false, FString(), TEXT("world_nav_project_point")},
-			{TEXT("world.nearby_shapes"), TEXT("world.nearby_shapes"), TEXT("world_nearby_shapes"), false, false, FString(), TEXT("world_nearby_shapes")},
-			{TEXT("world.overlap"), TEXT("world.overlap"), TEXT("world_overlap"), false, false, FString(), TEXT("world_overlap")},
+			{TEXT("world.nearby_shapes"), TEXT("world.nearby_shapes"), TEXT("world_nearby_shapes"), false, false, FString(), TEXT("world_nearby_shapes"),
+				TEXT(R"json({"center":{"frame_id":"ue.world","unit":"centimeter","components":[0,0,0]},"radius_cm":100})json")},
+			{TEXT("world.overlap"), TEXT("world.overlap"), TEXT("world_overlap"), false, false, FString(), TEXT("world_overlap"),
+				TEXT(R"json({"shape":"box","center":{"frame_id":"ue.world","unit":"centimeter","components":[0,0,0]},"half_extents_cm":[50,50,50]})json")},
 			{TEXT("world.partition"), TEXT("world.partition"), TEXT("world_partition"), false, false, FString(), TEXT("world_partition")},
 			{TEXT("world.partition_health"), TEXT("world.partition_health"), TEXT("world_partition_health"), false, false, FString(), TEXT("world_partition_health")},
 			{TEXT("world.physics_component"), TEXT("world.physics_component"), TEXT("world_physics_component"), true, false, FString(), TEXT("world_physics_component")},
 			{TEXT("world.physics_constraint"), TEXT("world.physics_constraint"), TEXT("world_physics_constraint"), true, false, FString(), TEXT("world_physics_constraint")},
 			{TEXT("world.property"), TEXT("world.property"), TEXT("world_property"), true, false},
-			{TEXT("world.ray_trace"), TEXT("world.ray_trace"), TEXT("world_ray_trace"), false, false, FString(), TEXT("world_ray_trace")},
+			{TEXT("world.ray_trace"), TEXT("world.ray_trace"), TEXT("world_ray_trace"), false, false, FString(), TEXT("world_ray_trace"),
+				TEXT(R"json({"start":{"frame_id":"ue.world","unit":"centimeter","components":[0,0,100]},"direction":{"frame_id":"ue.world","components":[0,0,-1]},"distance_cm":200})json")},
 			{TEXT("world.selection"), TEXT("world.selection"), TEXT("world_selection"), false, false, FString(), TEXT("world_selection")},
 			{TEXT("world.streaming_levels"), TEXT("world.streaming_levels"), TEXT("world_streaming_levels"), false, false, FString(), TEXT("world_streaming_levels")},
 			{TEXT("world.summary"), TEXT("world.summary"), TEXT("world_summary"), false, false, FString(), TEXT("world_summary")},
@@ -274,7 +278,8 @@ namespace UE::UAI::DomainAdapters::Query
 			{
 				for (const auto& Field : Context->Values)
 				{
-					const FString Path = QueryFieldPath(TEXT("/context"), Field.Key);
+					const FString& FieldName = UaiJson::Name(Field.Key);
+					const FString Path = QueryFieldPath(TEXT("/context"), FieldName);
 					if (Field.Key == TEXT("selection_identities"))
 					{
 						const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
@@ -296,7 +301,7 @@ namespace UE::UAI::DomainAdapters::Query
 						&& Field.Key != TEXT("level_identity") && Field.Key != TEXT("asset_editor_identity")
 						&& Field.Key != TEXT("viewport_identity") && Field.Key != TEXT("context_revision"))
 						return QueryOptionFailure(Path, TEXT("The query context field is unsupported."),
-							MakeShared<FJsonValueString>(Field.Key), QueryChoices({TEXT("state_plane"), TEXT("world_identity"),
+							MakeShared<FJsonValueString>(FieldName), QueryChoices({TEXT("state_plane"), TEXT("world_identity"),
 								TEXT("level_identity"), TEXT("asset_editor_identity"), TEXT("viewport_identity"),
 								TEXT("context_revision"), TEXT("selection_identities")}), OutError, Field.Value);
 					FString Value;
@@ -326,7 +331,8 @@ namespace UE::UAI::DomainAdapters::Query
 			{
 				for (const auto& Field : Projection->Values)
 				{
-					const FString Path = QueryFieldPath(TEXT("/projection"), Field.Key);
+					const FString& FieldName = UaiJson::Name(Field.Key);
+					const FString Path = QueryFieldPath(TEXT("/projection"), FieldName);
 					if (Field.Key == TEXT("profile_id"))
 					{
 						FString Value;
@@ -344,7 +350,7 @@ namespace UE::UAI::DomainAdapters::Query
 								QueryValueFact(Field.Value), MakeShared<FJsonValueString>(TEXT("boolean")), OutError);
 					}
 					else return QueryOptionFailure(Path, TEXT("The query projection field is unsupported."),
-						MakeShared<FJsonValueString>(Field.Key), QueryChoices({TEXT("profile_id"), TEXT("include_defaults"),
+						MakeShared<FJsonValueString>(FieldName), QueryChoices({TEXT("profile_id"), TEXT("include_defaults"),
 							TEXT("include_details"), TEXT("include_provenance")}), OutError, Field.Value);
 				}
 			}

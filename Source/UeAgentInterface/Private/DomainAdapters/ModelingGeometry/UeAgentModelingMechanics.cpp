@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingMechanics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Dom/JsonObject.h"
@@ -82,7 +83,7 @@ namespace UeAgentModelingOps
 		const TSharedPtr<FJsonObject>& Params, const FString& Field, TSharedPtr<FJsonValue> Expected)
 	{
 		const FString Pointer = TEXT("/") + Field.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
-		TSharedPtr<FJsonValue> Actual = Params.IsValid() ? Params->Values.FindRef(Field) : nullptr;
+		TSharedPtr<FJsonValue> Actual = Params.IsValid() ? UaiJson::FindRef(Params->Values, Field) : nullptr;
 		if (Actual.IsValid() && Actual->Type == EJson::Number && !FMath::IsFinite(Actual->AsNumber()))
 			Actual = MakeShared<FJsonValueString>(FString::Printf(TEXT("%.17g"), Actual->AsNumber()));
 		if (Actual.IsValid() && (Actual->Type == EJson::Array || Actual->Type == EJson::Object))
@@ -790,7 +791,7 @@ namespace UeAgentModelingOps
 			{
 				if (TryGetDerivedPrimitiveNumber(DerivedPrimitiveData, Field, Value)) return true;
 				OutError = ModelingFact(TEXT("invalid_stairs_shape_settings"), TEXT("The derived stairs collision settings require this numeric field."),
-					TEXT("/derived_primitive/") + FString(Field), DerivedPrimitiveData.IsValid() ? DerivedPrimitiveData->Values.FindRef(Field) : nullptr, MakeShared<FJsonValueString>(TEXT("number")));
+					TEXT("/derived_primitive/") + FString(Field), DerivedPrimitiveData.IsValid() ? UaiJson::FindRef(DerivedPrimitiveData->Values, Field) : nullptr, MakeShared<FJsonValueString>(TEXT("number")));
 				return false;
 			};
 			if (!ReadSetting(TEXT("StepWidth"), StepWidth) || !ReadSetting(TEXT("StepHeight"), StepHeight)
@@ -2510,7 +2511,7 @@ namespace UeAgentModelingOps
 				return false;
 			}
 			TSharedPtr<FJsonObject> Descriptor = MakeShared<FJsonObject>();
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Entry->Values)
+			for (const auto& Pair : Entry->Values)
 			{
 				if (Pair.Key != TEXT("property_set")) Descriptor->SetField(Pair.Key, Pair.Value);
 			}

@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -229,14 +230,14 @@ namespace
 			const TSharedPtr<FJsonObject>* Nodes = nullptr;
 			if (!Document->TryGetObjectField(TEXT("nodes"), Nodes) || !Nodes || !Nodes->IsValid()) continue;
 			FString RootAlias;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& NodePair : (*Nodes)->Values)
+			for (const auto& NodePair : (*Nodes)->Values)
 			{
 				if (!NodePair.Value.IsValid() || NodePair.Value->Type != EJson::Object) continue;
 				FString NodeName;
 				NodePair.Value->AsObject()->TryGetStringField(TEXT("name"), NodeName);
 				if (NodeName.Equals(TEXT("MaterialOutput"), ESearchCase::IgnoreCase))
 				{
-					RootAlias = NodePair.Key;
+					RootAlias = UaiJson::Name(NodePair.Key);
 					break;
 				}
 			}
@@ -245,7 +246,7 @@ namespace
 				OutError = TEXT("material_visible_graph_root_alias_not_found");
 				return false;
 			}
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Nodes)->Values)
+			for (const auto& Pair : (*Nodes)->Values)
 			{
 				if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object) continue;
 				const TSharedPtr<FJsonObject> Node = Pair.Value->AsObject();
@@ -308,8 +309,9 @@ namespace
 			FString MultiplyAlias;
 			FString RootAlias;
 			TArray<FString> ReadableNodeNames;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& NodePair : (*Nodes)->Values)
+			for (const auto& NodePair : (*Nodes)->Values)
 			{
+				const FString& NodePairName = UaiJson::Name(NodePair.Key);
 				if (!NodePair.Value.IsValid() || NodePair.Value->Type != EJson::Object) continue;
 				FString NodeName;
 				NodePair.Value->AsObject()->TryGetStringField(TEXT("name"), NodeName);
@@ -319,11 +321,11 @@ namespace
 				}
 				if (NodeName.Equals(TEXT("MaterialOutput"), ESearchCase::IgnoreCase))
 				{
-					RootAlias = NodePair.Key;
+					RootAlias = NodePairName;
 				}
 				else if (NodeName.Equals(TEXT("Multiply"), ESearchCase::IgnoreCase))
 				{
-					MultiplyAlias = NodePair.Key;
+					MultiplyAlias = NodePairName;
 				}
 			}
 			if (RootAlias.IsEmpty() || MultiplyAlias.IsEmpty())

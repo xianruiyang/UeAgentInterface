@@ -61,9 +61,15 @@ The three draft commands accept readable locations. A location contains the asse
 
 Call `asset.factory.candidates` with
 `create_command=asset.object.create` to read the live Unreal Engine New Asset
-factory catalog plus explicitly supported noninteractive typed factories. The
-Curve Vector typed factory preconfigures the native Curve factory's class choice;
-its hidden menu status avoids a duplicate menu entry. Class permissions and native
+factory catalog plus explicitly supported noninteractive typed factories.
+Each operation collects its current snapshot when needed. The data-object
+profile inspects reflected field registration only for possible matches.
+A full list of registered data objects can require loading matching classes
+because registration belongs to their properties. Resolution rechecks the
+chosen binding against the current catalog revision.
+
+The Curve Vector typed factory preconfigures the native Curve factory's class choice.
+Its hidden menu status avoids a duplicate menu entry. Class permissions and native
 creation eligibility still apply. Discovery and name resolution use the same
 currently executable create records; unavailable records cannot introduce a
 hidden ambiguity. The result contains readable creation names. Pass the

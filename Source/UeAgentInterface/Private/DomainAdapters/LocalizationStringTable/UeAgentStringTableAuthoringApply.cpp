@@ -1,4 +1,6 @@
 #include "DomainAdapters/LocalizationStringTable/UeAgentStringTableAuthoringApply.h"
+#include "Misc/EngineVersionComparison.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Dom/JsonObject.h"
@@ -37,9 +39,15 @@ namespace UE::UAI::DomainAdapters::LocalizationStringTable
 		{
 			Target.SetNamespace(Source.GetNamespace());
 			Target.ClearSourceStrings();
+#if UE_VERSION_OLDER_THAN(5, 9, 0) || !WITH_EDITORONLY_DATA
 			Source.EnumerateSourceStrings([&](const FString& Key, const FString& Text)
 			{
 				Target.SetSourceString(Key, Text);
+#else
+			Source.EnumerateSourceStrings([&](const FString& Key, const FString& Text, const FString& DevNotes)
+			{
+				Target.SetSourceString(Key, Text, DevNotes);
+#endif
 				Source.EnumerateMetaData(Key, [&](FName Name, const FString& Value)
 				{
 					Target.SetMetaData(Key, Name, Value);
@@ -88,7 +96,7 @@ namespace UE::UAI::DomainAdapters::LocalizationStringTable
 			return TableFailure(Code, Reason, Target, Field, MakeShared<FJsonValueBoolean>(Actual), MakeShared<FJsonValueBoolean>(Expected));
 		}
 
-		bool PrepareTable(const FJsonObject& Desired, const FString& Path, FStringTable& Proposed, FOperationFailure& Failure)
+		bool PrepareTable(const FJsonObject& Desired, const FString& Path, FStringTable& Proposed, const UStringTable* Actual, FOperationFailure& Failure)
 		{
 			FString Namespace;
 			const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
@@ -104,8 +112,8 @@ namespace UE::UAI::DomainAdapters::LocalizationStringTable
 			for (const auto& Field : Desired.Values)
 				if (Field.Key != TEXT("namespace") && Field.Key != TEXT("entries"))
 					return Fail(Failure, TableFailure(TEXT("string_table_field_unknown"),
-						TEXT("The StringTable state contains an unsupported field."), Path, TEXT("/") + PointerKey(Field.Key),
-						MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueString>(TEXT("namespace or entries")), &Desired));
+						TEXT("The StringTable state contains an unsupported field."), Path, TEXT("/") + PointerKey(UaiJson::Name(Field.Key)),
+						MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)), MakeShared<FJsonValueString>(TEXT("namespace or entries")), &Desired));
 			Proposed.SetNamespace(Namespace);
 			TSet<FString, UE::UAI::StateSemantic::FExactStringKeyFuncs> Keys;
 			for (int32 EntryIndex = 0; EntryIndex < Entries->Num(); ++EntryIndex)
@@ -136,9 +144,14 @@ namespace UE::UAI::DomainAdapters::LocalizationStringTable
 				for (const auto& Field : Record->Values)
 					if (Field.Key != TEXT("key") && Field.Key != TEXT("source") && Field.Key != TEXT("metadata"))
 						return Fail(Failure, TableFailure(TEXT("string_table_entry_field_unknown"),
-							TEXT("The StringTable entry contains an unsupported field."), Path, EntryPath + TEXT("/") + PointerKey(Field.Key),
-							MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueString>(TEXT("key, source or metadata")), &Desired));
+							TEXT("The StringTable entry contains an unsupported field."), Path, EntryPath + TEXT("/") + PointerKey(UaiJson::Name(Field.Key)),
+							MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)), MakeShared<FJsonValueString>(TEXT("key, source or metadata")), &Desired));
+#if UE_VERSION_OLDER_THAN(5, 9, 0) || !WITH_EDITORONLY_DATA
 				Proposed.SetSourceString(Key, Source);
+#else
+				const auto Existing = Actual ? Actual->GetStringTable()->FindEntry(Key) : nullptr;
+				Proposed.SetSourceString(Key, Source, Existing ? Existing->GetDevNotes() : FString());
+#endif
 				if (!Record->HasField(TEXT("metadata"))) continue;
 				const TSharedPtr<FJsonObject>* Metadata = nullptr;
 				if (!Record->TryGetObjectField(TEXT("metadata"), Metadata))
@@ -148,16 +161,17 @@ namespace UE::UAI::DomainAdapters::LocalizationStringTable
 				TSet<FName> Names;
 				for (const auto& Field : (*Metadata)->Values)
 				{
+					const FString& FieldName = UaiJson::Name(Field.Key);
 					const FName Name(*Field.Key);
 					FString Value;
 					if (Names.Contains(Name))
 						return Fail(Failure, TableFailure(TEXT("string_table_metadata_invalid"),
 							TEXT("The metadata name duplicates an earlier name under Unreal name comparison."),
-							Path, EntryPath + TEXT("/metadata/") + PointerKey(Field.Key),
-							MakeShared<FJsonValueString>(Field.Key), MakeShared<FJsonValueString>(TEXT("unique metadata name")), &Desired));
+							Path, EntryPath + TEXT("/metadata/") + PointerKey(FieldName),
+							MakeShared<FJsonValueString>(FieldName), MakeShared<FJsonValueString>(TEXT("unique metadata name")), &Desired));
 					if (!Field.Value.IsValid() || Field.Value->Type != EJson::String || !Field.Value->TryGetString(Value))
 						return Fail(Failure, TableFailure(TEXT("string_table_metadata_invalid"),
-							TEXT("The metadata value must be a string."), Path, EntryPath + TEXT("/metadata/") + PointerKey(Field.Key),
+							TEXT("The metadata value must be a string."), Path, EntryPath + TEXT("/metadata/") + PointerKey(FieldName),
 							JsonFact(Field.Value), MakeShared<FJsonValueString>(TEXT("string")), &Desired));
 					Names.Add(Name);
 					Proposed.SetMetaData(Key, Name, Value);
@@ -362,7 +376,7 @@ namespace UE::UAI::DomainAdapters::LocalizationStringTable
 				if (!Actual && !bCreate) return Fail(Failure, TableConditionFailure(TEXT("string_table_target_missing"),
 					TEXT("The StringTable update target could not be loaded."), Path, TEXT("/target_present"), false));
 				const auto Proposed = FStringTable::NewStringTable();
-				if (!PrepareTable(*Request.Input->ProviderExtension, Path, *Proposed, Failure)) return false;
+				if (!PrepareTable(*Request.Input->ProviderExtension, Path, *Proposed, Actual, Failure)) return false;
 				OutState = MakeUnique<FTableState>(Path, Actual, Proposed);
 				return true;
 			}

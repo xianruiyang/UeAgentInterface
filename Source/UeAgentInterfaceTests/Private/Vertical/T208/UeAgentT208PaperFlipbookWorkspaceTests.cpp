@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "PaperFlipbook.h"
 #include "PaperFlipbookComponent.h"
 #include "PaperSprite.h"
@@ -26,7 +27,7 @@ TSharedPtr<FJsonObject> FindFlipbookRow(const TSharedPtr<FJsonObject>& Object, c
 {
     for (const auto& Field : Object->Values) if (Field.Value->Type == EJson::Object) {
         const auto Child = Field.Value->AsObject();
-        if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+        if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
         if (auto Found = FindFlipbookRow(Child, Name)) return Found;
     }
     return nullptr;
@@ -116,7 +117,7 @@ bool FUeAgentT208PaperFlipbookWorkspaceTest::RunTest(const FString&)
             FString Text; TSharedPtr<FJsonObject> Parsed; if (!FFileHelper::LoadFileToString(Text, *File) || !FUeAgentStructuredHjsonParser::ParseObject(Text, File, Parsed, Error)) return false;
             if (auto Found = FindFlipbookRow(Parsed, TEXT("KeyFrames"))) { Frames = Found; Rate = FindFlipbookRow(Parsed, TEXT("FramesPerSecond")); Document = Parsed; PropertyFile = File; }
             const TSharedPtr<FJsonObject>* Values = nullptr;
-            if (Parsed->TryGetObjectField(TEXT("definitions"), Values)) for (const auto& Entry : (*Values)->Values) Definitions.Add(Entry.Key, Entry.Value->AsObject());
+            if (Parsed->TryGetObjectField(TEXT("definitions"), Values)) for (const auto& Entry : (*Values)->Values) Definitions.Add(UaiJson::Name(Entry.Key), Entry.Value->AsObject());
         }
         if (!TestTrue(TEXT("ordinary frames and fps property rows"), Frames && Rate && Definitions.Contains(Frames->GetStringField(TEXT("definition"))))) return false;
         auto Schema = Definitions.FindChecked(Frames->GetStringField(TEXT("definition")))->GetObjectField(TEXT("value_definition")); Template = Schema->GetObjectField(TEXT("element_template"));

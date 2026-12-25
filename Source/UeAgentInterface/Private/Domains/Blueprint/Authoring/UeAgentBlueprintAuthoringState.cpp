@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringState.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringIdentity.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintGraphSignature.h"
@@ -1417,7 +1418,7 @@ namespace UeAgentBlueprintAuthoring
 		const FString& CanonicalAssetPath)
 	{
 		const TSharedRef<FJsonObject> SemanticState = BuildNodeState(Node, CanonicalAssetPath);
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+		for (const auto& Field
 			: SemanticState->Values)
 		{
 			if (Field.Key == TEXT("id")
@@ -1457,7 +1458,7 @@ namespace UeAgentBlueprintAuthoring
 		const FString Node = NativeNode.TargetIdentity.GetSelector(TEXT("node_guid"));
 		for (const auto& Field : (*DesiredPins)->Values)
 		{
-			const FString Path = TEXT("/pin_defaults/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Field.Key);
+			const FString Path = TEXT("/pin_defaults/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(UaiJson::Name(Field.Key));
 			auto BindingError = [&](const TCHAR* Reason) {
 				Error = FDiagnostic::Failure(TEXT("blueprint_pin_intent_binding_invalid"), Reason, TEXT("final_readback"));
 				Error.Source.JsonPath = Path; Error.TargetPath = Asset;

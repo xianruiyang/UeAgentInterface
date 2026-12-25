@@ -1,4 +1,5 @@
 #include "DomainAdapters/Sequence/UeAgentSequenceMotionEvaluation.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceMotionCollision.h"
 #include "Channels/MovieSceneInterpolation.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceJointProjection.h"
@@ -333,24 +334,28 @@ public:
 			auto TargetRange=Range(Sequence,T,Events);
 			for (const auto& C:Object(T,TEXT("controls"))->Values)
 			{
+				const FString& CFieldName = UaiJson::Name(C.Key);
 				auto* Native=Target.Rig->FindControl(*C.Key);
-				if (!Native) return Fail(Error,TEXT("animation_control_unresolved"),C.Key,TEXT("/targets/")+Json::FJsonPointer::EscapePart(Target.Alias)+TEXT("/controls/")+Json::FJsonPointer::EscapePart(C.Key));
+				if (!Native) return Fail(Error,TEXT("animation_control_unresolved"),CFieldName,TEXT("/targets/")+Json::FJsonPointer::EscapePart(Target.Alias)+TEXT("/controls/")+Json::FJsonPointer::EscapePart(CFieldName));
 				for (const auto& Part:C.Value->AsObject()->Values)
 				{
-					auto& W=Component(Target,*Native,Part.Key); W.Models=Object(T,TEXT("model"));
-					const FString Prefix=TEXT("/targets/")+Json::FJsonPointer::EscapePart(Target.Alias)+TEXT("/controls/")+Json::FJsonPointer::EscapePart(C.Key)+TEXT("/")+Part.Key;
+					const FString& PartName = UaiJson::Name(Part.Key);
+					auto& W=Component(Target,*Native,PartName); W.Models=Object(T,TEXT("model"));
+					const FString Prefix=TEXT("/targets/")+Json::FJsonPointer::EscapePart(Target.Alias)+TEXT("/controls/")+Json::FJsonPointer::EscapePart(CFieldName)+TEXT("/")+PartName;
 					for (const auto& Mode:Part.Value->AsObject()->Values)
 						for (const auto& Named:Mode.Value->AsObject()->Values)
 						{
+							const FString& NamedName = UaiJson::Name(Named.Key);
 							const auto Span=Named.Value->AsObject(); const auto Window=Range(Sequence,Span,Events,TargetRange);
-							const FString Path=Prefix+TEXT("/")+Mode.Key+TEXT("/")+Json::FJsonPointer::EscapePart(Named.Key);
+							const FString Path=Prefix+TEXT("/")+UaiJson::Name(Mode.Key)+TEXT("/")+Json::FJsonPointer::EscapePart(NamedName);
 							if (Mode.Key==TEXT("active"))
 								for (const auto& Action:Object(Span,TEXT("actions"))->Values)
 								{
+									const FString& ActionName = UaiJson::Name(Action.Key);
 									const auto A=Action.Value->AsObject();
-									W.Spans.Add({Range(Sequence,A,Events,Window),Mode.Key,Action.Key,Text(A,TEXT("space"),TEXT("control_local")),Path+TEXT("/actions/")+Json::FJsonPointer::EscapePart(Action.Key),A});
+									W.Spans.Add({Range(Sequence,A,Events,Window),UaiJson::Name(Mode.Key),ActionName,Text(A,TEXT("space"),TEXT("control_local")),Path+TEXT("/actions/")+Json::FJsonPointer::EscapePart(ActionName),A});
 								}
-							else W.Spans.Add({Window,Mode.Key,Named.Key,Text(Span,TEXT("source"),TEXT("control_local")),Path,Span});
+							else W.Spans.Add({Window,UaiJson::Name(Mode.Key),NamedName,Text(Span,TEXT("source"),TEXT("control_local")),Path,Span});
 						}
 				}
 			}
@@ -358,6 +363,7 @@ public:
 		if (const auto Contacts=Object(Source,TEXT("contacts")))
 			for (const auto& Pair:Contacts->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				const auto C=Pair.Value->AsObject(); const FString From=Text(C,TEXT("from"));
 				bool Found=false;
 				for (const auto& Target:Targets)
@@ -367,9 +373,9 @@ public:
 					if (!Marker) continue;
 					Found=true;
 					for (const auto& L:C->GetArrayField(TEXT("lock")))
-						Component(Target,*Marker,L->AsString()).Spans.Add({Range(Sequence,C,Events),TEXT("contact"),Pair.Key,Text(C,TEXT("target")),TEXT("/contacts/")+Json::FJsonPointer::EscapePart(Pair.Key),C});
+						Component(Target,*Marker,L->AsString()).Spans.Add({Range(Sequence,C,Events),TEXT("contact"),PairName,Text(C,TEXT("target")),TEXT("/contacts/")+Json::FJsonPointer::EscapePart(PairName),C});
 				}
-				if (!Found) return Fail(Error,TEXT("animation_contact_driver_unresolved"),TEXT("The contact source must resolve to a writable Rig marker."),TEXT("/contacts/")+Json::FJsonPointer::EscapePart(Pair.Key)+TEXT("/from"));
+				if (!Found) return Fail(Error,TEXT("animation_contact_driver_unresolved"),TEXT("The contact source must resolve to a writable Rig marker."),TEXT("/contacts/")+Json::FJsonPointer::EscapePart(PairName)+TEXT("/from"));
 			}
 	// A constrained FK endpoint may use explicitly available upstream rotations.
 	// The forward mapping is the stock Replace rule on the bound skeleton.

@@ -1,4 +1,7 @@
 #include "Domains/Animation/Authoring/UeAgentAnimationDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "UeAgentEditDiscovery.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/Analysis/UeAgentNativeMotionScan.h"
 #include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
 #include "Animation/AnimSequence.h"
@@ -32,8 +35,7 @@ constexpr TCHAR AnimationDocumentFile[] = TEXT("animation.hjson");
 
 bool Fail(FIssue& Issue, const Contract::FDiagnostic& Error, const FObject& Document = nullptr)
 {
-	Issue.Code = Error.Code;
-	Issue.Message = Error.PublicMessage;
+	NativeDraftError(Issue, Error);
 	if (Document)
 	{
 		// PrepareEdits leaves the last edit's address in Issue. Plan and Commit
@@ -99,6 +101,15 @@ class FAnimationDraft final : public FNativeDocumentDraft
 public:
 	FAnimationDraft(const TCHAR* Id, const TCHAR* Label, UClass* Class, EAssetKind InKind, int32 InDimension = 0)
 		: FNativeDocumentDraft(Id, Label, AnimationDocumentFile, Class), Kind(InKind), Dimension(InDimension) {}
+	TArray<FDocumentCollection> Collections() const override
+	{
+		if (Kind!=EAssetKind::AnimSequence) return {FDocumentCollection::Properties(ShardedEntry())};
+		return {
+			FDocumentCollection::Properties(ShardedEntry()),
+			{ShardedEntry(),{TEXT("float_curves")},TEXT("float_curve"),true,TEXT("name")},
+			{ShardedEntry(),{TEXT("transform_curves")},TEXT("transform_curve"),true,TEXT("name")}
+		};
+	}
 
 	FObject CreationCandidate(const FString& Folder) const override
 	{
@@ -139,7 +150,7 @@ public:
 
 	bool MatchesCreation(const FJsonObject& Create) const override
 	{
-		FJsonObject Selection(Create.Values);
+		FJsonObject Selection(Create);
 		Selection.RemoveField(TEXT("inputs"));
 		if (Kind == EAssetKind::AnimSequence)
 		{
@@ -225,18 +236,16 @@ public:
 		auto Row = MakeShared<FJsonObject>();
 		bool bTemplate = false;
 		Request.TryGetBoolField(TEXT("template"), bTemplate);
-		FString Name = Transform ? TEXT("TransformCurve") : TEXT("FloatCurve");
-		const FString Base = Name;
+		const FString Base = Transform ? TEXT("TransformCurve") : TEXT("FloatCurve");
 		const FObject* Existing = nullptr;
-		for (int32 Suffix = 2; Draft && Draft->TryGetObjectField(Key[0], Existing) && (*Existing)->HasField(Name); ++Suffix)
-			Name = Base + FString::FromInt(Suffix);
+		if (Draft) Draft->TryGetObjectField(Key[0], Existing);
+		const FString Name=AvailableKey(Base,{},[&](const FString& Id){return Existing && (*Existing)->HasField(Id);});
 		if (bTemplate)
 		{
 			auto Curve = Transform ? BuildSequenceTransformCurveExample() : BuildSequenceCurveAuthoringExample(false, 0.f);
-			auto Entry = MakeShared<FJsonObject>();
-			Entry->SetObjectField(Name, Curve);
-			Row->SetObjectField(TEXT("entry"), Entry);
-			if (auto At = Request.TryGetField(TEXT("at"))) Row->SetField(TEXT("into"), At);
+			const FObject* At=nullptr;
+			Request.TryGetObjectField(TEXT("at"),At);
+			SetCandidateEntry(*Row,At ? *At : nullptr,Name,Curve);
 		}
 		else Row->SetStringField(TEXT("name"), Name);
 		Out = MakeShared<FJsonObject>();
@@ -280,7 +289,7 @@ private:
 				(Kind == EAssetKind::AnimMontage && Input.Key == TEXT("target_skeleton"))) : Input.Key == TEXT("skeleton");
 			if (!Accepted || Input.Value->Type != EJson::String || Input.Value->AsString().IsEmpty())
 			{
-				Issue = {TEXT("invalid_factory_input"), TEXT("Supply a native asset reference for the selected factory input."), {TEXT("inputs"), Input.Key}};
+				Issue = {TEXT("invalid_factory_input"), TEXT("Supply a native asset reference for the selected factory input."), {TEXT("inputs"), UaiJson::Name(Input.Key)}};
 				return false;
 			}
 			if (bSettings) Settings->SetField(Input.Key, Input.Value);
@@ -312,6 +321,29 @@ private:
 		Request.Document = MakeShared<FJsonObject>();
 		for (const auto& Edit : Edits)
 			if (auto Value = Edited->TryGetField(Edit.Key[0])) Request.Document->SetField(Edit.Key[0], Value);
+		// The pose container is a reflected record. Validate only changed complete
+		// property rows as input. Native validation still checks the entire proposed
+		// container (including the correspondence of names, tracks and samples).
+		if (Kind == EAssetKind::PoseAsset && !Target.Create && Request.Document->HasField(TEXT("pose_data")))
+		{
+			auto Rows = MakeShared<FJsonObject>();
+			bool bWhole = false;
+			for (const auto& Edit : Edits)
+			{
+				if (Edit.Key[0] != TEXT("pose_data")) continue;
+				if (Edit.Key.Num() < 4 || Edit.Key[3] != TEXT("value") || !Edit.Desired) { bWhole = true; break; }
+				const auto Row = ReadDraftValue(Edited, {Edit.Key[0], Edit.Key[1], Edit.Key[2]});
+				if (!Row || Row->Type != EJson::Object) { bWhole = true; break; }
+				const TSharedPtr<FJsonObject>* Group = nullptr;
+				if (!Rows->TryGetObjectField(Edit.Key[1], Group))
+				{
+					Rows->SetObjectField(Edit.Key[1], MakeShared<FJsonObject>());
+					Rows->TryGetObjectField(Edit.Key[1], Group);
+				}
+				(*Group)->SetField(Edit.Key[2], Row);
+			}
+			if (!bWhole && !Rows->Values.IsEmpty()) Request.Document->SetObjectField(TEXT("pose_data"), Rows);
+		}
 		if (!SetFactoryInputs(Target, Request.Document, Issue)) return false;
 		namespace Output=UE::UAI::BoneAuthoring::Output;
 		const bool Generated=Kind==EAssetKind::AnimSequence && Output::HasProduct(Target.Package);

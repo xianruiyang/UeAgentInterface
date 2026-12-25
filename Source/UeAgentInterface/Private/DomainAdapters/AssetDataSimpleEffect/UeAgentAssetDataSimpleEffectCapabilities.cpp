@@ -1,4 +1,6 @@
 #include "DomainAdapters/AssetDataSimpleEffect/UeAgentAssetDataSimpleEffectCapabilities.h"
+#include "Utilities/UeAgentCascadeTypes.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/AssetDataSimpleEffect/UeAgentDataObjectEligibility.h"
 
 #include "Core/ContextResource/UeAgentOperationContext.h"
@@ -437,7 +439,7 @@ namespace UE::UAI::DomainAdapters::AssetDataSimpleEffect
 			{ TEXT("asset.paper_sprite.create"), TEXT("/Script/Paper2D.PaperSprite") },
 			{ TEXT("asset.render_target.create"), TEXT("/Script/Engine.TextureRenderTarget2D") },
 			{ TEXT("asset.runtime_virtual_texture.create"), TEXT("/Script/Engine.RuntimeVirtualTexture") },
-			{ TEXT("asset.subuv_animation.create"), TEXT("/Script/Engine.SubUVAnimation") },
+			{ TEXT("asset.subuv_animation.create"), UeAgentCascade::SubUVAnimation },
 			{ TEXT("asset.texture_array.create"), TEXT("/Script/Engine.Texture2DArray") },
 			{ TEXT("asset.texture_collection.create"), TEXT("/Script/Engine.TextureCollection") },
 			{ TEXT("asset.texture_cube.create"), TEXT("/Script/Engine.TextureCube") },
@@ -1427,7 +1429,7 @@ namespace UE::UAI::DomainAdapters::AssetDataSimpleEffect
             {
                 for (const auto& Pair : Value->AsObject()->Values)
                     if (!TryValidateSnapshotReferences(Snapshot, Pair.Value,
-                        Pointer + TEXT("/") + Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")), OutError)) return false;
+                        Pointer + TEXT("/") + UaiJson::Name(Pair.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")), OutError)) return false;
             }
             return true;
         }

@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Models/UeAgentBoneMotionModels.h"
+#include "UeAgentJsonFields.h"
 
 namespace UE::UAI::BoneAuthoring::Models
 {
@@ -65,12 +66,13 @@ bool Applicable(const FProvider &Provider, const FBindingScope &Scope, const FUs
 	}
 	for (const auto &Pair : (*Required)->Values)
 	{
+		const FString& PairName = UaiJson::Name(Pair.Key);
 		const auto *Index = Scope.Tree->IndexByName.Find(FName(*Pair.Key));
 		const auto *Bone = Index ? &Scope.Tree->Bones[*Index] : nullptr;
-		if (!Bone || Bone->MeshIndex == INDEX_NONE || Bone->Frame.Name.ToString() != Pair.Key ||
+		if (!Bone || Bone->MeshIndex == INDEX_NONE || Bone->Frame.Name.ToString() != PairName ||
 		    Pair.Value->Type != EJson::Object)
 		{
-			Why = TEXT("Required native bone is unavailable: ") + Pair.Key;
+			Why = TEXT("Required native bone is unavailable: ") + PairName;
 			return false;
 		}
 		const auto RequiredBone = Pair.Value->AsObject();
@@ -80,7 +82,7 @@ bool Applicable(const FProvider &Provider, const FBindingScope &Scope, const FUs
 		if (RequiredBone->HasField(TEXT("parent")) &&
 		    (!RequiredBone->TryGetStringField(TEXT("parent"), Parent) || Parent != Actual))
 		{
-			Why = TEXT("Required parent differs for ") + Pair.Key + TEXT("; actual parent is ") + Actual;
+			Why = TEXT("Required parent differs for ") + PairName + TEXT("; actual parent is ") + Actual;
 			return false;
 		}
 		const TArray<FValue> *Components = nullptr;
@@ -102,7 +104,7 @@ bool Applicable(const FProvider &Provider, const FBindingScope &Scope, const FUs
 				}
 			if (!Found)
 			{
-				Why = TEXT("Required independent component is unavailable on ") + Pair.Key;
+				Why = TEXT("Required independent component is unavailable on ") + PairName;
 				return false;
 			}
 		}
@@ -131,7 +133,7 @@ bool Parameters(const FObject &Schema, const FObject &Params, FString &Field, FS
 		for (const auto &Pair : Params->Values)
 			if (!Schema || !Schema->HasField(Pair.Key))
 			{
-				Field = Pair.Key;
+				Field = UaiJson::Name(Pair.Key);
 				Why = TEXT("Unknown model parameter.");
 				return false;
 			}
@@ -139,7 +141,7 @@ bool Parameters(const FObject &Schema, const FObject &Params, FString &Field, FS
 		return true;
 	for (const auto &Pair : Schema->Values)
 	{
-		Field = Pair.Key;
+		Field = UaiJson::Name(Pair.Key);
 		const auto D = Child(Schema.Get(), Field);
 		FString Type;
 		if (!D || !D->TryGetStringField(TEXT("type"), Type))
@@ -211,7 +213,7 @@ bool Resolve(FRegistry &Registry, const FBindingScope &Scope, const FUse &Use, c
 			if (Pair.Key != TEXT("id") && Pair.Key != TEXT("params"))
 			{
 				auto Path = At;
-				Path.Add(Pair.Key);
+				Path.Add(UaiJson::Name(Pair.Key));
 				return Fail(TEXT("invalid_bone_animation"), TEXT("Unknown selection field."), Path);
 			}
 		Params = Child(Selection.Get(), TEXT("params"));

@@ -2,7 +2,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Composition/GraphCompound/UeAgentGraphCompoundAnimationBindings.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigGizmoLibrary.h"
 #include "Core/Contract/UeAgentContractJson.h"
 #include "Engine/SkeletalMesh.h"

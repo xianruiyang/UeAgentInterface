@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -494,7 +495,7 @@ static bool RunPcgAtomicLifecycle(FAutomationTestBase& Test, bool bPreserveExist
 	if (!CommandContract::Json::TryParseObject(BeforeJson, Desired, Error)) return false;
 	Desired->GetObjectField(TEXT("nodes"))->RemoveField(RemovedId);
 	const auto Edges = Desired->GetObjectField(TEXT("edges"));
-	TArray<FString> EdgeKeys; Edges->Values.GetKeys(EdgeKeys);
+	TArray<FString> EdgeKeys; UaiJson::GetKeys(Edges->Values, EdgeKeys);
 	for (const FString& Key : EdgeKeys) {
 		const auto Edge = Edges->GetObjectField(Key);
 		if (Edge->GetObjectField(TEXT("from"))->GetStringField(TEXT("node")) == RemovedId

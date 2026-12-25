@@ -1,4 +1,5 @@
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentLevelViewportSequenceCapture.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureMediaDiagnostics.h"
@@ -507,7 +508,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 					TEXT("configured_width"), TEXT("configured_height"), TEXT("requested_render_width"), TEXT("requested_render_height"),
 					TEXT("requested_time_seconds"), TEXT("requested_asset_time_seconds"), TEXT("requested_asset_frame"),
 					TEXT("actual_asset_frame"), TEXT("frame_deviation"), TEXT("preview_state")})
-					if (const auto* Value = CapturedFrame->Values.Find(Field)) Sample->SetField(Field, *Value);
+					if (const auto* Value = UaiJson::Find(CapturedFrame->Values, Field)) Sample->SetField(Field, *Value);
 				Metadata->SetObjectField(TEXT("sample"), Sample);
 			}
 			if (!PreviewContext.bWidgetPreview)

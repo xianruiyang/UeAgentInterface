@@ -85,6 +85,13 @@ namespace UeAgentBlueprintAuthoring
 		return Builtin.IsEmpty() ? Node->GetName() : Builtin;
 	}
 
+	FString FactoryNodeReference(const UEdGraphNode& Node)
+	{
+		const FString Builtin = GetBuiltinNodeId(&Node);
+		return TEXT("factory_node:") + Node.GetClass()->GetPathName() + TEXT("|")
+			+ (Builtin.IsEmpty() ? NodeSemanticName(Node) : Builtin);
+	}
+
 	FString NodeSemanticName(const UEdGraphNode& Node)
 	{
 		if (const UK2Node_CallDelegate* Call = Cast<UK2Node_CallDelegate>(&Node))

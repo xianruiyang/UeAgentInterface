@@ -1,4 +1,5 @@
 #include "DomainAdapters/RigSimulationSpatial/UeAgentRigSimulationSpatialDeformerPcgNative.h"
+#include "UeAgentJsonFields.h"
 
 #include "Animation/AnimSequence.h"
 #include "Components/SceneComponent.h"
@@ -666,13 +667,13 @@ namespace UE::UAI::DomainAdapters::RigSimulationSpatial
 			case EJson::Object:
 			{
 				TArray<FString> Keys;
-				JsonValue->AsObject()->Values.GetKeys(Keys);
+				UaiJson::GetKeys(JsonValue->AsObject()->Values, Keys);
 				Keys.Sort();
 				TArray<TPair<FString, FUeAgentCanonicalValueRef>> Items;
 				for (const FString& Key : Keys)
 				{
 					FUeAgentCanonicalValuePtr Converted;
-					if (!ConvertCanonicalValue(JsonValue->AsObject()->Values.FindChecked(Key),
+					if (!ConvertCanonicalValue(UaiJson::FindChecked(JsonValue->AsObject()->Values, Key),
 						Resources, Converted, OutError, Path + TEXT("/") + Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")))) return false;
 					Items.Emplace(Key, Converted.ToSharedRef());
 				}

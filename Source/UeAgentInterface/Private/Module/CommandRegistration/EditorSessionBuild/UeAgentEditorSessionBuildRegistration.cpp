@@ -126,19 +126,10 @@ namespace UE::UAI::Module::CommandRegistration::EditorSessionBuild
 					};
 					Variant.Purpose.ParameterGuidance = TEXT(
 						"Pass the existing target as subject_ref and optionally save_existing_map; no create or factory parameters are accepted.");
-					Variant.Purpose.ResultGuidance = TEXT(
-						"accepted means operation registration only. Preserve the original operation_ref and call operation.resume with the latest generation until typed latest_signal reports phase entered/ready; only then is the session usable. After the task, call operation.cancel, operation.resume to a safe boundary until terminal, read operation.receipt, then operation.release.");
 					Variant.Purpose.FailureGuidance = TEXT(
 						"An invalid, missing or unresolvable target map fails typed before operation registration; do not retry it as asset creation or keep a running operation.");
 					Variant.Purpose.SideEffectGuidance = TEXT(
 						"This variant may save the current map and switch the Editor to the resolved existing map only; it does not create an asset.");
-					Variant.Purpose.RelatedFlows = {
-						TEXT("operation.status"),
-						TEXT("operation.resume"),
-						TEXT("operation.cancel"),
-						TEXT("operation.receipt"),
-						TEXT("operation.release"),
-					};
 					Variant.Purpose.Keywords = {
 						TEXT("open"),
 						TEXT("existing"),
@@ -152,6 +143,14 @@ namespace UE::UAI::Module::CommandRegistration::EditorSessionBuild
 						TEXT("set current world"),
 						TEXT("open level"),
 					};
+				}
+				if (Policy.GetPolicyId() == TEXT("policy:world-context:set-current/v1")
+					|| Policy.GetPolicyId() == TEXT("policy:world-context:create-blank/v1"))
+				{
+					Variant.Purpose.ResultGuidance = TEXT(
+						"Finite map operation. Open the target with the same SDK client to await completion, "
+						"or call result.operation.finish() alone. CLI exec returns the receipt. "
+						"Raw accepted only confirms registration.");
 				}
 				Declaration.Variants.Add(MoveTemp(Variant));
 			}

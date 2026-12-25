@@ -1,4 +1,5 @@
 #include "Domains/Reflection/Authoring/UeAgentSkeletalMeshAuthoringState.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringProfileState.h"
 
 #include "Animation/Skeleton.h"
@@ -113,8 +114,8 @@ bool Validate(const TSharedPtr<FJsonValue>& Value, UE::UAI::Contract::FDiagnosti
             && Field.Key != TEXT("lod_settings_ref") && Field.Key != TEXT("skeleton_ref"))
             return InputFailure(Error, Value, TEXT("skeletal_mesh_structure_unknown_field"),
                 TEXT("This field is not supported in skeletal mesh structure."),
-                TEXT("/") + Field.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
-                MakeShared<FJsonValueString>(Field.Key),
+                TEXT("/") + UaiJson::Name(Field.Key).Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")),
+                MakeShared<FJsonValueString>(UaiJson::Name(Field.Key)),
                 MakeShared<FJsonValueString>(TEXT("materials, bounds, lod_settings_ref, or skeleton_ref")));
     if (const auto Materials = Value->AsObject()->TryGetField(TEXT("materials")))
     {

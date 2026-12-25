@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "CommandEdge/UeAgentCommandProtocol.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -369,7 +370,7 @@ void VisitRecursiveWorkspaceRows(const TSharedPtr<FJsonObject>& Object,
 		if (Field.Value->Type == EJson::Object)
 		{
 			auto Child = Field.Value->AsObject();
-			if (Child->HasField(TEXT("type")) && Child->HasField(TEXT("value"))) Visit(Field.Key, Child);
+			if (Child->HasField(TEXT("type")) && Child->HasField(TEXT("value"))) Visit(UaiJson::Name(Field.Key), Child);
 			VisitRecursiveWorkspaceRows(Child, Visit);
 		}
 		else if (Field.Value->Type == EJson::Array)

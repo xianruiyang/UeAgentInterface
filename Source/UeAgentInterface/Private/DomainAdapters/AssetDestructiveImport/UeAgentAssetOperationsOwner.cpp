@@ -1,9 +1,10 @@
 #include "DomainAdapters/AssetDestructiveImport/UeAgentAssetOperationsOwner.h"
+#include "Misc/EngineVersionComparison.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Animation/MorphTarget.h"
-#include "Animation/SkinWeightProfile.h"
+#include "Compatibility/UeAgentSkinWeightProfile.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "Dom/JsonObject.h"
@@ -458,6 +459,13 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 						Redirectors.Add(Redirector);
 					}
 				}
+				if (Redirectors.Num() != Data.Num())
+				{
+					Result.Diagnostic = OperationFact(TEXT("asset_fixup_load_failed"),
+						TEXT("Some redirectors could not be loaded. No fixup was attempted."), Request.TargetRef,
+						TEXT("/redirectors/loaded"), MakeShared<FJsonValueNumber>(Redirectors.Num()), MakeShared<FJsonValueNumber>(Data.Num()));
+					return Result;
+				}
 				if (Redirectors.IsEmpty())
 				{
 					Result.bReadbackVerified = true;
@@ -483,9 +491,26 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 				}
 				Result.JournalId = Durable.JournalId();
 				TGuardValue<bool> UnattendedGuard(GIsRunningUnattendedScript, true);
-				if (!Durable.PersistNative([&](FAssetDurableError&) {
-					FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().FixupReferencers(
-						Redirectors, false, ERedirectFixupMode::DeleteFixedUpRedirectors);
+				// This operation explicitly requests removal of fully fixed redirectors only.
+				TMap<const UObjectRedirector*, FString> Paths;
+				for (const auto* Item : Redirectors) Paths.Add(Item, Item->GetPathName());
+				TSet<FString> Unfixed;
+				if (!Durable.PersistNative([&](FAssetDurableError& NativeError) {
+					auto& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get();
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+					AssetTools.FixupReferencers(Redirectors, false, ERedirectFixupMode::DeleteFixedUpRedirectors);
+#else
+					const auto Failures = AssetTools.FixupReferencersForScript(Redirectors, /*bDeleteRedirectors=*/true);
+					if (!Failures.IsSet())
+					{
+						NativeError = OperationFact(TEXT("asset_fixup_not_executed"),
+							TEXT("AssetTools could not run the unattended redirector fixup."), Request.TargetRef,
+							TEXT("/native/executed"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
+						return false;
+					}
+					// Success may destroy objects. Never dereference the original pointers after the native call.
+					for (const auto* Failed : Failures.GetValue()) Unfixed.Add(Paths.FindRef(Failed));
+#endif
 					return true;
 				}, Error))
 				{
@@ -494,8 +519,9 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 				}
 				Data.Reset();
 				FAssetRegistryModule::GetRegistry().GetAssets(Filter, Data);
-				Result.bChanged = !Redirectors.IsEmpty();
-				Result.bReadbackVerified = Data.IsEmpty();
+				for (const auto& Asset : Data) Unfixed.Add(Asset.GetSoftObjectPath().ToString());
+				Result.bChanged = Redirectors.Num() > Data.Num();
+				Result.bReadbackVerified = Unfixed.IsEmpty();
 				Result.VerificationId = TEXT("asset-fixup-readback:") + Request.RequestId;
 				if (Result.bReadbackVerified && !Durable.Acknowledge(Result.VerificationId, Error))
 				{
@@ -503,11 +529,23 @@ namespace UE::UAI::DomainAdapters::AssetDestructiveImport
 				}
 				Result.TerminalState = Result.bReadbackVerified
 					? TEXT("committed") : TEXT("state_unknown");
-				if (!Result.bReadbackVerified)
+				if (!Result.bReadbackVerified && Result.Diagnostic.IsEmpty())
 				{
-					if (Result.Diagnostic.IsEmpty())
-						Result.Diagnostic = OperationFact(TEXT("asset_fixup_readback_failed"), TEXT("Redirectors remain under the requested folder after native fixup."),
-							Request.TargetRef, TEXT("/readback/redirector_count"), MakeShared<FJsonValueNumber>(Data.Num()), MakeShared<FJsonValueNumber>(0));
+					TArray<FString> Ordered = Unfixed.Array();
+					Ordered.Sort();
+					for (const FString& Path : Ordered)
+					{
+						TArray<FName> References;
+						FAssetRegistryModule::GetRegistry().GetReferencers(FName(*FPackageName::ObjectPathToPackageName(Path)), References);
+						TArray<TSharedPtr<FJsonValue>> Items;
+						for (FName Ref : References) Items.Add(MakeShared<FJsonValueString>(Ref.ToString()));
+						auto Failure = OperationFact(TEXT("asset_fixup_readback_failed"),
+							TEXT("AssetTools reported a failed fixup or the redirector still exists."), Path,
+							TEXT("/readback/referencers"), MakeShared<FJsonValueArray>(MoveTemp(Items)),
+							MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>()), Request.TargetRef);
+						if (Result.Diagnostic.IsEmpty()) Result.Diagnostic = MoveTemp(Failure);
+						else Result.Diagnostic.Append(Failure);
+					}
 				}
 				return Result;
 			}

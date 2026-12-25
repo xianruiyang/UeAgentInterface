@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentPhysicalPlayback.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentRelationResponse.h"
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentPhysicalHistory.h"
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentPhysicalSchedule.h"
@@ -832,10 +833,11 @@ struct FAssembly
 				if (!Map) return Bad(TEXT("Expected a map of initial coordinates or rates."));
 				for (const auto& KV:Map->Values)
 				{
-					const int32* Id=Def.Index.Find(KV.Key);
+					const FString& KVName = UaiJson::Name(KV.Key);
+					const int32* Id=Def.Index.Find(KVName);
 					double X;
 					if (!Id || KV.Value->Type!=EJson::Number || !KV.Value->TryGetNumber(X) || !FMath::IsFinite(X))
-						return Scene.Bad(Part.Clip->Alias,TEXT("initial"),TEXT("Unknown coordinate or invalid initial value: ")+KV.Key);
+						return Scene.Bad(Part.Clip->Alias,TEXT("initial"),TEXT("Unknown coordinate or invalid initial value: ")+KVName);
 					auto& A=FCString::Strcmp(Key,TEXT("joints"))==0 ? State.Q : State.V;
 					A[Dofs[*Id]]=X*Def.Coordinates[*Id].ToSI();
 				}
@@ -2778,8 +2780,8 @@ struct FSimulation : FScene, FPassStats
 				MaxStep=FMath::Min(MaxStep,1./Hz);
 			}
 			if (const auto Values=Child(*Settings,TEXT("initial")))
-				for (const auto& KV:Values->Values) if (!Index.Contains(KV.Key))
-					return Bad(KV.Key,TEXT("initial"),TEXT("Select a participating binding for this initial state."));
+				for (const auto& KV:Values->Values) if (!Index.Contains(UaiJson::Name(KV.Key)))
+					return Bad(UaiJson::Name(KV.Key),TEXT("initial"),TEXT("Select a participating binding for this initial state."));
 		}
 		Locate(Clock[0]);
 		if (!Model.Sheets.IsEmpty())
@@ -5592,7 +5594,7 @@ static bool TryIslands(FSimulation& Whole,const FJsonObject& Document,TArray<FPa
 			{
 				S.Settings=MakeShared<FJsonObject>(*S.Settings);
 				auto Only=MakeShared<FJsonObject>();
-				if (const auto* Value=Init->Values.Find(L.Clip.Alias)) Only->SetField(L.Clip.Alias,*Value);
+				if (const auto* Value=UaiJson::Find(Init->Values, L.Clip.Alias)) Only->SetField(L.Clip.Alias,*Value);
 				S.Settings->SetObjectField(TEXT("initial"),Only);
 			}
 		if (!S.Setup(L.Parts,Sources) || S.Clock[0]!=Whole.Clock[0] || S.Clock.Last()!=Whole.Clock.Last() ||

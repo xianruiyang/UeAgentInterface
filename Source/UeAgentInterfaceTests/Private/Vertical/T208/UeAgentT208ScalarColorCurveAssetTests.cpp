@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Curves/CurveBase.h"
 #include "Curves/CurveFloat.h"
 #include "Curves/CurveLinearColor.h"
@@ -34,7 +35,7 @@ TSharedPtr<FJsonObject> FindAssetNamedRow(const TSharedPtr<FJsonValue>& Value, c
 {
 	if (!Value || Value->Type != EJson::Object) return nullptr;
 	for (const auto& Field : Value->AsObject()->Values) {
-		if (Field.Key == Name && Field.Value->Type == EJson::Object && Field.Value->AsObject()->HasField(TEXT("value"))) return Field.Value->AsObject();
+		if (UaiJson::Name(Field.Key) == Name && Field.Value->Type == EJson::Object && Field.Value->AsObject()->HasField(TEXT("value"))) return Field.Value->AsObject();
 		if (auto Found = FindAssetNamedRow(Field.Value, Name)) return Found;
 	}
 	return nullptr;

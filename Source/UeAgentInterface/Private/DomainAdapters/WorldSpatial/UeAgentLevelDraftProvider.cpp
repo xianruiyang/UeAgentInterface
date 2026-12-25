@@ -1,8 +1,12 @@
 #include "DomainAdapters/WorldSpatial/UeAgentLevelDraftProvider.h"
+#include "UeAgentJsonFields.h"
 #include "UObject/LazyObjectPtr.h"
 
 #include "Components/ActorComponent.h"
 #include "Components/SceneComponent.h"
+#include "AssetSelection.h"
+#include "Core/ContentDiscovery/UeAgentNativeTypeDiscovery.h"
+#include "UeAgentEditDiscovery.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
 #include "Core/HjsonWorkspace/UeAgentDraftServices.h"
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingSolid.h"
@@ -95,11 +99,14 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			FString Key;
 			FString File;
 			TArray<UActorComponent*> Components;
+			bool bPreviouslyBound = false;
 		};
 
 		struct FLayout
 		{
 			TArray<FMember> Actors;
+			TMap<FString,FString> PackageByFile;
+			TArray<FString> EmptyFiles;
 			TMap<FString,TSharedPtr<FJsonObject>> LocalObjects;
 			TMap<FString,FString> GuidKeys;
 			TSharedRef<FJsonObject> Sections = MakeShared<FJsonObject>();
@@ -171,31 +178,44 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				const FUniqueObjectGuid Existing(Component);
 				if (Existing.IsValid()) Instances->SetStringField(Component->GetName(),Existing.ToString());
 			}
-			if (Instances->Values.IsEmpty()) { Ids.SetStringField(Member.Key,Id); return; }
+			const FString Label=Member.Actor->GetActorLabel();
+			if (Instances->Values.IsEmpty() && Label==Member.Key) { Ids.SetStringField(Member.Key,Id); return; }
 			auto Row=MakeShared<FJsonObject>();
 			Row->SetStringField(TEXT("actor"),Id);
-			Row->SetObjectField(TEXT("instances"),Instances);
+			if (!Instances->Values.IsEmpty()) Row->SetObjectField(TEXT("instances"),Instances);
+			if (Label!=Member.Key) Row->SetStringField(TEXT("label"),Label);
 			Ids.SetObjectField(Member.Key,Row);
 		}
-		FLayout Layout(UWorld& World, const FJsonObject* SavedBindings = nullptr)
+		FLayout Layout(UWorld& World, const FJsonObject* SavedBindings = nullptr,bool bNamesOnly=false)
 		{
 			FLayout Out;
 			TMap<FGuid,TPair<FString,FString>> Prior;
 			TMap<FString,TSet<FString>> Reserved;
 			if (SavedBindings) for (const auto& File : SavedBindings->Values)
 			{
+				const FString& FileName = UaiJson::Name(File.Key);
 				if (File.Value->Type!=EJson::Object) continue;
 				for (const auto& Actor : File.Value->AsObject()->Values)
 				{
+					const FString& ActorName = UaiJson::Name(Actor.Key);
 					FGuid Guid;
 					if (FGuid::Parse(ActorId(Actor.Value),Guid))
 					{
-						Prior.Add(Guid,{File.Key,Actor.Key});
-						Reserved.FindOrAdd(FPaths::GetPath(File.Key)).Add(Actor.Key.ToLower());
+						Prior.Add(Guid,{FileName,ActorName});
+						Reserved.FindOrAdd(FPaths::GetPath(FileName)).Add(ActorName.ToLower());
 					}
 				}
 			}
 			TMap<FString,TArray<AActor*>> Levels;
+			// Membership belongs to loaded levels. The set of editable actors
+			// can be empty on a new map or after removing its last member.
+			for (const ULevel* Level : World.GetLevels())
+			{
+				if (!Level || Level->GetWorld() != &World) continue;
+				const UPackage* Owner = Level->GetOutermost();
+				if (Owner && !Owner->HasAnyPackageFlags(PKG_PlayInEditor) && !Owner->HasAnyFlags(RF_Transient))
+					Levels.FindOrAdd(Owner->GetName());
+			}
 			for (TActorIterator<AActor> It(&World, AActor::StaticClass(), EActorIteratorFlags::SkipPendingKill); It; ++It)
 				if (EvaluateActorAuthorability(World, **It).bAuthorable)
 					Levels.FindOrAdd(It->GetLevel()->GetOutermost()->GetName()).Add(*It);
@@ -217,6 +237,22 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				TArray<TSharedPtr<FJsonValue>> Files;
 				TSet<FString> Listed;
 				FString File;
+				if (Actors.IsEmpty())
+				{
+					const FString Directory = TEXT("actors") / Section;
+					// On incremental reread, reuse a shard already in the workspace.
+					// In particular deletion must not leave a dangling actor_files link.
+					if (SavedBindings) for (const auto& Binding : SavedBindings->Values)
+					{
+						const FString& Existing = UaiJson::Name(Binding.Key);
+						if (FPaths::GetPath(Existing) == Directory && (File.IsEmpty() || Existing < File))
+							File = Existing;
+					}
+					if (File.IsEmpty()) File = Directory / TEXT("Actors.hjson");
+					Out.EmptyFiles.Add(File);
+					Out.PackageByFile.Add(File,Package);
+					Files.Add(MakeShared<FJsonValueString>(File));
+				}
 				for (int32 Index = 0; Index < Actors.Num(); ++Index)
 				{
 					AActor* Actor = Actors[Index];
@@ -225,6 +261,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 					FMember& Member = Out.Actors.AddDefaulted_GetRef();
 					Member.Actor = Actor;
 					const auto* Old=Prior.Find(Actor->GetActorGuid());
+					Member.bPreviouslyBound = Old != nullptr;
 					Member.Key = Old ? Old->Value : Labels.Claim(Label);
 					// Keep a natural range of neighboring labels together. Each member still
 					// has its own readable key and a persistent native binding.
@@ -235,7 +272,13 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 						File = TEXT("actors") / Section / (Filenames.Claim(Name) + TEXT(".hjson"));
 					}
 					Member.File = Old ? Old->Key : File;
-					if (!Listed.Contains(Member.File)) { Listed.Add(Member.File); Files.Add(MakeShared<FJsonValueString>(Member.File)); }
+					if (!Listed.Contains(Member.File))
+					{
+						Listed.Add(Member.File);
+						Out.PackageByFile.Add(Member.File,Package);
+						Files.Add(MakeShared<FJsonValueString>(Member.File));
+					}
+					if (bNamesOnly) continue;
 					Out.GuidKeys.Add(Actor->GetActorGuid().ToString(EGuidFormats::DigitsWithHyphensLower), Member.Key);
 					Out.LocalObjects.Add(Actor->GetPathName(), Address(Member));
 					Actor->GetComponents(Member.Components);
@@ -446,6 +489,12 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				Actors = MakeShared<FJsonObject>(); Bindings = MakeShared<FJsonObject>();
 				return true;
 			};
+			for (const FString& EmptyFile : Members.EmptyFiles)
+			{
+				File = EmptyFile;
+				if (!Flush()) return false;
+			}
+			File.Reset();
 			for (const FMember& Member : Members.Actors)
 			{
 				if (Member.File != File) { if (!Flush()) return false; File = Member.File; }
@@ -472,8 +521,90 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			return nullptr;
 		}
 
+		// A class-backed HJSON row spawns an actor directly. A placement factory
+		// can also drop an asset (e.g. a mesh) and initialize it, which a bare
+		// class cannot express. Avoid loading that catalog for a class query.
+		bool ActorClassEntries(const FJsonObject& Request, const FJsonObject& Actors, const FString& Text,
+			FJsonObject& Result, FIssue& Issue)
+		{
+			TSet<FTopLevelAssetPath> Paths;
+			Contract::FDiagnostic Error;
+			if (!UE::UAI::ContentDiscovery::TryCollectDerivedClassPaths(*AActor::StaticClass(), Paths, Error))
+				return Fail(Issue, Error);
+			bool bTemplate = false;
+			Request.TryGetBoolField(TEXT("template"), bTemplate);
+			TArray<FString> Matches, Exact;
+			for (const FTopLevelAssetPath& Path : Paths)
+			{
+				FString Name = Path.GetAssetName().ToString();
+				Name.RemoveFromEnd(TEXT("_C"), ESearchCase::CaseSensitive);
+				const FString Full = Path.ToString();
+				const bool bExact = !Text.IsEmpty() && (Name.Equals(Text, ESearchCase::IgnoreCase)
+					|| Full.Equals(Text, ESearchCase::IgnoreCase) || Path.GetAssetName().ToString().Equals(Text, ESearchCase::IgnoreCase));
+				if (bTemplate && bExact) Exact.Add(Full);
+				if (bExact || Text.IsEmpty() || Full.Contains(Text) || FName::NameToDisplayString(Name, false).Contains(Text))
+					Matches.Add(Full);
+			}
+			if (!Exact.IsEmpty()) Matches = MoveTemp(Exact);
+			Matches.Sort();
+			TArray<TSharedPtr<FJsonValue>> Items;
+			int32 Page = 1;
+			if (Request.HasField(TEXT("page")) && (!Request.TryGetNumberField(TEXT("page"), Page) || Page <= 0))
+			{ Issue = {TEXT("invalid_page"), TEXT("Select a positive result page.")}; return false; }
+			bool bCollect = false;
+			Request.TryGetBoolField(TEXT("_collect"), bCollect);
+			Result.SetBoolField(TEXT("_paged"), !bCollect);
+			int64 Eligible = 0;
+			TSet<FTopLevelAssetPath> SettingsClasses;
+			bool bHaveSettingsClasses = false;
+			for (const FString& Path : Matches)
+			{
+				if (const UClass* Class = FindObject<UClass>(nullptr, *Path))
+				{
+					if (!AssetSelectionUtils::IsClassPlaceable(Class) || Class->HasAnyClassFlags(CLASS_NewerVersionExists)
+						|| Class->GetOutermost() == GetTransientPackage() || !EvaluateActorClassAuthorability(*Class).bAuthorable) continue;
+				}
+				else
+				{
+					// Matches came from the Actor ancestry index. Keep paging and
+					// template discovery independent of loading the skipped classes.
+					const FTopLevelAssetPath ClassPath(Path);
+					if (!bHaveSettingsClasses)
+					{
+						if (!ContentDiscovery::TryCollectDerivedClassPaths(*AWorldSettings::StaticClass(), SettingsClasses, Error))
+							return Fail(Issue, Error);
+						bHaveSettingsClasses = true;
+					}
+					if (SettingsClasses.Contains(ClassPath) || ClassPath.GetPackageName() == GetTransientPackage()->GetFName()
+						|| !ContentDiscovery::ReadClassMetadata(ClassPath).MatchesFlags(
+							CLASS_NotPlaceable | CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists | CLASS_Transient)) continue;
+				}
+				if (Eligible++ < (int64(Page)-1)*32) continue;
+				if (!bCollect && Items.Num() == 32) { Result.SetNumberField(TEXT("next_page"), Page+1); break; }
+				auto Row = MakeShared<FJsonObject>();
+				Row->SetStringField(TEXT("_kind"), TEXT("actor"));
+				Row->SetStringField(TEXT("name"), Path);
+				Items.Add(MakeShared<FJsonValueObject>(Row));
+			}
+			const TSharedPtr<FJsonObject>* At = nullptr;
+			if (bTemplate && Eligible == 1 && Items.Num() == 1 && Request.TryGetObjectField(TEXT("at"), At))
+			{
+				const auto& Row = Items[0]->AsObject();
+				const FString Path = Row->GetStringField(TEXT("name"));
+				FString Base = FPackageName::ObjectPathToObjectName(Path);
+				Base.RemoveFromEnd(TEXT("_C"), ESearchCase::CaseSensitive);
+				const auto Key = AvailableKey(Base, TEXT("#"), [&](const FString& Name){ return Actors.HasField(Name); });
+				auto Declaration = MakeShared<FJsonObject>();
+				Declaration->SetStringField(TEXT("class"), Path);
+				Row->RemoveField(TEXT("name"));
+				SetCandidateEntry(*Row, *At, Key, Declaration);
+			}
+			Result.SetArrayField(TEXT("items"), MoveTemp(Items));
+			return true;
+		}
+
 		bool QueryDocument(const FString& Root, const FString& File, const FJsonObject& Request, const TArray<FString>& Key,
-			const FJsonObject& Document, TSharedPtr<FJsonObject>& Result, FIssue& Issue, const int32 Start = 0)
+			const FJsonObject& Document, TSharedPtr<FJsonObject>& Result, FIssue& Issue, const int32 Start = 0, const UObject* NativeOwner = nullptr)
 		{
 			FString Want = TEXT("existing"), Text;
 			Request.TryGetStringField(TEXT("want"), Want);
@@ -495,6 +626,9 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 					Row = Item->AsObject().Get();
 			}
 			Result = MakeShared<FJsonObject>();
+			if (Want == TEXT("addable") && Key.Num() == 1 && Key[0] == TEXT("actors")
+				&& Item && Item->Type == EJson::Object)
+				return ActorClassEntries(Request, *Item->AsObject(), Text, *Result, Issue);
 			if (Want == TEXT("rules"))
 			{
 				FString ClassPath;
@@ -507,7 +641,10 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				{ Issue = {TEXT("field_not_found"), TEXT("Select a reflected level field to inspect its declaration."), Key}; return false; }
 				bool bEditable = true;
 				Row->TryGetBoolField(TEXT("editable"), bEditable);
-				Result->SetObjectField(TEXT("rule"), ReflectedFieldRule(*Property, *Row, bEditable));
+				const TSharedPtr<FJsonObject>* Groups = nullptr;
+				Owner->TryGetObjectField(TEXT("properties"), Groups);
+				Result->SetObjectField(TEXT("rule"), ReflectedFieldRule(*Property, *Row, bEditable,
+					{Class, Groups ? Groups->Get() : nullptr, NativeOwner, &Request, &Key, !NativeOwner}));
 				return true;
 			}
 			TArray<TSharedPtr<FJsonValue>> Items;
@@ -553,7 +690,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			{
 				const FJsonObject* Container = !Item ? &Document : Item->Type == EJson::Object ? Item->AsObject().Get() : nullptr;
 				TArray<FString> Names;
-				if (Container) Container->Values.GetKeys(Names);
+				if (Container) UaiJson::GetKeys(Container->Values, Names);
 				Names.Sort();
 				const bool bArray=Item && Item->Type==EJson::Array;
 				const bool bLeaf=Item && !Container && !bArray;
@@ -645,11 +782,12 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				if (Group.Value->Type==EJson::Object)
 					for (const auto& P : Group.Value->AsObject()->Values)
 					{
-						if (RequiresSceneEditingClassCheck(P.Key,bComponent) && !Class && !ClassPath.IsEmpty())
+						const FString& PFieldName = UaiJson::Name(P.Key);
+						if (RequiresSceneEditingClassCheck(PFieldName,bComponent) && !Class && !ClassPath.IsEmpty())
 							Class=LoadObject<UClass>(nullptr,*ClassPath);
-						if (IsSceneEditingProperty(P.Key,bComponent,Class)) continue;
-						auto Key=Prefix; Key.Append({TEXT("properties"),Group.Key,P.Key});
-						if (InSelection(Key)) return SceneProperty(P.Key,bComponent,Class,Key,Issue);
+						if (IsSceneEditingProperty(PFieldName,bComponent,Class)) continue;
+						auto Key=Prefix; Key.Append({TEXT("properties"),UaiJson::Name(Group.Key),PFieldName});
+						if (InSelection(Key)) return SceneProperty(PFieldName,bComponent,Class,Key,Issue);
 					}
 			return true;
 		}
@@ -669,8 +807,9 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				if (!Value || Value->Type!=EJson::Object) return true;
 				for (const auto& Field : Value->AsObject()->Values)
 				{
-					Prefix.Add(Field.Key);
-					if (!SceneProperty(Field.Key,bComponent,Class,Prefix,Issue)) return false;
+					const FString& FieldName = UaiJson::Name(Field.Key);
+					Prefix.Add(FieldName);
+					if (!SceneProperty(FieldName,bComponent,Class,Prefix,Issue)) return false;
 					Prefix.Pop(EAllowShrinking::No);
 				}
 				return true;
@@ -679,7 +818,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			if (Edit.Desired && Edit.Desired->Type==EJson::Object)
 				for (const auto& Category : Edit.Desired->AsObject()->Values)
 				{
-					auto Path=Key; Path.Add(Category.Key);
+					auto Path=Key; Path.Add(UaiJson::Name(Category.Key));
 					if (!CheckCategory(Category.Value,MoveTemp(Path))) return false;
 				}
 			return true;
@@ -720,6 +859,11 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			for (auto& Edit : Edits)
 			{
 				const bool bWorld=Edit.File==TEXT("level.hjson");
+				if (bAffected && bWorld && Edit.Key.Num()==1 && Edit.Key[0]==TEXT("levels"))
+				{
+					bLayoutChanged=true;
+					continue;
+				}
 				const FMember* Actor=bWorld ? nullptr : BoundActor(Members,Edit);
 				if (!bWorld && !Actor)
 				{
@@ -853,22 +997,23 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 					{
 						bLayoutChanged=true;
 						TSet<FString> Before,After;
-						if (Edit.Opened && Edit.Opened->Type==EJson::Object) for (const auto& P : Edit.Opened->AsObject()->Values) Before.Add(P.Key);
+						if (Edit.Opened && Edit.Opened->Type==EJson::Object) for (const auto& P : Edit.Opened->AsObject()->Values) Before.Add(UaiJson::Name(P.Key));
 						else for (const auto& P : Target.SourcePackages) if (P.Key!=Target.Package) Before.Add(P.Key);
-						for (const auto& P : V->AsObject()->Values) After.Add(P.Key);
+						for (const auto& P : V->AsObject()->Values) After.Add(UaiJson::Name(P.Key));
 					if (Target.Bindings && !Before.Difference(After).IsEmpty())
 					{
 						TSet<FGuid> CurrentMembers;
 						for (const auto& Member : Members.Actors) CurrentMembers.Add(Member.Actor->GetActorGuid());
 						for (const auto& F : Target.Bindings->Values)
 						{
+							const FString& FFieldName = UaiJson::Name(F.Key);
 							if (F.Value->Type!=EJson::Object) continue;
 							for (const auto& A : F.Value->AsObject()->Values)
 							{
 								FGuid Id;
 								if (!FGuid::Parse(ActorId(A.Value),Id) || CurrentMembers.Contains(Id)) continue;
-								auto Ids=GetBindings(F.Key); Ids->RemoveField(A.Key);
-								Effects.Add({F.Key,{TEXT("actors"),A.Key},nullptr,nullptr,nullptr,Ids});
+								auto Ids=GetBindings(FFieldName); Ids->RemoveField(A.Key);
+								Effects.Add({FFieldName,{TEXT("actors"),UaiJson::Name(A.Key)},nullptr,nullptr,nullptr,Ids});
 							}
 						}
 					}
@@ -885,7 +1030,16 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 					}
 				}
 			}
-			if (bAffected && bLayoutChanged) Effects.Add({TEXT("level.hjson"),{TEXT("levels")},nullptr,nullptr,MakeShared<FJsonValueObject>(Members.Sections)});
+			if (bAffected && bLayoutChanged)
+			{
+				for (const FString& File : Members.EmptyFiles)
+				{
+					if (Bound->HasField(File)) continue;
+					Effects.Add({File,{TEXT("actors")},nullptr,nullptr,
+						MakeShared<FJsonValueObject>(MakeShared<FJsonObject>()),GetBindings(File)});
+				}
+				Effects.Add({TEXT("level.hjson"),{TEXT("levels")},nullptr,nullptr,MakeShared<FJsonValueObject>(Members.Sections)});
+			}
 			if (bAffected) Edits=MoveTemp(Effects);
 			UE_LOG(LogTemp,Display,TEXT("Asset edit level observation affected=%d owners=%d edits=%d requests=%d fields=%d native_s=%.6f"),bAffected,Observed.Num(),Edits.Num(),Reader.Requests,Reader.Fields,Reader.Native);
 			return true;
@@ -915,6 +1069,56 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			Doc->SetStringField(TEXT("operation"),TEXT("update"));
 			return Doc;
 		}
+		// Creation and editing both consume the same public attachment projection.
+		// A component of a pending actor has no live UObject in the layout yet.
+		bool ProjectAttachment(const FDocumentEdit& E,const FLayout& Members,bool bComp,
+			TSharedPtr<FJsonValue>& Value,FIssue& Issue)
+		{
+			if (!Value || Value->Type!=EJson::Object || !Value->AsObject()->HasField(TEXT("parent"))) return true;
+			auto Attachment=MakeShared<FJsonObject>(*Value->AsObject());
+			const auto Raw=Attachment->TryGetField(TEXT("parent"));
+			const FMember* Owner=bComp ? BoundActor(Members,E) : nullptr;
+			FString Selector;
+			const TCHAR* Field=bComp ? TEXT("parent_component") : TEXT("parent_managed_id");
+			if (bComp && !Owner && Raw && Raw->Type==EJson::Object)
+			{
+				const TSharedPtr<FJsonObject>* At=nullptr;
+				FString File;
+				TArray<FString> Key;
+				if (!Raw->AsObject()->TryGetObjectField(TEXT("at"),At) ||
+					!(*At)->TryGetStringField(TEXT("file"),File) || File!=E.File ||
+					!(*At)->TryGetStringArrayField(TEXT("key"),Key) || Key.Num()!=4 ||
+					Key[0]!=TEXT("actors") || Key[1]!=E.Key[1] || Key[2]!=TEXT("components") || Key[3].IsEmpty())
+					return EditError(Issue,E,TEXT("invalid_attachment_parent"),TEXT("Select a scene component on this actor."));
+				Selector=Key[3];
+			}
+			else
+			{
+				auto Parent=NativeReference(Raw,Members,Issue);
+				if (!Parent) return false;
+				if (Parent->Type!=EJson::Null)
+				{
+					UObject* Object=Parent->Type==EJson::String ? FindObject<UObject>(nullptr,*Parent->AsString()) : nullptr;
+					if (bComp)
+					{
+						auto* C=Cast<USceneComponent>(Object);
+						if (!C || !Owner || C->GetOwner()!=Owner->Actor) return EditError(Issue,E,TEXT("invalid_attachment_parent"),TEXT("Select a scene component on this actor."));
+						Selector=C->GetName();
+					}
+					else
+					{
+						auto* A=Cast<AActor>(Object);
+						if (!A) return EditError(Issue,E,TEXT("attachment_parent_unavailable"),TEXT("Select a current actor as the attachment parent."));
+						Selector=GetManagedActorId(*A);
+						if (Selector.IsEmpty()) { Selector=A->GetActorGuid().ToString(EGuidFormats::DigitsWithHyphensLower); Field=TEXT("parent_actor_guid"); }
+					}
+				}
+			}
+			Attachment->RemoveField(TEXT("parent"));
+			Attachment->SetStringField(Field,Selector);
+			Value=MakeShared<FJsonValueObject>(Attachment);
+			return true;
+		}
 		bool MemberIntent(const FDocumentEdit& E,const FLayout& Members,bool bSceneEditing,TSharedPtr<FJsonObject>& Row,FIssue& Issue)
 		{
 			if (!E.Desired || E.Desired->Type!=EJson::Object) return EditError(Issue,E,TEXT("invalid_member"),TEXT("Supply a native actor or component record."));
@@ -931,10 +1135,15 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			Row->SetStringField(TEXT("operation"),TEXT("create"));
 			const TSharedPtr<FJsonObject>* State=nullptr;
 			auto Ext=Data->TryGetObjectField(TEXT("state"),State) ? MakeShared<FJsonObject>(**State) : MakeShared<FJsonObject>();
+			if (auto Attachment=Ext->TryGetField(TEXT("attachment")))
+			{
+				if (!ProjectAttachment(E,Members,!bActor,Attachment,Issue)) return false;
+				Ext->SetField(TEXT("attachment"),Attachment);
+			}
 			if (bActor && !Ext->HasField(TEXT("label"))) Ext->SetStringField(TEXT("label"),E.Key[1]);
 			if (bActor && !Ext->HasField(TEXT("level")))
-				if (const auto* Neighbour=Members.Actors.FindByPredicate([&](const FMember& M){return M.File==E.File;}))
-					Ext->SetStringField(TEXT("level"),Neighbour->Actor->GetLevel()->GetOutermost()->GetName());
+				if (const FString* Package = Members.PackageByFile.Find(E.File))
+					Ext->SetStringField(TEXT("level"),*Package);
 			if (!Ext->Values.IsEmpty()) Row->SetObjectField(TEXT("provider_extension"),Ext);
 			const TSharedPtr<FJsonObject>* Properties=nullptr;
 			if (Data->TryGetObjectField(TEXT("properties"),Properties))
@@ -947,7 +1156,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 					{
 						auto Value=P.Value->Type==EJson::Object ? NativeReference(P.Value->AsObject()->TryGetField(TEXT("value")),Members,Issue) : nullptr;
 						if (!Value) return EditError(Issue,E,TEXT("invalid_field"),TEXT("Supply the native field's value."));
-						auto Field=MakeShared<FJsonObject>(); Field->SetStringField(TEXT("property_path"),P.Key); Field->SetField(TEXT("value"),Value);
+						auto Field=MakeShared<FJsonObject>(); Field->SetStringField(TEXT("property_path"),UaiJson::Name(P.Key)); Field->SetField(TEXT("value"),Value);
 						Fields.Add(MakeShared<FJsonValueObject>(Field));
 					}
 				}
@@ -986,12 +1195,13 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 						return EditError(Issue,E,TEXT("invalid_components"),TEXT("Name each component in the actor's component collection."));
 					if (Components) for (const auto& Entry : (*Components)->Values)
 					{
+						const FString& EntryName = UaiJson::Name(Entry.Key);
 						FDocumentEdit Component=E;
-						Component.Key.Append({TEXT("components"),Entry.Key}); Component.Desired=Entry.Value;
+						Component.Key.Append({TEXT("components"),EntryName}); Component.Desired=Entry.Value;
 						TSharedPtr<FJsonObject> UnitDoc=Unit(WorldPath);
 						auto Identity=UnitDoc->GetObjectField(TEXT("target"));
 						Identity->SetStringField(TEXT("owner_actor_guid"),NewId);
-						Identity->SetStringField(TEXT("component_name"),Entry.Key);
+						Identity->SetStringField(TEXT("component_name"),EntryName);
 						if (!MemberIntent(Component,Members,bSceneEditing,UnitDoc,Issue)) return false;
 						Units->SetObjectField(Route / FString::Printf(TEXT("components/%d/component.hjson"),++Added),UnitDoc);
 					}
@@ -1061,34 +1271,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 					auto Ext=Row->TryGetObjectField(TEXT("provider_extension"),Old) ? *Old : MakeShared<FJsonObject>();
 					auto Value=E.Desired;
 					const FString& Name=E.Key.Last();
-					if (Name==TEXT("attachment") && Value->Type==EJson::Object)
-					{
-						auto Attachment=MakeShared<FJsonObject>(*Value->AsObject());
-						auto Parent=NativeReference(Attachment->TryGetField(TEXT("parent")),Members,Issue);
-						if (!Parent) return false;
-						FString Selector;
-						const TCHAR* Field=bComp ? TEXT("parent_component") : TEXT("parent_managed_id");
-						if (Parent->Type!=EJson::Null)
-						{
-							UObject* Object=Parent->Type==EJson::String ? FindObject<UObject>(nullptr,*Parent->AsString()) : nullptr;
-							if (bComp)
-							{
-								auto* C=Cast<USceneComponent>(Object);
-								if (!C || C->GetOwner()!=M->Actor) return EditError(Issue,E,TEXT("invalid_attachment_parent"),TEXT("Select a scene component on this actor."));
-								Selector=C->GetName();
-							}
-							else
-							{
-								auto* A=Cast<AActor>(Object);
-								if (!A) return EditError(Issue,E,TEXT("attachment_parent_unavailable"),TEXT("Select a current actor as the attachment parent."));
-								Selector=GetManagedActorId(*A);
-								if (Selector.IsEmpty()) { Selector=A->GetActorGuid().ToString(EGuidFormats::DigitsWithHyphensLower); Field=TEXT("parent_actor_guid"); }
-							}
-						}
-						Attachment->RemoveField(TEXT("parent"));
-						Attachment->SetStringField(Field,Selector);
-						Value=MakeShared<FJsonValueObject>(Attachment);
-					}
+					if (Name==TEXT("attachment") && !ProjectAttachment(E,Members,bComp,Value,Issue)) return false;
 					Ext->SetField(Name,Value); Row->SetObjectField(TEXT("provider_extension"),Ext);
 				}
 				else return EditError(Issue,E,TEXT("immutable_field"),TEXT("The selected location is derived from native state."));
@@ -1103,7 +1286,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			FTarget Target;
 			TSharedPtr<FJsonObject> Bundle;
 			FString Request;
-			bool Run(UWorld& World,bool bCheck,FIssue& Issue,FString* FailedState=nullptr) const
+			bool Run(UWorld& World,bool bCheck,FIssue& Issue,FString* FailedState=nullptr, const TArray<FDocumentEdit>* Input=nullptr) const
 			{
 				Contract::FDiagnostic Cause;
 				if (!RegisterAuthoring(Cause) || !RegisterApplyContracts(Cause)) return Fail(Issue,Cause);
@@ -1116,7 +1299,47 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				{
 					if (FailedState) *FailedState=Result.Diagnostic.RollbackSucceeded.Get(false) ? TEXT("restored") :
 						(Result.Diagnostic.RollbackAttempted.Get(false) || Result.Diagnostic.MutationStarted.Get(false)) ? TEXT("unknown") : TEXT("not_started");
-					return Fail(Issue,Result.Diagnostic);
+					Fail(Issue,Result.Diagnostic);
+					// Native diagnostics use reflection paths, which may repeat across
+					// owners. Only translate an unambiguous path back to draft space.
+					if (Input)
+					{
+						const FString& Path=Result.Diagnostic.PropertyPath;
+						const FDocumentEdit* Match=nullptr;
+						for (const auto& Edit:*Input)
+						{
+							const int32 I=Edit.Key.Find(TEXT("properties"));
+							if (I==INDEX_NONE || !Edit.Key.IsValidIndex(I+2)) continue;
+							const FString& Name=Edit.Key[I+2];
+							if (!(Path==Name || Path.StartsWith(Name+TEXT(".")) || Path.StartsWith(Name+TEXT("[")) ||
+								Path.EndsWith(TEXT(".")+Name) || (Path.IsEmpty() && Input->Num()==1))) continue;
+							if (Match) { Match=nullptr; break; }
+							Match=&Edit;
+						}
+						if (Match)
+						{
+							Issue.File=Match->File;
+							Issue.Key=Match->Key;
+							const int32 NameIndex=Match->Key.Find(TEXT("properties"))+2;
+							FString Tail=Path;
+							if (Match->Key.Last()==TEXT("value") && Tail.RemoveFromStart(Match->Key[NameIndex]+TEXT(".")))
+							{
+								// Structs are edited atomically, but their native members
+								// are visible in compact drafts. Follow only existing keys.
+								TArray<FString> Parts;
+								Tail.ParseIntoArray(Parts,TEXT("."));
+								auto Value=Match->Desired;
+								for (const FString& Part:Parts)
+								{
+									if (!Value || Value->Type!=EJson::Object) break;
+									Value=Value->AsObject()->TryGetField(Part);
+									if (!Value) break;
+									Issue.Key.Add(Part);
+								}
+							}
+						}
+					}
+					return false;
 				}
 				return true;
 			}
@@ -1141,10 +1364,151 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			TArray<TPair<FString,FGuid>> Affected;
 		};
 
+		bool ActorIndex(const FTarget& Target,const FString& Root,const FJsonObject& Request,
+			const FJsonObject* Changes,TSharedPtr<FJsonObject>& Result,FIssue& Issue)
+		{
+			FString Text;
+			Request.TryGetStringField(TEXT("text"),Text);
+			struct FHit { FString File, Key, Label; };
+			TArray<FHit> Hits;
+			TArray<TSharedPtr<FJsonValue>> Pending;
+			auto Include=[&](const FString& File,const FString& Name,const FString& Label)
+			{
+				if (Name.Contains(Text) || Label.Contains(Text)) Hits.Add({File,Name,Label});
+			};
+			auto LocationFor=[&](const FString& File,const FString& Name)
+			{
+				auto At=MakeShared<FJsonObject>();
+				At->SetStringField(TEXT("root"),Root);
+				if (!File.IsEmpty()) At->SetStringField(TEXT("file"),File);
+				if (!Name.IsEmpty()) At->SetArrayField(TEXT("key"),{MakeShared<FJsonValueString>(TEXT("actors")),MakeShared<FJsonValueString>(Name)});
+				auto Row=MakeShared<FJsonObject>();
+				Row->SetObjectField(TEXT("at"),At);
+				return Row;
+			};
+			if (Changes)
+			{
+				// Unchanged files use the machine-side member table. A touched file
+				// replaces its complete local view, including creates and tombstones.
+				if (Target.Bindings) for (const auto& Item:Target.Bindings->Values)
+				{
+					const FString& File=UaiJson::Name(Item.Key);
+					if (!File.StartsWith(TEXT("actors/")) || Changes->HasField(File) || Item.Value->Type!=EJson::Object) continue;
+					for (const auto& Actor:Item.Value->AsObject()->Values)
+					{
+						const FString& Name=UaiJson::Name(Actor.Key);
+						FString Label;
+						if (Actor.Value->Type==EJson::Object) Actor.Value->AsObject()->TryGetStringField(TEXT("label"),Label);
+						Include(File,Name,Label);
+					}
+				}
+				for (const auto& Item:Changes->Values)
+				{
+					const FString& File=UaiJson::Name(Item.Key);
+					if (!File.StartsWith(TEXT("actors/"))) continue;
+					const TSharedPtr<FJsonObject>* Actors=nullptr;
+					if (Item.Value->Type!=EJson::Object || !Item.Value->AsObject()->TryGetObjectField(TEXT("actors"),Actors))
+					{
+						Issue={TEXT("actor_document_invalid"),TEXT("This file does not contain its actor collection."),{TEXT("actors")}};
+						Issue.File=File; return false;
+					}
+					for (const auto& Pair:(*Actors)->Values)
+					{
+						const FString& Name=UaiJson::Name(Pair.Key);
+						if (Pair.Value->Type!=EJson::Object)
+						{
+							Issue={TEXT("actor_invalid"),TEXT("Supply an actor record or an explicit deletion."),{TEXT("actors"),Name}};
+							Issue.File=File; return false;
+						}
+						const auto A=Pair.Value->AsObject();
+						bool bDelete=false;
+						if (A->TryGetBoolField(TEXT("$delete"),bDelete) && bDelete) continue;
+						const TSharedPtr<FJsonObject>* State=nullptr;
+						FString Label;
+						if (A->TryGetObjectField(TEXT("state"),State)) (*State)->TryGetStringField(TEXT("label"),Label);
+						if (Label.IsEmpty()) A->TryGetStringField(TEXT("label"),Label);
+						Include(File,Name,Label);
+					}
+				}
+			}
+			else if (!WithWorld(Target,[&](UWorld& W)
+			{
+				const auto Members=Layout(W,Target.Bindings.Get(),true);
+				for (const auto& M:Members.Actors) Include(M.File,M.Key,M.Actor->GetActorLabel());
+				if (auto* WP=W.GetWorldPartition())
+				{
+					TMap<FGuid,TPair<FString,FString>> Prior;
+					if (Target.Bindings) for (const auto& File:Target.Bindings->Values)
+						if (File.Value->Type==EJson::Object) for (const auto& A:File.Value->AsObject()->Values)
+						{
+							FGuid Id;
+							if (FGuid::Parse(ActorId(A.Value),Id)) Prior.Add(Id,{UaiJson::Name(File.Key),UaiJson::Name(A.Key)});
+						}
+					for (FActorDescContainerInstanceCollection::TConstIterator<AActor> It(WP);It;++It)
+					{
+						if (It->IsLoaded()) continue;
+						const auto* Known=Prior.Find(It->GetGuid());
+						const FString Label=It->GetActorLabelOrName().ToString();
+						if (!Label.Contains(Text) && (!Known || !Known->Value.Contains(Text))) continue;
+						auto Row=Known ? LocationFor(Known->Key,Known->Value) : LocationFor({},{});
+						Row->SetStringField(TEXT("reason"),TEXT("unloaded_actor"));
+						Row->SetStringField(TEXT("label"),Label);
+						Pending.Add(MakeShared<FJsonValueObject>(Row));
+					}
+				}
+				for (const ULevelStreaming* Level:W.GetStreamingLevels())
+				{
+					if (!Level || Level->IsLevelLoaded()) continue;
+					auto Row=LocationFor({},{});
+					Row->SetStringField(TEXT("reason"),TEXT("unloaded_level"));
+					Row->SetStringField(TEXT("package"),Level->GetWorldAssetPackageName());
+					Pending.Add(MakeShared<FJsonValueObject>(Row));
+				}
+				return true;
+			},Issue)) return false;
+
+			Hits.Sort([](const FHit& A,const FHit& B) { return A.File==B.File ? A.Key<B.Key : A.File<B.File; });
+			Result=MakeShared<FJsonObject>();
+			int32 Page=1;
+			const bool bPage=Request.TryGetNumberField(TEXT("_index_page"),Page);
+			const int64 Start=(int64(Page)-1)*32;
+			const int64 End=bPage ? FMath::Min<int64>(Start+32,Hits.Num()) : Hits.Num();
+			TArray<TSharedPtr<FJsonValue>> Items;
+			for (int64 I=Start;I<End;++I)
+			{
+				const auto& Hit=Hits[static_cast<int32>(I)];
+				auto Row=LocationFor(Hit.File,Hit.Key);
+				Row->SetStringField(TEXT("_kind"),TEXT("actor"));
+				if (!Hit.Label.IsEmpty() && Hit.Label!=Hit.Key) Row->SetStringField(TEXT("label"),Hit.Label);
+				Items.Add(MakeShared<FJsonValueObject>(Row));
+			}
+			if (bPage)
+			{
+				Result->SetBoolField(TEXT("_paged"),true);
+				Result->SetBoolField(TEXT("_index_page"),true);
+				if (End<Hits.Num()) Result->SetNumberField(TEXT("next_page"),Page+1);
+			}
+			if (!Pending.IsEmpty()) Result->SetArrayField(TEXT("unexamined"),MoveTemp(Pending));
+			Result->SetArrayField(TEXT("items"),MoveTemp(Items));
+			return true;
+		}
+
 		class FLevelDraft final : public IRootProvider
 		{
 		public:
 			FString TypeId() const override { return TEXT("level"); }
+			bool QueryAcrossDocuments(const FJsonObject& Request) const override
+			{
+				FString Kind,Text;
+				if (Request.TryGetStringField(TEXT("_kind_filter"),Kind))
+					return Kind.Equals(TEXT("actor"),ESearchCase::IgnoreCase);
+				return Request.TryGetStringField(TEXT("text"),Text) && !Text.IsEmpty();
+			}
+			FString PreferredSearchFile(const FJsonObject& Request) const override
+			{
+				// Bare names can also be fields on the entry itself.
+				return !Request.HasField(TEXT("_kind_filter")) && QueryAcrossDocuments(Request) ? FString(ShardedEntry()) : FString();
+			}
 			TArray<FString> OptionalProfiles() const override { return {SceneEditingProfileId}; }
 			const TCHAR* ShardedEntry() const override { return TEXT("level.hjson"); }
 			bool Supports(const UClass& Class) const override { return Class.IsChildOf(UWorld::StaticClass()); }
@@ -1176,33 +1540,65 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				};
 				ReadEvents(Target.Package);
 				for (const auto& Pair : Target.SourcePackages) if (Pair.Key!=Target.Package) ReadEvents(Pair.Key);
-				if (Actors.IsEmpty() && Unknown.IsEmpty() && !bWorld) return true;
-				return WithWorld(Target,[&](UWorld& W){
-					FLevelPartitionReadScope Partition(W);
-					const auto Members=Layout(W,Target.Bindings.Get());
-					TSet<FGuid> CurrentMembers;
-					if (!Unknown.IsEmpty()) for (const auto& Member : Members.Actors) CurrentMembers.Add(Member.Actor->GetActorGuid());
-					if (bWorld || Unknown.Contains(Target.Package))
-						for (const auto* Field : {TEXT("streaming_levels"),TEXT("world_partition"),TEXT("data_layers")})
-							if (FCString::Strcmp(Field,TEXT("streaming_levels"))==0 || W.GetWorldPartition()) Out.Add({TEXT("level.hjson"),{TEXT("state"),Field}});
-					TMap<FString, TSet<FString>> BoundCandidates;
-					if (Target.Bindings) for (const auto& File : Target.Bindings->Values)
+				// A pre-fix blank-map draft has no bound shards. Let document sync
+				// merge only its index and missing shard, preserving local world edits.
+				if (!Target.Bindings || Target.Bindings->Values.IsEmpty())
+					Out.Add({TEXT("level.hjson"),{TEXT("levels")}});
+				// A different draft of this map can add actors in a single world edit.
+				// That event describes a changed membership, not a complete actor list.
+				// On first adoption also reconcile identities: a persisted package stamp
+				// alone cannot prove that an older editor published every binding.
+				if (Mark && Actors.IsEmpty() && Unknown.IsEmpty() && !bWorld) return true;
+				// An actor already bound in this draft keeps its file and key even
+				// after a rename or move. For known event identities the subsequent
+				// native observation checks existence and value in one map visit.
+				// Unknown packages, new identities and world changes still need layout.
+				const auto Bindings = BoundFiles(Target,Out);
+				TSet<FGuid> Addressed;
+				auto AppendBound=[&](const TSet<FGuid>* CurrentMembers)
+				{
+					for (const auto& File : Bindings->Values)
 					{
+						const FString& FileName = UaiJson::Name(File.Key);
 						if (File.Value->Type!=EJson::Object) continue;
 						for (const auto& A : File.Value->AsObject()->Values)
 						{
+							const FString& AFieldName = UaiJson::Name(A.Key);
 							FGuid G;
-							if (FGuid::Parse(ActorId(A.Value),G) && (Actors.Contains(G) || (!Unknown.IsEmpty() && !CurrentMembers.Contains(G))))
+							if (FGuid::Parse(ActorId(A.Value),G) && !Addressed.Contains(G) &&
+								(Actors.Contains(G) || (CurrentMembers && !CurrentMembers->Contains(G))))
 							{
-								BoundCandidates.FindOrAdd(File.Key).Add(A.Key);
-								Out.Add({File.Key,{TEXT("actors"),A.Key},nullptr,nullptr,nullptr,File.Value->AsObject()});
+								Addressed.Add(G);
+								Out.Add({FileName,{TEXT("actors"),AFieldName},nullptr,nullptr,nullptr,File.Value->AsObject()});
 							}
 						}
 					}
+				};
+				if (Mark && !bWorld && Unknown.IsEmpty() && DiskChanges.IsEmpty())
+				{
+					AppendBound(nullptr);
+					if (Addressed.Num()==Actors.Num())
+					{
+						UE_LOG(LogTemp,Verbose,TEXT("Asset edit level native changes from bound identities=%d"),Actors.Num());
+						return true;
+					}
+				}
+				return WithWorld(Target,[&](UWorld& W){
+					FLevelPartitionReadScope Partition(W);
+					// Names and GUIDs suffice here. Only affected owners need full
+					// component discovery and projection in ObserveNativeEdits.
+					const auto Members=Layout(W,Bindings.Get(),true);
+					TSet<FGuid> CurrentMembers;
+					CurrentMembers.Reserve(Members.Actors.Num());
+					for (const auto& Member : Members.Actors) CurrentMembers.Add(Member.Actor->GetActorGuid());
+					if (bWorld || Unknown.Contains(Target.Package))
+						for (const auto* Field : {TEXT("streaming_levels"),TEXT("world_partition"),TEXT("data_layers")})
+							if (FCString::Strcmp(Field,TEXT("streaming_levels"))==0 || W.GetWorldPartition()) Out.Add({TEXT("level.hjson"),{TEXT("state"),Field}});
+					AppendBound(&CurrentMembers);
 					for (const auto& M : Members.Actors)
-						if (Unknown.Contains(M.Actor->GetLevel()->GetOutermost()->GetName()) || Actors.Contains(M.Actor->GetActorGuid()))
+						if (!M.bPreviouslyBound || Unknown.Contains(M.Actor->GetLevel()->GetOutermost()->GetName()) || Actors.Contains(M.Actor->GetActorGuid()))
 						{
-							if (const auto* Bound = BoundCandidates.Find(M.File); Bound && Bound->Contains(M.Key)) continue;
+							if (Addressed.Contains(M.Actor->GetActorGuid())) continue;
 							Out.Add({M.File,{TEXT("actors"),M.Key}});
 						}
 					UE_LOG(LogTemp,Display,TEXT("Asset edit level native candidates actors=%d changed_packages_without_events=%d"),Actors.Num(),Unknown.Num());
@@ -1219,12 +1615,31 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				static uint32 Counter=0;
 				Write->Request=FString::Printf(TEXT("edit-%lld-%u"),FDateTime::UtcNow().ToUnixTimestamp(),++Counter);
 				if (!WithWorld(Target,[&](UWorld& W){
-					if (!BuildEdits(W,Target,Edits,Write->Bundle,Issue) || !Write->Run(W,true,Issue)) return false;
+					if (!BuildEdits(W,Target,Edits,Write->Bundle,Issue) || !Write->Run(W,true,Issue,nullptr,&Edits)) return false;
 					const auto Bound=BoundFiles(Target,Edits);
 					const auto Members=Layout(W,Bound.Get());
 					for (const auto& E : Edits)
-						if (const auto* M=BoundActor(Members,E)) Write->Affected.Emplace(M->Actor->GetLevel()->GetOutermost()->GetName(),M->Actor->GetActorGuid());
-						else Write->Affected.Emplace(Target.Package,FGuid{});
+					{
+						if (const auto* M=BoundActor(Members,E))
+						{
+							Write->Affected.Emplace(M->Actor->GetLevel()->GetOutermost()->GetName(),M->Actor->GetActorGuid());
+							continue;
+						}
+						// Prepare runs before a new actor exists. Use the same pending
+						// identity that BuildEdits sent to the native create operation.
+						FGuid Created{};
+						FString Package=Target.Package;
+						if (!E.Opened && E.Key.Num()==2 && E.Key[0]==TEXT("actors") && E.Bindings &&
+							FGuid::Parse(ActorId(E.Bindings->TryGetField(E.Key[1])),Created))
+						{
+							if (const FString* Owner=Members.PackageByFile.Find(E.File)) Package=*Owner;
+							const TSharedPtr<FJsonObject>* State=nullptr;
+							FString Level;
+							if (E.Desired && E.Desired->Type==EJson::Object && E.Desired->AsObject()->TryGetObjectField(TEXT("state"),State) &&
+								(*State)->TryGetStringField(TEXT("level"),Level) && !Level.IsEmpty()) Package=MoveTemp(Level);
+						}
+						Write->Affected.Emplace(Package,Created);
+					}
 					return true;
 				},Issue)) return false;
 				Out=MoveTemp(Write); return true;
@@ -1249,21 +1664,37 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 					(*At)->TryGetStringField(TEXT("root"), Root);
 				}
 				else Request.TryGetStringField(TEXT("at"), Root);
+				bool Across=false;
+				if (Request.TryGetBoolField(TEXT("_across_documents"),Across) && Across && Key.IsEmpty() && QueryAcrossDocuments(Request))
+				{
+					if (!ActorIndex(Target,Root,Request,Draft,Result,Issue)) return false;
+					if (Request.HasField(TEXT("_kind_filter")) || !Result->GetArrayField(TEXT("items")).IsEmpty() ||
+						Result->HasField(TEXT("unexamined"))) return true;
+					File=ShardedEntry();
+					if (Draft)
+					{
+						const TSharedPtr<FJsonObject>* Entry=nullptr;
+						if (!Draft->TryGetObjectField(File,Entry)) return true;
+						Draft=Entry->Get();
+					}
+				}
 				if (Draft)
 				{
 					const TSharedPtr<FJsonObject>* Actors=nullptr;
 					if (Target.ProfileId==SceneEditingProfileId && Draft->TryGetObjectField(TEXT("actors"),Actors))
 						for (const auto& A : (*Actors)->Values)
 						{
-							if (A.Value->Type!=EJson::Object || (Key.Num()>=2 && A.Key!=Key[1])) continue;
-							const TArray<FString> Prefix{TEXT("actors"),A.Key};
+							const FString& AFieldName = UaiJson::Name(A.Key);
+							if (A.Value->Type!=EJson::Object || (Key.Num()>=2 && AFieldName!=Key[1])) continue;
+							const TArray<FString> Prefix{TEXT("actors"),AFieldName};
 							if (!CheckSceneOwner(*A.Value->AsObject(),false,Prefix,Issue,&Key)) return false;
 							const TSharedPtr<FJsonObject>* Components=nullptr;
 							if (A.Value->AsObject()->TryGetObjectField(TEXT("components"),Components))
 								for (const auto& C : (*Components)->Values)
 								{
-									if (C.Value->Type!=EJson::Object || (Key.Num()>=4 && Key[2]==TEXT("components") && Key[3]!=C.Key)) continue;
-									auto Path=Prefix; Path.Append({TEXT("components"),C.Key});
+									const FString& CFieldName = UaiJson::Name(C.Key);
+									if (C.Value->Type!=EJson::Object || (Key.Num()>=4 && Key[2]==TEXT("components") && Key[3]!=CFieldName)) continue;
+									auto Path=Prefix; Path.Append({TEXT("components"),CFieldName});
 									if (!CheckSceneOwner(*C.Value->AsObject(),true,Path,Issue,&Key)) return false;
 								}
 						}
@@ -1312,7 +1743,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 							Document->SetObjectField(TEXT("levels"), Members.Sections);
 							Document->SetStringField(TEXT("class"), World.GetWorldSettings()->GetClass()->GetPathName());
 							if (!Capture.Owner([&](auto& G, auto& E){ return BuildWorldExportReadRequests(World,G,E); },Document,Issue)) return false;
-							return QueryDocument(Root, File, Request, Key, *Document, Result, Issue);
+							return QueryDocument(Root, File, Request, Key, *Document, Result, Issue, 0, World.GetWorldSettings());
 						}
 						if (Key.IsEmpty() || (Key.Num()==1 && Key[0]==TEXT("actors")))
 						{
@@ -1334,14 +1765,14 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 							if (!Capture.bSceneEditing)
 								if (auto Geometry=ModelingGeometry::Solid::DescribeComponent(*C)) Document->SetObjectField(TEXT("geometry"),Geometry);
 							if (!Capture.Owner([&](auto& G, auto& E){ return BuildComponentExportReadRequests(*C,G,E,Capture.bSceneEditing); },Document,Issue,Scene ? Scene->GetAttachParent() : nullptr)) return false;
-							return QueryDocument(Root, File, Request, Key, *Document, Result, Issue, 4);
+							return QueryDocument(Root, File, Request, Key, *Document, Result, Issue, 4, C);
 						}
 						Document->SetStringField(TEXT("class"), Member->Actor->GetClass()->GetPathName());
 						auto Components = MakeShared<FJsonObject>();
 						for (const auto* C : Member->Components) Components->SetObjectField(C->GetName(), MakeShared<FJsonObject>());
 						Document->SetObjectField(TEXT("components"), Components);
 						if (!Capture.Owner([&](auto& G, auto& E){ return BuildActorExportReadRequests(*Member->Actor,G,E,Capture.bSceneEditing); },Document,Issue,Member->Actor->GetAttachParentActor())) return false;
-						return QueryDocument(Root, File, Request, Key, *Document, Result, Issue, 2);
+						return QueryDocument(Root, File, Request, Key, *Document, Result, Issue, 2, Member->Actor);
 					}, Error, false);
 				return Error.HasErrors() ? Fail(Issue, Error.GetDiagnostic()) : bRead;
 			}
@@ -1372,7 +1803,7 @@ static bool FindActorAddress(const FString& Directory,const AActor& Actor,FStrin
 		if (Document.Value->Type!=EJson::Object) continue;
 		for (const auto& Entry : Document.Value->AsObject()->Values)
 			if (ActorId(Entry.Value)==NativeId)
-			{ File=Document.Key; Key=Entry.Key; return true; }
+			{ File=UaiJson::Name(Document.Key); Key=UaiJson::Name(Entry.Key); return true; }
 	}
 	return false;
 }

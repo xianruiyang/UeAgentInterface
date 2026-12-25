@@ -9,7 +9,7 @@
 #include "Animation/BlendSpace.h"
 #include "Animation/MeshDeformerCollection.h"
 #include "Animation/Skeleton.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigGizmoLibrary.h"
 #include "Engine/SkeletalMesh.h"
 #include "OptimusComponentSource.h"

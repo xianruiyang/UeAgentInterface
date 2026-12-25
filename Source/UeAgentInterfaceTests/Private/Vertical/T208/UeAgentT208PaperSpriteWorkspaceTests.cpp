@@ -1,5 +1,6 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "PaperSprite.h"
 #include "PaperSpriteAtlas.h"
 #include "PaperSpriteComponent.h"
@@ -28,7 +29,7 @@ namespace {
 TSharedPtr<FJsonObject> SpriteRow(const TSharedPtr<FJsonObject>& Object, const FString& Name) {
   for (const auto& Field : Object->Values) if (Field.Value->Type == EJson::Object) {
     const auto Child = Field.Value->AsObject();
-    if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+    if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
     if (auto Found = SpriteRow(Child, Name)) return Found;
   }
   return nullptr;

@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationValidation.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneRelations.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneMarkerGroups.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneSelectedSource.h"
@@ -31,15 +32,16 @@ bool FSourceValidator::Fields(const FNode& N, std::initializer_list<const TCHAR*
 		return Fail(N, TEXT("Supply a named object."));
 	for (const auto& Pair : N.Object()->Values)
 	{
+		const FString& PairName = UaiJson::Name(Pair.Key);
 		bool Known = false;
 		for (const TCHAR* K : Allowed)
-			if (Pair.Key == K)
+			if (PairName == K)
 			{
 				Known = true;
 				break;
 			}
 		if (!Known)
-			return Fail(N.At(Pair.Key), TEXT("Unknown bone animation field."));
+			return Fail(N.At(PairName), TEXT("Unknown bone animation field."));
 	}
 	return true;
 }
@@ -50,8 +52,8 @@ bool FSourceValidator::Map(const FNode& N, bool Required)
 	if (!N.Object() || (Required && N.Object()->Values.IsEmpty()))
 		return Fail(N, TEXT("Supply named entries."));
 	for (const auto& Pair : N.Object()->Values)
-		if (Pair.Key.TrimStartAndEnd().IsEmpty())
-			return Fail(N.At(Pair.Key), TEXT("Entries require nonempty names."));
+		if (UaiJson::Name(Pair.Key).TrimStartAndEnd().IsEmpty())
+			return Fail(N.At(UaiJson::Name(Pair.Key)), TEXT("Entries require nonempty names."));
 	return true;
 }
 bool FSourceValidator::Time(const FNode& N, Input::FRational& Out, bool AllowEvent)
@@ -276,9 +278,10 @@ bool FSourceValidator::Assistance(const FNode& N, const FWindow& Scope, Input::F
 	if (!Entries.Value) return true;
 	for (const auto& Pair : Entries.Object()->Values)
 	{
+		const FString& PairName = UaiJson::Name(Pair.Key);
 		auto& S = Policy.Spans.AddDefaulted_GetRef();
-		S.Name = Pair.Key;
-		const auto E = Entries.At(Pair.Key);
+		S.Name = PairName;
+		const auto E = Entries.At(PairName);
 		if (!Fields(E, {TEXT("mode"), TEXT("range")}) ||
 		    !Range(E.At(TEXT("range")), &Scope, S.Window) || !Mode(E.At(TEXT("mode")), S.Enable)) return false;
 	}
@@ -356,7 +359,7 @@ bool FSourceValidator::ValidateBinding(const FNode& N,FExpanded* Out)
 	if (Signals.Object())
 		for (const auto& Pair : Signals.Object()->Values)
 		{
-			auto Row = Signals.At(Pair.Key), Keys = Row.At(TEXT("keys"));
+			auto Row = Signals.At(UaiJson::Name(Pair.Key)), Keys = Row.At(TEXT("keys"));
 			if (!Fields(Row, {TEXT("keys")}))
 				return false;
 			if (!Keys.Value || Keys.Value->Type != EJson::Array || Keys.Value->AsArray().IsEmpty())
@@ -381,12 +384,13 @@ bool FSourceValidator::ValidateBinding(const FNode& N,FExpanded* Out)
 	if (Temp.Object())
 		for (const auto& Pair : Temp.Object()->Values)
 		{
-			auto T = Temp.At(Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			auto T = Temp.At(PairName);
 			FWindow W;
 			if (!Fields(T, {TEXT("range"), TEXT("bones"), TEXT("couplings"), TEXT("supports")}) ||
 			    !Range(T.At(TEXT("range")), &Scope, W))
 				return false;
-			Groups.Add({Pair.Key, T.Object().Get()});
+			Groups.Add({PairName, T.Object().Get()});
 		}
 	if ((Parts.Object() && !Parts.Object()->Values.IsEmpty()) || !Groups.IsEmpty())
 	{
@@ -421,11 +425,11 @@ bool FSourceValidator::ValidateBinding(const FNode& N,FExpanded* Out)
 	if (Effort.Object())
 	for (const auto& P:Effort.Object()->Values)
 	{
-		const auto Spans=Effort.At(P.Key);
+		const auto Spans=Effort.At(UaiJson::Name(P.Key));
 		if (!Map(Spans,true)) return false;
 		for (const auto& Item:Spans.Object()->Values)
 		{
-			const auto S=Spans.At(Item.Key), U=S.At(TEXT("usage"));
+			const auto S=Spans.At(UaiJson::Name(Item.Key)), U=S.At(TEXT("usage"));
 			FWindow W;
 			if (!Fields(S,{TEXT("range"),TEXT("usage")}) || !Range(S.At(TEXT("range")),&Scope,W)) return false;
 			if (U.Number() && U.Value->AsNumber()>=0. && U.Value->AsNumber()<=1.) continue;
@@ -512,12 +516,12 @@ bool Validate(ULevelSequence& Sequence, const FJsonObject& Doc, AssetEdit::FIssu
 		for (const auto& Pair : V.Events->Values)
 		{
 			Input::FRational T;
-			if (!V.Time(Events.At(Pair.Key), T, false))
+			if (!V.Time(Events.At(UaiJson::Name(Pair.Key)), T, false))
 				return false;
 		}
 	if (Roles.Object())
 		for (const auto& Pair : Roles.Object()->Values)
-			if (!V.ValidateBinding(Roles.At(Pair.Key)))
+			if (!V.ValidateBinding(Roles.At(UaiJson::Name(Pair.Key))))
 				return false;
 	return true;
 }

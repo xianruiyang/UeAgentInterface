@@ -7,6 +7,23 @@
 
 namespace UE::UAI::SceneAnalysis
 {
+namespace
+{
+template <typename T>
+const UTexture2D* LegacyXYOffset(const T& Component)
+{
+	if constexpr (requires { Component.XYOffsetmapTexture; }) return Component.XYOffsetmapTexture;
+	return nullptr;
+}
+
+template <typename T>
+bool HasXYData(T& Data)
+{
+	if constexpr (requires { Data.GetRawXYOffsetData(); }) return Data.GetRawXYOffsetData() != nullptr;
+	return false;
+}
+}
+
 FString LandscapeRegionRevision(const ULandscapeComponent& C)
 {
     FString Key=FString::Printf(TEXT("%d|%d|%d|"),C.GetSectionBase().X,C.GetSectionBase().Y,C.ComponentSizeQuads);
@@ -14,7 +31,7 @@ FString LandscapeRegionRevision(const ULandscapeComponent& C)
     {
         if (Texture) Key+=Texture->GetPathName()+TEXT("|")+Texture->Source.GetId().ToString(EGuidFormats::Digits)+TEXT("|");
     };
-    Add(C.GetHeightmap(false)); Add(C.XYOffsetmapTexture);
+    Add(C.GetHeightmap(false)); Add(LegacyXYOffset(C));
     for (const auto& Layer:C.GetWeightmapLayerAllocations(false))
         if (Layer.LayerInfo==ALandscapeProxy::VisibilityLayer)
         {
@@ -40,7 +57,7 @@ bool CaptureLandscapeRegion(ULandscapeComponent& C,const FMatrix44d& Matrix,cons
         if (!Bounds.Intersect(R)) continue;
         const FBox L=R.TransformBy(Inverse);
         FIntPoint Min(0,0),Max(Q-1,Q-1);
-        if (!C.XYOffsetmapTexture)
+        if (!LegacyXYOffset(C))
         {
             if (L.Max.X<0 || L.Min.X>Q || L.Max.Y<0 || L.Min.Y>Q) continue;
             Min.X=FMath::Clamp(FMath::FloorToInt(FMath::Clamp(L.Min.X,0.,double(Q))),0,Q-1);
@@ -53,7 +70,7 @@ bool CaptureLandscapeRegion(ULandscapeComponent& C,const FMatrix44d& Matrix,cons
     if (Cells.IsEmpty()) return true;
     if (!Reserve(FMath::Min<int64>(int64(Q+1)*(Q+1),int64(Cells.Num())*4),int64(Cells.Num())*2)) return false;
     FLandscapeComponentDataInterface Data(&C,0,false); // final composed height, no edit-layer override
-    if (!Data.GetRawHeightData() || (C.XYOffsetmapTexture && !Data.GetRawXYOffsetData()))
+    if (!Data.GetRawHeightData() || (LegacyXYOffset(C) && !HasXYData(Data)))
     {Error=TEXT("landscape_mip_unavailable");return false;}
     TArray<uint8> Visibility;
     for (const auto& Layer:C.GetWeightmapLayerAllocations(false))

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringDescriptors.h"
+#include "Utilities/UeAgentCascadeTypes.h"
 #include "Domains/BehaviorTree/Authoring/UeAgentBehaviorTreeAuthoringState.h"
 #include "Domains/Blackboard/Authoring/UeAgentBlackboardAuthoringState.h"
 #include "Domains/Eqs/Authoring/UeAgentEqsAuthoringState.h"
@@ -300,7 +301,7 @@ const TArray<FProfile> Profiles = {
             TEXT("/Script/Engine.RuntimeVirtualTexture")),
     SparseVolumeTextureProfile(),
     Profile(TEXT("subuv_animation"), TEXT("SubUV Animation"),
-            TEXT("/Script/Engine.SubUVAnimation")),
+            UeAgentCascade::SubUVAnimation),
     Profile(TEXT("texture_2d"), TEXT("Texture 2D"),
             TEXT("/Script/Engine.Texture2D"), nullptr, false),
     Profile(TEXT("sound_wave"), TEXT("Sound Wave"),

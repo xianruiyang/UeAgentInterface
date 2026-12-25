@@ -1,4 +1,5 @@
 #include "CommandEdge/UeAgentCommandProtocol.h"
+#include "UeAgentJsonFields.h"
 
 #include "CommandEdge/UeAgentCommandDispatch.h"
 #include "CommandEdge/UeAgentCommandParameterValidation.h"
@@ -77,11 +78,12 @@ namespace UE::UAI::CommandEdge
 			}
 			for (const auto& Field : Object->Values)
 			{
-				if (!Required.Contains(Field.Key))
+				const FString& FieldName = UaiJson::Name(Field.Key);
+				if (!Required.Contains(FieldName))
 				{
 					return FailValue(OutDiagnostic, TEXT("command_request_envelope_invalid"),
 						FString::Printf(TEXT("Unknown command envelope field '%s'."), *Field.Key),
-						FieldPath(Field.Key), nullptr, Field.Value, EValueAudience::Internal);
+						FieldPath(FieldName), nullptr, Field.Value, EValueAudience::Internal);
 				}
 			}
 			return true;

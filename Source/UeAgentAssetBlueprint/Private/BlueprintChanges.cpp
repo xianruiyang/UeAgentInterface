@@ -1,8 +1,13 @@
 #include "BlueprintDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "Composition/GraphCompound/UeAgentCompileReadback.h"
+#include "UeAgentJsonFields.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Components/ActorComponent.h"
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringApplyProvider.h"
+#include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
+#include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringIdentity.h"
 #include "Domains/UMG/Authoring/UeAgentUmgAuthoringApplyProvider.h"
 #include "Domains/UMG/Authoring/UeAgentUmgAuthoringRegistration.h"
 #include "WidgetBlueprint.h"
@@ -19,6 +24,7 @@
 #include "Misc/Paths.h"
 #include "UeAgentDraftProperties.h"
 #include "UObject/Package.h"
+#include "UObject/UnrealType.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringNativeDefaults.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
@@ -136,6 +142,7 @@ namespace
 			Out.State = TEXT("saved");
 			Out.bSaved = true;
 			if (Result.Asset) Out.PackageIdentity = Result.Asset->GetOutermost()->GetPersistentGuid();
+			Out.Readback = UeAgentCompileReadback::AfterBatch(Request.AssetPath);
 			return Out;
 		}
 	};
@@ -168,9 +175,16 @@ namespace
 		Contract::FDiagnostic Cause;
 		const FString& Category = Edit.Key[Index+1];
 		const FString& Field = Edit.Key[Index+2];
+		if (auto* Node=Cast<UEdGraphNode>(&Owner))
+		{
+			const auto* Runtime=AnimNodeProperty(*Node);
+			if (!Runtime || Runtime->GetName()!=Field)
+				return Error(Issue,TEXT("property_missing"),TEXT("Choose a reflected setting of this animation node."));
+			SelectAnimSettings(*Node,*Runtime,Policy);
+		}
 		TArray<FValue> Changes;
 		if (!Composition::HjsonImport::ProjectObjectFieldEdit(Owner,Field,Category,Edit.Desired,Policy,Changes,Cause))
-			return Error(Issue,Cause.Code,Cause.PublicMessage);
+			return AssetEdit::NativeDraftError(Issue, Cause);
 		const TArray<FValue>* Previous = nullptr;
 		TArray<FValue> Descriptors;
 		if (Spec->TryGetArrayField(Collection,Previous)) Descriptors = *Previous;
@@ -193,21 +207,23 @@ namespace
 			if (Node || !Edit.Desired || Edit.Desired->Type!=EJson::Object)
 				return Error(Issue,TEXT("invalid_component"),TEXT("Use a new component entry with a native class or candidate."));
 			Spec->SetStringField(TEXT("operation"),TEXT("create"));
-			for (const auto& Field : Edit.Desired->AsObject()->Values)
+			auto Input=Edit.Desired->AsObject();
+			if (!AssetEdit::NormalizeCandidateChoice(Input,Issue)) return false;
+			for (const auto& Field : Input->Values)
 			{
 				if (Field.Key==TEXT("parent")) { if (!ParentValue(Layout,Field.Value,Spec,Issue)) return false; }
 				else if (Field.Key==TEXT("properties") && Field.Value->Type==EJson::Object)
 				{
-					const auto Input=Edit.Desired->AsObject();FString ClassPath=String(*Input,TEXT("class"));
+					FString ClassPath=String(*Input,TEXT("class"));
 					const FObject* Candidate=nullptr;
 					if (Input->TryGetObjectField(TEXT("candidate"),Candidate))
 					{
 						UeAgentPaletteSearch::FCandidate Resolved;Contract::FDiagnostic ErrorCause;TMap<FString,FString> Select;
 						const FObject* Choice=nullptr;
 						if ((*Candidate)->TryGetObjectField(TEXT("select"),Choice)) for (const auto& P:(*Choice)->Values)
-							if (P.Value->Type==EJson::String) Select.Add(P.Key,P.Value->AsString());
+							if (P.Value->Type==EJson::String) Select.Add(UaiJson::Name(P.Key),P.Value->AsString());
 						if (!UeAgentPaletteSearch::TryResolveActorComponentCandidate(String(**Candidate,TEXT("name")),{},Resolved,ErrorCause,Select))
-							return Error(Issue,ErrorCause.Code,ErrorCause.PublicMessage);
+							return AssetEdit::NativeDraftError(Issue, ErrorCause);
 						ClassPath=Resolved.AuthoringSelectors.FindRef(TEXT("component_class"));
 					}
 					auto* Class=ClassPath.IsEmpty() ? nullptr : LoadObject<UClass>(nullptr,*ClassPath);
@@ -219,7 +235,7 @@ namespace
 						{
 							const FValue Desired=P.Value->Type==EJson::Object ? P.Value->AsObject()->TryGetField(TEXT("value")) : nullptr;
 							if (!Desired) return Error(Issue,TEXT("invalid_property"),TEXT("Supply the native component property value."));
-							FDocumentEdit New=Edit;New.Key.Append({TEXT("properties"),Category.Key,P.Key,TEXT("value")});New.Desired=Desired;
+							FDocumentEdit New=Edit;New.Key.Append({TEXT("properties"),UaiJson::Name(Category.Key),UaiJson::Name(P.Key),TEXT("value")});New.Desired=Desired;
 							if (!PropertyChange(*Class->GetDefaultObject(),false,New,2,Spec,TEXT("properties"),Issue)) return false;
 						}
 					}
@@ -244,16 +260,21 @@ namespace
 		return Spec;
 	}
 
-	FString NodeReference(const FLayout& Layout,const UEdGraph& Graph,const FString& Key)
+	FString NodeReference(const FLayout& Layout,const UEdGraph* Graph,const FString& Key)
 	{
-		for (UEdGraphNode* Node : Graph.Nodes) if (Node && Layout.NodeKeys.FindRef(Node)==Key) return Node->NodeGuid.ToString();
+		if (UEdGraphNode* Node=Layout.FindNode(Graph,Key))
+		{
+			// A new factory seed is allocated for each preview and commit.
+			// Its GUID belongs to the preview alone, unlike a persisted node.
+			return Layout.bFactorySeed ? UeAgentBlueprintAuthoring::FactoryNodeReference(*Node) : Node->NodeGuid.ToString();
+		}
 		return Key;
 	}
 
-	FObject PinEndpoint(const FLayout& Layout,const UEdGraph& Graph,const FString& NodeKey,const FString& Pin)
+	FObject PinEndpoint(const FLayout& Layout,const UEdGraph* Graph,const FString& NodeKey,const FString& Pin,const FObject& Spec)
 	{
 		auto Out=MakeShared<FJsonObject>();
-		Out->SetStringField(TEXT("node"),NodeReference(Layout,Graph,NodeKey));
+		Out->SetStringField(TEXT("node"),!Graph && NodeKey==String(*Spec,TEXT("name")) ? FString(TEXT("__entry__")) : NodeReference(Layout,Graph,NodeKey));
 		FString Name,Occurrence;
 		if (Pin.Split(TEXT("#"),&Name,&Occurrence,ESearchCase::CaseSensitive,ESearchDir::FromEnd) && Occurrence.IsNumeric())
 		{
@@ -264,11 +285,11 @@ namespace
 		return Out;
 	}
 
-	bool InputEdges(const FLayout& Layout,UEdGraph& Graph,const FDocumentEdit& Edit,const FObject& Spec,FIssue& Issue)
+	bool InputEdges(const FLayout& Layout,UEdGraph* Graph,const FDocumentEdit& Edit,const FObject& Spec,FIssue& Issue)
 	{
 		if (!Edit.Desired || Edit.Desired->Type!=EJson::Array)
 			return Error(Issue,TEXT("invalid_connections"),TEXT("Use an array of source node and pin locations."));
-		auto To=PinEndpoint(Layout,Graph,Edit.Key[1],Edit.Key[3]);
+		auto To=PinEndpoint(Layout,Graph,Edit.Key[1],Edit.Key[3],Spec);
 		auto Edges=Group(Spec,TEXT("edges"));
 		const TArray<FValue> Old = Edit.Current && Edit.Current->Type==EJson::Array ? Edit.Current->AsArray() : TArray<FValue>();
 		const auto& New=Edit.Desired->AsArray();
@@ -284,18 +305,29 @@ namespace
 					return Error(Issue,TEXT("invalid_connection"),TEXT("A connection needs a node and pin."));
 				auto Edge=Group(Edges,TEXT("edge:")+FString::FromInt(Edges->Values.Num()+1));
 				Edge->SetStringField(TEXT("operation"),Operation);
-				Edge->SetObjectField(TEXT("from"),PinEndpoint(Layout,Graph,Node,Pin)); Edge->SetObjectField(TEXT("to"),To);
+				Edge->SetObjectField(TEXT("from"),PinEndpoint(Layout,Graph,Node,Pin,Spec)); Edge->SetObjectField(TEXT("to"),To);
 			}
 			return true;
 		};
 		return Append(Old,New,TEXT("remove")) && Append(New,Old,TEXT("create"));
 	}
 
-	bool GraphChange(const FLayout& Layout,UEdGraph& Graph,const FDocumentEdit& Edit,const FObject& Extension,FIssue& Issue)
+	void SetPinDefault(const FLayout& Layout,UEdGraph* Graph,const FObject& Spec,const FObject& Node,
+		const FString& NodeName,const FString& PinKey,const FValue& Value)
+	{
+		auto End=PinEndpoint(Layout,Graph,NodeName,PinKey,Spec);
+			double Occurrence=0; End->TryGetNumberField(TEXT("pin_occurrence"),Occurrence);
+			auto Pin=Group(Group(Node,TEXT("pin_defaults")),TEXT("pin:")+String(*End,TEXT("pin"))+TEXT(":")+FString::FromInt(int32(Occurrence)));
+			Pin->SetStringField(TEXT("pin_name"),String(*End,TEXT("pin")));
+			Pin->SetNumberField(TEXT("pin_occurrence"),Occurrence);
+			Pin->SetField(TEXT("default_value"),Value);
+	}
+
+	bool GraphChange(const FLayout& Layout,UEdGraph* Graph,const FDocumentEdit& Edit,const FObject& Spec,FIssue& Issue)
 	{
 		const auto& K=Edit.Key;
 		if (K.Num()<2 || K[0]!=TEXT("nodes")) return Error(Issue,TEXT("node_required"),TEXT("Select a node inside this graph."));
-		auto Spec=GraphSpec(Extension,Graph);
+
 		if (K.Num()==5 && K[2]==TEXT("inputs") && K[4]==TEXT("from")) return InputEdges(Layout,Graph,Edit,Spec,Issue);
 		FString Ref=NodeReference(Layout,Graph,K[1]);
 		const bool Existing=Ref!=K[1];
@@ -303,39 +335,76 @@ namespace
 		if (K.Num()==2)
 		{
 			if (Removed(Edit.Desired)) { Node->SetStringField(TEXT("operation"),TEXT("remove")); return true; }
+			if (!Graph && K[1]==String(*Spec,TEXT("name")))
+				return Error(Issue,TEXT("invalid_node"),TEXT("The graph name is reserved. UE creates the function entry; on the destination write inputs.execute.from: [{node: \"<function name>\", pin: \"then\"}]."));
 			if (Existing || !Edit.Desired || Edit.Desired->Type!=EJson::Object)
 				return Error(Issue,TEXT("invalid_node"),TEXT("Choose a native graph action for a new node."));
 			Node->SetStringField(TEXT("operation"),TEXT("create")); Node->SetStringField(TEXT("id"),K[1]);
-			for (const auto& F : Edit.Desired->AsObject()->Values)
+			auto Declaration=Edit.Desired->AsObject();
+			if (!AssetEdit::NormalizeCandidateChoice(Declaration,Issue)) return false;
+			for (const auto& F : Declaration->Values)
 			{
 				if (F.Key==TEXT("x") || F.Key==TEXT("y")) Group(Node,TEXT("pos"))->SetField(F.Key,F.Value);
 				else if (F.Key==TEXT("candidate")) Node->SetField(F.Key,F.Value);
+				else if (F.Key==TEXT("inputs") && F.Value->Type==EJson::Object)
+				{
+					for (const auto& Pair:F.Value->AsObject()->Values)
+					{
+						const FString Pin=UaiJson::Name(Pair.Key);
+						if (Pair.Value->Type!=EJson::Object || Pair.Value->AsObject()->Values.IsEmpty())
+							return Error(Issue,TEXT("invalid_input"),TEXT("Use the input pin's value or from location."));
+						for (const auto& Input:Pair.Value->AsObject()->Values)
+						{
+							if (Input.Key==TEXT("value"))
+								SetPinDefault(Layout,Graph,Spec,Node,K[1],Pin,Input.Value);
+							else if (Input.Key==TEXT("from"))
+							{
+								FDocumentEdit Edge;
+								Edge.File=Edit.File;
+								Edge.Key={TEXT("nodes"),K[1],TEXT("inputs"),Pin,TEXT("from")};
+								Edge.Desired=Input.Value;
+								if (!InputEdges(Layout,Graph,Edge,Spec,Issue)) {Issue.Key=Edge.Key;return false;}
+							}
+							else
+							{
+							Issue={TEXT("invalid_input"),TEXT("A new input accepts {value: ...} or {from: [{node: \"...\", pin: \"...\"}]}. Omit read-only pin fields such as kind."),
+									{TEXT("nodes"),K[1],TEXT("inputs"),Pin,UaiJson::Name(Input.Key)}};
+								return false;
+							}
+						}
+					}
+				}
 				else if (F.Key==TEXT("candidate_context") && F.Value->Type==EJson::Object)
 				{
 					const auto Context=F.Value->AsObject();
 					FString Source,Pin;
 					if (!Context->TryGetStringField(TEXT("node"),Source) || !Context->TryGetStringField(TEXT("pin"),Pin))
 						return Error(Issue,TEXT("invalid_candidate_context"),TEXT("Choose the node and pin whose action menu was used."));
-					auto Bound=PinEndpoint(Layout,Graph,Source,Pin);
-					Bound->RemoveField(TEXT("pin_occurrence"));
+					auto Bound=PinEndpoint(Layout,Graph,Source,Pin,Spec);
+
 					Node->SetObjectField(F.Key,Bound);
 				}
-				else return Error(Issue,TEXT("invalid_node_field"),TEXT("Use the native action and its placement for the new node."));
+				else
+				{
+					Issue={TEXT("invalid_node_field"),TEXT("Use the addable entry with candidate, optional x/y and inputs. UE creates a function's entry automatically."),
+						{TEXT("nodes"),K[1],UaiJson::Name(F.Key)}};
+					return false;
+				}
 			}
 			return true;
 		}
 		if (!Existing) return Error(Issue,TEXT("node_missing"),TEXT("The selected node no longer exists."));
+		if (K.Num()==6 && K[2]==TEXT("properties"))
+		{
+			if (auto* Owner=Layout.FindNode(Graph,K[1]))
+				return PropertyChange(*Owner,false,Edit,2,Node,TEXT("properties"),Issue);
+		}
 		if (K.Num()==3 && (K[2]==TEXT("x") || K[2]==TEXT("y"))) { Group(Node,TEXT("pos"))->SetField(K[2],Edit.Desired); return true; }
 		if (K.Num()==5 && K[2]==TEXT("inputs") && K[4]==TEXT("value"))
 		{
-			auto End=PinEndpoint(Layout,Graph,K[1],K[3]);
-			double Occurrence=0; End->TryGetNumberField(TEXT("pin_occurrence"),Occurrence);
-			auto Pin=Group(Group(Node,TEXT("pin_defaults")),TEXT("pin:")+String(*End,TEXT("pin"))+TEXT(":")+FString::FromInt(int32(Occurrence)));
-			Pin->SetStringField(TEXT("pin_name"),String(*End,TEXT("pin")));
-			Pin->SetNumberField(TEXT("pin_occurrence"),Occurrence);
-			Pin->SetField(TEXT("default_value"),Edit.Desired); return true;
+			SetPinDefault(Layout,Graph,Spec,Node,K[1],K[3],Edit.Desired); return true;
 		}
-		return Error(Issue,TEXT("immutable_node_field"),TEXT("Choose a node position, editable pin default or input connection."));
+		return Error(Issue,TEXT("immutable_node_field"),TEXT("Choose a node position, reflected property value, editable pin default or input connection."));
 	}
 
 	bool Declaration(UBlueprint& Blueprint,const FLayout& Layout,const FDocumentEdit& Edit,const FObject& Extension,FIssue& Issue)
@@ -396,8 +465,18 @@ namespace
 				Member->SetStringField(TEXT("operation"),TEXT("create"));
 				FString NewName;
 				if (Edit.Desired->AsObject()->TryGetStringField(TEXT("name"),NewName)) Member->SetStringField(TEXT("name"),NewName);
-				for (const auto& F : Edit.Desired->AsObject()->Values) if (!Set(F.Key,F.Value))
-					return Error(Issue,TEXT("invalid_member_field"),TEXT("Choose a member name, category or Blueprint pin type."));
+				for (const auto& F : Edit.Desired->AsObject()->Values) if (!Set(UaiJson::Name(F.Key),F.Value))
+				{
+					Issue={TEXT("invalid_member_field"),TEXT("Use a flat member such as {kind: \"bool\"}. Optional fields: name, category, class, value. Remove type/pin_type."),
+						{TEXT("members"),K[1],UaiJson::Name(F.Key)}};
+					return false;
+				}
+				if (!Member->HasField(TEXT("type")))
+				{
+					Issue={TEXT("blueprint_variable_type_missing"),TEXT("Set kind directly under the variable key, e.g. {kind: \"bool\"}. Query rules here for other kinds."),
+						{TEXT("members"),K[1],TEXT("kind")}};
+					return false;
+				}
 				return true;
 			}
 		}
@@ -405,7 +484,7 @@ namespace
 	}
 }
 
-bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUniquePtr<IPreparedWrite>& Out,FIssue& Issue)
+bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUniquePtr<IPreparedWrite>& Out,FIssue& Issue,TFunction<void(UBlueprint&,const TMap<const UEdGraphNode*,FString>&)> Inspect)
 {
 	UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
 	UBlueprint* BP=OpenBlueprint(Target,Scratch,Issue);
@@ -418,7 +497,7 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 	if (BP->IsA<UAnimBlueprint>())
 	{
 		Contract::FDiagnostic Cause;
-		if (!UeAgentAnimationAuthoring::RegisterAuthoring(Cause)) return Error(Issue, Cause.Code, Cause.PublicMessage);
+		if (!UeAgentAnimationAuthoring::RegisterAuthoring(Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 		Write->AnimDocument = Target.Create ? AnimationFactoryInputs(*Target.Create, Issue) : MakeShared<FJsonObject>();
 		if (!Write->AnimDocument) return false;
 	}
@@ -426,6 +505,7 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 	Request.AssetPath=Target.Package; Request.AssetKind=TEXT("blueprint");
 	Request.Operation=Target.Create ? UeAgentApplyInputContract::EOperation::Create : UeAgentApplyInputContract::EOperation::Update;
 	Request.bCompactValues=true; Request.bPreflightOnly=true;
+		Request.InspectProposed=MoveTemp(Inspect);
 	auto Extension=MakeShared<FJsonObject>();
 	Request.ProviderExtension=Extension;
 	Extension->SetBoolField(TEXT("save"),true); Extension->SetBoolField(TEXT("compile"),true);
@@ -439,8 +519,21 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 	if (WidgetBlueprint)
 	{
 		Contract::FDiagnostic Cause;
-		if (!UeAgentUmgAuthoring::RegisterAuthoring(Cause)) return Error(Issue,Cause.Code,Cause.PublicMessage);
+		if (!UeAgentUmgAuthoring::RegisterAuthoring(Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 		if (!PrepareWidgetEdits(*WidgetBlueprint,Edits,Extension,Issue)) return false;
+	}
+	TMap<FString,FObject> DeclaredGraphs;
+	for (const auto& Edit:Edits)
+	{
+		if (Edit.File!=Entry) continue;
+		if (!Declaration(*BP,Layout,Edit,Extension,Issue)) {Issue.File=Edit.File;if (Issue.Key.IsEmpty()) Issue.Key=Edit.Key;return false;}
+		if (Edit.Key.Num()==2 && Edit.Key[0]==TEXT("graphs") && Edit.Desired && Edit.Desired->Type==EJson::Object && !Removed(Edit.Desired))
+		{
+			const auto Desc=Edit.Desired->AsObject();
+			const FString Name=Edit.Key[1];
+			const FString Id=String(*Desc,TEXT("kind"))+TEXT(":")+Name;
+			DeclaredGraphs.Add(TEXT("graphs")/(Name+TEXT(".hjson")),Group(Group(Extension,TEXT("graphs")),Id));
+		}
 	}
 	for (const auto& Edit : Edits)
 	{
@@ -453,13 +546,14 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 			continue;
 		}
 		bool Ok=false;
-		if (Edit.File==Entry) Ok=Declaration(*BP,Layout,Edit,Extension,Issue);
+		if (Edit.File==Entry) continue;
 		else if (Edit.File==Components) Ok=ComponentChange(Layout,Edit,Extension,Issue);
 		else if (Edit.File==Defaults && BP->GeneratedClass && Edit.Key.Num() && Edit.Key[0]==TEXT("properties"))
 			Ok=PropertyChange(*BP->GeneratedClass->GetDefaultObject(),true,Edit,0,Extension,TEXT("class_defaults"),Issue);
-		else if (auto* Graph=Layout.GraphFiles.FindRef(Edit.File)) Ok=GraphChange(Layout,*Graph,Edit,Extension,Issue);
+		else if (auto* Graph=Layout.GraphFiles.FindRef(Edit.File)) Ok=GraphChange(Layout,Graph,Edit,GraphSpec(Extension,*Graph),Issue);
+		else if (const auto* Pending=DeclaredGraphs.Find(Edit.File)) Ok=GraphChange(Layout,nullptr,Edit,*Pending,Issue);
 		else Error(Issue,TEXT("blueprint_owner_missing"),TEXT("The selected native Blueprint owner is unavailable."));
-		if (!Ok) {Issue.Key=Edit.Key;Issue.File=Edit.File;return false;}
+		if (!Ok) {if (Issue.Key.IsEmpty()) Issue.Key=Edit.Key;Issue.File=Edit.File;return false;}
 	}
 	FAssetApplyResult Checked;
 	bool Valid;
@@ -486,9 +580,33 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 	}
 	if (!Valid)
 	{
-		Error(Issue,Checked.Diagnostic.Code,Checked.Diagnostic.PublicMessage);
+		AssetEdit::NativeDraftError(Issue, Checked.Diagnostic);
 		if (Edits.Num()==1) {Issue.File=Edits[0].File;Issue.Key=Edits[0].Key;}
 		const auto& Diagnostic=Checked.Diagnostic;
+		// Multiple edits can be preflighted at once. Attribute an unresolved
+		// candidate only if a single authored entry carries that exact name.
+		if (!Diagnostic.CandidateName.IsEmpty())
+		{
+			const FDocumentEdit* Selected=nullptr;
+			for (const auto& Edit:Edits)
+			{
+				if (!Edit.Desired || Edit.Desired->Type!=EJson::Object) continue;
+				const FObject* Candidate=nullptr;
+				FString Name;
+				if (!Edit.Desired->AsObject()->TryGetObjectField(TEXT("candidate"),Candidate)
+					|| !Candidate || !(*Candidate)->TryGetStringField(TEXT("name"),Name)
+					|| Name!=Diagnostic.CandidateName) continue;
+				if (Selected) {Selected=nullptr;break;}
+				Selected=&Edit;
+			}
+			if (Selected)
+			{
+				Issue.File=Selected->File;
+				Issue.Key=Selected->Key;
+				Issue.Key.Add(TEXT("candidate"));
+				if (!Diagnostic.CandidateChoices) Issue.Key.Add(TEXT("name"));
+			}
+		}
 		FString Rejected;
 		if (Diagnostic.Code==TEXT("reference_not_found_or_wrong_class") && Diagnostic.ActualValue)
 			Diagnostic.ActualValue->TryGetString(Rejected);
@@ -514,7 +632,7 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 							FString Path;
 							if (!Item || !Item->TryGetString(Path) || Path.IsEmpty() ||
 								(Path!=Rejected && Path!=FPackageName::ObjectPathToPackageName(Rejected))) return false;
-							Issue.File=Edit.File;Issue.Key=Edit.Key;Issue.Key.Append({TEXT("properties"),GroupPair.Key,Field.Key,TEXT("value")});
+							Issue.File=Edit.File;Issue.Key=Edit.Key;Issue.Key.Append({TEXT("properties"),UaiJson::Name(GroupPair.Key),UaiJson::Name(Field.Key),TEXT("value")});
 							if (Index!=INDEX_NONE) {Issue.ArrayKeyParts.Add(Issue.Key.Num());Issue.Key.Add(FString::FromInt(Index));}
 							return true;
 						};
@@ -530,6 +648,7 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 		}
 		return false;
 	}
+	Write->Request.InspectProposed={};
 	Out=MoveTemp(Write);
 	return true;
 }

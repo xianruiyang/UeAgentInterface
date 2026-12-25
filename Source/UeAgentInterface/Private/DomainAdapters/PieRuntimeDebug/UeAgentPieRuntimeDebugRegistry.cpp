@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DomainAdapters/PieRuntimeDebug/UeAgentPieRuntimeDebugRegistry.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "DomainAdapters/PieRuntimeDebug/UeAgentPieRuntimeDiagnostics.h"
@@ -695,9 +696,9 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			{
 				const auto Result = MakeShared<FJsonObject>();
 				TArray<FString> Keys;
-				Value->AsObject()->Values.GetKeys(Keys);
+				UaiJson::GetKeys(Value->AsObject()->Values, Keys);
 				Keys.Sort();
-				for (const auto& Key : Keys) Result->SetField(Key, SortedJson(Value->AsObject()->Values[Key]));
+				for (const auto& Key : Keys) Result->SetField(Key, SortedJson(UaiJson::FindChecked(Value->AsObject()->Values, Key)));
 				return MakeShared<FJsonValueObject>(Result);
 			}
 			if (Value->Type == EJson::Array)
@@ -788,11 +789,11 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			if (Value->Type != EJson::Object) return MakeShared<FJsonValueString>(TEXT("scalar"));
 			const auto Shape = MakeShared<FJsonObject>();
 			TArray<FString> Keys;
-			Value->AsObject()->Values.GetKeys(Keys);
+			UaiJson::GetKeys(Value->AsObject()->Values, Keys);
 			Keys.Sort();
 			for (const FString& Key : Keys)
 				Shape->SetField(Key, Key == TEXT("alias") || Key == TEXT("key") || Key == TEXT("unavailable")
-					? Value->AsObject()->Values[Key] : ReferenceShape(Value->AsObject()->Values[Key]));
+					? UaiJson::FindChecked(Value->AsObject()->Values, Key) : ReferenceShape(UaiJson::FindChecked(Value->AsObject()->Values, Key)));
 			return MakeShared<FJsonValueObject>(Shape);
 		}
 

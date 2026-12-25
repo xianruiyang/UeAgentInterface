@@ -261,8 +261,8 @@ namespace UeAgentBlueprintAutoLayout
 		return FString::Printf(
 			TEXT("%d|%d|%d"),
 			AttachmentMergeGroup,
-			FMath::RoundToInt(Point.X),
-			FMath::RoundToInt(Point.Y));
+			FMath::RoundToInt32(Point.X),
+			FMath::RoundToInt32(Point.Y));
 	}
 
 	namespace

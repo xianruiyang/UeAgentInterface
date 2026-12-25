@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/UeAgentSpaceContract.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -43,7 +44,7 @@ namespace UeAgentSpaceContract
                 OutError.PropertyPath = Field;
 				OutError.Source.JsonPath = TEXT("/") + FString(Field);
 				OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("nonempty string"));
-				OutError.ActualValue = Contract->Values.FindRef(Field);
+				OutError.ActualValue = UaiJson::FindRef(Contract->Values, Field);
 				return false;
 			}
 			return true;
@@ -83,12 +84,13 @@ namespace UeAgentSpaceContract
 			return false;
 		}
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Contract->Values)
+		for (const auto& Field : Contract->Values)
 		{
-			if (!AllowedFields.Contains(Field.Key))
+			const FString& FieldName = UaiJson::Name(Field.Key);
+			if (!AllowedFields.Contains(FieldName))
 			{
 				OutError = UE::UAI::Contract::FDiagnostic::Failure(ErrorPrefix + TEXT("_field_unknown"), FString::Printf(TEXT("Space contract field '%s' is unknown."), *Field.Key), TEXT("space_contract"));
-                OutError.PropertyPath = Field.Key;
+                OutError.PropertyPath = FieldName;
 				return false;
 			}
 		}
@@ -136,7 +138,7 @@ namespace UeAgentSpaceContract
 			OutError.PropertyPath = Field;
 			OutError.Source.JsonPath = TEXT("/") + FString(Field);
 			OutError.ExpectedValue = MakeShared<FJsonValueString>(ExpectedFrame);
-			OutError.ActualValue = Contract->Values.FindRef(Field);
+			OutError.ActualValue = UaiJson::FindRef(Contract->Values, Field);
 			return false;
 		}
 		return true;

@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Particles/SubUVAnimation.h"
 #include "Engine/Texture2D.h"
 #include "Dom/JsonObject.h"
@@ -27,7 +28,7 @@ TSharedPtr<FJsonObject> FindSubUVProperty(const TSharedPtr<FJsonObject>& Object,
 	{
 		if (Field.Value->Type != EJson::Object) continue;
 		const auto Child = Field.Value->AsObject();
-		if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+		if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 		if (auto Found = FindSubUVProperty(Child, Name)) return Found;
 	}
 	return nullptr;

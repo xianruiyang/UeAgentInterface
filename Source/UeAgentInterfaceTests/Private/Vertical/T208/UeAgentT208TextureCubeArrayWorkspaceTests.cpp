@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Engine/TextureCubeArray.h"
 #include "Engine/TextureCube.h"
 #include "TextureResource.h"
@@ -71,7 +72,7 @@ TSharedPtr<FJsonObject> FindArrayProperty(const TSharedPtr<FJsonObject>& Object,
 	{
 		if (Field.Value->Type != EJson::Object) continue;
 		const auto Child = Field.Value->AsObject();
-		if (Field.Key == Name && Child->HasField(TEXT("value"))) return Child;
+		if (UaiJson::Name(Field.Key) == Name && Child->HasField(TEXT("value"))) return Child;
 		if (auto Found = FindArrayProperty(Child, Name)) return Found;
 	}
 	return nullptr;

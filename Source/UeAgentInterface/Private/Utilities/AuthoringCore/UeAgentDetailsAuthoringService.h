@@ -164,6 +164,16 @@ namespace UeAgentDetailsAuthoringService
 		const TSharedPtr<FJsonValue>& Categories, const FString& DocumentPointer,
 		const TFunction<void(FDiagnostic&, bool bExact)>& OnLocated);
 
+	/** For graph reconstruction from exported properties, including copied nodes.
+	 * Reuse an observed snapshot, or read the newly initialized native payload.
+	 * Explicit property patches use ApplyObjectProperties directly. */
+	UEAGENTINTERFACE_API bool ApplyObjectPropertySnapshot(
+		UObject* Object,
+		const TSharedPtr<FJsonObject>& Document,
+		const UeAgentAuthoringObjectApply::FOptions& Options,
+		UeAgentAuthoringDirectApply::FResult& OutResult,
+		TSharedPtr<FJsonObject> Captured = nullptr);
+
 	UEAGENTINTERFACE_API bool ApplyObjectProperties(
 		UObject* Object,
 		const TSharedPtr<FJsonObject>& Document,

@@ -1,4 +1,5 @@
 #include "CommandEdge/UeAgentCommandParameterValidation.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/Command/UeAgentCommandContractModel.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -57,7 +58,7 @@ bool TryValidateCommandParameters(const CommandContract::FUeAgentFrozenCommandCo
             return Fail(TEXT("command_param_type_invalid"), TEXT("Parameter '") + Field.Name + TEXT("' must be ") + Expected + TEXT("."), Field.Name, MakeShared<FJsonValueString>(Expected), Value);
     }
     for (const auto& Field : Params->Values)
-        if (!Names.Contains(Field.Key)) return Fail(TEXT("command_param_unknown"), TEXT("Unknown parameter '") + Field.Key + TEXT("'."), Field.Key, nullptr, Field.Value);
+        if (!Names.Contains(UaiJson::Name(Field.Key))) return Fail(TEXT("command_param_unknown"), TEXT("Unknown parameter '") + UaiJson::Name(Field.Key) + TEXT("'."), UaiJson::Name(Field.Key), nullptr, Field.Value);
     return true;
 }
 }

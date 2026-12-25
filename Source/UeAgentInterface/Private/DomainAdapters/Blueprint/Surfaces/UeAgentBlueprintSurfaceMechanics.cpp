@@ -1,4 +1,5 @@
 #include "DomainAdapters/Blueprint/Surfaces/UeAgentBlueprintSurfaceMechanics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -43,7 +44,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Surfaces
 		TSharedPtr<FJsonValue> FieldValue(const TSharedPtr<FJsonObject>& Object, const FString& Field)
 		{
 			if (!Object.IsValid()) return nullptr;
-			const auto* Value = Object->Values.Find(Field);
+			const auto* Value = UaiJson::Find(Object->Values, Field);
 			if (!Value || !Value->IsValid()) return nullptr;
 			if ((*Value)->Type != EJson::Object && (*Value)->Type != EJson::Array) return *Value;
 			auto Type = MakeShared<FJsonObject>();

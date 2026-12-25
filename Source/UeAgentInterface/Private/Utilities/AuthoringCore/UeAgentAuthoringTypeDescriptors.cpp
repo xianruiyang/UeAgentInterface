@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringReflectionDescriptors.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -318,9 +319,9 @@ bool FUeAgentNativeReferenceTargetTypeTest::RunTest(const FString&)
 				const TSharedPtr<FJsonObject> A = Left->AsObject();
 				const TSharedPtr<FJsonObject> B = Right->AsObject();
 				if (!A.IsValid() || !B.IsValid() || B->Values.Num() > A->Values.Num()) return false;
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : A->Values)
+				for (const auto& Pair : A->Values)
 				{
-					if (IsReadOnlyTypeMetadataField(Pair.Key) && A->HasField(TEXT("kind"))) continue;
+					if (IsReadOnlyTypeMetadataField(UaiJson::Name(Pair.Key)) && A->HasField(TEXT("kind"))) continue;
 					FString Kind;
 					if (Pair.Key == TEXT("struct_path") && !B->HasField(Pair.Key)
 						&& A->TryGetStringField(TEXT("kind"), Kind) && Kind != TEXT("struct") && Kind != TEXT("pcg_selector")) continue;
@@ -596,10 +597,11 @@ bool FUeAgentNativeReferenceTargetTypeTest::RunTest(const FString&)
 		}
 
 		const TSharedPtr<FJsonObject> Expected = ExpectedDescriptor.ToJsonObject();
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Expected->Values)
+		for (const auto& Pair : Expected->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			// Explanatory output is optional on old inputs and never controls decoding.
-			if (IsReadOnlyTypeMetadataField(Pair.Key)) continue;
+			if (IsReadOnlyTypeMetadataField(PairName)) continue;
 			const TSharedPtr<FJsonValue> Actual = Descriptor->TryGetField(Pair.Key);
 			if (!Actual.IsValid())
 			{
@@ -609,7 +611,7 @@ bool FUeAgentNativeReferenceTargetTypeTest::RunTest(const FString&)
 				if (Pair.Key == TEXT("struct_path") && ExpectedDescriptor.Kind != TEXT("struct")
 					&& ExpectedDescriptor.Kind != TEXT("pcg_selector")) continue;
 				OutError = UE::UAI::Contract::FDiagnostic::Failure(FString::Printf(TEXT("missing_type_metadata_%s"), *Pair.Key), TEXT("Required type metadata is missing."), TEXT("type_descriptor"));
-				OutError.PropertyPath = Pair.Key;
+				OutError.PropertyPath = PairName;
 				OutError.ExpectedValue = Pair.Value;
 				OutError.ActualValue = Actual;
 				OutError.ActualValuePresent = false;
@@ -618,7 +620,7 @@ bool FUeAgentNativeReferenceTargetTypeTest::RunTest(const FString&)
 			if (!JsonEquals(Pair.Value, Actual))
 			{
 				OutError = UE::UAI::Contract::FDiagnostic::Failure(FString::Printf(TEXT("type_metadata_mismatch_%s"), *Pair.Key), TEXT("The declared type metadata does not match the native property."), TEXT("type_descriptor"));
-				OutError.PropertyPath = Pair.Key;
+				OutError.PropertyPath = PairName;
 				OutError.ExpectedValue = Pair.Value;
 				OutError.ActualValue = Actual;
 				return false;

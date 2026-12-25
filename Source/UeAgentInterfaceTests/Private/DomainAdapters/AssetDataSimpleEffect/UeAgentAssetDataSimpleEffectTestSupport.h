@@ -229,7 +229,7 @@ namespace UE::UAI::Tests::AssetDataSimpleEffect
 			{
 				const TSharedPtr<FJsonObject> Object =
 					MakeShared<FJsonObject>();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+				for (const auto& Pair
 					: Value->AsObject()->Values)
 				{
 					Object->SetField(
@@ -599,7 +599,7 @@ namespace UE::UAI::Tests::AssetDataSimpleEffect
 		const TSet<FString>& Forbidden,
 		FString& OutField)
 	{
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+		for (const auto& Pair
 			: Object->Values)
 		{
 			if (Forbidden.Contains(Pair.Key))

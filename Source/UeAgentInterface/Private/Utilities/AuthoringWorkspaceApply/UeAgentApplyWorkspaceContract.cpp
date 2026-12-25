@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringWorkspaceApply/UeAgentApplyWorkspaceContract.h"
+#include "UeAgentJsonFields.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Dom/JsonObject.h"
@@ -20,7 +21,7 @@ namespace
    return Path + TEXT("/") + Field;
  }
  TSharedPtr<FJsonValue> FieldValue(const TSharedPtr<FJsonObject>& Object, const TCHAR* Field) {
-   if (Object) if (const auto* Value = Object->Values.Find(Field)) return *Value;
+   if (Object) if (const auto* Value = UaiJson::Find(Object->Values, Field)) return *Value;
    return nullptr;
  }
  TSharedPtr<FJsonValue> StringArrayValue(const TArray<FString>& Values) {
@@ -157,7 +158,7 @@ namespace
 		TSet<FString> Allowed;
 		for (const TCHAR* Field : AllowedFields) Allowed.Add(Field);
 		TArray<FString> ActualFields;
-		Object->Values.GetKeys(ActualFields);
+		UaiJson::GetKeys(Object->Values, ActualFields);
 		ActualFields.Sort();
 		for (const FString& Field : ActualFields)
 		{

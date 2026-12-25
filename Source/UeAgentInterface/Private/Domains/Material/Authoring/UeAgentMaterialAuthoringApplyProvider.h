@@ -60,6 +60,9 @@ namespace UeAgentMaterialAuthoring
 	};
 
 	UEAGENTINTERFACE_API bool RegisterApplyContracts(UE::UAI::Contract::FDiagnostic& OutError);
+	// Synchronize only the committed graph's own editor. Returns an empty
+	// string when no separate preview copy is open.
+	UEAGENTINTERFACE_API FString RefreshPublishedGraph(UObject* Asset);
 	UEAGENTINTERFACE_API TSharedRef<UeAgentAuthoringOperationApply::IApplyProvider> MakeApplyProvider(const FGraphApplyContext& Context = {});
 	UEAGENTINTERFACE_API bool ApplyAsset(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult, const FString& RequestId = FString());
 	UEAGENTINTERFACE_API bool ApplyAssetWorkspace(

@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneRelations.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentRelationBundle.h"
 #include "Domains/Animation/BoneAuthoring/Pose/UeAgentRelationLayout.h"
 #include "Domains/Animation/BoneAuthoring/Collision/UeAgentCollisionGeometry.h"
@@ -55,7 +56,7 @@ bool Read(FSourceValidator& V,const FNode& Row,const Input::FTimeWindow& Window,
 	if (!Map.Object()) return true;
 	for (const auto& Pair:Map.Object()->Values)
 	{
-		const auto R=Map.At(Pair.Key);
+		const auto R=Map.At(UaiJson::Name(Pair.Key));
 		if (!V.Fields(R,{TEXT("pattern"),TEXT("from"),TEXT("to"),TEXT("range"),TEXT("hold"),TEXT("result"),TEXT("order"),TEXT("coverage")})) return false;
 		auto& Q=Requests.AddDefaulted_GetRef();
 		Q.Key=R.Key;
@@ -95,13 +96,14 @@ bool Read(FSourceValidator& V,const FNode& Row,const Input::FTimeWindow& Window,
 		if (!V.Map(Coverage)) return false;
 		if (Coverage.Object()) for (const auto& KV:Coverage.Object()->Values)
 		{
-			const auto X=Coverage.At(KV.Key);
+			const FString& KVName = UaiJson::Name(KV.Key);
+			const auto X=Coverage.At(KVName);
 			FString Prefix,Name;
-			if (!KV.Key.Split(TEXT("."),&Prefix,&Name) || (Prefix!=TEXT("from") && Prefix!=TEXT("to")) ||
+			if (!KVName.Split(TEXT("."),&Prefix,&Name) || (Prefix!=TEXT("from") && Prefix!=TEXT("to")) ||
 				!Q.Sides[Prefix==TEXT("from")?0:1].Members.Members.ContainsByPredicate([&](const auto& M){return !Name.IsEmpty() && (M.Region==Name || M.Id==Name);}) ||
 				!X.Number() || X.Value->AsNumber()<0. || X.Value->AsNumber()>1.)
 				return V.Fail(X,TEXT("Choose a side.member or side.region and a fraction in [0,1]."));
-			Q.Coverage.Add(KV.Key,X.Value->AsNumber());
+			Q.Coverage.Add(KVName,X.Value->AsNumber());
 		}
 	}
 	return true;

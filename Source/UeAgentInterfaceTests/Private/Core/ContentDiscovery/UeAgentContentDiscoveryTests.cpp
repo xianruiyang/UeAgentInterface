@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/ContentDiscovery/UeAgentContentDiscovery.h"
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
@@ -991,7 +992,7 @@ bool FUeAgentPlainNameSelectionTest::RunTest(const FString& Parameters)
 	for (const auto& Choice : *Choices)
 	{
 		TMap<FString, FString> Retry;
-		for (const auto& Field : Choice->AsObject()->Values) Retry.Add(Field.Key, Field.Value->AsString());
+		for (const auto& Field : Choice->AsObject()->Values) Retry.Add(UaiJson::Name(Field.Key), Field.Value->AsString());
 		TestTrue(TEXT("each returned choice alone resolves in the full original group"),
 			TryResolveNameSelection(Entries, TEXT("Pair"), Retry, Index, Error, Ambiguity));
 		TestTrue(TEXT("retry selects the intended partial group identity"), Index == 1 || Index == 2);

@@ -1,4 +1,5 @@
 #include "Domains/SmartObject/Authoring/UeAgentSmartObjectAuthoringState.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -355,17 +356,18 @@ namespace UeAgentSmartObjectAuthoring
 		TMap<int32, FSmartObjectDefinitionPropertyBinding> IndexedBindings;
 		for (const auto& Pair : (*Items)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			FString Kind;
 			if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object)
 			{
-				OutError = DocumentFailure(TEXT("smart_object_document_item_invalid"), TEXT("Each Smart Object binding document item must be an object."), Definition, ItemPointer(Pair.Key), Items->Get(), Pair.Key);
+				OutError = DocumentFailure(TEXT("smart_object_document_item_invalid"), TEXT("Each Smart Object binding document item must be an object."), Definition, ItemPointer(PairName), Items->Get(), PairName);
 				OutError.PropertyPath = TEXT("items");
 				OutError.ActualEvidence = Pair.Value;
 				return false;
 			}
 			if (!Pair.Value->AsObject()->TryGetStringField(TEXT("kind"), Kind))
 			{
-				OutError = DocumentFailure(TEXT("smart_object_document_item_invalid"), TEXT("Smart Object item field 'kind' must be a string."), Definition, ItemPointer(Pair.Key) + TEXT("/kind"), Pair.Value->AsObject().Get(), TEXT("kind"));
+				OutError = DocumentFailure(TEXT("smart_object_document_item_invalid"), TEXT("Smart Object item field 'kind' must be a string."), Definition, ItemPointer(PairName) + TEXT("/kind"), Pair.Value->AsObject().Get(), TEXT("kind"));
 				OutError.ActualValue = Pair.Value->AsObject()->TryGetField(TEXT("kind"));
 				return false;
 			}
@@ -376,7 +378,7 @@ namespace UeAgentSmartObjectAuthoring
 			if (!bHasIndex || !FMath::IsFinite(Index)
 				|| Index < 0 || Index > MAX_int32 || Index != FMath::FloorToDouble(Index))
 			{
-				OutError = DocumentFailure(TEXT("smart_object_binding_order_invalid"), TEXT("A binding index must be a finite integer between 0 and 2147483647."), Definition, ItemPointer(Pair.Key) + TEXT("/index"), Item.Get(), TEXT("index"));
+				OutError = DocumentFailure(TEXT("smart_object_binding_order_invalid"), TEXT("A binding index must be a finite integer between 0 and 2147483647."), Definition, ItemPointer(PairName) + TEXT("/index"), Item.Get(), TEXT("index"));
 				// Non-finite native numbers are not JSON values; describe them at the source.
 				OutError.ActualValue = bHasIndex && !FMath::IsFinite(Index)
 					? TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(LexToString(Index))) : Item->TryGetField(TEXT("index"));
@@ -384,7 +386,7 @@ namespace UeAgentSmartObjectAuthoring
 			}
 			if (IndexedBindings.Contains(static_cast<int32>(Index)))
 			{
-				OutError = DocumentFailure(TEXT("smart_object_binding_order_invalid"), TEXT("Each binding must have a distinct index; this index is used more than once."), Definition, ItemPointer(Pair.Key) + TEXT("/index"), Item.Get(), TEXT("index"));
+				OutError = DocumentFailure(TEXT("smart_object_binding_order_invalid"), TEXT("Each binding must have a distinct index; this index is used more than once."), Definition, ItemPointer(PairName) + TEXT("/index"), Item.Get(), TEXT("index"));
 				OutError.ActualValue = MakeShared<FJsonValueNumber>(Index);
 				return false;
 			}
@@ -394,7 +396,7 @@ namespace UeAgentSmartObjectAuthoring
 			{
 				UeAgentAuthoringDiagnostics::PrefixDocumentFailure(OutError, TEXT("/binding_state"));
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Item, TEXT("binding_state"));
-				UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, ItemPointer(Pair.Key));
+				UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, ItemPointer(PairName));
 				return false;
 			}
 			IndexedBindings.Add(static_cast<int32>(Index), MoveTemp(Binding));
@@ -477,9 +479,10 @@ namespace UeAgentSmartObjectAuthoring
 		TMap<FString, TSharedPtr<FJsonObject>> PropertiesByOwner;
 		for (const auto& Item : (*Items)->Values)
 		{
+			const FString& ItemName = UaiJson::Name(Item.Key);
 			if (!Item.Value.IsValid() || Item.Value->Type != EJson::Object)
 			{
-				OutError = DocumentFailure(TEXT("smart_object_document_item_invalid"), TEXT("Each Smart Object document item must be an object."), Definition, ItemPointer(Item.Key), Items->Get(), Item.Key);
+				OutError = DocumentFailure(TEXT("smart_object_document_item_invalid"), TEXT("Each Smart Object document item must be an object."), Definition, ItemPointer(ItemName), Items->Get(), ItemName);
 				OutError.PropertyPath = TEXT("items");
 				OutError.ActualEvidence = Item.Value;
 				return false;
@@ -487,7 +490,7 @@ namespace UeAgentSmartObjectAuthoring
 			TSharedPtr<FJsonObject> Properties;
 			if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Item.Value->AsObject(), TEXT("properties"), Properties, OutError))
 			{
-				UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, ItemPointer(Item.Key));
+				UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, ItemPointer(ItemName));
 				UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Item.Value->AsObject(), TEXT("document_apply"), Definition.GetPathName(), TEXT("properties"));
 				return false;
 			}
@@ -504,8 +507,8 @@ namespace UeAgentSmartObjectAuthoring
 						return Descriptor->AsObject()->GetStringField(TEXT("property_path")) == TEXT("data.LinkedSlot");
 					});
 					ForwardProperties->SetArrayField(TEXT("properties"), Descriptors);
-					PropertiesByOwner.Add(Item.Key, ForwardProperties);
-				} else PropertiesByOwner.Add(Item.Key, Properties);
+					PropertiesByOwner.Add(ItemName, ForwardProperties);
+				} else PropertiesByOwner.Add(ItemName, Properties);
 			}
 		}
 		TArray<FString> OwnerOrder;

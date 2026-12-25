@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Solve/UeAgentHardDomain.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationInput.h"
 
 namespace UE::UAI::BoneAuthoring::Solve
@@ -67,7 +68,7 @@ bool FContact::ReadSet(Source::FSourceValidator& V, const DomainAdapters::Sequen
 		Surface.GuardStrength=Base.Strength;
 	}
 	TArray<FString> Names;
-	Pairs.Object()->Values.GetKeys(Names);
+	UaiJson::GetKeys(Pairs.Object()->Values, Names);
 	Names.Sort();
 	Surface.GuardStrength/=FMath::Sqrt(double(Names.Num()));
 	auto WeightAt = [&](const FString& Name) {

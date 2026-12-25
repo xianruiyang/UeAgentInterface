@@ -1,4 +1,5 @@
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationSource.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimationData.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceMotion.h"
@@ -21,6 +22,7 @@
 #include "UniversalObjectLocatorResolveParams.h"
 #include "Utilities/AuthoringCore/UeAgentTimelineValueTypes.h"
 #include "Utilities/AuthoringCore/UeAgentMovieSceneAuthoring.h"
+#include "Utilities/AuthoringCore/UeAgentMovieSceneBindingName.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Algo/BinarySearch.h"
 
@@ -119,10 +121,10 @@ void Discover(ULevelSequence& Sequence, TArray<FRigTarget>& Targets)
 			if (!Rig || !Rig->GetHierarchy()) continue;
 			FRigTarget Target;
 			Target.Rig = Rig;
-			Target.BindingName = Binding.GetName();
+			Target.BindingName = UeAgentTimeline::NativeBindingName(*Sequence.GetMovieScene(), Binding);
 			Target.BindingId = Binding.GetObjectGuid();
 			Target.NativeId = Binding.GetObjectGuid().ToString() + TEXT("/") + Track->GetName() + TEXT("/") + Rig->GetClass()->GetPathName();
-			Target.Alias=Binding.GetName()+TEXT(" / ")+Track->GetDisplayName().ToString();
+			Target.Alias=Target.BindingName+TEXT(" / ")+Track->GetDisplayName().ToString();
 			for (auto* Section : Track->GetAllSections())
 				if (auto* RigSection = Cast<UMovieSceneControlRigParameterSection>(Section))
 					if (RigSection->IsActive()) Target.Sections.Add(RigSection);
@@ -511,13 +513,13 @@ bool EqualRecord(const FObject& A,const FObject& B,const TCHAR* Children=nullptr
 {
 	if (!A || !B) return false;
 	for (const auto& Member:A->Values)
-		if ((!Children || Member.Key!=Children) && !EqualValue(Member.Value,B->TryGetField(Member.Key)))
+		if ((!Children || UaiJson::Name(Member.Key)!=Children) && !EqualValue(Member.Value,B->TryGetField(Member.Key)))
 		{
 			UE_LOG(LogTemp,Verbose,TEXT("Mixed Sequence retained the general solve for differing record member %s"),*Member.Key);
 			return false;
 		}
 	for (const auto& Member:B->Values)
-		if ((!Children || Member.Key!=Children) && !A->HasField(Member.Key)) return false;
+		if ((!Children || UaiJson::Name(Member.Key)!=Children) && !A->HasField(Member.Key)) return false;
 	return true;
 }
 
@@ -663,7 +665,11 @@ bool UpdateObstacleTracks(ULevelSequence& Sequence,const Authoring::Timeline::FT
 				{
 					TSet<FGuid> Visited;
 					const auto* Object=ResolvePossessed(Sequence,Binding.GetObjectGuid(),*World,Visited);
-					if(Object && Object->GetPathName()==Change.Object) {Change.Binding=Binding.GetName();break;}
+					if(Object && Object->GetPathName()==Change.Object)
+					{
+						Change.Binding=UeAgentTimeline::NativeBindingName(*Sequence.GetMovieScene(), Binding);
+						break;
+					}
 				}
 			Changes.Add(MoveTemp(Change));
 		}
@@ -697,10 +703,10 @@ if(CheckMixed && Changes.Num()==1)
 			const auto* Binding=Sequence.GetMovieScene()->FindBinding(Id);
 			if (Binding && Mesh && Mesh->GetPathName()==C.Object && Mesh->GetAttachChildren().IsEmpty() &&
 				Mesh->GetOwner() && Mesh->GetOwner()->GetRootComponent()!=Mesh &&
-				Binding->GetName()==C.Binding && !Bindings.ContainsByPredicate([&](const FMovieSceneBinding& Other){
+				UeAgentTimeline::NativeBindingName(*Sequence.GetMovieScene(), *Binding)==C.Binding && !Bindings.ContainsByPredicate([&](const FMovieSceneBinding& Other){
 					if (Other.GetObjectGuid()==Id) return false;
 					TSet<FGuid> OtherVisited;
-					return Other.GetName()==C.Binding || ResolvePossessed(Sequence,Other.GetObjectGuid(),*World,OtherVisited)==Mesh;
+					return UeAgentTimeline::NativeBindingName(*Sequence.GetMovieScene(), Other)==C.Binding || ResolvePossessed(Sequence,Other.GetObjectGuid(),*World,OtherVisited)==Mesh;
 				}))
 				State->TranslationEdit.Emplace(FBoundedTranslationEdit{Id,C.Binding,C.ChannelName,C.First,C.Last});
 		}

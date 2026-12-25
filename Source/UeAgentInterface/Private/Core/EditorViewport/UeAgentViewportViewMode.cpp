@@ -16,7 +16,7 @@
 #include "NaniteVisualizationData.h"
 #include "RayTracingVisualizationData.h"
 #include "SubstrateVisualizationData.h"
-#include "VirtualShadowMapVisualizationData.h"
+#include "VirtualShadowMapVisualizationMenuCommands.h"
 #include "Dom/JsonObject.h"
 #include "Materials/MaterialInterface.h"
 
@@ -387,6 +387,31 @@ FResolvedViewportViewMode::FResolvedViewportViewMode()
 		}
 	}
 
+	// The menu is the public consumer of the engine's private VSM data.
+	// It preserves the same native FNames and localized display texts.
+	struct FVirtualShadowMode
+	{
+		FName ModeName;
+		FString ModeString;
+		FText ModeText;
+	};
+
+	static TMap<FName, FVirtualShadowMode> VirtualShadowModes()
+	{
+		TMap<FName, FVirtualShadowMode> Modes;
+		if (FVirtualShadowMapVisualizationMenuCommands::IsRegistered())
+		{
+			const auto& Commands = FVirtualShadowMapVisualizationMenuCommands::Get();
+			for (auto It = Commands.CreateCommandConstIterator(); It; ++It)
+			{
+				const auto& Record = It.Value();
+				if (Record.Command)
+					Modes.Add(Record.Name, FVirtualShadowMode{Record.Name, Record.Name.ToString(), Record.Command->GetLabel()});
+			}
+		}
+		return Modes;
+	}
+
 	template <typename TModeMapType>
 	static bool TryResolveVisualizationRecordMode(const TModeMapType& ModeMap, const FString& InMode, FName& OutModeName, FString& OutLabel)
 	{
@@ -555,8 +580,7 @@ FResolvedViewportViewMode::FResolvedViewportViewMode()
 		}
 		case EViewportVisualizationFamily::VirtualShadowMap:
 		{
-			FVirtualShadowMapVisualizationData& Data = GetVirtualShadowMapVisualizationData();
-			return TryResolveVisualizationRecordMode(Data.GetModeMap(), InMode, OutModeName, OutLabel);
+			return TryResolveVisualizationRecordMode(VirtualShadowModes(), InMode, OutModeName, OutLabel);
 		}
 		case EViewportVisualizationFamily::VirtualTexture:
 			return TryResolveVirtualTextureVisualizationMode(InMode, OutModeName, OutLabel);
@@ -1151,8 +1175,7 @@ FResolvedViewportViewMode::FResolvedViewportViewMode()
 			AppendVisualizationModeCatalogEntries(Modes, EViewportVisualizationFamily::Groom, Data.GetModeMap());
 		}
 		{
-			FVirtualShadowMapVisualizationData& Data = GetVirtualShadowMapVisualizationData();
-			AppendVisualizationModeCatalogEntries(Modes, EViewportVisualizationFamily::VirtualShadowMap, Data.GetModeMap());
+			AppendVisualizationModeCatalogEntries(Modes, EViewportVisualizationFamily::VirtualShadowMap, VirtualShadowModes());
 		}
 		{
 			Modes.Add(MakeShared<FJsonValueObject>(MakeViewportViewModeCatalogEntry(

@@ -1,4 +1,5 @@
 #include "Core/Contract/UeAgentContractSchema.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentContractJson.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
@@ -535,12 +536,12 @@ namespace UE::UAI::Contract
 				}
 
 				TArray<FString> Keys;
-				Task.Schema->Values.GetKeys(Keys);
+				UaiJson::GetKeys(Task.Schema->Values, Keys);
 				Keys.Sort();
 				for (const FString& Key : Keys)
 				{
 					const TSharedPtr<FJsonValue>& Value =
-						Task.Schema->Values.FindChecked(Key);
+						UaiJson::FindChecked(Task.Schema->Values, Key);
 					const FString KeywordPath =
 						AppendPath(Task.Path, Key);
 					if (!SupportedKeywords().Contains(Key))
@@ -668,9 +669,7 @@ namespace UE::UAI::Contract
 								Key,
 								TEXT("properties must be an object."));
 						}
-						for (const TPair<
-							FString,
-							TSharedPtr<FJsonValue>>& Property :
+						for (const auto& Property :
 							Value->AsObject()->Values)
 						{
 							if (!Property.Value.IsValid()
@@ -681,7 +680,7 @@ namespace UE::UAI::Contract
 									OutError,
 									AppendPath(
 										KeywordPath,
-										Property.Key),
+										UaiJson::Name(Property.Key)),
 									Key,
 									TEXT(
 										"Property schemas must be objects."));
@@ -690,7 +689,7 @@ namespace UE::UAI::Contract
 								Property.Value->AsObject(),
 								AppendPath(
 									KeywordPath,
-									Property.Key),
+									UaiJson::Name(Property.Key)),
 							});
 						}
 					}
@@ -802,9 +801,9 @@ namespace UE::UAI::Contract
 						const TCHAR* Maximum)
 					{
 						const TSharedPtr<FJsonValue>* Min =
-							Task.Schema->Values.Find(Minimum);
+							UaiJson::Find(Task.Schema->Values, Minimum);
 						const TSharedPtr<FJsonValue>* Max =
-							Task.Schema->Values.Find(Maximum);
+							UaiJson::Find(Task.Schema->Values, Maximum);
 						if (!Min || !Max)
 						{
 							return true;
@@ -835,9 +834,9 @@ namespace UE::UAI::Contract
 						const TCHAR* Maximum)
 					{
 						const TSharedPtr<FJsonValue>* Min =
-							Task.Schema->Values.Find(Minimum);
+							UaiJson::Find(Task.Schema->Values, Minimum);
 						const TSharedPtr<FJsonValue>* Max =
-							Task.Schema->Values.Find(Maximum);
+							UaiJson::Find(Task.Schema->Values, Maximum);
 						if (!Min || !Max)
 						{
 							return true;
@@ -983,7 +982,7 @@ namespace UE::UAI::Contract
 			Result.bSuccess = false;
 
 			if (const TSharedPtr<FJsonValue>* Type =
-				Frame.Schema->Values.Find(TEXT("type")))
+				UaiJson::Find(Frame.Schema->Values, TEXT("type")))
 			{
 				if (!MatchesTypeDeclaration(Frame.Instance, *Type))
 				{
@@ -1002,7 +1001,7 @@ namespace UE::UAI::Contract
 			}
 
 			if (const TSharedPtr<FJsonValue>* Const =
-				Frame.Schema->Values.Find(TEXT("const")))
+				UaiJson::Find(Frame.Schema->Values, TEXT("const")))
 			{
 				const auto Difference = CompareSchemaValues(*Const, Frame.Instance, Frame.InstancePath);
 				if (!Difference.bEquivalent)
@@ -1018,7 +1017,7 @@ namespace UE::UAI::Contract
 				}
 			}
 			if (const TSharedPtr<FJsonValue>* Enum =
-				Frame.Schema->Values.Find(TEXT("enum")))
+				UaiJson::Find(Frame.Schema->Values, TEXT("enum")))
 			{
 				bool bMatched = false;
 				for (const TSharedPtr<FJsonValue>& Candidate :
@@ -1054,7 +1053,7 @@ namespace UE::UAI::Contract
 					[&](const TCHAR* Keyword, const bool bMinimum)
 					{
 						const TSharedPtr<FJsonValue>* Bound =
-							Frame.Schema->Values.Find(Keyword);
+							UaiJson::Find(Frame.Schema->Values, Keyword);
 						if (!Bound)
 						{
 							return true;
@@ -1085,7 +1084,7 @@ namespace UE::UAI::Contract
 					return Result;
 				}
 				if (const TSharedPtr<FJsonValue>* Required =
-					Frame.Schema->Values.Find(TEXT("required")))
+					UaiJson::Find(Frame.Schema->Values, TEXT("required")))
 				{
 					for (const TSharedPtr<FJsonValue>& RequiredName :
 						(*Required)->AsArray())
@@ -1111,17 +1110,15 @@ namespace UE::UAI::Contract
 					}
 				}
 				const TSharedPtr<FJsonValue>* Properties =
-					Frame.Schema->Values.Find(TEXT("properties"));
+					UaiJson::Find(Frame.Schema->Values, TEXT("properties"));
 				const TSharedPtr<FJsonValue>* Additional =
-					Frame.Schema->Values.Find(
+					UaiJson::Find(Frame.Schema->Values,
 						TEXT("additionalProperties"));
 				if (Additional
 					&& (*Additional)->Type == EJson::Boolean
 					&& !(*Additional)->AsBool())
 				{
-					for (const TPair<
-						FString,
-						TSharedPtr<FJsonValue>>& Field :
+					for (const auto& Field :
 						Object->Values)
 					{
 						if (!Properties
@@ -1132,7 +1129,7 @@ namespace UE::UAI::Contract
 								Result.Error,
 								AppendPath(
 									Frame.InstancePath,
-									Field.Key),
+									UaiJson::Name(Field.Key)),
 								AppendPath(
 									Frame.SchemaPath,
 									TEXT(
@@ -1157,7 +1154,7 @@ namespace UE::UAI::Contract
 					[&](const TCHAR* Keyword, const bool bMinimum)
 					{
 						const TSharedPtr<FJsonValue>* Bound =
-							Frame.Schema->Values.Find(Keyword);
+							UaiJson::Find(Frame.Schema->Values, Keyword);
 						if (!Bound)
 						{
 							return true;
@@ -1188,7 +1185,7 @@ namespace UE::UAI::Contract
 					return Result;
 				}
 				const TSharedPtr<FJsonValue>* Unique =
-					Frame.Schema->Values.Find(TEXT("uniqueItems"));
+					UaiJson::Find(Frame.Schema->Values, TEXT("uniqueItems"));
 				if (Unique && (*Unique)->AsBool())
 				{
 					TMap<FString, int32> Seen;
@@ -1234,7 +1231,7 @@ namespace UE::UAI::Contract
 					[&](const TCHAR* Keyword, const bool bMinimum)
 					{
 						const TSharedPtr<FJsonValue>* Bound =
-							Frame.Schema->Values.Find(Keyword);
+							UaiJson::Find(Frame.Schema->Values, Keyword);
 						if (!Bound)
 						{
 							return true;
@@ -1271,7 +1268,7 @@ namespace UE::UAI::Contract
 					[&](const TCHAR* Keyword, const int32 RequiredSign)
 					{
 						const TSharedPtr<FJsonValue>* Bound =
-							Frame.Schema->Values.Find(Keyword);
+							UaiJson::Find(Frame.Schema->Values, Keyword);
 						if (!Bound)
 						{
 							return true;
@@ -1463,7 +1460,7 @@ namespace UE::UAI::Contract
 						const EChildRelation Relation)
 					{
 						const TSharedPtr<FJsonValue>* Value =
-							Frame.Schema->Values.Find(Keyword);
+							UaiJson::Find(Frame.Schema->Values, Keyword);
 						if (!Value
 							|| Frame.ChildIndex
 								>= (*Value)->AsArray().Num())
@@ -1501,7 +1498,7 @@ namespace UE::UAI::Contract
 				if (Frame.Phase == EFramePhase::AnyOf)
 				{
 					const TSharedPtr<FJsonValue>* AnyOf =
-						Frame.Schema->Values.Find(TEXT("anyOf"));
+						UaiJson::Find(Frame.Schema->Values, TEXT("anyOf"));
 					if (AnyOf && Frame.SuccessfulBranches == 0
 						&& PushCompositionChild(
 							TEXT("anyOf"),
@@ -1566,7 +1563,7 @@ namespace UE::UAI::Contract
 				if (Frame.Phase == EFramePhase::Not)
 				{
 					const TSharedPtr<FJsonValue>* Not =
-						Frame.Schema->Values.Find(TEXT("not"));
+						UaiJson::Find(Frame.Schema->Values, TEXT("not"));
 					if (Not && Frame.ChildIndex == 0)
 					{
 						Frame.ChildIndex = 1;
@@ -1588,8 +1585,7 @@ namespace UE::UAI::Contract
 					Frame.ObjectKeys.Reset();
 					if (Frame.Instance->Type == EJson::Object)
 					{
-						Frame.Instance->AsObject()
-							->Values.GetKeys(Frame.ObjectKeys);
+						UaiJson::GetKeys(Frame.Instance->AsObject()->Values, Frame.ObjectKeys);
 						Frame.ObjectKeys.Sort();
 					}
 				}
@@ -1599,10 +1595,10 @@ namespace UE::UAI::Contract
 					if (Frame.Instance->Type == EJson::Object)
 					{
 						const TSharedPtr<FJsonValue>* Properties =
-							Frame.Schema->Values.Find(
+							UaiJson::Find(Frame.Schema->Values,
 								TEXT("properties"));
 						const TSharedPtr<FJsonValue>* Additional =
-							Frame.Schema->Values.Find(
+							UaiJson::Find(Frame.Schema->Values,
 								TEXT("additionalProperties"));
 						while (Frame.ChildIndex
 							< Frame.ObjectKeys.Num())
@@ -1615,8 +1611,7 @@ namespace UE::UAI::Contract
 							if (Properties)
 							{
 								const TSharedPtr<FJsonValue>* Property =
-									(*Properties)->AsObject()
-										->Values.Find(Key);
+									UaiJson::Find((*Properties)->AsObject()->Values, Key);
 								if (Property)
 								{
 									ChildSchema =
@@ -1646,8 +1641,7 @@ namespace UE::UAI::Contract
 								Stack.Add(MakeChildFrame(
 									Frame,
 									MoveTemp(ChildSchema),
-									Frame.Instance->AsObject()
-										->Values.FindChecked(Key),
+									UaiJson::FindChecked(Frame.Instance->AsObject()->Values, Key),
 									AppendPath(
 										Frame.InstancePath,
 										Key),
@@ -1668,7 +1662,7 @@ namespace UE::UAI::Contract
 				if (Frame.Phase == EFramePhase::ArrayChildren)
 				{
 					const TSharedPtr<FJsonValue>* Items =
-						Frame.Schema->Values.Find(TEXT("items"));
+						UaiJson::Find(Frame.Schema->Values, TEXT("items"));
 					if (Items
 						&& Frame.Instance->Type == EJson::Array
 						&& Frame.ChildIndex

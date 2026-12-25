@@ -1,4 +1,9 @@
 #include "Domains/StateTree/Authoring/UeAgentStateTreeAuthoringState.h"
+#include "UeAgentJsonFields.h"
+#include "Misc/EngineVersionComparison.h"
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+#include "StateTreeBindingQuery.h"
+#endif
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -30,6 +35,14 @@ namespace UeAgentStateTreeAuthoring
 		constexpr const TCHAR* TreeKind = TEXT("state_tree.tree");
 		constexpr const TCHAR* ItemKind = TEXT("state_tree.item");
 		constexpr const TCHAR* PropertyKind = TEXT("state_tree.item_property");
+		FString BindingName(const FPropertyBindingPath& Path)
+		{
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+			return UE::StateTree::Editor::Bindings::PathToScriptString(Path);
+#else
+			return Path.ToString();
+#endif
+		}
 		FString IdentityModel(const FString& Kind) { return Kind + TEXT(".identity"); }
 		FString Id(const FGuid& Value) { return Value.IsValid() ? Value.ToString(EGuidFormats::DigitsWithHyphensLower) : FString(); }
 		FString ColorId(const FGuid& Value) { return TEXT("color:") + Value.ToString(EGuidFormats::DigitsWithHyphensLower); }
@@ -168,8 +181,8 @@ namespace UeAgentStateTreeAuthoring
 					Value->SetStringField(TEXT("label"), TEXT("Binding"));
 					Value->SetStringField(TEXT("source"), Id(Binding.GetSourcePath().GetStructID()));
 					Value->SetStringField(TEXT("target"), Id(Binding.GetTargetPath().GetStructID()));
-					Value->SetStringField(TEXT("source_path"), Binding.GetSourcePath().ToString());
-					Value->SetStringField(TEXT("target_path"), Binding.GetTargetPath().ToString());
+					Value->SetStringField(TEXT("source_path"), BindingName(Binding.GetSourcePath()));
+					Value->SetStringField(TEXT("target_path"), BindingName(Binding.GetTargetPath()));
 					// The readable path omits instance types and may use display names.
 					// Keep the persistent native segments in the captured machine state
 					// so a sparse edit can retain the original binding exactly.
@@ -366,7 +379,7 @@ namespace UeAgentStateTreeAuthoring
 		for (int32 Index = 0; Index < Capture.Bindings.Num(); ++Index)
 		{
 			const FPropertyBindingBinding& Binding = *Capture.Bindings[Index];
-			const FString Key = TEXT("binding:") + Id(Binding.GetTargetPath().GetStructID()) + TEXT(":") + Binding.GetTargetPath().ToString();
+			const FString Key = TEXT("binding:") + Id(Binding.GetTargetPath().GetStructID()) + TEXT(":") + BindingName(Binding.GetTargetPath());
 			if (!Add(ItemSemanticId, ItemKind, Key, &EditorData, nullptr, &Binding,
 				{{TEXT("kind"), TEXT("binding")}, {TEXT("index"), FString::FromInt(Index)}})) return false;
 		}
@@ -464,9 +477,10 @@ namespace UeAgentStateTreeAuthoring
 		TMap<FString, TSharedPtr<FJsonObject>> PropertiesByOwner;
 		for (const auto& Item : (*Items)->Values)
 		{
+			const FString& ItemName = UaiJson::Name(Item.Key);
 			if (!Item.Value.IsValid() || Item.Value->Type != EJson::Object)
 			{
-				OutError = DocumentFailure(TEXT("state_tree_document_item_invalid"), TEXT("Each StateTree document item must be an object."), Tree, ItemPointer(Item.Key), Items->Get(), Item.Key);
+				OutError = DocumentFailure(TEXT("state_tree_document_item_invalid"), TEXT("Each StateTree document item must be an object."), Tree, ItemPointer(ItemName), Items->Get(), ItemName);
 				OutError.PropertyPath = TEXT("items");
 				OutError.ActualEvidence = Item.Value;
 				return false;
@@ -474,11 +488,11 @@ namespace UeAgentStateTreeAuthoring
 			TSharedPtr<FJsonObject> Properties;
 			if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Item.Value->AsObject(), TEXT("properties"), Properties, OutError))
 			{
-				UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, ItemPointer(Item.Key));
+				UeAgentAuthoringDiagnostics::PrefixInternalDocumentFailure(OutError, ItemPointer(ItemName));
 				UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Item.Value->AsObject(), TEXT("document_apply"), Tree.GetPathName(), TEXT("properties"));
 				return false;
 			}
-			if (Properties) PropertiesByOwner.Add(Item.Key, Properties);
+			if (Properties) PropertiesByOwner.Add(ItemName, Properties);
 		}
 		return UeAgentDetailsAuthoringService::ApplyScopedProperties(PropertiesByOwner, Requests,
 			ItemPropertySemanticId, TEXT("node_id"), TEXT("state_tree"), [](const auto& Binding) {

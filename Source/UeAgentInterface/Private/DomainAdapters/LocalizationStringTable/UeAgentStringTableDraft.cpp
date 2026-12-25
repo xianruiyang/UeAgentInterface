@@ -1,4 +1,6 @@
 #include "DomainAdapters/LocalizationStringTable/UeAgentStringTableDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/LocalizationStringTable/UeAgentStringTableAuthoringApply.h"
 #include "DomainAdapters/LocalizationStringTable/UeAgentStringTableAuthoringState.h"
 #include "Internationalization/StringTable.h"
@@ -44,6 +46,10 @@ class FStringTableDraft final : public FNativeDocumentDraft
 {
 public:
 	FStringTableDraft() : FNativeDocumentDraft(TEXT("string_table"), TEXT("String Table"), TEXT("strings.hjson"), UStringTable::StaticClass()) {}
+	TArray<FDocumentCollection> Collections() const override
+	{
+		return {{ShardedEntry(),{TEXT("entries")},TEXT("entry"),false,TEXT("key")}};
+	}
 	bool Read(UObject& Object, const FTarget&, TSharedPtr<FJsonObject>& Out, FIssue&) const override
 	{
 		Out = CaptureStringTableState(*CastChecked<UStringTable>(&Object)->GetStringTable());
@@ -73,13 +79,14 @@ public:
 		TArray<TSharedPtr<FJsonValue>> Records;
 		for (const auto& Row : (*Entries)->Values)
 		{
+			const FString& RowName = UaiJson::Name(Row.Key);
 			const TSharedPtr<FJsonObject>* Record = nullptr;
 			if (!Row.Value->TryGetObject(Record))
 			{
-				Issue = {TEXT("string_table_entry_invalid"), TEXT("An entry contains source and metadata, with its key supplied by the enclosing map."), {TEXT("entries"), Row.Key}};
+				Issue = {TEXT("string_table_entry_invalid"), TEXT("An entry contains source and metadata, with its key supplied by the enclosing map."), {TEXT("entries"), RowName}};
 				return false;
 			}
-			if (!(*Record)->HasField(TEXT("key"))) (*Record)->SetStringField(TEXT("key"), Row.Key);
+			if (!(*Record)->HasField(TEXT("key"))) (*Record)->SetStringField(TEXT("key"), RowName);
 			Records.Add(Row.Value);
 		}
 		Document->SetArrayField(TEXT("entries"), MoveTemp(Records));
@@ -88,7 +95,7 @@ public:
 		Write->bCreate = Target.Create.IsValid();
 		Write->Desired = Document;
 		HjsonWorkspace::DomainAuthoring::FRootPropertyApplyOutcome Outcome;
-		if (!Write->Run(true, Outcome)) { Issue.Code = Outcome.Diagnostic.Code; Issue.Message = Outcome.Diagnostic.PublicMessage; return false; }
+		if (!Write->Run(true, Outcome)) return UE::UAI::AssetEdit::NativeDraftError(Issue, Outcome.Diagnostic);
 		Out = MoveTemp(Write);
 		return true;
 	}

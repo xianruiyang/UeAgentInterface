@@ -1,4 +1,5 @@
 #include "UeAgentWorkspaceChangeObserver.h"
+#include <bit>
 
 #include <algorithm>
 #include <chrono>
@@ -234,7 +235,7 @@ bool FObserver::Start(const std::wstring& AbsoluteRoot, FError& Error, FOptions 
     const auto Split = Full.find_last_of(L"\\/");
     if (Split == std::wstring::npos || Split + 1 == Full.size()) return Fail(EError::InvalidArgument, ERROR_INVALID_NAME, L"root_requires_parent");
     Next->Root = Full; Next->Parent = Full.substr(0, Split + 1); Next->RootName = Full.substr(Split + 1);
-    Next->Read = reinterpret_cast<FReadChanges>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadDirectoryChangesExW"));
+    Next->Read = std::bit_cast<FReadChanges>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadDirectoryChangesExW"));
     if (!Next->Read) return Fail(EError::Unsupported, ERROR_PROC_NOT_FOUND, L"ReadDirectoryChangesExW");
     for (unsigned Index = 0; Index != 2; ++Index) {
         auto& Channel = Next->Channels[Index];

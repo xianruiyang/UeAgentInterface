@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Module/CommandRegistration/Query/UeAgentQueryRegistration.h"
 #include "Utilities/AuthoringObjectApply/UeAgentAuthoringObjectApply.h"
@@ -363,7 +364,7 @@ namespace
 							Updated, *File,
 							FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 				}
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Current->Values)
+				for (const auto& Field : Current->Values)
 				{
 					if (Field.Value.IsValid() && Field.Value->Type == EJson::Object)
 					{
@@ -386,7 +387,7 @@ namespace
 		if (Object->TryGetStringField(TEXT("name"), EntryName)
 			&& MatchesPropertyName(EntryName, FieldName))
 		{
-			const TSharedPtr<FJsonValue>* EntryValue = Object->Values.Find(TEXT("value"));
+			const TSharedPtr<FJsonValue>* EntryValue = UaiJson::Find(Object->Values, TEXT("value"));
 			if (EntryValue && EntryValue->IsValid() && (*EntryValue)->Type == EJson::Number)
 			{
 				Object->SetNumberField(TEXT("value"), Desired);
@@ -403,9 +404,9 @@ namespace
 				}
 			}
 		}
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+		for (const auto& Field : Object->Values)
 		{
-			if (MatchesPropertyName(Field.Key, FieldName))
+			if (MatchesPropertyName(UaiJson::Name(Field.Key), FieldName))
 			{
 				if (Field.Value.IsValid() && Field.Value->Type == EJson::Number)
 				{
@@ -449,9 +450,10 @@ namespace
 			&& MatchesPropertyName(EntryName, TEXT("Min"))
 			&& Object->TryGetObjectField(TEXT("value"), EntryValue) && EntryValue
 			&& TrySetNamedNumericField(*EntryValue, TEXT("X"), Desired)) return true;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+		for (const auto& Field : Object->Values)
 		{
-			if (MatchesPropertyName(Field.Key, TEXT("Min"))
+			const FString& FieldFieldKey = UaiJson::Name(Field.Key);
+			if (MatchesPropertyName(FieldFieldKey, TEXT("Min"))
 				&& Field.Value.IsValid() && Field.Value->Type == EJson::Array)
 			{
 				TArray<TSharedPtr<FJsonValue>> Values = Field.Value->AsArray();
@@ -477,7 +479,7 @@ namespace
 					}
 				}
 			}
-			if (MatchesPropertyName(Field.Key, TEXT("Min"))
+			if (MatchesPropertyName(FieldFieldKey, TEXT("Min"))
 				&& Field.Value.IsValid() && Field.Value->Type == EJson::Object
 				&& [&]()
 				{
@@ -517,9 +519,9 @@ namespace
 		double& OutValue)
 	{
 		if (!Object.IsValid()) return false;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+		for (const auto& Field : Object->Values)
 		{
-			if (MatchesPropertyName(Field.Key, FieldName))
+			if (MatchesPropertyName(UaiJson::Name(Field.Key), FieldName))
 			{
 				if (Field.Value.IsValid() && Field.Value->TryGetNumber(OutValue)) return true;
 				if (Field.Value.IsValid() && Field.Value->Type == EJson::Object
@@ -534,16 +536,17 @@ namespace
 	bool TryGetFixedBoundsMinX(const TSharedPtr<FJsonObject>& Object, double& OutValue)
 	{
 		if (!Object.IsValid()) return false;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+		for (const auto& Field : Object->Values)
 		{
-			if (MatchesPropertyName(Field.Key, TEXT("Min"))
+			const FString& FieldFieldKey = UaiJson::Name(Field.Key);
+			if (MatchesPropertyName(FieldFieldKey, TEXT("Min"))
 				&& Field.Value.IsValid() && Field.Value->Type == EJson::Array)
 			{
 				const TArray<TSharedPtr<FJsonValue>>& Values = Field.Value->AsArray();
 				if (!Values.IsEmpty() && Values[0].IsValid()
 					&& Values[0]->TryGetNumber(OutValue)) return true;
 			}
-			if (MatchesPropertyName(Field.Key, TEXT("Min"))
+			if (MatchesPropertyName(FieldFieldKey, TEXT("Min"))
 				&& Field.Value.IsValid() && Field.Value->Type == EJson::Object
 				&& TryGetNamedNumericField(Field.Value->AsObject(), TEXT("X"), OutValue)) return true;
 			if (Field.Value.IsValid() && Field.Value->Type == EJson::Object
@@ -572,9 +575,9 @@ namespace
 			while (!Pending.IsEmpty())
 			{
 				const TSharedPtr<FJsonObject> Current = Pending.Pop();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Current->Values)
+				for (const auto& Field : Current->Values)
 				{
-					if (MatchesPropertyName(Field.Key, TEXT("FixedBounds")) && Field.Value.IsValid()
+					if (MatchesPropertyName(UaiJson::Name(Field.Key), TEXT("FixedBounds")) && Field.Value.IsValid()
 						&& Field.Value->Type == EJson::Object
 						&& TryGetFixedBoundsMinX(Field.Value->AsObject(), OutValue)) return true;
 					if (Field.Value.IsValid() && Field.Value->Type == EJson::Object)
@@ -607,9 +610,9 @@ namespace
 			while (!Pending.IsEmpty())
 			{
 				const TSharedPtr<FJsonObject> Current = Pending.Pop();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Current->Values)
+				for (const auto& Field : Current->Values)
 				{
-					if (MatchesPropertyName(Field.Key, TEXT("FixedBounds")) && Field.Value.IsValid()
+					if (MatchesPropertyName(UaiJson::Name(Field.Key), TEXT("FixedBounds")) && Field.Value.IsValid()
 						&& Field.Value->Type == EJson::Object
 						&& TrySetFixedBoundsMinX(Field.Value->AsObject(), Desired))
 					{
@@ -855,14 +858,14 @@ namespace
 		}
 		if (Value->Type != EJson::Object) return false;
 		const TSharedPtr<FJsonObject> Object = Value->AsObject();
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+		for (const auto& Field : Object->Values)
 		{
 			if (Field.Key == TEXT("usage_id")
 				|| Field.Key == TEXT("module_guid")
 				|| Field.Key == TEXT("dynamic_input_guid")
 				|| Field.Key == TEXT("emitter_handle_id")
 				|| Field.Key == TEXT("hash")
-				|| Field.Key.EndsWith(TEXT("_hash"))
+				|| UaiJson::Name(Field.Key).EndsWith(TEXT("_hash"))
 				|| HasMachineIdentity(Field.Value)) return true;
 		}
 		return false;
@@ -921,13 +924,14 @@ namespace
 			while (!Pending.IsEmpty())
 			{
 				const TSharedPtr<FJsonObject> Current = Pending.Pop();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Current->Values)
+				for (const auto& Field : Current->Values)
 				{
-					const bool bNamedOwner = MatchesPropertyName(Field.Key, EmitterName)
+					const FString& FieldFieldKey = UaiJson::Name(Field.Key);
+					const bool bNamedOwner = MatchesPropertyName(FieldFieldKey, EmitterName)
 						&& Field.Value.IsValid() && Field.Value->Type == EJson::Object;
 					FString ReadableName;
 					const bool bReadableOwner = Field.Value.IsValid() && Field.Value->Type == EJson::String
-						&& MatchesPropertyName(Field.Key, TEXT("emitter_name"))
+						&& MatchesPropertyName(FieldFieldKey, TEXT("emitter_name"))
 						&& Field.Value->TryGetString(ReadableName)
 						&& ReadableName == EmitterName;
 					if ((bNamedOwner && TrySetFixedBoundsMinX(Field.Value->AsObject(), Desired))
@@ -970,14 +974,15 @@ namespace
 			while (!Pending.IsEmpty())
 			{
 				const TSharedPtr<FJsonObject> Current = Pending.Pop();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Current->Values)
+				for (const auto& Field : Current->Values)
 				{
+					const FString& FieldFieldKey = UaiJson::Name(Field.Key);
 					FString ReadableName;
-					if ((MatchesPropertyName(Field.Key, EmitterName)
+					if ((MatchesPropertyName(FieldFieldKey, EmitterName)
 							&& Field.Value.IsValid() && Field.Value->Type == EJson::Object
 							&& TryGetFixedBoundsMinX(Field.Value->AsObject(), OutValue))
 						|| (Field.Value.IsValid() && Field.Value->Type == EJson::String
-							&& MatchesPropertyName(Field.Key, TEXT("emitter_name"))
+							&& MatchesPropertyName(FieldFieldKey, TEXT("emitter_name"))
 							&& Field.Value->TryGetString(ReadableName) && ReadableName == EmitterName
 							&& TryGetFixedBoundsMinX(Current, OutValue))) return true;
 					if (Field.Value.IsValid() && Field.Value->Type == EJson::Object)
@@ -1790,8 +1795,9 @@ int32 SetVisibleEmitterRootText(const TSharedPtr<FJsonObject>& Document, const F
 	int32 Changed = 0;
 	for (auto& Pair : Document->Values)
 	{
-		if (MatchesPropertyName(Pair.Key, TEXT("TemplateAssetDescription"))
-			|| MatchesPropertyName(Pair.Key, TEXT("AssetDescription")))
+		const FString& PairName = UaiJson::Name(Pair.Key);
+		if (MatchesPropertyName(PairName, TEXT("TemplateAssetDescription"))
+			|| MatchesPropertyName(PairName, TEXT("AssetDescription")))
 		{
 			// Follow the public FText literal form; leave its type and enclosing
 			// property metadata intact. This fixture starts with an empty literal.
@@ -2094,7 +2100,8 @@ bool RunStandaloneEmitterPropertyTest(FAutomationTestBase& Test, const bool bRoo
 			{
 				for (const auto& Field : Document->Values)
 				{
-					if (MatchesPropertyName(Field.Key, TEXT("TemplateAssetDescription")) || MatchesPropertyName(Field.Key, TEXT("AssetDescription")))
+					const FString& FieldFieldKey = UaiJson::Name(Field.Key);
+					if (MatchesPropertyName(FieldFieldKey, TEXT("TemplateAssetDescription")) || MatchesPropertyName(FieldFieldKey, TEXT("AssetDescription")))
 						Test.AddInfo(Label + TEXT(": ") + UeAgentAuthoringState::MakeStableCanonicalValueKey(RedactIdentity(Field.Value)));
 					else if (Field.Value->Type == EJson::Object) Describe(Field.Value->AsObject(), Label);
 				}
@@ -2787,8 +2794,9 @@ int32 SetVisibleSystemRootBool(const TSharedPtr<FJsonObject>& Document, bool Des
 	int32 Count = 0;
 	for (const auto& Field : Document->Values)
 	{
-		if ((MatchesPropertyName(Field.Key, TEXT("bRequireCurrentFrameData"))
-			|| MatchesPropertyName(Field.Key, TEXT("RequireCurrentFrameData"))) && Field.Value.IsValid())
+		const FString& FieldFieldKey = UaiJson::Name(Field.Key);
+		if ((MatchesPropertyName(FieldFieldKey, TEXT("bRequireCurrentFrameData"))
+			|| MatchesPropertyName(FieldFieldKey, TEXT("RequireCurrentFrameData"))) && Field.Value.IsValid())
 		{
 			if (Field.Value->Type == EJson::Boolean)
 			{
@@ -3374,7 +3382,7 @@ namespace
 		if (Value->Type != EJson::Object) return 0;
 		for (auto& Field : Value->AsObject()->Values)
 		{
-			if (MatchesPropertyName(Field.Key, TEXT("ValidationRules")))
+			if (MatchesPropertyName(UaiJson::Name(Field.Key), TEXT("ValidationRules")))
 			{
 				if (!Test.TestTrue(TEXT("the ordinary rules property carries its exported type and value"), Field.Value->Type == EJson::Object)) return 0;
 				const auto Row = Field.Value->AsObject();
@@ -3467,7 +3475,7 @@ bool FUeAgentT208NiagaraScriptOwnedArrayProjectionTest::RunTest(const FString& P
 		FindProperty = [&](const TSharedPtr<FJsonValue>& Value) {
 			if (Value->Type != EJson::Object) return;
 			for (const auto& Field : Value->AsObject()->Values)
-				if (MatchesPropertyName(Field.Key, TEXT("ValidationRules"))) PropertyRow = Field.Value->AsObject();
+				if (MatchesPropertyName(UaiJson::Name(Field.Key), TEXT("ValidationRules"))) PropertyRow = Field.Value->AsObject();
 				else FindProperty(Field.Value);
 		};
 		FindProperty(MakeShared<FJsonValueObject>(PropertyDocument));
@@ -3519,7 +3527,7 @@ bool TryDefinitionSemantics(const TSharedPtr<FJsonObject>& Document, FString& Ou
 	for (const auto& Row : (*Definitions)->Values) {
 		FString Ref;
 		if (!Row.Value || Row.Value->Type != EJson::Object || !Row.Value->AsObject()->TryGetStringField(TEXT("ref"), Ref)
-			|| !Ref.StartsWith(TEXT("collection:")) || Bindings.Contains(Ref)) { OutError = TEXT("definition_public_binding_invalid:") + Row.Key; return false; }
+			|| !Ref.StartsWith(TEXT("collection:")) || Bindings.Contains(Ref)) { OutError = TEXT("definition_public_binding_invalid:") + UaiJson::Name(Row.Key); return false; }
 		Bindings.Add(Ref, Row.Value->AsObject());
 	}
 	TSet<FString> Stack;
@@ -3990,7 +3998,7 @@ bool RunScriptValidationRulesTest(FAutomationTestBase& Test, bool bRemoveFirst, 
 					if (Value->Type != EJson::Object) return;
 					for (const auto& Field : Value->AsObject()->Values)
 					{
-						if (!MatchesPropertyName(Field.Key, TEXT("ValidationRules"))) { AddLegacySelector(Field.Value); continue; }
+						if (!MatchesPropertyName(UaiJson::Name(Field.Key), TEXT("ValidationRules"))) { AddLegacySelector(Field.Value); continue; }
 						const auto Owned = Field.Value->AsObject()->GetArrayField(TEXT("value"))[0]->AsObject()->GetObjectField(TEXT("owned_object"));
 						Test.TestFalse(TEXT("ordinary existing object exposes no class path"), Owned->HasField(TEXT("class_path")));
 						Test.TestFalse(TEXT("ordinary existing object exposes no candidate name"), Owned->HasField(TEXT("name")));
@@ -4041,7 +4049,7 @@ bool RunScriptValidationRulesTest(FAutomationTestBase& Test, bool bRemoveFirst, 
 				if (Value->Type != EJson::Object) return;
 				for (const auto& Field : Value->AsObject()->Values)
 				{
-					if (!MatchesPropertyName(Field.Key, TEXT("ValidationRules"))) { ClearRules(Field.Value); continue; }
+					if (!MatchesPropertyName(UaiJson::Name(Field.Key), TEXT("ValidationRules"))) { ClearRules(Field.Value); continue; }
 					auto Row = Field.Value->AsObject();
 					if (!Test.TestEqual(TEXT("explicit clear starts with both owned rules"), Row->GetArrayField(TEXT("value")).Num(), 2)) return;
 					Row->SetArrayField(TEXT("value"), TArray<TSharedPtr<FJsonValue>>()); ++Changed;
@@ -4057,7 +4065,7 @@ bool RunScriptValidationRulesTest(FAutomationTestBase& Test, bool bRemoveFirst, 
 				if (Value->Type != EJson::Object) return;
 				for (const auto& Field : Value->AsObject()->Values)
 				{
-					if (!MatchesPropertyName(Field.Key, TEXT("ValidationRules"))) { AddRule(Field.Value); continue; }
+					if (!MatchesPropertyName(UaiJson::Name(Field.Key), TEXT("ValidationRules"))) { AddRule(Field.Value); continue; }
 					auto Row = Field.Value->AsObject(); auto Items = Row->GetArrayField(TEXT("value"));
 					if (!Test.TestEqual(TEXT("new instance starts from the two-rule ordinary array"), Items.Num(), 2)) return;
 					FString NewText; TSharedPtr<FJsonObject> NewItem;

@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentSemanticWorkspaceIO.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
 #include "Dom/JsonObject.h"
@@ -599,7 +600,7 @@ namespace UE::UAI::HjsonWorkspace
 			const auto Fields = MakeShared<FJsonObject>();
 			for (const auto& Field : Object.Values)
 			{
-				const FString Token = EscapeJsonPointerSegment(Field.Key);
+				const FString Token = EscapeJsonPointerSegment(UaiJson::Name(Field.Key));
 				if (const auto* Source = FindSource(ObjectPointer + TEXT("/") + Token))
 					Fields->SetObjectField(Field.Key, MakeLocation(*Source));
 			}

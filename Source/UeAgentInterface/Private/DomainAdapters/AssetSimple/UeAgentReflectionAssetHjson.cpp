@@ -1,4 +1,5 @@
 #include "DomainAdapters/AssetSimple/UeAgentReflectionAssetHjson.h"
+#include "Utilities/UeAgentCascadeTypes.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -29,7 +30,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 			{TEXT("render_target"), TEXT("/Script/Engine.TextureRenderTarget2D"), TEXT("render-target-2d"), {}},
 			{TEXT("runtime_virtual_texture"), TEXT("/Script/Engine.RuntimeVirtualTexture"), TEXT("runtime-virtual-texture"), {}},
 			{TEXT("sparse_volume_texture"), TEXT("/Script/Engine.StreamableSparseVolumeTexture"), TEXT("sparse-volume-texture"), {}},
-			{TEXT("subuv_animation"), TEXT("/Script/Engine.SubUVAnimation"), TEXT("subuv-animation"), {}},
+			{TEXT("subuv_animation"), UeAgentCascade::SubUVAnimation, TEXT("subuv-animation"), {}},
 			{TEXT("texture_collection"), TEXT("/Script/Engine.TextureCollection"), TEXT("texture-collection"), {}},
 			{TEXT("texture_2d"), TEXT("/Script/Engine.Texture2D"), TEXT("texture-2d"), {}},
 			{TEXT("sound_wave"), TEXT("/Script/Engine.SoundWave"), TEXT("sound-wave"), {}},

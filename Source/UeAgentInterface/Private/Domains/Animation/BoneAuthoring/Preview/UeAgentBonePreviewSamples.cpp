@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentBoneNativePreview.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentPhysicalPlayback.h"
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentFormulaPlayback.h"
 #include "Domains/Animation/BoneAuthoring/Output/UeAgentPlayedPhysics.h"
@@ -192,7 +193,7 @@ TArray<FString> Keys(const FNode &Node)
 {
 	TArray<FString> Names;
 	if (const auto O = Node.Object())
-		O->Values.GetKeys(Names);
+		UaiJson::GetKeys(O->Values, Names);
 	Names.Sort();
 	return Names;
 }
@@ -2453,23 +2454,24 @@ static bool SampleWindow(ULevelSequence &Source,const FJsonObject &Document,TCon
 				return Bad(Issue,{TEXT("physics_scene"),TEXT("participants")},TEXT("Use a map keyed by binding alias."));
 			for (const auto& KV:(*Participants)->Values)
 			{
+				const FString& KVName = UaiJson::Name(KV.Key);
 				const TSharedPtr<FJsonObject>* Params=nullptr;
 				if (!KV.Value->TryGetObject(Params))
-					return Bad(Issue,{TEXT("physics_scene"),TEXT("participants"),KV.Key},TEXT("Expected participant settings."));
-				if (Indices.Contains(KV.Key)) continue;
-				PhysicalSources.Requested.Add(KV.Key,*Params);
+					return Bad(Issue,{TEXT("physics_scene"),TEXT("participants"),KVName},TEXT("Expected participant settings."));
+				if (Indices.Contains(KVName)) continue;
+				PhysicalSources.Requested.Add(KVName,*Params);
 				const TSharedPtr<FJsonObject>* OutRow=nullptr;
 				FString Destination;
 				if ((*Params)->TryGetObjectField(TEXT("output"),OutRow) && (*OutRow)->TryGetStringField(TEXT("binding"),Destination) &&
-					!Destination.IsEmpty() && Destination!=KV.Key)
+					!Destination.IsEmpty() && Destination!=KVName)
 				{
 					External.FindOrAdd(Destination);
 					if (!Requests.ContainsByPredicate([&](const auto& R){return R.Alias==Destination;}))
 						Requests.AddDefaulted_GetRef().Alias=Destination;
 				}
-				External.FindOrAdd(KV.Key);
-				if (!Requests.ContainsByPredicate([&](const auto& R){return R.Alias==KV.Key;}))
-					Requests.AddDefaulted_GetRef().Alias=KV.Key;
+				External.FindOrAdd(KVName);
+				if (!Requests.ContainsByPredicate([&](const auto& R){return R.Alias==KVName;}))
+					Requests.AddDefaulted_GetRef().Alias=KVName;
 			}
 		}
 	}

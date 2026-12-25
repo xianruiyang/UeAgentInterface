@@ -1,4 +1,6 @@
 #include "QueryOwners/AiBehavior/UeAgentSmartObjectMenu.h"
+#include "Core/ContentDiscovery/UeAgentNativeTypeDiscovery.h"
+#include "UObject/StrongObjectPtr.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Blueprint/BlueprintSupport.h"
@@ -51,32 +53,25 @@ namespace UE::UAI::QueryOwners::AiBehavior
 			});
 		};
 		constexpr EClassFlags Excluded = CLASS_Abstract | CLASS_Deprecated | CLASS_Hidden | CLASS_HideDropDown | CLASS_NewerVersionExists;
-		for (TObjectIterator<UClass> It; It; ++It)
+		for (UClass* Candidate : ContentDiscovery::LoadedClassHierarchy(*Property->PropertyClass.Get()))
 		{
-			if (!It->IsChildOf(Property->PropertyClass) || It->HasAnyClassFlags(Excluded) || !It->HasAnyClassFlags(CLASS_EditInlineNew)
-				|| FBlueprintSupport::IsClassPlaceholder(*It) || FKismetEditorUtilities::IsClassABlueprintSkeleton(*It) || !Visible(It->GetPathName(), *It)
-				|| (It->ClassWithin && !Definition.IsA(It->ClassWithin)) || (Interface && !It->ImplementsInterface(Interface))
-				|| Disallowed.ContainsByPredicate([&](const UClass* Class) { return It->IsChildOf(Class); })
-				|| (!Allowed.IsEmpty() && !Allowed.ContainsByPredicate([&](const UClass* Class) { return It->IsChildOf(Class); }))) continue;
-			Visit(It->GetDisplayNameText().ToString(), It->GetClassPathName());
+			if (Candidate->HasAnyClassFlags(Excluded) || !Candidate->HasAnyClassFlags(CLASS_EditInlineNew)
+				|| FBlueprintSupport::IsClassPlaceholder(Candidate) || FKismetEditorUtilities::IsClassABlueprintSkeleton(Candidate) || !Visible(Candidate->GetPathName(), Candidate)
+				|| (Candidate->ClassWithin && !Definition.IsA(Candidate->ClassWithin)) || (Interface && !Candidate->ImplementsInterface(Interface))
+				|| Disallowed.ContainsByPredicate([&](const UClass* Class) { return Candidate->IsChildOf(Class); })
+				|| (!Allowed.IsEmpty() && !Allowed.ContainsByPredicate([&](const UClass* Class) { return Candidate->IsChildOf(Class); }))) continue;
+			Visit(Candidate->GetDisplayNameText().ToString(), Candidate->GetClassPathName());
 		}
 		auto& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
-		auto BlueprintAsset = [&](const FTopLevelAssetPath& ClassPath)
-		{
-			FAssetData Asset = Registry.GetAssetByObjectPath(FSoftObjectPath(ClassPath), true);
-			if (!Asset.IsValid() && ClassPath.GetAssetName().ToString().EndsWith(TEXT("_C")))
-				Asset = Registry.GetAssetByObjectPath(FSoftObjectPath(ClassPath.ToString().LeftChop(2)), true);
-			return Asset;
-		};
 		TSet<FTopLevelAssetPath> Derived;
 		Registry.GetDerivedClassNames({Property->PropertyClass->GetClassPathName()}, {}, Derived);
 		for (const FTopLevelAssetPath& Path : Derived)
 		{
 			if (FindObject<UClass>(nullptr, *Path.ToString()) || !Visible(Path.ToString(), nullptr)) continue;
-			const FAssetData Asset = BlueprintAsset(Path);
+			const FAssetData Asset = ContentDiscovery::FindClassAsset(Path);
 			if (!Asset.IsValid()) continue;
-			const uint32 Flags = Asset.GetTagValueRef<uint32>(FBlueprintTags::ClassFlags);
-			if (!(Flags & CLASS_EditInlineNew) || (Flags & Excluded)) continue;
+			const auto Metadata = ContentDiscovery::ReadBlueprintMetadata(Asset, Path);
+			if (!Metadata.MatchesFlags(Excluded, CLASS_EditInlineNew)) continue;
 			TArray<FTopLevelAssetPath> Ancestors;
 			Registry.GetAncestorClassNames(Path, Ancestors);
 			const auto Under = [&](const UClass* Class) { return Path == Class->GetClassPathName() || Ancestors.Contains(Class->GetClassPathName()); };
@@ -94,19 +89,16 @@ namespace UE::UAI::QueryOwners::AiBehavior
 					return Paths.Contains(Required);
 				};
 				if (!Implements(Asset) && !Ancestors.ContainsByPredicate([&](const FTopLevelAssetPath& Parent) {
-					return Implements(BlueprintAsset(Parent));
+					return Implements(ContentDiscovery::FindClassAsset(Parent));
 				})) continue;
 			}
-			FString Name = Asset.GetTagValueRef<FString>(FBlueprintTags::BlueprintDisplayName);
-			if (Name.IsEmpty()) Name = Asset.AssetName.ToString();
-			Visit(Name, Path);
+			Visit(Metadata.DisplayName, Path);
 		}
 	}
 
-	bool CanAssignSmartObjectBehavior(USmartObjectDefinition& Definition, int32 Slot, int32 Index, const UClass& Class)
+	static TSharedPtr<SClassViewer> BehaviorPicker(USmartObjectDefinition& Definition, int32 Slot, int32 Index,
+		const TSharedRef<IPropertyRowGenerator>& Generator)
 	{
-		auto& Editor = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
-		const auto Generator = Editor.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs());
 		Generator->SetObjects({&Definition});
 		const TCHAR* Name = Slot == INDEX_NONE ? TEXT("DefaultBehaviorDefinitions") : TEXT("BehaviorDefinitions");
 		TArray<TSharedRef<IDetailTreeNode>> Rows = Generator->GetRootTreeNodes();
@@ -120,16 +112,51 @@ namespace UE::UAI::QueryOwners::AiBehavior
 				if (Slot == INDEX_NONE || (Parent && Parent->GetIndexInArray() == Slot))
 				{
 					const auto Element = Handle->AsArray()->GetElement(Index);
-					if (!Element->IsValidHandle()) return false;
+					if (!Element->IsValidHandle()) return nullptr;
 					const auto Picker = PropertyCustomizationHelpers::MakeEditInlineObjectClassPicker(Element, FOnClassPicked());
-					return StaticCastSharedRef<SClassViewer>(Picker)->IsClassAllowed(&Class);
+					return StaticCastSharedRef<SClassViewer>(Picker);
 				}
 			}
 			TArray<TSharedRef<IDetailTreeNode>> Children;
 			Row->GetChildren(Children);
 			Rows.Append(Children);
 		}
-		return false;
+		return nullptr;
+	}
+
+	bool CanAssignSmartObjectBehavior(USmartObjectDefinition& Definition, int32 Slot, int32 Index, const UClass& Class)
+	{
+		auto& Editor = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+		const auto Generator = Editor.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs());
+		const auto Picker = BehaviorPicker(Definition, Slot, Index, Generator);
+		return Picker && Picker->IsClassAllowed(&Class);
+	}
+
+	bool VisitSmartObjectAppendBehaviors(USmartObjectDefinition& Definition, int32 Slot,
+		TFunctionRef<void(const FString&, const FTopLevelAssetPath&)> Visit)
+	{
+		TStrongObjectPtr<USmartObjectDefinition> Preview(DuplicateObject(&Definition, GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), Definition.GetClass(), TEXT("UaiBehaviorMenu"))));
+		if (!Preview || (Slot != INDEX_NONE && !Preview->GetSlots().IsValidIndex(Slot))) return false;
+		// Keep all restrictions, sibling entries and outer metadata. No write, transaction or
+		// property notification is sent to the queried definition.
+		using FBehaviors = TArray<TObjectPtr<USmartObjectBehaviorDefinition>>;
+		auto& Entries = Slot == INDEX_NONE
+			? *FindFieldChecked<FArrayProperty>(Preview->GetClass(), TEXT("DefaultBehaviorDefinitions"))->ContainerPtrToValuePtr<FBehaviors>(Preview.Get())
+			: Preview->GetMutableSlot(Slot).BehaviorDefinitions;
+		const int32 Next = Entries.Add(nullptr);
+		auto& Editor = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+		const auto Generator = Editor.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs());
+		const auto Picker = BehaviorPicker(*Preview, Slot, Next, Generator);
+		if (!Picker) return false;
+		VisitSmartObjectBehaviorTypes(Definition, Slot != INDEX_NONE, [&](const FString& Name, const FTopLevelAssetPath& Path)
+		{
+			// Unloaded types already passed the flag, ancestry, interface and owner checks.
+			// CanAssignSmartObjectBehavior runs the real picker on the selected element.
+			const auto* Class = FindObject<UClass>(nullptr, *Path.ToString());
+			if (!Class || Picker->IsClassAllowed(Class)) Visit(Name, Path);
+		});
+		return true;
 	}
 
 	void VisitSmartObjectDataMenu(const USmartObjectDefinition& Definition, bool bSlot,

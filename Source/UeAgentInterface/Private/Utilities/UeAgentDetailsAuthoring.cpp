@@ -1,4 +1,5 @@
 #include "Utilities/UeAgentDetailsAuthoring.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/UeAgentReadableName.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -217,9 +218,9 @@ namespace UeAgentDetailsAuthoring
 				return Filtered;
 			}
 
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+			for (const auto& Pair : Object->Values)
 			{
-				if (OmittedFields && OmittedFields->Contains(Pair.Key))
+				if (OmittedFields && OmittedFields->Contains(UaiJson::Name(Pair.Key)))
 				{
 					continue;
 				}
@@ -530,7 +531,7 @@ namespace UeAgentDetailsAuthoring
 				{
 					OutErrorCode = DetailsFailure(TEXT("inline_properties_invalid"),
 						TEXT("An inline property requires a non-empty property_path string."), DetailsChild(ItemPath, TEXT("property_path")));
-					OutErrorCode.ActualValue = Property->Values.FindRef(TEXT("property_path"));
+					OutErrorCode.ActualValue = UaiJson::FindRef(Property->Values, TEXT("property_path"));
 					OutErrorCode.ActualValuePresent = Property->HasField(TEXT("property_path"));
 					return false;
 				}
@@ -540,7 +541,7 @@ namespace UeAgentDetailsAuthoring
 					OutErrorCode = DetailsFailure(TEXT("inline_properties_invalid"),
 						TEXT("An inline property requires a non-empty kind string."), DetailsChild(ItemPath, TEXT("kind")));
 					OutErrorCode.PropertyPath = PropertyPath;
-					OutErrorCode.ActualValue = Property->Values.FindRef(TEXT("kind"));
+					OutErrorCode.ActualValue = UaiJson::FindRef(Property->Values, TEXT("kind"));
 					OutErrorCode.ActualValuePresent = Property->HasField(TEXT("kind"));
 					return false;
 				}
@@ -776,23 +777,24 @@ namespace UeAgentDetailsAuthoring
 				return;
 			}
 
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+			for (const auto& Pair : Object->Values)
 			{
-				const FString KeyLower = Pair.Key.ToLower();
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				const FString KeyLower = PairName.ToLower();
 				const FString FieldPath = JsonPath.IsEmpty()
-					? Pair.Key
+					? PairName
 					: FString::Printf(TEXT("%s.%s"), *JsonPath, *Pair.Key);
 				if (IsDiagnosticsOnlyKeyLower(KeyLower))
 				{
-					const FString AllowedLocation = GetDiagnosticsOnlyPath(Pair.Key);
-					const FString ErrorCode = DiagnosticsErrorCodeForSurface(Pair.Key);
+					const FString AllowedLocation = GetDiagnosticsOnlyPath(PairName);
+					const FString ErrorCode = DiagnosticsErrorCodeForSurface(PairName);
 					AddValidationIssue(
 						Issues,
 						TEXT("error"),
 						ErrorCode,
 						FieldPath,
 						FString::Printf(TEXT("%s is diagnostics-only and is not an authoring input. Allowed location: %s"), *Pair.Key, *AllowedLocation));
-					AddDiagnosticsSurfaceSummary(Surfaces, Pair.Key, FieldPath, AllowedLocation, TEXT("reject"), TEXT("error in authoring root"));
+					AddDiagnosticsSurfaceSummary(Surfaces, PairName, FieldPath, AllowedLocation, TEXT("reject"), TEXT("error in authoring root"));
 					if (UeAgentJsonDiagnostics::JsonValueHasExplicitWriteIntent(Pair.Value))
 					{
 						AddValidationIssue(
@@ -876,13 +878,14 @@ namespace UeAgentDetailsAuthoring
 				return false;
 			}
 
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Object->Values)
+			for (const auto& Pair : Object->Values)
 			{
-				const FString KeyLower = Pair.Key.ToLower();
-				const FString FieldPath = DetailsChild(JsonPath, Pair.Key);
+				const FString& PairName = UaiJson::Name(Pair.Key);
+				const FString KeyLower = PairName.ToLower();
+				const FString FieldPath = DetailsChild(JsonPath, PairName);
 				if (IsDiagnosticsOnlyKeyLower(KeyLower))
 				{
-					OutErrorCode = MakePropertiesRejectionDiagnostic(DiagnosticsErrorCodeForSurface(Pair.Key), Pair.Key, FieldPath,
+					OutErrorCode = MakePropertiesRejectionDiagnostic(DiagnosticsErrorCodeForSurface(PairName), PairName, FieldPath,
 						TEXT("Diagnostic-only fields cannot be used as authoring input."));
 					return true;
 				}
@@ -894,15 +897,15 @@ namespace UeAgentDetailsAuthoring
 				{
 					if (!JsonValueIsArray(Pair.Value))
 					{
-						OutErrorCode = MakePropertiesRejectionDiagnostic(TEXT("inline_properties_invalid"), Pair.Key, FieldPath,
+						OutErrorCode = MakePropertiesRejectionDiagnostic(TEXT("inline_properties_invalid"), PairName, FieldPath,
 							TEXT("Inline properties must be an array."));
 						OutErrorCode.ActualValue = DetailsType(Pair.Value);
 						return true;
 					}
-					if (Object->HasField(MakeDetailsFieldName(Pair.Key)))
+					if (Object->HasField(MakeDetailsFieldName(PairName)))
 					{
-						OutErrorCode = MakePropertiesRejectionDiagnostic(TEXT("inline_grouped_details_conflict"), Pair.Key + TEXT("[]"), FieldPath,
-							FString::Printf(TEXT("Inline field %s and grouped reference %s cannot both be supplied."), *Pair.Key, *MakeDetailsFieldName(Pair.Key)));
+						OutErrorCode = MakePropertiesRejectionDiagnostic(TEXT("inline_grouped_details_conflict"), PairName + TEXT("[]"), FieldPath,
+							FString::Printf(TEXT("Inline field %s and grouped reference %s cannot both be supplied."), *Pair.Key, *MakeDetailsFieldName(PairName)));
 						return true;
 					}
 
@@ -910,7 +913,7 @@ namespace UeAgentDetailsAuthoring
 					if (!ValidateInlineDetailsPropertyArray(Pair.Value->AsArray(), InlineErrorCode, FieldPath))
 					{
 						OutErrorCode = InlineErrorCode;
-						OutErrorCode.SubjectId = Pair.Key + TEXT("[]");
+						OutErrorCode.SubjectId = PairName + TEXT("[]");
 						return true;
 					}
 					continue;
@@ -1084,7 +1087,7 @@ namespace UeAgentDetailsAuthoring
 			const TSharedPtr<FJsonObject>* OwnerRef = nullptr;
 			if (!Object.IsValid() || !Object->TryGetObjectField(TEXT("owner_ref"), OwnerRef) || !OwnerRef || !OwnerRef->IsValid())
 			{
-				AddValidationIssue(Issues, TEXT("error"), TEXT("details_owner_ref_missing"), DetailsChild(Path, TEXT("owner_ref")), TEXT("Details owner_ref is required"), &Document, DetailsType(Object ? Object->Values.FindRef(TEXT("owner_ref")) : nullptr), MakeShared<FJsonValueString>(TEXT("object")));
+				AddValidationIssue(Issues, TEXT("error"), TEXT("details_owner_ref_missing"), DetailsChild(Path, TEXT("owner_ref")), TEXT("Details owner_ref is required"), &Document, DetailsType(Object ? UaiJson::FindRef(Object->Values, TEXT("owner_ref")) : nullptr), MakeShared<FJsonValueString>(TEXT("object")));
 				return;
 			}
 
@@ -1097,7 +1100,7 @@ namespace UeAgentDetailsAuthoring
 			if (OwnerId.IsEmpty())
 			{
 				AddValidationIssue(Issues, TEXT("error"), TEXT("details_owner_id_missing"), DetailsChild(DetailsChild(Path, TEXT("owner_ref")), TEXT("owner_id")), TEXT("Details owner_id is required"), &Document, nullptr, MakeShared<FJsonValueString>(TEXT("non-empty string")));
-				Issues.Last().ActualEvidence = (*OwnerRef)->Values.FindRef(TEXT("owner_id"));
+				Issues.Last().ActualEvidence = UaiJson::FindRef((*OwnerRef)->Values, TEXT("owner_id"));
 				Issues.Last().ActualValuePresent = (*OwnerRef)->HasField(TEXT("owner_id"));
 			}
 			if (!ExpectedOwnerInfo.OwnerKind.IsEmpty() && !OwnerKind.IsEmpty() && OwnerKind != ExpectedOwnerInfo.OwnerKind)
@@ -1150,7 +1153,7 @@ namespace UeAgentDetailsAuthoring
 				const TArray<TSharedPtr<FJsonValue>>* Candidates = nullptr;
 				if (!Field->TryGetArrayField(TEXT("candidates"), Candidates) || !Candidates)
 				{
-					AddValidationIssue(Issues, TEXT("error"), TEXT("details_field_candidates_invalid"), DetailsChild(FieldPath, TEXT("candidates")), TEXT("candidates must be an array"), &Document, DetailsType(Field->Values.FindRef(TEXT("candidates"))), MakeShared<FJsonValueString>(TEXT("array")));
+					AddValidationIssue(Issues, TEXT("error"), TEXT("details_field_candidates_invalid"), DetailsChild(FieldPath, TEXT("candidates")), TEXT("candidates must be an array"), &Document, DetailsType(UaiJson::FindRef(Field->Values, TEXT("candidates"))), MakeShared<FJsonValueString>(TEXT("array")));
 				}
 			}
 
@@ -1200,7 +1203,7 @@ namespace UeAgentDetailsAuthoring
 			{
 				if (Selectors.Contains(SelectorKey))
 				{
-					AddValidationIssue(Issues, TEXT("error"), TEXT("details_duplicate_selector"), DetailsChild(FieldPath, TEXT("selector")), TEXT("Duplicate selector"), &Document, Field->Values.FindRef(TEXT("selector")), MakeShared<FJsonValueString>(TEXT("unique selector")));
+					AddValidationIssue(Issues, TEXT("error"), TEXT("details_duplicate_selector"), DetailsChild(FieldPath, TEXT("selector")), TEXT("Duplicate selector"), &Document, UaiJson::FindRef(Field->Values, TEXT("selector")), MakeShared<FJsonValueString>(TEXT("unique selector")));
 				}
 				Selectors.Add(SelectorKey);
 			}
@@ -1213,7 +1216,7 @@ namespace UeAgentDetailsAuthoring
 			}
 			else if (!Field->TryGetObjectField(TEXT("availability"), Availability) || !Availability || !Availability->IsValid())
 			{
-				AddValidationIssue(Issues, TEXT("error"), TEXT("details_field_availability_invalid"), DetailsChild(FieldPath, TEXT("availability")), TEXT("availability must be an object"), &Document, DetailsType(Field->Values.FindRef(TEXT("availability"))), MakeShared<FJsonValueString>(TEXT("object")));
+				AddValidationIssue(Issues, TEXT("error"), TEXT("details_field_availability_invalid"), DetailsChild(FieldPath, TEXT("availability")), TEXT("availability must be an object"), &Document, DetailsType(UaiJson::FindRef(Field->Values, TEXT("availability"))), MakeShared<FJsonValueString>(TEXT("object")));
 			}
 
 			const TArray<TSharedPtr<FJsonValue>>* Operations = nullptr;
@@ -1311,7 +1314,7 @@ namespace UeAgentDetailsAuthoring
 			if (!Index->TryGetArrayField(TEXT("groups"), Groups) || !Groups)
 			{
 				OutError = DetailsFailure(TEXT("details_index_missing_groups"), TEXT("The Details index requires a groups array."), TEXT("/groups"));
-				OutError.ActualValue = DetailsType(Index->Values.FindRef(TEXT("groups")));
+				OutError.ActualValue = DetailsType(UaiJson::FindRef(Index->Values, TEXT("groups")));
 				OutError.ActualValuePresent = Index->HasField(TEXT("groups"));
 				LocateDetailsSource(OutError, IndexDocument, OutError.Source.JsonPath);
 				return false;
@@ -1324,7 +1327,7 @@ namespace UeAgentDetailsAuthoring
 				if (!GroupEntry.IsValid() || !GroupEntry->TryGetStringField(TEXT("file"), FileName) || FileName.IsEmpty())
 				{
 					OutError = DetailsFailure(TEXT("details_index_invalid_group"), TEXT("A Details group index entry must be an object with a non-empty file string."), FString::Printf(TEXT("/groups/%d"), GroupIndex) + (GroupEntry ? TEXT("/file") : TEXT("")));
-					OutError.ActualValue = GroupEntry ? GroupEntry->Values.FindRef(TEXT("file")) : DetailsType((*Groups)[GroupIndex]);
+					OutError.ActualValue = GroupEntry ? UaiJson::FindRef(GroupEntry->Values, TEXT("file")) : DetailsType((*Groups)[GroupIndex]);
 					OutError.ActualValuePresent = GroupEntry ? GroupEntry->HasField(TEXT("file")) : true;
 					LocateDetailsSource(OutError, IndexDocument, OutError.Source.JsonPath);
 					return false;
@@ -1351,7 +1354,7 @@ namespace UeAgentDetailsAuthoring
 				if (!GroupJson->TryGetArrayField(TEXT("fields"), Fields) || !Fields)
 				{
 					OutError = DetailsFailure(TEXT("details_group_missing_fields"), TEXT("The Details group requires a fields array."), TEXT("/fields"));
-					OutError.ActualValue = DetailsType(GroupJson->Values.FindRef(TEXT("fields")));
+					OutError.ActualValue = DetailsType(UaiJson::FindRef(GroupJson->Values, TEXT("fields")));
 					OutError.ActualValuePresent = GroupJson->HasField(TEXT("fields"));
 					LocateDetailsSource(OutError, GroupDocument, OutError.Source.JsonPath);
 					return false;
@@ -1376,7 +1379,7 @@ namespace UeAgentDetailsAuthoring
 					{
 						OutError = DetailsFailure(TEXT("details_duplicate_field_identity"), TEXT("The Details field identity is declared more than once."), FString::Printf(TEXT("/fields/%d"), FieldIndex));
 						OutError.PropertyPath = GetPropertyPath(Field);
-						OutError.ActualValue = !OutError.PropertyPath.IsEmpty() ? MakeShared<FJsonValueString>(OutError.PropertyPath) : Field->Values.FindRef(TEXT("selector"));
+						OutError.ActualValue = !OutError.PropertyPath.IsEmpty() ? MakeShared<FJsonValueString>(OutError.PropertyPath) : UaiJson::FindRef(Field->Values, TEXT("selector"));
 						LocateDetailsSource(OutError, GroupDocument, OutError.Source.JsonPath);
 						return false;
 					}
@@ -1591,7 +1594,7 @@ namespace UeAgentDetailsAuthoring
 			}
 
 			TArray<FString> Keys;
-			Object->Values.GetKeys(Keys);
+			UaiJson::GetKeys(Object->Values, Keys);
 			for (const FString& Key : Keys)
 			{
 				if (!IsDetailsPropertiesFieldName(Key))
@@ -1603,7 +1606,7 @@ namespace UeAgentDetailsAuthoring
 				if (!Object->TryGetArrayField(Key, Properties) || !Properties)
 				{
 					OutError = DetailsFailure(TEXT("inline_properties_invalid"), TEXT("Inline properties must be an array."), DetailsChild(SourcePointer, Key));
-					OutError.ActualValue = DetailsType(Object->Values.FindRef(Key));
+					OutError.ActualValue = DetailsType(UaiJson::FindRef(Object->Values, Key));
 					return false;
 				}
 				const FString DetailsFieldName = MakeDetailsFieldName(Key);
@@ -1655,7 +1658,7 @@ namespace UeAgentDetailsAuthoring
 			}
 
 			Keys.Reset();
-			Object->Values.GetKeys(Keys);
+			UaiJson::GetKeys(Object->Values, Keys);
 			for (const FString& Key : Keys)
 			{
 				if (IsDetailsPropertiesFieldName(Key) || IsDetailsRefFieldName(Key))
@@ -1663,7 +1666,7 @@ namespace UeAgentDetailsAuthoring
 					continue;
 				}
 
-				const TSharedPtr<FJsonValue>* ValuePtr = Object->Values.Find(Key);
+				const TSharedPtr<FJsonValue>* ValuePtr = UaiJson::Find(Object->Values, Key);
 				if (!ValuePtr || !ValuePtr->IsValid())
 				{
 					continue;
@@ -1707,7 +1710,7 @@ namespace UeAgentDetailsAuthoring
 			}
 
 			TArray<FString> Keys;
-			Object->Values.GetKeys(Keys);
+			UaiJson::GetKeys(Object->Values, Keys);
 			for (const FString& Key : Keys)
 			{
 				if (!IsDetailsRefFieldName(Key))
@@ -1743,7 +1746,7 @@ namespace UeAgentDetailsAuthoring
 			}
 
 			Keys.Reset();
-			Object->Values.GetKeys(Keys);
+			UaiJson::GetKeys(Object->Values, Keys);
 			for (const FString& Key : Keys)
 			{
 				if (IsDetailsPropertiesFieldName(Key) || IsDetailsRefFieldName(Key))
@@ -1751,7 +1754,7 @@ namespace UeAgentDetailsAuthoring
 					continue;
 				}
 
-				const TSharedPtr<FJsonValue>* ValuePtr = Object->Values.Find(Key);
+				const TSharedPtr<FJsonValue>* ValuePtr = UaiJson::Find(Object->Values, Key);
 				if (!ValuePtr || !ValuePtr->IsValid())
 				{
 					continue;
@@ -1935,7 +1938,7 @@ namespace UeAgentDetailsAuthoring
 			if (!EntryObject->TryGetArrayField(OutInput.PropertiesFieldName, InlineProperties) || !InlineProperties)
 			{
 				OutError = DetailsFailure(TEXT("inline_properties_invalid"), TEXT("Inline properties must be an array."), DetailsChild(FString(), OutInput.PropertiesFieldName));
-				OutError.ActualValue = DetailsType(EntryObject->Values.FindRef(OutInput.PropertiesFieldName));
+				OutError.ActualValue = DetailsType(UaiJson::FindRef(EntryObject->Values, OutInput.PropertiesFieldName));
 				return false;
 			}
 
@@ -2186,7 +2189,7 @@ namespace UeAgentDetailsAuthoring
 			const TSharedPtr<FJsonObject>* DetailsRef = nullptr;
 			if (!Request.EntryObject->TryGetObjectField(RefFieldName, DetailsRef) || !DetailsRef || !DetailsRef->IsValid())
 			{
-				AddValidationIssue(Issues, TEXT("error"), TEXT("details_ref_invalid"), DetailsChild(FString(), RefFieldName), TEXT("details ref must be an object"), nullptr, DetailsType(Request.EntryObject->Values.FindRef(RefFieldName)), MakeShared<FJsonValueString>(TEXT("object")));
+				AddValidationIssue(Issues, TEXT("error"), TEXT("details_ref_invalid"), DetailsChild(FString(), RefFieldName), TEXT("details ref must be an object"), nullptr, DetailsType(UaiJson::FindRef(Request.EntryObject->Values, RefFieldName)), MakeShared<FJsonValueString>(TEXT("object")));
 			}
 			else
 			{
@@ -2234,7 +2237,7 @@ namespace UeAgentDetailsAuthoring
 		const TArray<TSharedPtr<FJsonValue>>* Groups = nullptr;
 		if (!Index->TryGetArrayField(TEXT("groups"), Groups) || !Groups)
 		{
-			AddValidationIssue(Issues, TEXT("error"), TEXT("details_index_groups_missing"), TEXT("/groups"), TEXT("details index requires groups array"), &IndexDocument, DetailsType(Index->Values.FindRef(TEXT("groups"))), MakeShared<FJsonValueString>(TEXT("array")));
+			AddValidationIssue(Issues, TEXT("error"), TEXT("details_index_groups_missing"), TEXT("/groups"), TEXT("details index requires groups array"), &IndexDocument, DetailsType(UaiJson::FindRef(Index->Values, TEXT("groups"))), MakeShared<FJsonValueString>(TEXT("array")));
 			return FinalizeSummary();
 		}
 
@@ -2257,7 +2260,7 @@ namespace UeAgentDetailsAuthoring
 			FString FileName;
 			if (!GroupEntry->TryGetStringField(TEXT("file"), FileName) || FileName.IsEmpty())
 			{
-				AddValidationIssue(Issues, TEXT("error"), TEXT("details_index_group_file_missing"), DetailsChild(GroupPath, TEXT("file")), TEXT("group index entry requires file"), &IndexDocument, GroupEntry->Values.FindRef(TEXT("file")), MakeShared<FJsonValueString>(TEXT("non-empty file string")));
+				AddValidationIssue(Issues, TEXT("error"), TEXT("details_index_group_file_missing"), DetailsChild(GroupPath, TEXT("file")), TEXT("group index entry requires file"), &IndexDocument, UaiJson::FindRef(GroupEntry->Values, TEXT("file")), MakeShared<FJsonValueString>(TEXT("non-empty file string")));
 				continue;
 			}
 			if (GroupFiles.Contains(FileName))
@@ -2290,7 +2293,7 @@ namespace UeAgentDetailsAuthoring
 			const TArray<TSharedPtr<FJsonValue>>* Fields = nullptr;
 			if (!GroupJson->TryGetArrayField(TEXT("fields"), Fields) || !Fields)
 			{
-				AddValidationIssue(Issues, TEXT("error"), TEXT("details_group_fields_missing"), TEXT("/fields"), TEXT("details group requires fields array"), &GroupDocument, DetailsType(GroupJson->Values.FindRef(TEXT("fields"))), MakeShared<FJsonValueString>(TEXT("array")));
+				AddValidationIssue(Issues, TEXT("error"), TEXT("details_group_fields_missing"), TEXT("/fields"), TEXT("details group requires fields array"), &GroupDocument, DetailsType(UaiJson::FindRef(GroupJson->Values, TEXT("fields"))), MakeShared<FJsonValueString>(TEXT("array")));
 				continue;
 			}
 
@@ -2801,7 +2804,7 @@ namespace UeAgentDetailsAuthoring
 		if (!(*DetailsRef)->TryGetStringField(TEXT("index_file"), IndexFile) || IndexFile.TrimStartAndEnd().IsEmpty())
 		{
 			OutError = DetailsFailure(TEXT("details_ref_missing_index_file"), TEXT("A Details reference requires a non-empty index_file string."), DetailsChild(DetailsChild(FString(), NormalizedRefField), TEXT("index_file")));
-			OutError.ActualValue = (*DetailsRef)->Values.FindRef(TEXT("index_file"));
+			OutError.ActualValue = UaiJson::FindRef((*DetailsRef)->Values, TEXT("index_file"));
 			OutError.ActualValuePresent = (*DetailsRef)->HasField(TEXT("index_file"));
 			return false;
 		}
@@ -2978,7 +2981,7 @@ namespace UeAgentDetailsAuthoring
 			if (PropertyPath.IsEmpty())
 			{
 				OutError = DetailsFailure(TEXT("missing_property_path"), TEXT("A captured property requires a non-empty property_path string."), FString::Printf(TEXT("/properties/%d/property_path"), Index));
-				OutError.ActualValue = SourceField->Values.FindRef(TEXT("property_path"));
+				OutError.ActualValue = UaiJson::FindRef(SourceField->Values, TEXT("property_path"));
 				OutError.ActualValuePresent = SourceField->HasField(TEXT("property_path"));
 				return false;
 			}
@@ -3118,7 +3121,7 @@ namespace UeAgentDetailsAuthoring
 		if (!Index->TryGetArrayField(TEXT("groups"), Groups) || !Groups)
 		{
 			OutError = DetailsFailure(TEXT("details_index_missing_groups"), TEXT("The Details index requires a groups array."), TEXT("/groups"));
-			OutError.ActualValue = DetailsType(Index->Values.FindRef(TEXT("groups")));
+			OutError.ActualValue = DetailsType(UaiJson::FindRef(Index->Values, TEXT("groups")));
 			OutError.ActualValuePresent = Index->HasField(TEXT("groups"));
 			LocateDetailsSource(OutError, IndexDocument, OutError.Source.JsonPath);
 			return false;
@@ -3133,7 +3136,7 @@ namespace UeAgentDetailsAuthoring
 			if (!GroupEntry.IsValid() || !GroupEntry->TryGetStringField(TEXT("file"), FileName) || FileName.IsEmpty())
 			{
 				OutError = DetailsFailure(TEXT("details_index_invalid_group"), TEXT("A Details group index entry must be an object with a non-empty file string."), FString::Printf(TEXT("/groups/%d"), GroupIndex) + (GroupEntry ? TEXT("/file") : TEXT("")));
-				OutError.ActualValue = GroupEntry ? GroupEntry->Values.FindRef(TEXT("file")) : DetailsType((*Groups)[GroupIndex]);
+				OutError.ActualValue = GroupEntry ? UaiJson::FindRef(GroupEntry->Values, TEXT("file")) : DetailsType((*Groups)[GroupIndex]);
 				OutError.ActualValuePresent = GroupEntry ? GroupEntry->HasField(TEXT("file")) : true;
 				LocateDetailsSource(OutError, IndexDocument, OutError.Source.JsonPath);
 				return false;
@@ -3156,7 +3159,7 @@ namespace UeAgentDetailsAuthoring
 			if (!GroupJson->TryGetArrayField(TEXT("fields"), Fields) || !Fields)
 			{
 				OutError = DetailsFailure(TEXT("details_group_missing_fields"), TEXT("The Details group requires a fields array."), TEXT("/fields"));
-				OutError.ActualValue = DetailsType(GroupJson->Values.FindRef(TEXT("fields")));
+				OutError.ActualValue = DetailsType(UaiJson::FindRef(GroupJson->Values, TEXT("fields")));
 				OutError.ActualValuePresent = GroupJson->HasField(TEXT("fields"));
 				LocateDetailsSource(OutError, GroupDocument, OutError.Source.JsonPath);
 				return false;
@@ -3169,7 +3172,7 @@ namespace UeAgentDetailsAuthoring
 				if (PropertyPath.IsEmpty())
 				{
 					OutError = DetailsFailure(TEXT("details_field_missing_property_path"), TEXT("A Details field requires a non-empty property_path string."), FString::Printf(TEXT("/fields/%d/property_path"), FieldIndex));
-					OutError.ActualValue = Field ? Field->Values.FindRef(TEXT("property_path")) : DetailsType((*Fields)[FieldIndex]);
+					OutError.ActualValue = Field ? UaiJson::FindRef(Field->Values, TEXT("property_path")) : DetailsType((*Fields)[FieldIndex]);
 					OutError.ActualValuePresent = Field ? Field->HasField(TEXT("property_path")) : true;
 					LocateDetailsSource(OutError, GroupDocument, OutError.Source.JsonPath);
 					return false;
@@ -3316,7 +3319,7 @@ namespace UeAgentDetailsAuthoring
 					continue;
 				}
 				VisitedObjects.Add(CurrentObject.Get());
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair :
+				for (const auto& Pair :
 					CurrentObject->Values)
 				{
 					Pending.Add(Pair.Value);

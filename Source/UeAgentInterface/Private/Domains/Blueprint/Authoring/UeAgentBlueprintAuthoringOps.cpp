@@ -177,6 +177,7 @@ namespace UeAgentBlueprintAuthoringOps
 				if (const int32* Existing = Templates.Find(Component))
 				{
 					OutComponents[*Existing].Aliases.AddUnique(It->GetName());
+					Names.Add(It->GetFName());
 					continue;
 				}
 				FInheritedComponent Entry;
@@ -185,6 +186,17 @@ namespace UeAgentBlueprintAuthoringOps
 				Names.Add(It->GetFName());
 				Templates.Add(Component, OutComponents.Num());
 				OutComponents.Add(MoveTemp(Entry));
+			}
+		}
+		// Native SCS parent references use the default subobject name. It can
+		// differ from every reflected property that points at the component.
+		// Keep local variables and reflected names authoritative on collisions.
+		for (auto& Entry : OutComponents)
+		{
+			if (!Entry.SourceNode && Entry.Component->GetOuter() == CDO
+				&& !Names.Contains(Entry.Component->GetFName()))
+			{
+				Entry.Aliases.AddUnique(Entry.Component->GetName());
 			}
 		}
 		for (auto& Entry : OutComponents)

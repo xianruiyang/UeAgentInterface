@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
 
 #include "Algo/Unique.h"
@@ -1872,13 +1873,14 @@ namespace UE::UAI::HjsonWorkspace::DomainAuthoring
 		const FString NamePointer = JsonPointer + TEXT("/") + EscapeJsonPointerSegment(NameField);
 		const FString SelectPointer = JsonPointer + TEXT("/") + EscapeJsonPointerSegment(SelectField);
 		FString RawName;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Candidate->Values)
+		for (const auto& Field : Candidate->Values)
 		{
-			if (Field.Key != NameField && Field.Key != SelectField)
+			const FString& FieldFieldKey = UaiJson::Name(Field.Key);
+			if (FieldFieldKey != NameField && FieldFieldKey != SelectField)
 			{
 				auto Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("domain_hjson_candidate_selector_field_unsupported"), FString::Printf(TEXT("Candidate selectors support only %s and %s fields."), *NameField, *SelectField), TEXT("domain_authoring"));
-				Error.ActualValue = MakeShared<FJsonValueString>(Field.Key);
-				return Fail(OutError, MoveTemp(Error), FString(), JsonPointer + TEXT("/") + EscapeJsonPointerSegment(Field.Key));
+				Error.ActualValue = MakeShared<FJsonValueString>(FieldFieldKey);
+				return Fail(OutError, MoveTemp(Error), FString(), JsonPointer + TEXT("/") + EscapeJsonPointerSegment(FieldFieldKey));
 			}
 		}
 
@@ -1931,10 +1933,11 @@ namespace UE::UAI::HjsonWorkspace::DomainAuthoring
 					TEXT("domain_authoring")), FString(), SelectPointer);
 			}
 			TSet<FString> SeenSelectKeys;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Field :
+			for (const auto& Field :
 				(*Select)->Values)
 			{
-				const FString Key = Field.Key.TrimStartAndEnd();
+				const FString& FieldFieldKey = UaiJson::Name(Field.Key);
+				const FString Key = FieldFieldKey.TrimStartAndEnd();
 				const FString LowerKey = Key.ToLower();
 				FString Value;
 				if (Key.IsEmpty()
@@ -1947,9 +1950,9 @@ namespace UE::UAI::HjsonWorkspace::DomainAuthoring
 						? TEXT("Candidate select field names must be unique after trimming and case normalization.") : TEXT("A candidate select value must be a string.");
 					auto Error = UE::UAI::Contract::FDiagnostic::Failure(TEXT("domain_hjson_candidate_selector_select_invalid"), Reason, TEXT("domain_authoring"));
 					Error.CandidateName = OutSelector.Name;
-					if (Key.IsEmpty() || SeenSelectKeys.Contains(LowerKey)) Error.ActualValue = MakeShared<FJsonValueString>(Field.Key);
+					if (Key.IsEmpty() || SeenSelectKeys.Contains(LowerKey)) Error.ActualValue = MakeShared<FJsonValueString>(FieldFieldKey);
 					else Error.ActualValue = MakeShared<FJsonValueString>(UeAgentJsonDiagnostics::JsonValueTypeToString(Field.Value));
-					return Fail(OutError, MoveTemp(Error), FString(), SelectPointer + TEXT("/") + EscapeJsonPointerSegment(Field.Key));
+					return Fail(OutError, MoveTemp(Error), FString(), SelectPointer + TEXT("/") + EscapeJsonPointerSegment(FieldFieldKey));
 				}
 				SeenSelectKeys.Add(LowerKey);
 				Value.TrimStartAndEndInline();
@@ -1968,7 +1971,7 @@ namespace UE::UAI::HjsonWorkspace::DomainAuthoring
 					Error.CandidateName = OutSelector.Name;
 					if (Value.IsEmpty()) Error.ActualValue = MakeShared<FJsonValueString>(FString());
 					else Error.ActualEvidence = Field.Value;
-					return Fail(OutError, MoveTemp(Error), FString(), SelectPointer + TEXT("/") + EscapeJsonPointerSegment(Field.Key));
+					return Fail(OutError, MoveTemp(Error), FString(), SelectPointer + TEXT("/") + EscapeJsonPointerSegment(FieldFieldKey));
 				}
 				OutSelector.Select.Add(Key, MoveTemp(Value));
 			}

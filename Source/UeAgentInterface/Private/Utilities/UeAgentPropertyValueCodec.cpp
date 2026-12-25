@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/UeAgentPropertyValueCodec.h"
+#include "UeAgentJsonFields.h"
 #include "Async/ParallelFor.h"
 #include "UeAgentDraftBindings.h"
 #include "Utilities/UeAgentPropertySupportProof.h"
@@ -242,9 +243,10 @@ bool PropertyFailure(FDiagnostic& OutError, const FString& Code, const FString& 
 bool OnlyFields(const TSharedPtr<FJsonObject>& Object, const TArray<FString>& Allowed,
                 const FString& Code, FDiagnostic& OutError) {
   for (const auto& Field : Object->Values) {
-    if (!Allowed.Contains(Field.Key))
+    const FString& FieldFieldKey = UaiJson::Name(Field.Key);
+    if (!Allowed.Contains(FieldFieldKey))
       return ValueFailure(OutError, Code, TEXT("The value contains an unsupported field."),
-          MakeShared<FJsonValueString>(Field.Key), FString::Join(Allowed, TEXT(", ")), FieldPointer(Field.Key));
+          MakeShared<FJsonValueString>(FieldFieldKey), FString::Join(Allowed, TEXT(", ")), FieldPointer(FieldFieldKey));
   }
   return true;
 }
@@ -1030,7 +1032,7 @@ bool IsTruncatedValue(const TSharedPtr<FJsonValue> &Value) {
   if (!Object.IsValid() ||
       (Object->TryGetBoolField(TEXT("truncated"), bTruncated) && bTruncated))
     return true;
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : Object->Values)
+  for (const auto& Pair : Object->Values)
     if (IsTruncatedValue(Pair.Value))
       return true;
   return false;
@@ -1393,7 +1395,7 @@ bool ProjectAuthoringValue(const TSharedPtr<FJsonObject>& Type,
     if (Object) Object->TryGetObjectField(TEXT("fields"), Values);
     TSharedPtr<FJsonObject> ProjectedFields, ProjectedValues;
     int32 VisitedFields = 0, VisibleFields = 0, VisibleValues = 0;
-    using FValueIterator = TMap<FString, TSharedPtr<FJsonValue>>::TConstIterator;
+    using FValueIterator = UaiJson::FFields::TConstIterator;
     TOptional<FValueIterator> OriginalValues;
     if (Values) OriginalValues.Emplace((*Values)->Values.CreateConstIterator());
     bool bValueOrderSame = true;
@@ -1682,7 +1684,7 @@ void AddTypeMetadata(const FProperty *Property,
   if (!Target.IsValid())
     return;
   const TSharedPtr<FJsonObject> Type = BuildTypeDescriptorInternal(Property);
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : Type->Values) {
+  for (const auto& Pair : Type->Values) {
     if (Pair.Key != TEXT("kind"))
       Target->SetField(Pair.Key, Pair.Value);
   }
@@ -1730,7 +1732,7 @@ BuildPropertyBagSchemaEntry(const FPropertyBagPropertyDesc &Desc) {
   Entry->SetStringField(TEXT("name"), Desc.Name.ToString());
   const TSharedPtr<FJsonObject> Type =
       BuildTypeDescriptorInternal(Desc.CachedProperty);
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : Type->Values) {
+  for (const auto& Pair : Type->Values) {
     Entry->SetField(Pair.Key, Pair.Value);
   }
   if (Desc.ValueTypeObject) {
@@ -2595,7 +2597,7 @@ TSharedPtr<FJsonObject> ProjectNativeDefaultStructFields(
   for (const auto& Field : Fields->Values) {
     const FProperty* Property = FindFProperty<FProperty>(Struct, *Field.Key);
     if (Property)
-      FScope::SetNativeField(Complete, Field.Key, Field.Value,
+      FScope::SetNativeField(Complete, UaiJson::Name(Field.Key), Field.Value,
           Property->Identical_InContainer(NativeData, DefaultData, PPF_None)
               ? EFieldEmission::NativeDefault : EFieldEmission::Always);
   }
@@ -3165,11 +3167,12 @@ static bool DecodeStructValueInternal(UScriptStruct *Struct,
     return ValueFailure(OutError, TEXT("missing_struct_fields"), TEXT("A reflected struct value requires a fields object."), Object->TryGetField(TEXT("fields")), TEXT("object"), TEXT("/fields"));
   }
   for (const auto& Field : Object->Values) {
+    const FString& FieldFieldKey = UaiJson::Name(Field.Key);
     if (Field.Key == TEXT("fields")) continue;
     auto Error = FDiagnostic::Failure(TEXT("unexpected_struct_value_field"),
         TEXT("A reflected struct value accepts only the fields object."), TEXT("property_value_decode"));
-    Error.ActualValue = MakeShared<FJsonValueString>(Field.Key);
-    Error.Source.InternalJsonPath = TEXT("/") + Field.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
+    Error.ActualValue = MakeShared<FJsonValueString>(FieldFieldKey);
+    Error.Source.InternalJsonPath = TEXT("/") + FieldFieldKey.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"));
     return Fail(OutError, MoveTemp(Error));
   }
 
@@ -3220,10 +3223,11 @@ static bool DecodeReflectedStructFields(UScriptStruct *Struct,
       return false;
     }
   }
-  for (const TPair<FString, TSharedPtr<FJsonValue>> &Pair : Fields->Values) {
-    if (!Expected.Contains(Pair.Key))
+  for (const auto& Pair : Fields->Values) {
+    const FString& PairName = UaiJson::Name(Pair.Key);
+    if (!Expected.Contains(PairName))
       return ValueFailure(OutError, FString::Printf(TEXT("unknown_%s_field_%s"), Shape, *Pair.Key), TEXT("The field is not a supported member of this struct."),
-          MakeShared<FJsonValueString>(Pair.Key), Struct->GetPathName(), TEXT("/fields") + FieldPointer(Pair.Key));
+          MakeShared<FJsonValueString>(PairName), Struct->GetPathName(), TEXT("/fields") + FieldPointer(PairName));
   }
   // Reflected field assignment must finalize native derived state just as
   // Blueprint struct construction does (for example FKey's cached details).
@@ -3254,9 +3258,9 @@ bool IsUnchangedEmptyOwnedObjectArray(const FProperty* Property, const void* Val
     if (Fields.Num() != (bDefinition ? 2 : 1)) return false;
     bool bItems = false, bKind = !bDefinition;
     for (const auto& Field : Fields) {
-      if (Field.Key.Equals(TEXT("items"), ESearchCase::CaseSensitive))
+      if (FStringView(Field.Key).Equals(TEXT("items"), ESearchCase::CaseSensitive))
         bItems = Field.Value && Field.Value->Type == EJson::Array && Field.Value->AsArray().IsEmpty();
-      else if (bDefinition && Field.Key.Equals(TEXT("element_kind"), ESearchCase::CaseSensitive))
+      else if (bDefinition && FStringView(Field.Key).Equals(TEXT("element_kind"), ESearchCase::CaseSensitive))
         bKind = Field.Value && Field.Value->Type == EJson::String
             && Field.Value->AsString().Equals(TEXT("owned_object"), ESearchCase::CaseSensitive);
       else return false;
@@ -3276,7 +3280,7 @@ bool IsUnchangedBuiltinScalar(const FProperty* Property, const void* ValuePtr,
   const auto& Fields = PreviousValue->AsObject()->Values;
   if (Fields.Num() != 1) return false;
   const auto Field = Fields.CreateConstIterator();
-  if (!Field.Key().Equals(TEXT("literal"), ESearchCase::CaseSensitive) || !Field.Value()) return false;
+  if (!FStringView(Field.Key()).Equals(TEXT("literal"), ESearchCase::CaseSensitive) || !Field.Value()) return false;
   const auto& Literal = Field.Value();
   const auto SameString = [&Literal](const FString& Text) {
     return Literal->Type == EJson::String && Literal->AsString().Equals(Text, ESearchCase::CaseSensitive);
@@ -4098,7 +4102,7 @@ bool PreparePropertyBagSchema(const TSharedPtr<FJsonValue> &Value,
   for (const auto& Pair : (*Fields)->Values)
     if (!Names.Contains(FName(*Pair.Key)))
       return ValueFailure(OutError, FString::Printf(TEXT("unknown_property_bag_field_%s"), *Pair.Key), TEXT("The property bag field is not declared in its schema."),
-          MakeShared<FJsonValueString>(Pair.Key), TEXT("declared schema field"), TEXT("/fields") + FieldPointer(Pair.Key));
+          MakeShared<FJsonValueString>(UaiJson::Name(Pair.Key)), TEXT("declared schema field"), TEXT("/fields") + FieldPointer(UaiJson::Name(Pair.Key)));
   if ((*Fields)->Values.Num() != Names.Num())
     return ValueFailure(OutError, TEXT("property_bag_schema_fields_mismatch"), TEXT("The property bag field names collapse to fewer distinct native names than the supplied fields."),
         MakeShared<FJsonValueNumber>((*Fields)->Values.Num()), FString::FromInt(Names.Num()), TEXT("/fields"));

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Niagara/Authoring/UeAgentNiagaraUserParameterAuthoring.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -443,24 +444,25 @@ namespace UeAgentNiagaraUserParameterAuthoring
 		TSet<FString> SeenNames;
 		TArray<UeAgentAuthoringDiagnostics::FDiagnostic> Errors;
 		UeAgentAuthoringDiagnostics::FDiagnostic FirstError;
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : (*Parameters)->Values)
+		for (const auto& Pair : (*Parameters)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			FString ErrorField;
 			OutError.Reset();
 			const bool bParsed = [&]()
 			{
 				FPatch& Patch = OutPatches.AddDefaulted_GetRef();
-				Patch.SourceKey = Pair.Key;
+				Patch.SourceKey = PairName;
 				Patch.SourceDocument = ProviderExtension;
 				Patch.SourceLocations = SourceLocations;
-				Patch.ParameterName = CanonicalizeName(Pair.Key);
+				Patch.ParameterName = CanonicalizeName(PairName);
 				const FString ComparisonName = NormalizeNameForComparison(Patch.ParameterName);
 				if (Patch.ParameterName == TEXT("User.") || SeenNames.Contains(ComparisonName))
 				{
 					OutError = ParameterFailure(TEXT("niagara_workspace_user_parameter_identity_invalid"),
 						Patch.ParameterName == TEXT("User.") ? TEXT("A user parameter name must contain a name after the User. prefix.")
 							: TEXT("User parameter names must be unique after prefix and case normalization."),
-						TEXT("parameter_name"), MakeShared<FJsonValueString>(Pair.Key), MakeShared<FJsonValueString>(TEXT("non-empty unique user parameter name")));
+						TEXT("parameter_name"), MakeShared<FJsonValueString>(PairName), MakeShared<FJsonValueString>(TEXT("non-empty unique user parameter name")));
 					return false;
 				}
 				SeenNames.Add(ComparisonName);
@@ -478,16 +480,17 @@ namespace UeAgentNiagaraUserParameterAuthoring
 					return false;
 				}
 				const TSharedPtr<FJsonObject> Object = Pair.Value->AsObject();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : Object->Values)
+				for (const auto& Field : Object->Values)
 				{
+					const FString& FieldName = UaiJson::Name(Field.Key);
 					if (Field.Key != TEXT("type") && Field.Key != TEXT("value")
 						&& Field.Key != TEXT("kind") && Field.Key != TEXT("remove")
 						&& Field.Key != TEXT("has_value") && Field.Key != TEXT("value_text")
 						&& Field.Key != TEXT("authoring_source"))
 					{
-						ErrorField = Field.Key;
+						ErrorField = FieldName;
 						OutError = ParameterFailure(TEXT("niagara_workspace_user_parameter_unknown_field"),
-							TEXT("The user parameter entry contains an unsupported field."), Field.Key, MakeShared<FJsonValueString>(Field.Key),
+							TEXT("The user parameter entry contains an unsupported field."), FieldName, MakeShared<FJsonValueString>(FieldName),
 							MakeShared<FJsonValueString>(TEXT("type, value, kind, remove, has_value, value_text or authoring_source")));
 						return false;
 					}
@@ -527,7 +530,7 @@ namespace UeAgentNiagaraUserParameterAuthoring
 					if (!UeAgentNiagaraStageModuleAuthoring::ResolveNiagaraTypeDefinition(
 						TypeText, Patch.TypeDefinition, OutError))
 					{
-						if (OutError.PropertyPath.IsEmpty()) OutError.PropertyPath = Pair.Key;
+						if (OutError.PropertyPath.IsEmpty()) OutError.PropertyPath = PairName;
 						return false;
 					}
 				}
@@ -590,11 +593,11 @@ namespace UeAgentNiagaraUserParameterAuthoring
 			auto Diagnostic = OutError;
 			if (Diagnostic.Stage.IsEmpty()) Diagnostic.Stage = TEXT("preflight");
 			Diagnostic.TargetPath = System->GetPathName();
-			if (Diagnostic.CandidateName.IsEmpty()) Diagnostic.CandidateName = Pair.Key;
+			if (Diagnostic.CandidateName.IsEmpty()) Diagnostic.CandidateName = PairName;
 			if (Diagnostic.PropertyPath.IsEmpty()) Diagnostic.PropertyPath = ErrorField;
 			if (Pair.Value.IsValid() && Pair.Value->Type == EJson::Object)
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(Diagnostic, *Pair.Value->AsObject(), ErrorField);
-			else UeAgentAuthoringDiagnostics::LocateAuthoringSource(Diagnostic, **Parameters, Pair.Key);
+			else UeAgentAuthoringDiagnostics::LocateAuthoringSource(Diagnostic, **Parameters, PairName);
 			if (Errors.IsEmpty()) FirstError = Diagnostic;
 			Errors.Add(MoveTemp(Diagnostic));
 		}

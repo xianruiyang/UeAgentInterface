@@ -1,4 +1,5 @@
 #include "Core/Contract/UeAgentContractJson.h"
+#include "UeAgentJsonFields.h"
 
 #include "Dom/JsonValue.h"
 #include "Serialization/JsonReader.h"
@@ -165,11 +166,11 @@ namespace UE::UAI::Contract::Json
 					OutError = EncodingFailure(TEXT("contract_json_object_invalid"), TEXT("The JSON object value has no object storage."), Path.Text());
 					return false;
 				}
-				using FMember=TPair<FString,TSharedPtr<FJsonValue>>;
+				using FMember=UaiJson::FMember;
 				TArray<const FMember*,TInlineAllocator<16>> Members;
 				Members.Reserve(Object->Values.Num());
 				for (const auto& Entry : Object->Values) Members.Add(&Entry);
-				Members.Sort([](const FMember& A,const FMember& B){return A.Key<B.Key;});
+				Members.Sort([](const FMember& A,const FMember& B){return FStringView(A.Key) < FStringView(B.Key);});
 				OutText += TEXT("{");
 				for (int32 Index = 0; Index < Members.Num(); ++Index)
 				{
@@ -177,18 +178,19 @@ namespace UE::UAI::Contract::Json
 					{
 						OutText += TEXT(",");
 					}
+					const FString& MemberName = UaiJson::Name(Members[Index]->Key);
 					if (!AppendEncodedJsonString(
-						Members[Index]->Key,
+						MemberName,
 						OutText))
 					{
-						OutError = EncodingFailure(TEXT("contract_json_key_invalid"), TEXT("The JSON object key could not be encoded."), ChildPath(Path.Text(), Members[Index]->Key));
+						OutError = EncodingFailure(TEXT("contract_json_key_invalid"), TEXT("The JSON object key could not be encoded."), ChildPath(Path.Text(), MemberName));
 						return false;
 					}
 					OutText.AppendChar(TEXT(':'));
 					if (!WriteCanonical(
 						Members[Index]->Value,
 						OutText,
-						OutError, {&Path,&Members[Index]->Key}))
+						OutError, {&Path,&MemberName}))
 					{
 						return false;
 					}

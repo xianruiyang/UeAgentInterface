@@ -1,6 +1,9 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Rigging/UeAgentControlRigDomainBackend.h"
+#include "Utilities/UeAgentPropertyValueCodec.h"
+#include "Domains/Rigging/UeAgentControlRigAssetAccess.h"
+#include "Domains/Rigging/UeAgentRigNativeAccess.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintMutationModel.h"
@@ -22,7 +25,10 @@
 #include "Animation/AnimData/IAnimationDataModel.h"
 #include "Animation/AnimSequence.h"
 #include "ControlRig.h"
-#include "ControlRigBlueprint.h"
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+#include "RigVMDeveloperTypeUtils.h"
+#endif
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "ControlRigBlueprintFactory.h"
 #include "ControlRigGizmoLibrary.h"
 #include "ControlRigSequencerEditorLibrary.h"
@@ -424,6 +430,124 @@ namespace UeAgentControlRigOps
 		, Existing(0)
 	{
 	}
+
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	// Independent rigs own a property bag. Reacquire the property and memory
+	// after each schema change. Neither a generated class nor its CDO owns it.
+	TSharedPtr<FJsonObject> BuildVariablesJson(UControlRigEditorAsset* Editor)
+	{
+		auto Root = MakeShared<FJsonObject>();
+		Root->SetStringField(TEXT("schema"), TEXT("ue_agent_interface.control_rig.variables.v1"));
+		TArray<TSharedPtr<FJsonValue>> Variables;
+		auto Rows = Editor->GetAssetVariables();
+		Rows.Sort([](const auto& A, const auto& B){return A.Name.LexicalLess(B.Name);});
+		for (const auto& Row : Rows)
+		{
+			const FEdGraphPinType Pin = RigVMTypeUtils::PinTypeFromRigVMVariableDescription(Row);
+			auto Item = MakeShared<FJsonObject>();
+			Item->SetStringField(TEXT("name"),Row.Name.ToString());
+			Item->SetObjectField(TEXT("type"),MakePinTypeJson(Pin));
+			Item->SetStringField(TEXT("cpp_type"),Row.CPPType);
+			Item->SetBoolField(TEXT("instance_editable"),Row.bPublic);
+			Item->SetBoolField(TEXT("read_only"),Row.bPrivate);
+			if (auto* Prop = Editor->FindGeneratedPropertyByName(Row.Name))
+			{
+				if (auto* Memory = Editor->GetVariablesMemory())
+				{
+					auto Value = UeAgentPropertyValueCodec::Encode(Prop,Prop->ContainerPtrToValuePtr<void>(Memory),
+						Editor->GetRuntimeAsset(),{});
+					if (Value)
+					{
+						auto Desc = MakeShared<FJsonObject>();
+						Desc->SetField(TEXT("value"), Value);
+						Item->SetObjectField(TEXT("default_property"),Desc);
+					}
+				}
+			}
+			Variables.Add(MakeShared<FJsonValueObject>(Item));
+		}
+		Root->SetNumberField(TEXT("variable_count"),Variables.Num());
+		Root->SetArrayField(TEXT("variables"),MoveTemp(Variables));
+		Root->SetBoolField(TEXT("delete_missing"),true);
+		return Root;
+	}
+
+	void ApplyVariablesJson(UControlRigEditorAsset* Editor,const TSharedPtr<FJsonObject>& Obj,const FString& Path,
+		TArray<UE::UAI::Contract::FDiagnostic>& Issues,FControlRigVariableApplyStats& Stats,const FString& SourcePointerPrefix)
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Rows=nullptr;
+		if (!UeAgentJsonDiagnostics::ReadArrayField(Obj,TEXT("variables"),Path+TEXT(".variables"),Rows,Issues,false) || !Rows) return;
+		const auto Before=Editor->GetAssetVariables();
+		TSet<FName> Names;
+		for (int32 Index=0;Index<Rows->Num();++Index)
+		{
+			const FString At=FString::Printf(TEXT("%s.variables[%d]"),*Path,Index);
+			TSharedPtr<FJsonObject> Row;
+			FString Name;
+			if (!UeAgentJsonDiagnostics::ReadObjectFromValue((*Rows)[Index],At,Row,Issues) ||
+				!UeAgentJsonDiagnostics::ReadStringField(Row,TEXT("name"),At+TEXT(".name"),Name,Issues,true)) return;
+			const FName Key(*Name);
+			auto Fail=[&](const TCHAR* Reason){
+				UeAgentJsonDiagnostics::AddIssue(Issues,TEXT("error"),TEXT("control_rig_variable_invalid"),At,Reason);
+			};
+			if (Key.IsNone() || Names.Contains(Key)) { Fail(TEXT("Choose a unique RigVM variable name.")); return; }
+			Names.Add(Key);
+			const auto* Prior = Before.FindByPredicate([&](const auto& V){return V.Name==Key;});
+			FEdGraphPinType Pin;
+			UE::UAI::Contract::FDiagnostic Error;
+			if (!BuildPinTypeFromVariableJson(Row,Pin,Error,nullptr)) { Issues.Add(MoveTemp(Error)); return; }
+			FString Type; UObject* TypeObject=nullptr;
+			if (!RigVMTypeUtils::CPPTypeFromPinType(Pin,Type,&TypeObject))
+			{ Fail(TEXT("This pin type is unavailable for a RigVM variable.")); return; }
+			bool Public=Prior && Prior->bPublic, ReadOnly=Prior && Prior->bPrivate;
+			Row->TryGetBoolField(TEXT("instance_editable"),Public);
+			Row->TryGetBoolField(TEXT("read_only"),ReadOnly);
+			if (!Prior)
+			{
+				if (Editor->AddMemberVariable(Key,Type,Public,ReadOnly)!=Key)
+				{ Fail(TEXT("The editor could not create this variable.")); return; }
+				// A new property bag entry starts with the native privacy default.
+				if (Row->HasField(TEXT("read_only")) && !Editor->GetAssetVariables().ContainsByPredicate(
+					[&](const auto& Variable){return Variable.Name == Key && Variable.bPrivate == ReadOnly;})
+					&& !Editor->SetVariablePrivate(Key, ReadOnly))
+				{ Fail(TEXT("The editor could not set this variable's access mode.")); return; }
+				++Stats.Added;
+			}
+			else if (Pin!=RigVMTypeUtils::PinTypeFromRigVMVariableDescription(*Prior) ||
+				Public!=Prior->bPublic || ReadOnly!=Prior->bPrivate)
+			{
+				if (!Editor->ChangeMemberVariableType(Key,Type,Public,ReadOnly,
+					Type==Prior->CPPType ? Prior->DefaultValue : FString()))
+				{ Fail(TEXT("The editor could not update this variable.")); return; }
+				++Stats.FlagsUpdated;
+			}
+			else ++Stats.Existing;
+			const TSharedPtr<FJsonObject>* Desc=nullptr;
+			if (Row->TryGetObjectField(TEXT("default_property"),Desc))
+			{
+				auto* Prop=Editor->FindGeneratedPropertyByName(Key);
+				auto* Memory=Editor->GetVariablesMemory();
+				auto Value=(*Desc)->TryGetField(TEXT("value"));
+				if (!Value || !Memory || !Prop) { Fail(TEXT("A typed variable default value is required.")); return; }
+				if (!UeAgentPropertyValueCodec::Decode(Prop,Value,Prop->ContainerPtrToValuePtr<void>(Memory),Editor->GetRuntimeAsset(),{},Error))
+				{
+					Error.SemanticPointer=SourcePointerPrefix+FString::Printf(TEXT("/variables/%d/default_property/value"),Index);
+					Issues.Add(MoveTemp(Error)); return;
+				}
+				++Stats.DefaultsUpdated;
+			}
+		}
+		bool Remove=false;
+		if (Obj->TryGetBoolField(TEXT("delete_missing"),Remove) && Remove)
+		{
+			TArray<FName> Removed;
+			for (const auto& V : Before) if (!Names.Contains(V.Name)) Removed.Add(V.Name);
+			if (Removed.Num() && !Editor->BulkRemoveMemberVariables(Removed))
+				UeAgentJsonDiagnostics::AddIssue(Issues,TEXT("error"),TEXT("control_rig_variable_remove_failed"),Path,
+					TEXT("The editor could not remove all selected variables."));
+		}
+	}
+#endif
 
 	bool CollectVariableTypeChangeDependents(UControlRigBlueprint& Blueprint,
 		const FJsonObject& Variables, TArray<UBlueprint*>& OutBlueprints, UE::UAI::Contract::FDiagnostic& OutError)

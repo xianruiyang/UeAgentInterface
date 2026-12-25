@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentJointFieldQuery.h"
+#include "UeAgentJsonFields.h"
 
 #include "Animation/Skeleton.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -343,7 +344,7 @@ bool DescribePhysicalFields(USkeleton& Skeleton,USkeletalMesh* Mesh,const FJsonO
 		if (!Group.IsEmpty() && Group!=Kind) continue;
 		const auto Map=Child(*Block,Kind);
 		if (!Map) continue;
-		TArray<FString> Ids; Map->Values.GetKeys(Ids); Ids.Sort();
+		TArray<FString> Ids; UaiJson::GetKeys(Map->Values, Ids); Ids.Sort();
 		for (const auto& Id:Ids)
 		{
 			if (!Selected.IsEmpty() && Id!=Selected) continue;
@@ -848,7 +849,7 @@ bool DescribeJointField(USkeleton& Skeleton, USkeletalMesh* Mesh, const FJsonObj
 			if (Joint.Span>0.) Settings->SetNumberField(TEXT("response_span"),Joint.Span/Joint.ToSI());
 			if (Physics.Provenance)
 			{
-				const auto* Tag=Physics.Provenance->Values.Find(TEXT("joints.")+Joint.Id);
+				const auto* Tag=UaiJson::Find(Physics.Provenance->Values, TEXT("joints.")+Joint.Id);
 				if (Tag) Settings->SetField(TEXT("provenance"),*Tag);
 			}
 			Calibration->SetObjectField(Joint.Id,Settings);

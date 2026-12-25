@@ -10,6 +10,7 @@
 #include "EdGraphSchema_K2.h"
 #include "EdGraphSchema_K2_Actions.h"
 #include "K2Node.h"
+#include "K2Node_ComponentBoundEvent.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Misc/ScopeExit.h"
 #include "SNodePanel.h"
@@ -18,6 +19,18 @@
 
 namespace UE::UAI::ContentDiscovery::NativeNodeAction
 {
+	UK2Node_ComponentBoundEvent* SpawnBoundEvent(UEdGraph& Graph, const FVector2D& Location,
+		FObjectProperty* Component, FMulticastDelegateProperty* Delegate)
+	{
+		// The interactive wrapper chooses the last-edited graph and opens Kismet.
+		return FEdGraphSchemaAction_K2NewNode::SpawnNode<UK2Node_ComponentBoundEvent>(
+			&Graph, Location, EK2NewNodeFlags::None,
+			[Component, Delegate](UK2Node_ComponentBoundEvent* Node)
+			{
+				Node->InitializeComponentBoundEventParams(Component, Delegate);
+			});
+	}
+
 	bool ReadBindings(const FBlueprintActionMenuItem& Item,
 		const FBlueprintActionContext& Context,
 		IBlueprintNodeBinder::FBindingSet& OutBindings, UE::UAI::Contract::FDiagnostic& OutError)

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/UeAgentJsonDiagnostics.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -119,9 +120,9 @@ namespace UeAgentJsonDiagnostics
 			return false;
 		}
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Obj->Values)
+		for (const auto& Pair : Obj->Values)
 		{
-			const FString KeyLower = Pair.Key.ToLower();
+			const FString KeyLower = UaiJson::Name(Pair.Key).ToLower();
 			if (KeyLower == TEXT("apply")
 				|| KeyLower == TEXT("remove")
 				|| KeyLower == TEXT("delete")
@@ -303,28 +304,29 @@ namespace UeAgentJsonDiagnostics
 			KnownLower.Add(KnownField.ToLower());
 		}
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Obj->Values)
+		for (const auto& Pair : Obj->Values)
 		{
-			if (KnownLower.Contains(Pair.Key.ToLower()))
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			if (KnownLower.Contains(PairName.ToLower()))
 			{
 				continue;
 			}
 
-			const FString Suggestion = FindClosestKnownField(Pair.Key, KnownFields);
+			const FString Suggestion = FindClosestKnownField(PairName, KnownFields);
 			const FString Message = Suggestion.IsEmpty()
 				? FString::Printf(TEXT("Unknown JSON field '%s' will be ignored."), *Pair.Key)
 				: FString::Printf(TEXT("Unknown JSON field '%s' will be ignored. Did you mean '%s'?"), *Pair.Key, *Suggestion);
 			const FString FieldPath = Path.StartsWith(TEXT("/"))
 				? (Path == TEXT("/") ? FString() : Path) + TEXT("/")
-					+ Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))
-				: Path + TEXT(".") + Pair.Key;
+					+ PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1"))
+				: Path + TEXT(".") + PairName;
 			AddIssue(Warnings, TEXT("warning"), TEXT("json_unknown_field"), FieldPath, Message);
 		}
 	}
 
 	const TSharedPtr<FJsonValue>* FindFieldValue(const TSharedPtr<FJsonObject>& Obj, const FString& FieldName)
 	{
-		return Obj.IsValid() ? Obj->Values.Find(FieldName) : nullptr;
+		return Obj.IsValid() ? UaiJson::Find(Obj->Values, FieldName) : nullptr;
 	}
 
 	bool ReadStringField(
@@ -408,18 +410,18 @@ namespace UeAgentJsonDiagnostics
 
 		for (const FString& FieldName : FieldNames)
 		{
-			const TSharedPtr<FJsonValue>* FieldValue = Obj->Values.Find(FieldName);
+			const TSharedPtr<FJsonValue>* FieldValue = UaiJson::Find(Obj->Values, FieldName);
 			if (FieldValue && TryReadNumberValue(*FieldValue, OutValue))
 			{
 				return true;
 			}
 		}
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Obj->Values)
+		for (const auto& Pair : Obj->Values)
 		{
 			for (const FString& FieldName : FieldNames)
 			{
-				if (Pair.Key.Equals(FieldName, ESearchCase::IgnoreCase) && TryReadNumberValue(Pair.Value, OutValue))
+				if (UaiJson::Name(Pair.Key).Equals(FieldName, ESearchCase::IgnoreCase) && TryReadNumberValue(Pair.Value, OutValue))
 				{
 					return true;
 				}

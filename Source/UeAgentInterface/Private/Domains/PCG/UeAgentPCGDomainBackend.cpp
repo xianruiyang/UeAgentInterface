@@ -1574,7 +1574,7 @@ namespace UeAgentPCG
 			return;
 		}
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : SourceGraph->Values)
+		for (const auto& Field : SourceGraph->Values)
 		{
 			if (Field.Key != TEXT("nodes"))
 			{
@@ -1596,7 +1596,7 @@ namespace UeAgentPCG
 				}
 
 				TSharedPtr<FJsonObject> CleanNode = MakeShared<FJsonObject>();
-				for (const TPair<FString, TSharedPtr<FJsonValue>>& Field : (*NodeObj)->Values)
+				for (const auto& Field : (*NodeObj)->Values)
 				{
 					if (Field.Key != TEXT("pos_x") && Field.Key != TEXT("pos_y"))
 					{

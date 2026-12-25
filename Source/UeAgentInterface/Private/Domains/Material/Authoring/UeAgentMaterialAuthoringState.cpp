@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Material/Authoring/UeAgentMaterialAuthoringState.h"
+#include "UeAgentJsonFields.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
@@ -428,7 +429,7 @@ namespace UeAgentMaterialAuthoring
 				Node->SetStringField(TEXT("name"), Name);
 				for (const TCHAR* Field : {TEXT("x"), TEXT("y"), TEXT("custom_inputs"), TEXT("layer_stack")})
 				{
-					if (const TSharedPtr<FJsonValue>* Found = RawNode->Values.Find(Field)) Node->SetField(Field, *Found);
+					if (const TSharedPtr<FJsonValue>* Found = UaiJson::Find(RawNode->Values, Field)) Node->SetField(Field, *Found);
 				}
 				TSharedRef<FJsonObject> Context = MakeShared<FJsonObject>();
 				Context->SetStringField(TEXT("expression_class"), ClassPath);

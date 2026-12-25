@@ -1,4 +1,5 @@
 #include "Utilities/AuthoringCore/UeAgentCandidatePropertyDescription.h"
+#include "UeAgentJsonFields.h"
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -31,12 +32,13 @@ namespace UE::UAI::CandidateProperties
 					Description->TryGetField(TEXT("select")), TEXT("The candidate selection must be an object of string fields."));
 			for (const auto& Pair : (*Select)->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				FString Value;
 				if (!Pair.Value || !Pair.Value->TryGetString(Value))
 					return Reject(TEXT("candidate_description_select_invalid"), TEXT("/select/") +
-						Pair.Key.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")), TEXT("string"),
+						PairName.Replace(TEXT("~"), TEXT("~0")).Replace(TEXT("/"), TEXT("~1")), TEXT("string"),
 						Pair.Value, TEXT("Each candidate selection field must be a string."));
-				Out.Select.Add(Pair.Key, Value);
+				Out.Select.Add(PairName, Value);
 			}
 		}
 		const TArray<TSharedPtr<FJsonValue>>* Fields = nullptr;

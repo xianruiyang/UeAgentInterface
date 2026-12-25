@@ -1,4 +1,9 @@
 #include "BlueprintDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "Misc/Paths.h"
+#include "Core/HjsonWorkspace/UeAgentDraftServices.h"
+#include "EdGraph/EdGraphNode.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringRegistration.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringState.h"
 #include "Engine/Blueprint.h"
@@ -108,7 +113,7 @@ namespace UE::UAI::BlueprintDraft
 	UBlueprint* OpenBlueprint(const FTarget& Target,UeAgentAuthoringNativeDefaults::FScratchScope& Scratch,FIssue& Issue)
 	{
 		Contract::FDiagnostic Cause;
-		if (!UeAgentBlueprintAuthoring::RegisterAuthoring(Cause)) { Error(Issue,Cause.Code,Cause.PublicMessage); return nullptr; }
+		if (!UeAgentBlueprintAuthoring::RegisterAuthoring(Cause)) { AssetEdit::NativeDraftError(Issue, Cause); return nullptr; }
 		if (!Target.Create)
 		{
 			auto* BP=LoadObject<UBlueprint>(nullptr,*(Target.Package+TEXT(".")+FPackageName::GetShortName(Target.Package)));
@@ -120,21 +125,21 @@ namespace UE::UAI::BlueprintDraft
 		{
 			const auto Document = AnimationFactoryInputs(*Target.Create, Issue);
 			if (!Document) return nullptr;
-			if (!UeAgentAnimationAuthoring::RegisterAuthoring(Cause)) { Error(Issue,Cause.Code,Cause.PublicMessage);return nullptr; }
+			if (!UeAgentAnimationAuthoring::RegisterAuthoring(Cause)) { AssetEdit::NativeDraftError(Issue, Cause);return nullptr; }
 			auto* Package = Scratch.CreateScratchPackage(Cause);
 			auto* Seed = Package ? UeAgentAnimationAuthoring::CreateFactorySeed(UeAgentAnimationAuthoring::EAssetKind::AnimBlueprint,
 				Package, NAME_None, RF_Transactional, Document, Cause) : nullptr;
-			if (!Seed || !Scratch.AdoptObjectFromScratchPackage(Seed,Cause)) { Error(Issue,Cause.Code,Cause.PublicMessage); return nullptr; }
+			if (!Seed || !Scratch.AdoptObjectFromScratchPackage(Seed,Cause)) { AssetEdit::NativeDraftError(Issue, Cause); return nullptr; }
 			return Cast<UAnimBlueprint>(Seed);
 		}
-		if (bWidget && !UeAgentUmgAuthoring::RegisterAuthoring(Cause)) {Error(Issue,Cause.Code,Cause.PublicMessage);return nullptr;}
+		if (bWidget && !UeAgentUmgAuthoring::RegisterAuthoring(Cause)) {AssetEdit::NativeDraftError(Issue, Cause);return nullptr;}
 		auto* Parent=bWidget && !Target.Create->HasField(TEXT("inputs")) ? UUserWidget::StaticClass() : CreationParent(*Target.Create,Issue);
 		if (!Parent) return nullptr;
 		auto* Package=Scratch.CreateScratchPackage(Cause);
 		UObject* Seed = nullptr;
 		if (Package) Seed = bWidget ? UeAgentUmgAuthoring::CreateFolderSeed(Parent,Package,NAME_None,RF_Transactional,Cause)
 			: UeAgentBlueprintAuthoring::CreateFactorySeed(TEXT("blueprint"),Parent,Package,NAME_None,RF_Transactional,Cause);
-		if (!Seed || !Scratch.AdoptObjectFromScratchPackage(Seed,Cause)) { Error(Issue,Cause.Code,Cause.PublicMessage); return nullptr; }
+		if (!Seed || !Scratch.AdoptObjectFromScratchPackage(Seed,Cause)) { AssetEdit::NativeDraftError(Issue, Cause); return nullptr; }
 		return Cast<UBlueprint>(Seed);
 	}
 	class FProvider final : public IDocumentProvider
@@ -144,6 +149,98 @@ namespace UE::UAI::BlueprintDraft
 		explicit FProvider(EFamily InFamily = EFamily::Blueprint): Family(InFamily) {}
 		FString TypeId() const override { return Family == EFamily::Animation ? TEXT("anim_blueprint") : Family == EFamily::Widget ? TEXT("widget_blueprint") : TEXT("blueprint"); }
 		const TCHAR* ShardedEntry() const override { return Entry; }
+		TArray<FDocumentCollection> Collections() const override
+		{
+			TArray<FDocumentCollection> Result{
+				{Entry,{TEXT("members")},TEXT("member"),true,TEXT("name"),true,TEXT("category")},
+				{Entry,{TEXT("graphs")},TEXT("graph"),true,TEXT("name"),true},
+				FDocumentCollection::Properties(Defaults)
+			};
+			if (Family == EFamily::Widget)
+			{
+				Result.Add({Widgets,{TEXT("widgets")},TEXT("widget"),true,TEXT("name"),true});
+				Result.Add(FDocumentCollection::Properties(Widgets,{TEXT("widgets"),TEXT("*"),TEXT("properties")}));
+				Result.Add(FDocumentCollection::Properties(Widgets,{TEXT("widgets"),TEXT("*"),TEXT("slot"),TEXT("properties")}));
+			}
+			else
+			{
+				Result.Add({Components,{TEXT("components")},TEXT("component"),true,TEXT("name")});
+				Result.Add(FDocumentCollection::Properties(Components,{TEXT("components"),TEXT("*"),TEXT("properties")}));
+			}
+			return Result;
+		}
+		static FObject IndexedAnimGraphs(const FObject& Bindings)
+		{
+			const FObject *Root=nullptr,*Files=nullptr;
+			return Bindings && Bindings->TryGetObjectField(Entry,Root) && (*Root)->TryGetObjectField(AnimFieldFiles,Files)
+				? *Files : nullptr;
+		}
+		bool AppendFieldCollections(const FTarget& Target,TArray<FDocumentCollection>& Result,FIssue& Issue) const override
+		{
+			if (Family!=EFamily::Animation) return true;
+			FObject Files=IndexedAnimGraphs(Target.Bindings);
+			if (!Files)
+			{
+				UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
+				UBlueprint* BP=OpenBlueprint(Target,Scratch,Issue);
+				if (!BP) return false;
+				Files=Group(FLayout(*BP,Target).Bindings.FindChecked(Entry),AnimFieldFiles);
+			}
+			if (!Files) return true;
+			TArray<FString> Names;
+			UaiJson::GetKeys(Files->Values,Names);
+			Names.Sort();
+			for (const auto& File:Names)
+			{
+				auto Spec=FDocumentCollection::Properties(File,{TEXT("nodes"),TEXT("*"),TEXT("properties")});
+				Result.Add(Spec);
+				Spec.Path.Append({TEXT("*"),TEXT("value"),TEXT("fields")});
+				Result.Add(MoveTemp(Spec));
+			}
+			return true;
+		}
+		bool QueryAcrossDocuments(const FJsonObject& Request) const override
+		{
+			const FString Kind=String(Request,TEXT("_kind_filter")).ToLower();
+			if (Kind==TEXT("field") || (Family == EFamily::Widget && Kind==TEXT("widget"))) return false;
+			return !String(Request,TEXT("text")).IsEmpty() || Kind==TEXT("node") || Kind==TEXT("component") ||
+				Kind==TEXT("member") || Kind==TEXT("graph") || Kind==TEXT("pin");
+		}
+		FString PreferredSearchFile(const FJsonObject& Request) const override
+		{
+			const FString Want=String(Request,TEXT("want"));
+			return (Want.IsEmpty() || Want==TEXT("existing")) && QueryAcrossDocuments(Request) ? FString(Entry) : FString();
+		}
+		bool DeclaredChildren(const FJsonObject& Old,const FJsonObject& Wanted,
+			TMap<FString,FObject>& Children,FIssue& Issue) const override
+		{
+			const FObject* Graphs=nullptr; const FObject* Known=nullptr;
+			if (!Wanted.TryGetObjectField(TEXT("graphs"),Graphs)) return true;
+			Old.TryGetObjectField(TEXT("graphs"),Known);
+			TSet<FName> Files;
+			for (const auto& Field:(*Graphs)->Values)
+			{
+				if ((Known && (*Known)->HasField(Field.Key)) || Field.Value->Type!=EJson::Object ||
+					Field.Value->AsObject()->HasField(TEXT("$delete"))) continue;
+				const auto Row=Field.Value->AsObject();
+				const FString Key=UaiJson::Name(Field.Key);
+				const FString Path=TEXT("graphs")/(FPaths::MakeValidFileName(Key)+TEXT(".hjson"));
+				const FString Name=String(*Row,TEXT("name"));
+				const FString Chosen=String(*Row,TEXT("file"));
+				if (Key.IsEmpty() || Key.Contains(TEXT("..")) || FPaths::MakeValidFileName(Key)!=Key ||
+					(!Name.IsEmpty() && Name!=Key) || (!Chosen.IsEmpty() && Chosen!=Path) || Files.Contains(FName(*Path)))
+				{
+					Issue={TEXT("invalid_graph_location"),TEXT("Use the new graph name as its key. Its optional file is graphs/<key>.hjson."),{TEXT("graphs"),Key}};
+					Issue.File=Entry;
+					return false;
+				}
+				Files.Add(FName(*Path));
+				auto Empty=MakeShared<FJsonObject>();
+				Empty->SetObjectField(TEXT("nodes"),MakeShared<FJsonObject>());
+				Children.Add(Path,Empty);
+			}
+			return true;
+		}
 		bool Supports(const UClass& Class) const override { return &Class==(Family == EFamily::Animation ? UAnimBlueprint::StaticClass() : Family == EFamily::Widget ? UWidgetBlueprint::StaticClass() : UBlueprint::StaticClass()); }
 		TSharedPtr<IDraftDeclaration> Declare(const FTarget& T,FIssue& I) const override
 		{
@@ -181,9 +278,40 @@ namespace UE::UAI::BlueprintDraft
 		{ return ReadDocuments(Target,Select,Writer,Issue); }
 		bool PrepareEdits(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUniquePtr<IPreparedWrite>& Out,FIssue& Issue) const override
 		{ return PrepareChanges(Target,Edits,Out,Issue); }
+		static void InputGraphs(const FTarget& Target, TFunctionRef<void(const FString&,const FString&)> Visit)
+		{
+			if (!Target.Bindings) return;
+			for (const auto& File : Target.Bindings->Values)
+			{
+				const FObject* Inputs=nullptr;
+				if (File.Value->Type!=EJson::Object || !File.Value->AsObject()->TryGetObjectField(InputSources,Inputs)) continue;
+				for (const auto& P : (*Inputs)->Values) Visit(UaiJson::Name(File.Key),UaiJson::Name(P.Key));
+			}
+		}
+		void RefreshSourcePackages(FTarget& Target) const override
+		{
+			if (Target.Create || !Target.Bindings) return;
+			TSet<FString> Used;
+			InputGraphs(Target,[&](const FString&, const FString& Package) {
+				if (FPackageName::DoesPackageExist(Package)) Used.Add(Package);
+			});
+			for (auto It=Target.SourcePackages.CreateIterator(); It; ++It)
+				if (It.Key()!=Target.Package && !Used.Contains(It.Key())) It.RemoveCurrent();
+			for (const auto& Package : Used) Target.SourcePackages.FindOrAdd(Package);
+		}
 		bool ChangesSince(const FTarget& Target,const FString& Directory,const TSet<FString>& Changed,TArray<FDocumentEdit>& Edits,FIssue& Issue) const override
 		{
-			if (!Changed.Contains(Target.Package)) return true;
+			const bool bExternal=Edits.IsEmpty();
+			if (!Changed.IsEmpty())
+				InputGraphs(Target,[&](const FString& File, const FString& Package) {
+					if (Changed.Contains(Package) && !Edits.ContainsByPredicate([&](const auto& E) { return E.File==File && E.Key.IsEmpty(); }))
+						Edits.Add({File,{}});
+				});
+			// Old animation drafts had no runtime structs in their graph documents.
+			// Refresh once through the same three-way merge as an external package edit.
+			const bool bOldProjection=Family==EFamily::Animation && bExternal && !Target.Create &&
+				Target.Bindings && !IndexedAnimGraphs(Target.Bindings);
+			if (!Changed.Contains(Target.Package) && !bOldProjection) return true;
 			UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
 			auto* BP=OpenBlueprint(Target,Scratch,Issue);
 			if (!BP) return false;
@@ -201,10 +329,10 @@ namespace UE::UAI::BlueprintDraft
 					if (Edit.Key[0]==TEXT("members")) Files.Add(Defaults);
 				}
 			}
-			const bool External=Edits.IsEmpty();
+			const bool External=bExternal;
 			if (Target.Bindings)
 				for (const auto& File : Target.Bindings->Values)
-					if (!Layout.Bindings.Contains(File.Key)) Files.Add(File.Key);
+					if (!Layout.Bindings.Contains(UaiJson::Name(File.Key))) Files.Add(UaiJson::Name(File.Key));
 			for (const auto& File : Layout.Bindings)
 				if (External || !Target.Bindings || !Target.Bindings->HasField(File.Key)) Files.Add(File.Key);
 			if (!Renamed.IsEmpty())
@@ -231,7 +359,64 @@ namespace UE::UAI::BlueprintDraft
 					return IDocumentProvider::Query(Target,Request,Key,Draft,Result,Issue);
 				UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
 				auto* BP=Cast<UWidgetBlueprint>(OpenBlueprint(Target,Scratch,Issue));
-				return BP && WidgetChoices(*BP,Request,Result,Issue);
+				return BP && WidgetChoices(*BP,Request,Result,Issue,Draft);
+			}
+			const FString Want=String(Request,TEXT("want"));
+			FString File=Entry;
+			if (Request.TryGetObjectField(TEXT("at"),At)) (*At)->TryGetStringField(TEXT("file"),File);
+			// A declaration describes the draft format. Discover it even while a member
+			// is incomplete. Only native action menus need a proposed Blueprint.
+			const bool bNativeMenu=Want==TEXT("addable") && (File!=Entry || Key.Num()>=2);
+			if (Family==EFamily::Blueprint && Draft && !Target.DraftDirectory.IsEmpty() && String(Request,TEXT("source"))!=TEXT("ue") &&
+				(bNativeMenu || (File.StartsWith(TEXT("graphs/")) &&
+					(Want==TEXT("rules") || (Key.Num()>=2 && Key[0]==TEXT("nodes"))))))
+			{
+				FTarget Authored;
+				TArray<FDocumentEdit> Edits;
+				if (!ReadDocumentIntents(Target.DraftDirectory,Target.Package,*this,HjsonWorkspace::GetDraftServices(),Authored,Edits,Issue)) return false;
+				if (!Edits.IsEmpty())
+				{
+					TUniquePtr<IPreparedWrite> NeverCommit;
+					bool Inspected=false;
+					FIssue QueryIssue;
+					const auto InspectMenu=[&](UBlueprint& Proposed,const TMap<const UEdGraphNode*,FString>& Keys)
+						{
+							FTarget View=Authored;
+							auto Ids=View.Bindings ? MakeShared<FJsonObject>(*View.Bindings) : MakeShared<FJsonObject>();
+							const FLayout Layout(Proposed,Authored);
+							for (const auto& G:Layout.GraphFiles)
+							{
+								const FObject* Prior=nullptr;
+								auto Members=Ids->TryGetObjectField(G.Key,Prior) ? MakeShared<FJsonObject>(**Prior) : MakeShared<FJsonObject>();
+								for (const UEdGraphNode* Node:G.Value->Nodes)
+									if (const auto* Alias=Keys.Find(Node)) Members->SetStringField(*Alias,Node->NodeGuid.ToString());
+								Ids->SetObjectField(G.Key,Members);
+							}
+							View.Bindings=Ids;
+							Inspected=Find(View,Request,Key,Draft,Result,QueryIssue,&Proposed);
+						};
+					if (!PrepareChanges(Authored,Edits,NeverCommit,Issue,InspectMenu))
+					{
+						// A failed node selection must not block the palette needed to
+						// correct it. Keep draft declarations and components. Pin menus
+						// still require the proposed nodes and their actual types.
+						const bool GraphMenu = bNativeMenu &&
+							((File.StartsWith(TEXT("graphs/")) && (Key.IsEmpty() || Key==TArray<FString>{TEXT("nodes")})) ||
+							 (File==Entry && Key.Num()==2 && Key[0]==TEXT("graphs")));
+						const bool SelectionFailed = Issue.Code==TEXT("blueprint_action_candidate_not_found") ||
+							(Issue.Code==TEXT("candidate_ambiguous") && Issue.File.StartsWith(TEXT("graphs/")));
+						if (!GraphMenu || !SelectionFailed || Inspected) return false;
+						if (!Edits.RemoveAll([](const FDocumentEdit& Edit){return Edit.File.StartsWith(TEXT("graphs/"));})) return false;
+						Issue=FIssue{};
+						QueryIssue=FIssue{};
+						Result.Reset();
+						if (Edits.IsEmpty()) return Find(Target,Request,Key,Draft,Result,Issue);
+						if (!PrepareChanges(Authored,Edits,NeverCommit,Issue,InspectMenu)) return false;
+					}
+					if (Inspected) return true;
+					if (!QueryIssue.Code.IsEmpty()) { Issue=MoveTemp(QueryIssue); return false; }
+					return Error(Issue,TEXT("blueprint_context_unavailable"),TEXT("The proposed graph did not produce an inspectable context."));
+				}
 			}
 			return Find(Target,Request,Key,Draft,Result,Issue);
 		}

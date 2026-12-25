@@ -1,4 +1,5 @@
 #include "Domains/SmartObject/Authoring/UeAgentSmartObjectDocument.h"
+#include "UeAgentJsonFields.h"
 #include "Misc/ScopeExit.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -61,7 +62,7 @@
 #include "Engine/World.h"
 #include "Factories/Factory.h"
 #include "GameFramework/Actor.h"
-#include "InstancedStruct.h"
+#include "StructUtils/InstancedStruct.h"
 #include "Misc/DateTime.h"
 #include "Misc/Guid.h"
 #include "Misc/PackageName.h"
@@ -1527,16 +1528,17 @@ namespace UE::UAI::Composition::GraphCompound
 				const auto Items = Document->AsObject()->GetObjectField(TEXT("items"));
 				for (const auto& Pair : Items->Values)
 				{
+					const FString& PairName = UaiJson::Name(Pair.Key);
 					if (Pair.Value->AsObject()->GetStringField(TEXT("kind")) != TEXT("slot")) continue;
 					const TSharedPtr<FJsonObject>* Behavior = nullptr;
-					const FString BehaviorId = TEXT("behavior:") + Pair.Key + TEXT(":0");
+					const FString BehaviorId = TEXT("behavior:") + PairName + TEXT(":0");
 					const auto ValueObject = MakeShared<FJsonObject>();
 					ValueObject->SetStringField(TEXT("behavior_type_ref"), Items->TryGetObjectField(BehaviorId, Behavior)
 						&& !(*Behavior)->GetStringField(TEXT("class_path")).IsEmpty() ? (*Behavior)->GetStringField(TEXT("class_path")) : TEXT("none"));
 					ValueObject->SetStringField(TEXT("data_type_ref"), FSmartObjectSlotDefinition::StaticStruct()->GetPathName());
 					FUeAgentCanonicalValuePtr Value;
 					if (!TryCanonicalObject(ValueObject, Resources, Value, OutError)) return false;
-					OutValues.Add({TEXT("item:slot:") + Pair.Key, Value, true});
+					OutValues.Add({TEXT("item:slot:") + PairName, Value, true});
 				}
 			}
 			else if (IsPcgComponentMutationProfile(Profile))

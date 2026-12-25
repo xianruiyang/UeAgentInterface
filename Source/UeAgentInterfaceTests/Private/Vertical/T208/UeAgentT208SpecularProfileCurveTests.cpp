@@ -1,4 +1,5 @@
 #include "Misc/AutomationTest.h"
+#include "UeAgentJsonFields.h"
 #include "Engine/SpecularProfile.h"
 #include "Curves/CurveLinearColor.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -24,7 +25,7 @@ TSharedPtr<FJsonObject> FindSpecularCurve(const TSharedPtr<FJsonValue>& Value, c
 	if (Value->Type != EJson::Object) return nullptr;
 	for (const auto& Field : Value->AsObject()->Values)
 	{
-		if (Field.Key == Name && Field.Value->Type == EJson::Object)
+		if (UaiJson::Name(Field.Key) == Name && Field.Value->Type == EJson::Object)
 		{
 			const auto Object = Field.Value->AsObject();
 			if (Object->HasField(TEXT("curve_kind"))) return Object;

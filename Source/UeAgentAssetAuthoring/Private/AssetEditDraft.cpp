@@ -1,4 +1,7 @@
 #include "AssetEditDraft.h"
+#include "UObject/PackageFileSummary.h"
+#include "Runtime/Launch/Resources/Version.h"
+#include "UeAgentJsonFields.h"
 #include "AssetEditMerge.h"
 #include "UeAgentPublicationRename.h"
 
@@ -52,9 +55,15 @@ namespace UE::UAI::AssetEdit
 				// Compact Binary requires a nonempty field name. Escape just that case and
 				// original keys that already begin with the escape character.
 				FString Escaped;
-				const FString& Name = Member.Key.IsEmpty() || Member.Key[0] == TEXT('!') ?
-					(Escaped=TEXT("!") + Member.Key) : Member.Key;
-				const FTCHARToUTF8 Utf8(*Name, Name.Len());
+				FStringView Name(*Member.Key, Member.Key.Len());
+				if (Name.IsEmpty() || Name[0] == TEXT('!'))
+				{
+					Escaped.Reserve(Name.Len() + 1);
+					Escaped.AppendChar(TEXT('!'));
+					Escaped.Append(Name);
+					Name = Escaped;
+				}
+				const FTCHARToUTF8 Utf8(Name.GetData(), Name.Len());
 				Writer.SetName(FUtf8StringView(reinterpret_cast<const UTF8CHAR*>(Utf8.Get()), Utf8.Length()));
 				WriteValue(Writer, *Member.Value);
 			}
@@ -132,6 +141,12 @@ namespace UE::UAI::AssetEdit
 			FCbWriter Writer;
 			Writer.BeginObject();
 			Writer.AddInteger(UTF8TEXT("format"), 2);
+			Writer.AddInteger(UTF8TEXT("engine"), ENGINE_MAJOR_VERSION * 100 + ENGINE_MINOR_VERSION);
+			if (Observation.FieldContracts && !Observation.FieldContracts->Values.IsEmpty())
+			{
+				Writer.SetName(UTF8TEXT("fields"));
+				WriteObject(Writer,*Observation.FieldContracts);
+			}
 			Writer.AddString(UTF8TEXT("package"), FStringView(Draft.Target.Package));
 			Writer.AddString(UTF8TEXT("provider"), FStringView(Draft.Provider));
 			if (!Draft.Target.ProfileId.IsEmpty()) Writer.AddString(UTF8TEXT("profile"), FStringView(Draft.Target.ProfileId));
@@ -193,23 +208,56 @@ namespace UE::UAI::AssetEdit
 		return DraftRoot() / Package.RightChop(1);
 	}
 
+	bool TryResolveDraftPath(const FString& Input, FString& Full)
+	{
+		if (Input.IsEmpty()) return false;
+		// The client and the editor can have different working directories.
+		// Only draft paths below this project's workspace are filesystem addresses.
+		FString Path = FPaths::ConvertRelativePathToFull(FPaths::IsRelative(Input) ? FPaths::ProjectDir() / Input : Input);
+		FPaths::NormalizeDirectoryName(Path);
+		if (!FPaths::CollapseRelativeDirectories(Path) || !FPaths::IsUnderDirectory(Path, DraftRoot())) return false;
+		Full = MoveTemp(Path);
+		return true;
+	}
+
+	void RememberDraftEntry(const FString& Directory, const TCHAR* ShardedEntry)
+	{
+		// Cross-process local SDK reads need just the entry name, never the
+		// baseline or the list of documents. A selected file is not the entry.
+		const FString Path = Directory / TEXT(".uai/entry.bin");
+		const FTCHARToUTF8 Utf8(ShardedEntry ? ShardedEntry : PropertyFile);
+		TArray<uint8> Entry;
+		Entry.Add(1);
+		Entry.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
+		TArray<uint8> Previous;
+		if (IFileManager::Get().FileSize(*Path) == Entry.Num() &&
+			FFileHelper::LoadFileToArray(Previous, *Path) && Previous == Entry) return;
+		if (!FFileHelper::SaveArrayToFile(Entry, *Path))
+			UE_LOG(LogTemp, Warning, TEXT("Could not cache draft entry for %s. Use asset.open's explicit file."), *Directory);
+	}
+
 	TArray<uint8> NativeMemberProof(const FString& Package)
 	{
 		TArray<uint8> Bytes;
 		const UPackage* P = FindPackage(nullptr,*Package);
 		if (!P || P->IsDirty()) return Bytes;
-		const auto SavedHash = P->GetSavedHash();
+		// With native staged saves the resident package can retain its previous
+		// hash until reload. Use the persisted header for both sides of the
+		// cross-session comparison. Only owned collections need this witness.
+		FString Filename;
+		if (!FPackageName::DoesPackageExist(Package,&Filename)) return Bytes;
+		TUniquePtr<FArchive> File(IFileManager::Get().CreateFileReader(*Filename));
+		if (!File) return Bytes;
+		FPackageFileSummary Header;
+		*File << Header;
+		if (File->IsError()) return Bytes;
+		const auto SavedHash=Header.GetSavedHash();
 		if (!SavedHash.IsZero())
 		{
 			Bytes.Append(SavedHash.GetBytes(),sizeof(SavedHash.GetBytes()));
 			return Bytes;
 		}
-		// Some editor assets have no saved hash. Only identity-bearing reflected
-		// collections require an on-disk witness when a workspace crosses sessions.
-		FString Filename;
-		if (!FPackageName::DoesPackageExist(Package,&Filename)) return Bytes;
-		TUniquePtr<FArchive> File(IFileManager::Get().CreateFileReader(*Filename));
-		if (!File) return Bytes;
+		File->Seek(0);
 		FBlake3 Hasher;
 		TArray<uint8> Chunk; Chunk.SetNumUninitialized(64 * 1024);
 		for (int64 Left = File->TotalSize(); Left > 0; )
@@ -227,10 +275,8 @@ namespace UE::UAI::AssetEdit
 
 	bool ReadDraft(const FString& Directory, FDraft& Draft, const IDraftServices& Services, FIssue& Issue, bool bRecover)
 	{
-		FString Full = FPaths::ConvertRelativePathToFull(Directory);
-		FPaths::NormalizeDirectoryName(Full);
-		FPaths::CollapseRelativeDirectories(Full);
-		if (!FPaths::IsUnderDirectory(Full, DraftRoot()))
+		FString Full;
+		if (!TryResolveDraftPath(Directory, Full))
 			return FileIssue(Issue, TEXT("draft_not_found"), TEXT("Choose a directory returned by asset.open."));
 		if (bRecover)
 		{
@@ -270,7 +316,11 @@ namespace UE::UAI::AssetEdit
 		if (MemberProof.GetSize() > 0 && MemberProof.GetSize() <= 32)
 			Draft.NativeMemberProof.Append(static_cast<const uint8*>(MemberProof.GetData()),static_cast<int32>(MemberProof.GetSize()));
 		Draft.Baseline = Opened->AsObject();
+		Draft.bEngineChanged=Root[UTF8TEXT("engine")].AsInt32()!=ENGINE_MAJOR_VERSION*100+ENGINE_MINOR_VERSION;
+		auto Contracts=ReadValue(Root[UTF8TEXT("fields")]);
+		if (Contracts && Contracts->Type==EJson::Object) Draft.FieldContracts=Contracts->AsObject();
 		Draft.Directory = MoveTemp(Full);
+		Draft.Target.DraftDirectory=Draft.Directory;
 		Draft.BaselineBytes = MoveTemp(Bytes);
 		if (IFileManager::Get().FileExists(*(Draft.Directory / SavedFile)))
 		{
@@ -298,12 +348,11 @@ namespace UE::UAI::AssetEdit
 
 	bool ResolveDocumentPath(const FString& Input,FString& Directory,FString& File,FIssue& Issue)
 	{
-		Directory=Input;
-		if (!IFileManager::Get().FileExists(*Input)) return true;
-		FString Full=FPaths::ConvertRelativePathToFull(Input);
-		FPaths::NormalizeFilename(Full);
-		FPaths::CollapseRelativeDirectories(Full);
-		if (FPaths::IsRelative(Input) || !FPaths::GetExtension(Full).Equals(TEXT("hjson"),ESearchCase::IgnoreCase))
+		FString Full;
+		if (!TryResolveDraftPath(Input, Full))
+			return FileIssue(Issue, TEXT("draft_not_found"), TEXT("Choose an open draft in this project's tmp/uai-drafts, or its HJSON document."));
+		if (!IFileManager::Get().FileExists(*Full)) { Directory=MoveTemp(Full); return true; }
+		if (!FPaths::GetExtension(Full).Equals(TEXT("hjson"),ESearchCase::IgnoreCase))
 			return FileIssue(Issue,TEXT("draft_file_required"),TEXT("Select an editable HJSON file in the opened draft."));
 		Directory=FPaths::GetPath(Full);
 		while (FPaths::IsUnderDirectory(Directory,DraftRoot()))
@@ -356,11 +405,12 @@ namespace UE::UAI::AssetEdit
 	}
 
 	bool ReadDocument(const FDraft& Draft, const FString& File, const IDraftServices& Codec,
-		TSharedPtr<FJsonObject>& Content, FIssue& Issue, TSharedPtr<FJsonObject>* OutOpened)
+		TSharedPtr<FJsonObject>& Content, FIssue& Issue, TSharedPtr<FJsonObject>* OutOpened, TArray<uint8>* CompactIfClean)
 	{
 		// Read-only lookup. Reuse the opening values only for a verified clean file.
 		// Never alias an editable document with its three-way merge baseline.
 		if (OutOpened) OutOpened->Reset();
+		if (CompactIfClean) CompactIfClean->Reset();
 		const auto* Accepted = Draft.DocumentHashes.Find(File);
 		if (Accepted || OutOpened)
 		{
@@ -376,9 +426,11 @@ namespace UE::UAI::AssetEdit
 			TArray<uint8> Machine;
 			TSharedPtr<FJsonObject> Opened;
 			FIssue ReadIssue;
-			if (ReadOpeningValues(Draft, File, Machine, Opened, ReadIssue))
+			const bool bCompact = CompactIfClean && !ChangedBytes;
+			if (ReadOpeningValues(Draft, File, Machine, Opened, ReadIssue, bCompact))
 			{
-				if (!ChangedBytes) Content = Opened;
+				if (bCompact) *CompactIfClean = MoveTemp(Machine);
+				else if (!ChangedBytes) Content = Opened;
 				else *OutOpened = Opened;
 				return true;
 			}
@@ -574,7 +626,7 @@ bool RecordNativeSave(FDraft& Draft, const TSharedRef<FJsonObject>& Intent, cons
 			for (const auto& F : (*Files)->Values)
 			{
 				TSharedPtr<FJsonObject> Identities;
-				if (!ReadShardBindings(Draft,F.Key,Identities,Issue)) return false;
+				if (!ReadShardBindings(Draft,UaiJson::Name(F.Key),Identities,Issue)) return false;
 				if (Identities) Aggregate->SetObjectField(F.Key,Identities);
 			}
 			Draft.Target.Bindings=Aggregate;
@@ -643,7 +695,7 @@ bool RecordNativeSave(FDraft& Draft, const TSharedRef<FJsonObject>& Intent, cons
 			{
 				const auto It=Members.CreateConstIterator();
 				if (!It.Value()) return false;
-				const FString& Name=It.Key();
+				const auto& Name=It.Key();
 				const FTCHARToUTF8 Utf8(*Name,Name.Len());
 				bool Found=false;
 				for (auto Child : Field.AsObjectView())
@@ -662,7 +714,7 @@ bool RecordNativeSave(FDraft& Draft, const TSharedRef<FJsonObject>& Intent, cons
 			{
 				FString Key(Child.GetName());
 				if (Key.StartsWith(TEXT("!"))) Key.RightChopInline(1);
-				const auto* Value=Members.Find(Key);
+				const auto* Value=Members.FindByHash(GetTypeHash(FStringView(Key)),FStringView(Key));
 				if (!Value || !*Value || Seen.Contains(Value) || !MatchesOpening(Child,**Value,Parts)) return false;
 				Seen.Add(Value);
 			}
@@ -722,27 +774,28 @@ bool RecordNativeSave(FDraft& Draft, const TSharedRef<FJsonObject>& Intent, cons
 			return FileIssue(Issue,TEXT("baseline_invalid"),TEXT("The draft's document index is missing."));
 		for (const auto& File : (*Files)->Values)
 		{
-			if (Selected && !Selected->Contains(File.Key)) continue;
+			const FString& FileName = UaiJson::Name(File.Key);
+			if (Selected && !Selected->Contains(FileName)) continue;
 			TOptional<TArray<uint8>> SourceBytes;
-			const auto Accepted = Selected ? FIoHash{} : Draft.DocumentHashes.FindRef(File.Key);
+			const auto Accepted = Selected ? FIoHash{} : Draft.DocumentHashes.FindRef(FileName);
 			FIoHash Actual;
-			if (!Services.ReadCandidate(Draft.Directory,File.Key,Accepted,SourceBytes,Issue,&Actual)) return false;
+			if (!Services.ReadCandidate(Draft.Directory,FileName,Accepted,SourceBytes,Issue,&Actual)) return false;
 			if (!SourceBytes) continue;
-			Issue.File = File.Key;
+			Issue.File = FileName;
 			FEditedDocument Doc;
 			Doc.AuthorBytes = MoveTemp(SourceBytes.GetValue());
 			Doc.bCleanBytes=bObserveClean && Selected && !Draft.SavedIntent && !Actual.IsZero() &&
-				Draft.DocumentHashes.FindRef(File.Key)==Actual;
-			if (!Doc.bCleanBytes && !DecodeEditedDocument(Doc,File.Key,Services,Issue)) return false;
-			if (!ReadOpeningValues(Draft, File.Key, Doc.MachineBytes, Doc.Opened, Issue,Doc.bCleanBytes)) return false;
+				Draft.DocumentHashes.FindRef(FileName)==Actual;
+			if (!Doc.bCleanBytes && !DecodeEditedDocument(Doc,FileName,Services,Issue)) return false;
+			if (!ReadOpeningValues(Draft, FileName, Doc.MachineBytes, Doc.Opened, Issue,Doc.bCleanBytes)) return false;
 			const FCbObjectView Record(Doc.MachineBytes.GetData());
 			if (Draft.Target.Bindings)
 			{
-				if (!ReadShardBindings(Draft,File.Key,Doc.Bindings,Issue)) return false;
+				if (!ReadShardBindings(Draft,FileName,Doc.Bindings,Issue)) return false;
 			}
 			else if (const auto Bindings = ReadValue(Record[UTF8TEXT("bindings")]); Bindings && Bindings->Type == EJson::Object)
 				Doc.Bindings = Bindings->AsObject();
-			Documents.Add(File.Key,MoveTemp(Doc));
+			Documents.Add(FileName,MoveTemp(Doc));
 		}
 		if (!Draft.Target.Bindings && !Selected && Documents.Num()==(*Files)->Values.Num())
 		{
@@ -799,7 +852,7 @@ bool RefreshEditedDocuments(FDraft& Draft, TMap<FString,FEditedDocument>& Docume
 				TArray<uint8> Bytes;
 				Bytes.Append(reinterpret_cast<const uint8*>(Utf8.Get()),Utf8.Length());
 				if (!bPending) Draft.DocumentHashes.Add(Pair.Key,FIoHash::HashBuffer(Bytes.GetData(),Bytes.Num()));
-				Changes.Add({Pair.Key,Doc.bNew ? TOptional<TArray<uint8>>{} : TOptional<TArray<uint8>>(MoveTemp(Doc.AuthorBytes)),MoveTemp(Bytes)});
+				Changes.Add({Pair.Key,Doc.bNew && Doc.AuthorBytes.IsEmpty() ? TOptional<TArray<uint8>>{} : TOptional<TArray<uint8>>(MoveTemp(Doc.AuthorBytes)),MoveTemp(Bytes)});
 			}
 			else if (!bPending) Draft.DocumentHashes.Add(Pair.Key,FIoHash::HashBuffer(Doc.AuthorBytes.GetData(),Doc.AuthorBytes.Num()));
 			if (bPending) Draft.DocumentHashes.Remove(Pair.Key);
@@ -954,18 +1007,19 @@ bool RefreshEditedDocuments(FDraft& Draft, TMap<FString,FEditedDocument>& Docume
 			TArray<FFileChange> Changes;
 			for (const auto& Pair:Writer.Files->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				TArray<uint8> Machine;
-				const FString Path=MachineDocument(Pair.Key);
-				if (Pair.Key==PropertyFile)
+				const FString Path=MachineDocument(PairName);
+				if (PairName==PropertyFile)
 				{
-					if (!EncodeShard(*PreviousProperties,nullptr,Machine)) return FileIssue(Issue,TEXT("draft_write_failed"),Pair.Key);
+					if (!EncodeShard(*PreviousProperties,nullptr,Machine)) return FileIssue(Issue,TEXT("draft_write_failed"),PairName);
 				}
 				else
 				{
 					TArray<uint8> Author;
-					if (!FFileHelper::LoadFileToArray(Author,*(Stage/Pair.Key)) || !FFileHelper::LoadFileToArray(Machine,*(Stage/Path)))
-						return FileIssue(Issue,TEXT("draft_write_failed"),Pair.Key);
-					Changes.Add({Pair.Key,{},MoveTemp(Author)});
+					if (!FFileHelper::LoadFileToArray(Author,*(Stage/PairName)) || !FFileHelper::LoadFileToArray(Machine,*(Stage/Path)))
+						return FileIssue(Issue,TEXT("draft_write_failed"),PairName);
+					Changes.Add({PairName,{},MoveTemp(Author)});
 				}
 				Changes.Add({Path,{},MoveTemp(Machine)});
 			}

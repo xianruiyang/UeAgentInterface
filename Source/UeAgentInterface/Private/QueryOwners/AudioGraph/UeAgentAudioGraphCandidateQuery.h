@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "Misc/EngineVersionComparison.h"
 
 #include "CoreMinimal.h"
 
@@ -12,6 +13,11 @@ namespace Metasound::Editor { class ISchemaQueryResult; }
 
 namespace UE::UAI::QueryOwners::AudioGraph
 {
+	#if UE_VERSION_OLDER_THAN(5, 9, 0)
+	using FMetaSoundDeclaration = Metasound::Editor::ISchemaQueryResult;
+#else
+	struct FMetaSoundDeclaration;
+#endif
 	struct UEAGENTINTERFACE_API FAudioGraphCandidate
 	{
 		/** Server-side identity authority for native MetaSound candidates. */
@@ -22,7 +28,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 		/** Server-only native MetaSound/SoundCue class selector. Never serialize on the model surface. */
 		FString NativeClassName;
 		/** Native lazy load/registration owner; retained only on the server. */
-		TSharedPtr<Metasound::Editor::ISchemaQueryResult> NativeQueryResult;
+		TSharedPtr<FMetaSoundDeclaration> NativeQueryResult;
 		FString Name;
 		FString Label;
 		FString Kind;

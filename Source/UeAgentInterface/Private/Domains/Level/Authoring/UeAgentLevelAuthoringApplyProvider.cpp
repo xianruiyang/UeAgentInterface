@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Domains/Level/Authoring/UeAgentLevelAuthoringApplyProvider.h"
+#include "UeAgentJsonFields.h"
 #include "UObject/LazyObjectPtr.h"
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingSolid.h"
 
@@ -47,6 +48,7 @@
 #include "EditorLevelUtils.h"
 #include "FileHelpers.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/Volume.h"
 #include "GameFramework/WorldSettings.h"
 #include "Misc/PackageName.h"
 #include "Misc/ScopeExit.h"
@@ -919,7 +921,8 @@ public:
       // Load and checkpoint each existing destination map before any relation
       // or Actor mutation. Post-apply inventory growth cannot supply its before-image.
       for (const auto& Pair : Topology.GetDesired()->GetObjectField(TEXT("streaming_levels"))->Values) {
-        UWorld* Map = LoadObject<UWorld>(nullptr, *(Pair.Key + TEXT(".") + FPackageName::GetShortName(Pair.Key)));
+        const FString& PairName = UaiJson::Name(Pair.Key);
+        UWorld* Map = LoadObject<UWorld>(nullptr, *(PairName + TEXT(".") + FPackageName::GetShortName(PairName)));
         if (Map) Persistent->TrackLevel(Map->PersistentLevel);
       }
     }
@@ -1191,6 +1194,8 @@ public:
 	          return false;
 	        }
 	      } else {
+	        // The scratch spawn has already composed the template root transform.
+	        Params.TransformScaleMethod = ESpawnActorScaleMethod::OverrideRootScale;
 	        Actual = World->SpawnActor<AActor>(Proposed->GetClass(),
 	                                           Proposed->GetActorTransform(), Params);
 	      }
@@ -1200,6 +1205,15 @@ public:
         Error.ProposedValue = MakeShared<FJsonValueString>(Proposed->GetClass()->GetPathName());
         SetFailure(OutFailure, MoveTemp(Error));
         return false;
+      }
+      if (Operation == EOperation::Create && !PlaceableCandidate.bPresent) {
+        if (AVolume* Volume = Cast<AVolume>(Actual);
+            Volume && !UUeAgentBrushBuilderActorFactory::InitializeClassVolume(*Volume)) {
+          SetFailure(OutFailure, StatePresenceFailure(TEXT("level_volume_brush_creation_failed"),
+              TEXT("Unreal could not initialize the new volume's native brush geometry."),
+              TEXT("brush_geometry_created"), false, true));
+          return false;
+        }
       }
       const FString ManagedId = Identity.GetSelector(TEXT("managed_id"));
       if (!ManagedId.IsEmpty())
@@ -2320,9 +2334,6 @@ private:
       SetFailure(OutFailure, MoveTemp(Error));
       return false;
     }
-    if (Proposed && Operation != EOperation::Remove) {
-      ScratchWorld->RegisterPreparedActor(Identity.CanonicalKey, *Proposed);
-    }
     TOptional<FString> Label;
     TOptional<FString> Folder;
     TOptional<FTransformPatch> Transform;
@@ -2333,7 +2344,17 @@ private:
       SetFailure(OutFailure, MoveTemp(Error));
       return false;
     }
-    if (Proposed && Operation != EOperation::Remove) ApplyActorTags(*Proposed, Tags);
+    const FTransform BaseTransform = Operation == EOperation::Create && Proposed
+        ? Proposed->GetActorTransform() : Template->GetActorTransform();
+    if (Proposed && Operation != EOperation::Remove) {
+      // A later component edit may reuse this actor's native root. The root's
+      // starting transform must include the actor placement, even if that edit
+      // only sets a property and supplies no component attachment transform.
+      if (Operation == EOperation::Create || Operation == EOperation::Clone)
+        ApplyActorExtension(*Proposed, {}, {}, Transform);
+      ApplyActorTags(*Proposed, Tags);
+      ScratchWorld->RegisterPreparedActor(Identity.CanonicalKey, *Proposed);
+    }
     if (!ParseActorAttachmentExtension(Request.Input->ProviderExtension,
                                        Attachment, Error)) {
       SetFailure(OutFailure, MoveTemp(Error));
@@ -2357,7 +2378,8 @@ private:
     OutState = MakeUnique<FActorLifecycleState>(
         World, ScratchWorld, Operation, MoveTemp(Identity), Existing, Proposed,
         BaseLabel, GetActorFolderPathText(*Template),
-        Template->GetActorTransform(), MoveTemp(Label), MoveTemp(Folder),
+        BaseTransform,
+        MoveTemp(Label), MoveTemp(Folder),
 	        MoveTemp(Transform), MoveTemp(Tags), MoveTemp(Attachment),
 	        MoveTemp(PlaceableCandidate), bPreserveDataLayerPreview);
     if (Persistent.IsValid() && Existing) Persistent->TrackLevel(Existing->GetLevel());
@@ -2531,7 +2553,8 @@ private:
       }
       const bool bReuseMatchingComponent =
           Operation == EOperation::Update ||
-          RequestedOperation == EOperation::Upsert;
+          RequestedOperation == EOperation::Upsert ||
+          bAdoptMatchingComponentFromSpawnedOwner;
       if (!ScratchOwner->IsA(Template->GetClass()->ClassWithin)) {
         SetFailure(OutFailure, LevelFailure(TEXT("level_component_owner_class_incompatible"),
             TEXT("The component class requires a different native outer class."), TEXT("component_class"),

@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneMarkerGroups.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Input/UeAgentBoneGoalRelation.h"
 
 namespace UE::UAI::BoneAuthoring::Source
@@ -10,7 +11,7 @@ bool ReadMarkerGroups(FSourceValidator& V, const FNode& Binding, const FWindow& 
 	if (!V.Map(Map)) return false;
 	auto Names = [](const FNode& Node) {
 		TArray<FString> Result;
-		if (auto Object = Node.Object()) Object->Values.GetKeys(Result);
+		if (auto Object = Node.Object()) UaiJson::GetKeys(Object->Values, Result);
 		Result.Sort();
 		return Result;
 	};

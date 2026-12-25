@@ -1,10 +1,14 @@
 #include "Domains/Rigging/Authoring/UeAgentRigVMNodeAuthoring.h"
+#include "Domains/Rigging/UeAgentControlRigAssetAccess.h"
+#include "Misc/EngineVersionComparison.h"
+#include "Domains/Rigging/UeAgentRigNativeAccess.h"
+#include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 
 #include "BlueprintNodeSpawner.h"
-#include "ControlRigBlueprint.h"
+#include "Compatibility/UeAgentControlRigBlueprint.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringAssetIdentity.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
@@ -36,19 +40,30 @@ namespace UeAgentRigVMNodeAuthoring
 		struct FNodeFamily
 		{
 			const TCHAR* Type;
+			#if UE_VERSION_OLDER_THAN(5, 9, 0)
 			UClass* Spawner;
+#endif
 			UClass* Node;
 		};
 
 		TConstArrayView<FNodeFamily> Families()
 		{
 			static const FNodeFamily Items[] = {
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 				{TEXT("unit"), URigVMEdGraphUnitNodeSpawner::StaticClass(), URigVMUnitNode::StaticClass()},
 				{TEXT("variable"), URigVMEdGraphVariableNodeSpawner::StaticClass(), URigVMVariableNode::StaticClass()},
 				{TEXT("enum"), URigVMEdGraphEnumNodeSpawner::StaticClass(), URigVMEnumNode::StaticClass()},
 				{TEXT("function_reference"), URigVMEdGraphFunctionRefNodeSpawner::StaticClass(), URigVMFunctionReferenceNode::StaticClass()},
 				{TEXT("invoke_entry"), URigVMEdGraphInvokeEntryNodeSpawner::StaticClass(), URigVMInvokeEntryNode::StaticClass()},
 				{TEXT("template"), URigVMEdGraphTemplateNodeSpawner::StaticClass(), URigVMTemplateNode::StaticClass()},
+#else
+				{TEXT("unit"), URigVMUnitNode::StaticClass()},
+				{TEXT("variable"), URigVMVariableNode::StaticClass()},
+				{TEXT("enum"), URigVMEnumNode::StaticClass()},
+				{TEXT("function_reference"), URigVMFunctionReferenceNode::StaticClass()},
+				{TEXT("invoke_entry"), URigVMInvokeEntryNode::StaticClass()},
+				{TEXT("template"), URigVMTemplateNode::StaticClass()},
+#endif
 			};
 			return Items;
 		}
@@ -97,14 +112,24 @@ namespace UeAgentRigVMNodeAuthoring
 		}
 	}
 
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
 	FString GetSupportedNodeType(const UBlueprintNodeSpawner& Spawner)
 	{
 		for (const auto& Family : Families())
 			if (Spawner.IsA(Family.Spawner)) return Family.Type;
 		return FString();
 	}
+#else
+	bool IsPersistableForm(const FString& Form)
+	{
+		for (const auto& Family : Families())
+			if (Form == Family.Type) return true;
+		return false;
+	}
+#endif
 
-	bool CaptureDefinition(const UControlRigBlueprint& Blueprint, const URigVMNode& Node, FJsonObject& OutDefinition)
+	template <typename TRig>
+	bool CaptureDefinitionImpl(const TRig& Blueprint, const URigVMNode& Node, FJsonObject& OutDefinition)
 	{
 		const FNodeFamily* Family = nullptr;
 		for (const auto& Item : Families())
@@ -133,8 +158,8 @@ namespace UeAgentRigVMNodeAuthoring
 			const FString LibraryAsset = Identifier.GetNodeSoftPath().GetAssetPathString();
 			const bool bSelf = LibraryAsset == Blueprint.GetPathName()
 				|| LibraryAsset == UeAgentAuthoringAssetIdentity::ToObjectPath(
-					UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint));
-			OutDefinition.SetStringField(TEXT("function_host"), bSelf ? TEXT("self") : Identifier.HostObject.ToString());
+					UeAgentRigAccess::Path(Blueprint));
+			OutDefinition.SetStringField(TEXT("function_host"), bSelf ? TEXT("self") : UeAgentRigAccess::HostPath(Identifier).ToString());
 			OutDefinition.SetStringField(TEXT("function_name"), Function->GetReferencedFunctionHeader().Name.ToString());
 			const auto Variables = MakeShared<FJsonObject>();
 			for (const auto& Mapping : Function->GetVariableMap())
@@ -162,6 +187,17 @@ namespace UeAgentRigVMNodeAuthoring
 		}
 		return true;
 	}
+
+	bool CaptureDefinition(const UControlRigBlueprint& Blueprint, const URigVMNode& Node, FJsonObject& OutDefinition)
+	{
+		return CaptureDefinitionImpl(Blueprint, Node, OutDefinition);
+	}
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	bool CaptureDefinition(const UControlRigEditorAsset& Blueprint, const URigVMNode& Node, FJsonObject& OutDefinition)
+	{
+		return CaptureDefinitionImpl(Blueprint, Node, OutDefinition);
+	}
+#endif
 
 	bool IsAuthorableDefaultPin(const URigVMPin& Pin)
 	{
@@ -229,7 +265,7 @@ namespace UeAgentRigVMNodeAuthoring
 		const TSharedPtr<FJsonObject>* Defaults = nullptr;
 		if (Definition.TryGetObjectField(TEXT("pin_defaults"), Defaults))
 			for (const auto& Pair : (*Defaults)->Values)
-				AddEdit(Pair.Key, Pair.Value, TEXT("/pin_defaults") + FieldPointer(Pair.Key));
+				AddEdit(UaiJson::Name(Pair.Key), Pair.Value, TEXT("/pin_defaults") + FieldPointer(UaiJson::Name(Pair.Key)));
 		else if (Definition.HasField(TEXT("pin_defaults")))
 		{
 			Issues.Add(InputFailure(Definition, TEXT("json_field_type_mismatch"),
@@ -258,7 +294,8 @@ namespace UeAgentRigVMNodeAuthoring
 		return bValid;
 	}
 
-	URigVMNode* CreateNode(UControlRigBlueprint& Blueprint, URigVMController& Controller,
+	template <typename TRig>
+	URigVMNode* CreateNodeImpl(TRig& Blueprint, URigVMController& Controller,
 		const FJsonObject& Definition, const FString& Name, const FVector2D& Position, UE::UAI::Contract::FDiagnostic& OutError)
 	{
 		OutError.Reset();
@@ -315,9 +352,10 @@ namespace UeAgentRigVMNodeAuthoring
 			if (Node && Definition.TryGetObjectField(TEXT("resolved_types"), Types))
 				for (const auto& Pair : (*Types)->Values)
 				{
+					const FString& PairName = UaiJson::Name(Pair.Key);
 					const auto Value = Pair.Value && Pair.Value->Type == EJson::Object ? Pair.Value->AsObject() : nullptr;
 					FString CPPType, ObjectPath;
-					const FString TypePointer = TEXT("/resolved_types") + FieldPointer(Pair.Key);
+					const FString TypePointer = TEXT("/resolved_types") + FieldPointer(PairName);
 					if (!Value) {
 						OutError = InputFailure(Definition, TEXT("rigvm_template_type_resolution_failed"),
 							TEXT("A resolved pin type must be an object."), TypePointer, Pair.Value,
@@ -331,7 +369,7 @@ namespace UeAgentRigVMNodeAuthoring
 						return nullptr;
 					}
 					Value->TryGetStringField(TEXT("cpp_type_object_path"), ObjectPath);
-					auto* Pin = Node->FindPin(Pair.Key);
+					auto* Pin = Node->FindPin(PairName);
 					if (!Pin || ((Pin->GetCPPType() != CPPType
 						|| (Pin->GetCPPTypeObject() ? Pin->GetCPPTypeObject()->GetPathName() : FString()) != ObjectPath)
 						&& !Controller.ResolveWildCardPin(Pin->GetPinPath(), CPPType, FName(*ObjectPath), false, false)))
@@ -349,7 +387,7 @@ namespace UeAgentRigVMNodeAuthoring
 						OutError = NativeFailure(*Node, TEXT("rigvm_template_type_resolution_failed"),
 							Pin ? TEXT("The native controller could not resolve the template pin to the requested type.")
 								: TEXT("The created template node has no pin with the requested name."),
-							TEXT("resolved_types/") + Pair.Key, Actual, MakeShared<FJsonValueObject>(Expected));
+							TEXT("resolved_types/") + PairName, Actual, MakeShared<FJsonValueObject>(Expected));
 						return nullptr;
 					}
 				}
@@ -372,19 +410,34 @@ namespace UeAgentRigVMNodeAuthoring
 		return Node;
 	}
 
-	bool ValidateExistingDefinition(const UControlRigBlueprint& Blueprint, const URigVMNode& Node,
+	URigVMNode* CreateNode(UControlRigBlueprint& Blueprint, URigVMController& Controller,
+		const FJsonObject& Definition, const FString& Name, const FVector2D& Position, UE::UAI::Contract::FDiagnostic& OutError)
+	{
+		return CreateNodeImpl(Blueprint, Controller, Definition, Name, Position, OutError);
+	}
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	URigVMNode* CreateNode(UControlRigEditorAsset& Blueprint, URigVMController& Controller,
+		const FJsonObject& Definition, const FString& Name, const FVector2D& Position, UE::UAI::Contract::FDiagnostic& OutError)
+	{
+		return CreateNodeImpl(Blueprint, Controller, Definition, Name, Position, OutError);
+	}
+#endif
+
+	template <typename TRig>
+	bool ValidateExistingDefinitionImpl(const TRig& Blueprint, const URigVMNode& Node,
 		const FJsonObject& Definition, UE::UAI::Contract::FDiagnostic& OutError)
 	{
 		const auto Captured = MakeShared<FJsonObject>();
 		CaptureDefinition(Blueprint, Node, *Captured);
 		for (const auto& Field : Captured->Values)
 		{
+			const FString& FieldName = UaiJson::Name(Field.Key);
 			// Mutable defaults/remapping are applied through the native controller.
 			if (Field.Key == TEXT("default_value") || Field.Key == TEXT("variable_map")) continue;
 			const auto Desired = Definition.TryGetField(Field.Key);
 			if (Desired && !FJsonValue::CompareEqual(*Desired, *Field.Value))
 			{
-				const auto Difference = UE::UAI::StateSemantic::CanonicalJson::CompareJsonValues(Field.Value, Desired, FieldPointer(Field.Key));
+				const auto Difference = UE::UAI::StateSemantic::CanonicalJson::CompareJsonValues(Field.Value, Desired, FieldPointer(FieldName));
 				OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("rigvm_existing_node_definition_mismatch"),
 					TEXT("An existing node's creation definition cannot be changed in place."), TEXT("rigvm_input"));
 				if (!Difference.bEquivalent) Difference.ApplyTo(OutError);
@@ -393,14 +446,27 @@ namespace UeAgentRigVMNodeAuthoring
 					OutError.ExpectedValue = Field.Value;
 				}
 				OutError.SourceKind = TEXT("authored_value");
-				OutError.Source.InternalJsonPath = Difference.bEquivalent ? FieldPointer(Field.Key) : Difference.Path;
-				OutError.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
+				OutError.Source.InternalJsonPath = Difference.bEquivalent ? FieldPointer(FieldName) : Difference.Path;
+				OutError.TargetPath = UeAgentRigAccess::Path(Blueprint);
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, Definition);
 				return false;
 			}
 		}
 		return true;
 	}
+
+	bool ValidateExistingDefinition(const UControlRigBlueprint& Blueprint, const URigVMNode& Node,
+		const FJsonObject& Definition, UE::UAI::Contract::FDiagnostic& OutError)
+	{
+		return ValidateExistingDefinitionImpl(Blueprint, Node, Definition, OutError);
+	}
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	bool ValidateExistingDefinition(const UControlRigEditorAsset& Blueprint, const URigVMNode& Node,
+		const FJsonObject& Definition, UE::UAI::Contract::FDiagnostic& OutError)
+	{
+		return ValidateExistingDefinitionImpl(Blueprint, Node, Definition, OutError);
+	}
+#endif
 
 	bool ApplyFunctionVariableMap(URigVMController& Controller, URigVMNode& Node,
 		const FJsonObject& Definition, UE::UAI::Contract::FDiagnostic& OutError)
@@ -415,7 +481,7 @@ namespace UeAgentRigVMNodeAuthoring
 			if (!Pair.Value || !Pair.Value->TryGetString(Value)) {
 				OutError = InputFailure(Definition, TEXT("rigvm_variable_mapping_invalid"),
 					TEXT("A variable mapping must name its outer variable with a string."),
-					TEXT("/variable_map") + FieldPointer(Pair.Key), Pair.Value, MakeShared<FJsonValueString>(TEXT("string")));
+					TEXT("/variable_map") + FieldPointer(UaiJson::Name(Pair.Key)), Pair.Value, MakeShared<FJsonValueString>(TEXT("string")));
 				return false;
 			}
 			Desired.Add(FName(*Pair.Key), FName(*Value));

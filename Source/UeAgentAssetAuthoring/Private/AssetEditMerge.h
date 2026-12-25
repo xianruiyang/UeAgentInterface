@@ -10,6 +10,7 @@ namespace UE::UAI::AssetEdit
 	{
 		return A == B || (A && B && SameDocumentValue(*A, *B));
 	}
+	bool RebaseFieldIdentities(FDraft& Draft,const FObservation& Current,const FJsonObject* Request,FIssue& Issue);
 	bool LocalIntents(const FDraft& Draft, TSet<FName>& Fields, FIssue& Issue);
 	bool ReadCurrent(const FDraft& Draft, const IRootProvider& Provider, const TSet<FName>* Fields, FObservation& Current, FIssue& Issue);
 	bool CheckMembers(const FDraft& Draft, const FObservation& Current, const FNativeChanges& Events, FIssue& Issue);

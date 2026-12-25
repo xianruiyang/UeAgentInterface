@@ -577,7 +577,7 @@ bool TryModelingCanonicalValue(
 	case EJson::Object:
 		{
 			TArray<TPair<FString, FUeAgentCanonicalValueRef>> Items;
-			for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair
+			for (const auto& Pair
 				: JsonValue->AsObject()->Values)
 			{
 				FUeAgentCanonicalValuePtr CanonicalItem;

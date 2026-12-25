@@ -1,4 +1,5 @@
 #include "Domains/BehaviorTree/Authoring/UeAgentBehaviorTreeGraphDocument.h"
+#include "UeAgentJsonFields.h"
 #include "Algo/StableSort.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
@@ -149,9 +150,10 @@ namespace UeAgentBehaviorTreeAuthoring
 			return NativeFail(OutError, TEXT("behavior_tree_graph_shape_invalid"), TEXT("The prepared graph has no array-valued connection collection."));
 		for (const auto& Pair : (*Nodes)->Values)
 		{
-			const FString Path = NodePath(Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			const FString Path = NodePath(PairName);
 			if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::Object)
-				return NativeFail(OutError, TEXT("behavior_tree_graph_node_invalid"), TEXT("A prepared graph node is missing or is not an object."), Pair.Key);
+				return NativeFail(OutError, TEXT("behavior_tree_graph_node_invalid"), TEXT("A prepared graph node is missing or is not an object."), PairName);
 			const auto Node = Pair.Value->AsObject();
 			if (!UeAgentAuthoringJsonFields::ValidateOptionalFields(*Node,
 				{{TEXT("injected"), EJson::Boolean}, {TEXT("parent"), EJson::String}}, OutError,
@@ -162,20 +164,20 @@ namespace UeAgentBehaviorTreeAuthoring
 			FString NativeGuid, IdentityParent;
 			if (bInjected)
 			{
-				if (bOwned) return NativeFail(OutError, TEXT("behavior_tree_graph_injected_identity_invalid"), TEXT("An injected node cannot be restored inside an owned decorator graph."), Pair.Key);
+				if (bOwned) return NativeFail(OutError, TEXT("behavior_tree_graph_injected_identity_invalid"), TEXT("An injected node cannot be restored inside an owned decorator graph."), PairName);
 				if (!Node->TryGetStringField(TEXT("native_guid"), NativeGuid) || !FGuid::Parse(NativeGuid, Guid) || !Guid.IsValid())
-					return NativeFail(OutError, TEXT("behavior_tree_graph_injected_identity_invalid"), TEXT("The captured injected node has no valid native GUID."), Pair.Key);
+					return NativeFail(OutError, TEXT("behavior_tree_graph_injected_identity_invalid"), TEXT("The captured injected node has no valid native GUID."), PairName);
 				if (!Node->TryGetStringField(TEXT("parent"), IdentityParent)
-					|| Pair.Key != IdentityParent + TEXT("/") + Guid.ToString(EGuidFormats::DigitsWithHyphensLower))
-					return NativeFail(OutError, TEXT("behavior_tree_graph_injected_identity_invalid"), TEXT("The injected node identity does not match its captured parent and native GUID."), Pair.Key);
+					|| PairName != IdentityParent + TEXT("/") + Guid.ToString(EGuidFormats::DigitsWithHyphensLower))
+					return NativeFail(OutError, TEXT("behavior_tree_graph_injected_identity_invalid"), TEXT("The injected node identity does not match its captured parent and native GUID."), PairName);
 			}
-			else if (Pair.Key != TEXT("node:root") && (!Pair.Key.StartsWith(TEXT("node:"))
-				|| !FGuid::Parse(Pair.Key.Mid(5), Guid) || !Guid.IsValid()))
-				return NativeFail(OutError, TEXT("behavior_tree_graph_node_identity_invalid"), TEXT("The captured node identity is not a valid node GUID reference."), Pair.Key);
+			else if (Pair.Key != TEXT("node:root") && (!PairName.StartsWith(TEXT("node:"))
+				|| !FGuid::Parse(PairName.Mid(5), Guid) || !Guid.IsValid()))
+				return NativeFail(OutError, TEXT("behavior_tree_graph_node_identity_invalid"), TEXT("The captured node identity is not a valid node GUID reference."), PairName);
 			FString NodeClass, PayloadClass, Parent;
 			if (!Node->TryGetStringField(TEXT("node_class"), NodeClass)
 				|| !ResolveClass(NodeClass, bOwned ? UEdGraphNode::StaticClass() : UBehaviorTreeGraphNode::StaticClass()))
-				return NativeFail(OutError, TEXT("behavior_tree_graph_node_class_invalid"), TEXT("The prepared node class cannot be loaded as a concrete graph-node class for this graph."), Pair.Key + TEXT(": ") + NodeClass);
+				return NativeFail(OutError, TEXT("behavior_tree_graph_node_class_invalid"), TEXT("The prepared node class cannot be loaded as a concrete graph-node class for this graph."), PairName + TEXT(": ") + NodeClass);
 			const bool bComposite = NodeClass == UBehaviorTreeGraphNode_CompositeDecorator::StaticClass()->GetPathName();
 			const bool bLogic = bOwned && NodeClass == TEXT("/Script/BehaviorTreeEditor.BehaviorTreeDecoratorGraphNode_Logic");
 			if (bOwned && !bLogic && NodeClass != TEXT("/Script/BehaviorTreeEditor.BehaviorTreeDecoratorGraphNode_Decorator"))
@@ -210,18 +212,18 @@ namespace UeAgentBehaviorTreeAuthoring
 			if (Pair.Key != TEXT("node:root") && !bComposite && !bLogic
 				&& (!Node->TryGetStringField(TEXT("payload_class"), PayloadClass)
 					|| !ResolveClass(PayloadClass, bOwned ? UBTDecorator::StaticClass() : UBTNode::StaticClass())))
-				return NativeFail(OutError, TEXT("behavior_tree_graph_payload_class_invalid"), TEXT("The prepared node payload cannot be loaded as a concrete Behavior Tree node or decorator for this graph."), Pair.Key + TEXT(": ") + PayloadClass);
+				return NativeFail(OutError, TEXT("behavior_tree_graph_payload_class_invalid"), TEXT("The prepared node payload cannot be loaded as a concrete Behavior Tree node or decorator for this graph."), PairName + TEXT(": ") + PayloadClass);
 			Node->TryGetStringField(TEXT("parent"), Parent);
 			if ((bOwned && !Parent.IsEmpty()) || (bComposite && Parent.IsEmpty()))
 				return Fail(OutError, TEXT("behavior_tree_graph_parent_invalid"), bOwned
 					? TEXT("A node inside an owned decorator graph cannot have an attachment parent.")
 					: TEXT("A composite decorator requires a parent node."), Path + TEXT("/parent"));
-			if (!Parent.IsEmpty() && (Parent == Pair.Key || !(*Nodes)->HasField(Parent)))
-				return Fail(OutError, TEXT("behavior_tree_graph_parent_invalid"), Parent == Pair.Key
+			if (!Parent.IsEmpty() && (Parent == PairName || !(*Nodes)->HasField(Parent)))
+				return Fail(OutError, TEXT("behavior_tree_graph_parent_invalid"), Parent == PairName
 					? TEXT("A node cannot be its own parent.") : TEXT("The referenced parent node is absent from this graph."), Path + TEXT("/parent"));
 			if (!Parent.IsEmpty())
 			{
-				const auto* ParentValue = (*Nodes)->Values.Find(Parent);
+				const auto* ParentValue = UaiJson::Find((*Nodes)->Values, Parent);
 				FString ParentClass, ParentParent;
 				if (!ParentValue || !ParentValue->IsValid() || (*ParentValue)->Type != EJson::Object
 					|| !(*ParentValue)->AsObject()->TryGetStringField(TEXT("node_class"), ParentClass)
@@ -307,20 +309,21 @@ namespace UeAgentBehaviorTreeAuthoring
 		TSet<FString> Owners;
 		if (Owned) for (const auto& Pair : (*Owned)->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			if (!ValidateGraphContents(Pair.Value, true, OutError)) return ForwardAt(OutError,
-				TEXT("/owned_graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key));
+				TEXT("/owned_graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName));
 			FString Owner;
 			const TSharedPtr<FJsonObject>* Node = nullptr;
 			if (!Pair.Value->AsObject()->TryGetStringField(TEXT("owner"), Owner)
-				|| Pair.Key != TEXT("decorator:") + Owner || Owners.Contains(Owner)
+				|| PairName != TEXT("decorator:") + Owner || Owners.Contains(Owner)
 				|| !Nodes->TryGetObjectField(Owner, Node)
 				|| (*Node)->GetStringField(TEXT("node_class")) != UBehaviorTreeGraphNode_CompositeDecorator::StaticClass()->GetPathName())
-				return NativeFail(OutError, TEXT("behavior_tree_owned_graph_owner_invalid"), TEXT("An owned graph must identify one unique, matching composite decorator owner."), Pair.Key);
+				return NativeFail(OutError, TEXT("behavior_tree_owned_graph_owner_invalid"), TEXT("An owned graph must identify one unique, matching composite decorator owner."), PairName);
 			Owners.Add(Owner);
 		}
 		for (const auto& Pair : Nodes->Values)
 			if (Pair.Value->AsObject()->GetStringField(TEXT("node_class")) == UBehaviorTreeGraphNode_CompositeDecorator::StaticClass()->GetPathName()
-				&& !Owners.Contains(Pair.Key)) return NativeFail(OutError, TEXT("behavior_tree_owned_graph_missing"), TEXT("A composite decorator node has no corresponding owned graph."), Pair.Key);
+				&& !Owners.Contains(UaiJson::Name(Pair.Key))) return NativeFail(OutError, TEXT("behavior_tree_owned_graph_missing"), TEXT("A composite decorator node has no corresponding owned graph."), UaiJson::Name(Pair.Key));
 		return true;
 	}
 
@@ -517,10 +520,11 @@ namespace UeAgentBehaviorTreeAuthoring
 		}
 		for (const auto& Pair : Desired->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const auto Spec = Pair.Value->AsObject();
 			UClass* Class = ResolveClass(Spec->GetStringField(TEXT("node_class")), UEdGraphNode::StaticClass());
-			if (UEdGraphNode* Existing = Nodes.FindRef(Pair.Key); Existing && Existing->GetClass() != Class)
-				return NativeFail(OutError, TEXT("behavior_tree_owned_node_type_changed"), TEXT("The native decorator node class differs from the requested class."), Pair.Key);
+			if (UEdGraphNode* Existing = Nodes.FindRef(PairName); Existing && Existing->GetClass() != Class)
+				return NativeFail(OutError, TEXT("behavior_tree_owned_node_type_changed"), TEXT("The native decorator node class differs from the requested class."), PairName);
 		}
 		Graph->Modify();
 		for (const auto& Pair : Nodes)
@@ -531,8 +535,9 @@ namespace UeAgentBehaviorTreeAuthoring
 		}
 		for (const auto& Pair : Desired->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const auto Spec = Pair.Value->AsObject();
-			UEdGraphNode* Node = Nodes.FindRef(Pair.Key);
+			UEdGraphNode* Node = Nodes.FindRef(PairName);
 			const bool bNew = Node == nullptr;
 			FString CandidateName;
 			Spec->TryGetStringField(TEXT("candidate_name"), CandidateName);
@@ -548,7 +553,7 @@ namespace UeAgentBehaviorTreeAuthoring
 					TMap<FString, FString> Select;
 					const TSharedPtr<FJsonObject>* Fields = nullptr;
 					if (Spec->TryGetObjectField(TEXT("candidate_select"), Fields))
-						for (const auto& Field : (*Fields)->Values) Select.Add(Field.Key, Field.Value->AsString());
+						for (const auto& Field : (*Fields)->Values) Select.Add(UaiJson::Name(Field.Key), Field.Value->AsString());
 					const auto Position = Spec->GetObjectField(TEXT("pos"));
 					const FAiBehaviorCandidateContext Context{nullptr, FString(), Graph};
 					if (!TryPerformAiGraphCandidate(Tree, CandidateName, FString(),
@@ -556,7 +561,7 @@ namespace UeAgentBehaviorTreeAuthoring
 						Node, Candidate, Error, Select, Context))
 					{
 						OutError = MoveTemp(Error);
-						return ForwardAt(OutError, NodePath(Pair.Key)
+						return ForwardAt(OutError, NodePath(PairName)
 							+ (OutError.PropertyPath == TEXT("x") || OutError.PropertyPath == TEXT("y") ? TEXT("/pos") : TEXT("/candidate")));
 					}
 					if (!Node || Node->GetClass() != Class) return NativeFail(OutError, TEXT("behavior_tree_owned_node_type_changed"), TEXT("The native decorator node class differs from the requested class."));
@@ -566,8 +571,8 @@ namespace UeAgentBehaviorTreeAuthoring
 					Node = NewObject<UEdGraphNode>(Graph, Class, NAME_None, RF_Transactional);
 					Graph->AddNode(Node, false, false);
 				}
-				FGuid::Parse(Pair.Key.Mid(5), Node->NodeGuid);
-				Nodes.Add(Pair.Key, Node);
+				FGuid::Parse(PairName.Mid(5), Node->NodeGuid);
+				Nodes.Add(PairName, Node);
 			}
 			FString Logic;
 			if (Spec->TryGetStringField(TEXT("logic"), Logic))
@@ -582,7 +587,7 @@ namespace UeAgentBehaviorTreeAuthoring
 							? TEXT("The selected logic mode is not a member of the native enum.") : TEXT("This node has no native LogicMode enum property."));
 					OutError.bRetrySafe = false;
 					UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Spec, TEXT("logic"));
-					return ForwardAt(OutError, NodePath(Pair.Key));
+					return ForwardAt(OutError, NodePath(PairName));
 				}
 				Property->SetPropertyValue_InContainer(Node, static_cast<uint8>(Mode));
 			}
@@ -591,7 +596,7 @@ namespace UeAgentBehaviorTreeAuthoring
 				UClass* PayloadClass = ResolveClass(Spec->GetStringField(TEXT("payload_class")), UBTDecorator::StaticClass());
 				FStructProperty* Property = FindFProperty<FStructProperty>(Node->GetClass(), TEXT("ClassData"));
 				if (!Property || Property->Struct != FGraphNodeClassData::StaticStruct())
-					return NativeFail(OutError, TEXT("behavior_tree_owned_class_data_missing"), TEXT("The decorator node has no compatible native ClassData property."), Pair.Key);
+					return NativeFail(OutError, TEXT("behavior_tree_owned_class_data_missing"), TEXT("The decorator node has no compatible native ClassData property."), PairName);
 				const FGraphNodeClassData Data(PayloadClass, FString());
 				Property->CopyCompleteValue(Property->ContainerPtrToValuePtr<void>(Node), &Data);
 			}
@@ -616,34 +621,34 @@ namespace UeAgentBehaviorTreeAuthoring
 			Node->NodePosX = Position->GetIntegerField(TEXT("x"));
 			Node->NodePosY = Position->GetIntegerField(TEXT("y"));
 			UObject* PropertyObject = const_cast<UObject*>(GetNodePropertyObject(*Node));
-			if (Logic.IsEmpty() && !PropertyObject) return NativeFail(OutError, TEXT("behavior_tree_owned_payload_missing"), TEXT("The native decorator node has no property payload object."), Pair.Key);
+			if (Logic.IsEmpty() && !PropertyObject) return NativeFail(OutError, TEXT("behavior_tree_owned_payload_missing"), TEXT("The native decorator node has no property payload object."), PairName);
 			if (!PropertyObject && (Spec->HasField(TEXT("properties")) || Spec->HasField(TEXT("property_changes"))))
-				return NativeFail(OutError, TEXT("behavior_tree_properties_target_missing"), TEXT("The node has property edits but no native object that owns those properties."), Pair.Key);
+				return NativeFail(OutError, TEXT("behavior_tree_properties_target_missing"), TEXT("The node has property edits but no native object that owns those properties."), PairName);
 			if (PropertyObject)
 			{
 				if (PropertyObject->GetClass()->GetPathName() != Spec->GetStringField(TEXT("payload_class")))
-					return NativeFail(OutError, TEXT("behavior_tree_owned_payload_type_changed"), TEXT("The native decorator payload class differs from the requested payload class."), Pair.Key);
+					return NativeFail(OutError, TEXT("behavior_tree_owned_payload_type_changed"), TEXT("The native decorator payload class differs from the requested payload class."), PairName);
 				UeAgentAuthoringObjectApply::FOptions Options;
 				Options.bAllowDomainAuthorizedOwners = true;
 				UeAgentAuthoringDirectApply::FResult Result;
 				TSharedPtr<FJsonObject> Properties, Changes;
 				if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Spec, TEXT("properties"), Properties, OutError))
-					return ForwardAt(OutError, NodePath(Pair.Key) + TEXT("/properties"));
+					return ForwardAt(OutError, NodePath(PairName) + TEXT("/properties"));
 				if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Spec, TEXT("property_changes"), Changes, OutError))
-					return ForwardAt(OutError, NodePath(Pair.Key) + TEXT("/property_changes"));
+					return ForwardAt(OutError, NodePath(PairName) + TEXT("/property_changes"));
 				if (Properties)
 				{
-					if (!UeAgentDetailsAuthoringService::ApplyObjectProperties(PropertyObject, Properties, Options, Result)) { OutError = Result.Diagnostic; return ForwardAt(OutError, NodePath(Pair.Key) + TEXT("/properties")); }
+					if (!UeAgentDetailsAuthoringService::ApplyObjectPropertySnapshot(PropertyObject, Properties, Options, Result)) { OutError = Result.Diagnostic; return ForwardAt(OutError, NodePath(PairName) + TEXT("/properties")); }
 					if (OutPropertyIntents) UeAgentDetailsAuthoringService::AppendScopedObjectPropertyIntents(
-						Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), Pair.Key, *OutPropertyIntents,
+						Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), PairName, *OutPropertyIntents,
 						{{TEXT("graph_name"), GraphId}});
 				}
 				Options.bCompactValues = true;
 				if (Changes)
 				{
-					if (!UeAgentDetailsAuthoringService::ApplyObjectProperties(PropertyObject, Changes, Options, Result)) { OutError = Result.Diagnostic; return ForwardAt(OutError, NodePath(Pair.Key) + TEXT("/property_changes")); }
+					if (!UeAgentDetailsAuthoringService::ApplyObjectProperties(PropertyObject, Changes, Options, Result)) { OutError = Result.Diagnostic; return ForwardAt(OutError, NodePath(PairName) + TEXT("/property_changes")); }
 					if (OutPropertyIntents) UeAgentDetailsAuthoringService::AppendScopedObjectPropertyIntents(
-						Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), Pair.Key, *OutPropertyIntents,
+						Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), PairName, *OutPropertyIntents,
 						{{TEXT("graph_name"), GraphId}});
 				}
 			}
@@ -697,24 +702,37 @@ namespace UeAgentBehaviorTreeAuthoring
 		FGraphCapture Before;
 		if (!CaptureGraph(Tree, Before, OutError)) return false;
 		TMap<FString, UBehaviorTreeGraphNode*> Nodes;
+		// Compare against pre-edit values for existing nodes. New nodes first
+		// acquire their real payload defaults in the post-create capture.
+		TMap<FString, TSharedPtr<FJsonObject>> Baselines;
+		auto RememberProperties = [&Baselines](const FNodeCapture& Captured)
+		{
+			const TSharedPtr<FJsonObject>* Properties = nullptr;
+			if (Captured.State && Captured.State->TryGetObjectField(TEXT("properties"), Properties))
+				Baselines.FindOrAdd(Captured.Id, *Properties);
+		};
 		for (const FNodeCapture& Captured : Before.Nodes)
+		{
 			Nodes.Add(Captured.Id, const_cast<UBehaviorTreeGraphNode*>(Cast<UBehaviorTreeGraphNode>(Captured.NativeNode)));
+			RememberProperties(Captured);
+		}
 		TArray<FMutation> Creates;
 		for (const auto& Pair : Desired->Values)
 		{
+			const FString& PairName = UaiJson::Name(Pair.Key);
 			const auto Node = Pair.Value->AsObject();
 			UClass* NodeClass = ResolveClass(Node->GetStringField(TEXT("node_class")), UBehaviorTreeGraphNode::StaticClass());
 			UClass* PayloadClass = Pair.Key == TEXT("node:root") ? nullptr
 				: ResolveClass(Node->GetStringField(TEXT("payload_class")), UBTNode::StaticClass());
-			if (UBehaviorTreeGraphNode* const* Existing = Nodes.Find(Pair.Key))
+			if (UBehaviorTreeGraphNode* const* Existing = Nodes.Find(PairName))
 			{
 				if (!*Existing || (*Existing)->GetClass() != NodeClass
 					|| (PayloadClass && (!(*Existing)->NodeInstance || (*Existing)->NodeInstance->GetClass() != PayloadClass)))
-					return NativeFail(OutError, TEXT("behavior_tree_graph_existing_type_changed"), TEXT("An existing graph node or payload no longer has the requested class."), Pair.Key);
+					return NativeFail(OutError, TEXT("behavior_tree_graph_existing_type_changed"), TEXT("An existing graph node or payload no longer has the requested class."), PairName);
 				continue;
 			}
 			FMutation& Create = Creates.AddDefaulted_GetRef();
-			Create.Identity = Pair.Key;
+			Create.Identity = PairName;
 			Node->TryGetStringField(TEXT("parent"), Create.ParentId);
 			Create.Kind = Pair.Key == TEXT("node:root") ? EMutationKind::Root
 				: Create.ParentId.IsEmpty() ? EMutationKind::Node : EMutationKind::Attachment;
@@ -722,7 +740,7 @@ namespace UeAgentBehaviorTreeAuthoring
 			Create.Node.PayloadClass = PayloadClass;
 			Node->TryGetBoolField(TEXT("injected"), Create.Node.bInjected);
 			FString NativeGuid;
-			if (!Node->TryGetStringField(TEXT("native_guid"), NativeGuid)) NativeGuid = Pair.Key.Mid(5);
+			if (!Node->TryGetStringField(TEXT("native_guid"), NativeGuid)) NativeGuid = PairName.Mid(5);
 			FGuid::Parse(NativeGuid, Create.Node.NodeGuid);
 			Node->TryGetStringField(TEXT("candidate_name"), Create.Node.CandidateName);
 			Node->TryGetStringField(TEXT("candidate_id"), Create.Node.CandidateId);
@@ -731,10 +749,11 @@ namespace UeAgentBehaviorTreeAuthoring
 			{
 				for (const auto& Field : (*Select)->Values)
 				{
+					const FString& FieldName = UaiJson::Name(Field.Key);
 					FString SelectionValue;
 					if (!Field.Value.IsValid() || !Field.Value->TryGetString(SelectionValue))
-						return Fail(OutError, TEXT("behavior_tree_graph_candidate_select_invalid"), TEXT("Each candidate selection value must be a string."), NodePath(Pair.Key) + TEXT("/candidate_select/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Field.Key), Field.Value, MakeShared<FJsonValueString>(TEXT("string")));
-					Create.Node.CandidateSelect.Add(Field.Key, SelectionValue);
+						return Fail(OutError, TEXT("behavior_tree_graph_candidate_select_invalid"), TEXT("Each candidate selection value must be a string."), NodePath(PairName) + TEXT("/candidate_select/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(FieldName), Field.Value, MakeShared<FJsonValueString>(TEXT("string")));
+					Create.Node.CandidateSelect.Add(FieldName, SelectionValue);
 				}
 			}
 			const auto Pos = Node->GetObjectField(TEXT("pos"));
@@ -751,6 +770,7 @@ namespace UeAgentBehaviorTreeAuthoring
 		{
 			Nodes.Add(Captured.Id, const_cast<UBehaviorTreeGraphNode*>(Cast<UBehaviorTreeGraphNode>(Captured.NativeNode)));
 			CurrentParents.Add(Captured.Id, Captured.ParentId);
+			RememberProperties(Captured);
 		}
 		for (const FNodeCapture& Captured : Current.Nodes)
 		{
@@ -773,13 +793,14 @@ namespace UeAgentBehaviorTreeAuthoring
 		BindBlackboard(Tree, DesiredBlackboard);
 		for (const auto& Pair : Desired->Values)
 		{
-			UBehaviorTreeGraphNode* Node = Nodes.FindRef(Pair.Key);
-			if (!Node) return NativeFail(OutError, TEXT("behavior_tree_graph_node_missing"), TEXT("A desired Behavior Tree node is missing after native graph reconstruction."), Pair.Key);
+			const FString& PairName = UaiJson::Name(Pair.Key);
+			UBehaviorTreeGraphNode* Node = Nodes.FindRef(PairName);
+			if (!Node) return NativeFail(OutError, TEXT("behavior_tree_graph_node_missing"), TEXT("A desired Behavior Tree node is missing after native graph reconstruction."), PairName);
 			const auto Spec = Pair.Value->AsObject();
 			FString ParentId;
 			Spec->TryGetStringField(TEXT("parent"), ParentId);
 			UBehaviorTreeGraphNode* Parent = ParentId.IsEmpty() ? nullptr : Nodes.FindRef(ParentId);
-			UBehaviorTreeGraphNode* OldParent = Nodes.FindRef(CurrentParents.FindRef(Pair.Key));
+			UBehaviorTreeGraphNode* OldParent = Nodes.FindRef(CurrentParents.FindRef(PairName));
 			if (OldParent != Parent)
 			{
 				Node->Modify();
@@ -801,30 +822,32 @@ namespace UeAgentBehaviorTreeAuthoring
 			Node->NodePosY = Pos->GetIntegerField(TEXT("y"));
 			UObject* PropertyObject = const_cast<UObject*>(GetNodePropertyObject(*Node));
 			if (!PropertyObject && (Spec->HasField(TEXT("properties")) || Spec->HasField(TEXT("property_changes"))))
-				return NativeFail(OutError, TEXT("behavior_tree_graph_properties_target_missing"), TEXT("The node has property edits but no native object that owns those properties."), Pair.Key);
-			const TSharedPtr<FJsonObject>* SnapshotProperties = nullptr;
-			if (PropertyObject && Spec->TryGetObjectField(TEXT("properties"), SnapshotProperties))
+				return NativeFail(OutError, TEXT("behavior_tree_graph_properties_target_missing"), TEXT("The node has property edits but no native object that owns those properties."), PairName);
+			TSharedPtr<FJsonObject> SnapshotProperties;
+			if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Spec, TEXT("properties"), SnapshotProperties, OutError))
+				return ForwardAt(OutError, NodePath(PairName) + TEXT("/properties"));
+			if (PropertyObject && SnapshotProperties)
 			{
 				UeAgentAuthoringObjectApply::FOptions Options;
 				Options.bAllowDomainAuthorizedOwners = true;
 				UeAgentAuthoringDirectApply::FResult Result;
-				if (!UeAgentDetailsAuthoringService::ApplyObjectProperties(PropertyObject, *SnapshotProperties, Options, Result)) { OutError = Result.Diagnostic; return ForwardAt(OutError, NodePath(Pair.Key) + TEXT("/properties")); }
+				if (!UeAgentDetailsAuthoringService::ApplyObjectPropertySnapshot(PropertyObject, SnapshotProperties, Options, Result, Baselines.FindRef(PairName))) { OutError = Result.Diagnostic; return ForwardAt(OutError, NodePath(PairName) + TEXT("/properties")); }
 				if (OutPropertyIntents) UeAgentDetailsAuthoringService::AppendScopedObjectPropertyIntents(
-					Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), Pair.Key, *OutPropertyIntents,
+					Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), PairName, *OutPropertyIntents,
 					{{TEXT("graph_name"), TEXT("main")}});
 			}
 			const TArray<TSharedPtr<FJsonValue>>* Properties = nullptr;
 			if (Spec->TryGetArrayField(TEXT("property_changes"), Properties) && Properties && !Properties->IsEmpty())
 			{
-				if (!PropertyObject) return NativeFail(OutError, TEXT("behavior_tree_graph_properties_target_missing"), TEXT("The node has property edits but no native object that owns those properties."), Pair.Key);
+				if (!PropertyObject) return NativeFail(OutError, TEXT("behavior_tree_graph_properties_target_missing"), TEXT("The node has property edits but no native object that owns those properties."), PairName);
 				UeAgentAuthoringObjectApply::FOptions Options;
 				Options.bAllowDomainAuthorizedOwners = true;
 				Options.bCompactValues = true;
 				UeAgentAuthoringDirectApply::FResult Result;
 				if (!UeAgentAuthoringDirectApply::ApplyObjectPatch(PropertyObject, *Properties, Options, Result))
-					{ OutError = MoveTemp(Result.Diagnostic); return ForwardAt(OutError, NodePath(Pair.Key) + TEXT("/property_changes")); }
+					{ OutError = MoveTemp(Result.Diagnostic); return ForwardAt(OutError, NodePath(PairName) + TEXT("/property_changes")); }
 				if (OutPropertyIntents) UeAgentDetailsAuthoringService::AppendScopedObjectPropertyIntents(
-					Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), Pair.Key, *OutPropertyIntents,
+					Result.PropertyIntents, NodePropertySemanticId, TEXT("node_id"), PairName, *OutPropertyIntents,
 					{{TEXT("graph_name"), TEXT("main")}});
 			}
 		}
@@ -877,6 +900,7 @@ namespace UeAgentBehaviorTreeAuthoring
 		if (Document->TryGetObjectField(TEXT("owned_graphs"), Owned))
 			for (const auto& Pair : (*Owned)->Values)
 			{
+				const FString& PairName = UaiJson::Name(Pair.Key);
 				const auto Spec = Pair.Value->AsObject();
 				auto* Owner = Cast<UBehaviorTreeGraphNode_CompositeDecorator>(Nodes.FindRef(Spec->GetStringField(TEXT("owner"))));
 				const bool bCreatedOwner = Creates.ContainsByPredicate([&](const FMutation& Create) {
@@ -885,18 +909,18 @@ namespace UeAgentBehaviorTreeAuthoring
 				{
 					const auto DefaultNodes = Spec->GetObjectField(TEXT("nodes"));
 					if (!Owner->BoundGraph || Owner->BoundGraph->Nodes.Num() != 1 || DefaultNodes->Values.Num() != 1)
-						return NativeFail(OutError, TEXT("behavior_tree_owned_default_graph_mismatch"), TEXT("The newly created decorator graph must contain exactly one default sink node."), Pair.Key);
+						return NativeFail(OutError, TEXT("behavior_tree_owned_default_graph_mismatch"), TEXT("The newly created decorator graph must contain exactly one default sink node."), PairName);
 					const auto Default = DefaultNodes->Values.CreateConstIterator();
 					UEdGraphNode* Native = Owner->BoundGraph->Nodes[0];
 					const auto* Logic = Native ? FindFProperty<FByteProperty>(Native->GetClass(), TEXT("LogicMode")) : nullptr;
 					if (!Logic || !Logic->Enum || Logic->Enum->GetNameStringByValue(Logic->GetPropertyValue_InContainer(Native)) != TEXT("Sink")
 						|| Default.Value()->AsObject()->GetStringField(TEXT("logic")) != TEXT("Sink"))
-						return NativeFail(OutError, TEXT("behavior_tree_owned_default_graph_mismatch"), TEXT("The newly created decorator graph must contain exactly one default sink node."), Pair.Key);
-					FGuid::Parse(Default.Key().Mid(5), Native->NodeGuid);
+						return NativeFail(OutError, TEXT("behavior_tree_owned_default_graph_mismatch"), TEXT("The newly created decorator graph must contain exactly one default sink node."), PairName);
+					FGuid::Parse(UaiJson::Name(Default.Key()).Mid(5), Native->NodeGuid);
 				}
-				if (!Owner) return NativeFail(OutError, TEXT("behavior_tree_owned_graph_owner_missing"), TEXT("The desired decorator graph has no compatible native owner."), Pair.Key);
-				if (!ApplyOwnedGraphDocument(Tree, *Owner, Pair.Key, Spec, OutError, OutPropertyIntents))
-					return ForwardAt(OutError, TEXT("/owned_graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(Pair.Key));
+				if (!Owner) return NativeFail(OutError, TEXT("behavior_tree_owned_graph_owner_missing"), TEXT("The desired decorator graph has no compatible native owner."), PairName);
+				if (!ApplyOwnedGraphDocument(Tree, *Owner, PairName, Spec, OutError, OutPropertyIntents))
+					return ForwardAt(OutError, TEXT("/owned_graphs/") + UE::UAI::HjsonWorkspace::EscapeJsonPointerSegment(PairName));
 			}
 		if (!Nodes.IsEmpty() && !SettleGraph(Tree, Revision, OutError)) return false;
 		if (Nodes.IsEmpty()) Tree.RootNode = nullptr;

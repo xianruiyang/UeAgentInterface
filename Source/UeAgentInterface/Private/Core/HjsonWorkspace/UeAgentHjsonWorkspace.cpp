@@ -1,4 +1,5 @@
 #include "Core/HjsonWorkspace/UeAgentHjsonWorkspace.h"
+#include "UeAgentJsonFields.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonProjection.h"
 #include "Core/HjsonWorkspace/UeAgentMachineBucket.h"
 #include "Core/HjsonWorkspace/UeAgentHjsonDiagnostic.h"
@@ -2219,7 +2220,7 @@ namespace UE::UAI::HjsonWorkspace
 					FString Key(Parent.PendingKey.GetValue());
 					// Parser keys are exact. UE's JSON object may collapse distinct spellings.
 					// Delay this projection error until the grammar has accepted the whole input.
-					if (Parent.JsonObject->Values.Contains(Key) && !Direct->Error.HasErrors())
+					if (UaiJson::Find(Parent.JsonObject->Values, Key) && !Direct->Error.HasErrors())
 					{
 						FString Path = JoinPointer(Parent.Pointer, Key);
 						Direct->Error.SetFailure(WorkspaceValueFailure(TEXT("hjson_json_object_key_collision"),
@@ -3161,16 +3162,17 @@ namespace UE::UAI::HjsonWorkspace
 		{
 			const auto Object = Value->AsObject();
 			if (!Object) return false;
-			TArray<const TPair<FString,TSharedPtr<FJsonValue>>*> Entries;
+			TArray<const UaiJson::FMember*> Entries;
 			Entries.Reserve(Object->Values.Num());
 			for (const auto& Entry : Object->Values) Entries.Add(&Entry);
-			Entries.Sort([](const auto& A, const auto& B){ return A.Key < B.Key; });
+			Entries.Sort([](const auto& A, const auto& B){ return FStringView(A.Key) < FStringView(B.Key); });
 			Output += Entries.IsEmpty() ? TEXT("{") : TEXT("{\n");
 			for (const auto* Entry : Entries)
 			{
-				if (!IsDirectReadableString(Entry->Key)) return false;
+				const FString& EntryName = UaiJson::Name(Entry->Key);
+				if (!IsDirectReadableString(EntryName)) return false;
 				AppendReadableIndent(Output, Depth + 1);
-				AppendReadableKey(Output, Entry->Key);
+				AppendReadableKey(Output, EntryName);
 				if (!AppendNativeReadable(Entry->Value, Depth + 1, Output, Nodes)) return false;
 				Output.AppendChar(TEXT('\n'));
 			}
@@ -3301,7 +3303,7 @@ namespace UE::UAI::HjsonWorkspace
 						OutError.Locate(Entry.Value->GetProvenance());
 						return false;
 					}
-					if (Object->Values.Contains(Entry.Key))
+					if (UaiJson::Find(Object->Values, Entry.Key))
 					{
 						OutError.SetFailure(WorkspaceValueFailure(TEXT("hjson_json_object_key_collision"), TEXT("Two HJSON entries map to the same JSON object key."), MakeShared<FJsonValueString>(Entry.Key)),
 							Entry.Value->GetProvenance().GetSourceUnit(), Entry.Value->GetProvenance().GetJsonPointer());

@@ -1,4 +1,5 @@
 #include "DomainAdapters/CompileBuildJob/UeAgentBlueprintCompilePolicy.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/EditorResources/UeAgentEditorResourcePersistence.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
@@ -192,14 +193,15 @@ namespace UE::UAI::DomainAdapters::CompileBuildJob
 			TEXT("asset_path"), TEXT("include_messages"),
 			TEXT("save_after_compile"), TEXT("severity_filter"),
 		};
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Field
+		for (const auto& Field
 			: Parameters->Values)
 		{
-			if (!Allowed.Contains(Field.Key))
+			const FString& FieldName = UaiJson::Name(Field.Key);
+			if (!Allowed.Contains(FieldName))
 			{
 				auto Error = PolicyFact(TEXT("blueprint_compile_parameters_invalid"),
-					FString::Printf(TEXT("Unknown Blueprint compile parameter '%s'."), *Field.Key), FieldPath(Field.Key),
-					MakeShared<FJsonValueString>(Field.Key),
+					FString::Printf(TEXT("Unknown Blueprint compile parameter '%s'."), *FieldName), FieldPath(FieldName),
+					MakeShared<FJsonValueString>(FieldName),
 					PolicyChoices({TEXT("asset_path"), TEXT("include_messages"), TEXT("save_after_compile"), TEXT("severity_filter")}));
 				Error.ActualEvidence = Field.Value;
 				return Fail(OutError, MoveTemp(Error));

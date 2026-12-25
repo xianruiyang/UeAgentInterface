@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationSource.h"
+#include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentBoneNativePreview.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneRelations.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneMotionLimits.h"
@@ -10,6 +11,7 @@
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentSkeletonDefinition.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Core/ContentDiscovery/UeAgentNativeTypeDiscovery.h"
 #include "Animation/Skeleton.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
@@ -78,31 +80,48 @@ FValue Merge(const FValue& Saved, const FValue& Draft)
 	}
 	return ObjectValue(Result);
 }
-UUeAgentSkeletonDefinition* UniqueDefinition(USkeletalMesh& Mesh)
+FString UniqueDefinitionPath(USkeletalMesh& Mesh)
 {
 	auto& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
 	TArray<FAssetData> Assets;
 	Registry.GetAssetsByClass(UUeAgentSkeletonDefinition::StaticClass()->GetClassPathName(), Assets);
-	UUeAgentSkeletonDefinition* Only = nullptr;
-	for (const auto& Asset : Assets)
+	const FSoftObjectPath Skeleton(Mesh.GetSkeleton()), MeshPath(&Mesh);
+	const FName SkeletonTag = GET_MEMBER_NAME_CHECKED(UUeAgentSkeletonDefinition, Skeleton);
+	const FName MeshTag = GET_MEMBER_NAME_CHECKED(UUeAgentSkeletonDefinition, TargetMesh);
+	FString Only;
+	for (const FAssetData& Asset : Assets)
 	{
-		auto* D = Cast<UUeAgentSkeletonDefinition>(Asset.GetAsset());
-		if (!D || D->Skeleton.ToSoftObjectPath() != FSoftObjectPath(Mesh.GetSkeleton()) ||
-		    (!D->TargetMesh.IsNull() && D->TargetMesh.ToSoftObjectPath() != FSoftObjectPath(&Mesh)))
-			continue;
-		if (Only)
-			return nullptr;
-		Only = D;
+		auto* Definition = Cast<UUeAgentSkeletonDefinition>(Asset.GetSoftObjectPath().ResolveObject());
+		if (!Definition && Asset.TagsAndValues.Contains(SkeletonTag))
+		{
+			if (UE::UAI::ContentDiscovery::ReadAssetPathTag(Asset, SkeletonTag) != Skeleton.GetAssetPath()) continue;
+			const auto Target = UE::UAI::ContentDiscovery::ReadAssetPathTag(Asset, MeshTag);
+			if (!Target.IsNull() && Target != MeshPath.GetAssetPath()) continue;
+		}
+		else
+		{
+			// Legacy packages predate searchable references. Use package dependencies only
+			// to exclude unrelated packages; a dependency alone does not prove a match.
+			if (!Definition)
+			{
+				TArray<FName> Dependencies;
+				if (!Skeleton.IsNull() && Registry.GetDependencies(Asset.PackageName, Dependencies,
+					UE::AssetRegistry::EDependencyCategory::Package) && !Dependencies.IsEmpty()
+					&& !Dependencies.Contains(Skeleton.GetAssetPath().GetPackageName())) continue;
+				Definition = Cast<UUeAgentSkeletonDefinition>(Asset.GetAsset());
+			}
+			if (!Definition || Definition->Skeleton.ToSoftObjectPath() != Skeleton ||
+				(!Definition->TargetMesh.IsNull() && Definition->TargetMesh.ToSoftObjectPath() != MeshPath)) continue;
+		}
+		if (!Only.IsEmpty()) return {};
+		Only = Asset.GetObjectPathString();
 	}
 	return Only;
 }
 FObject RoleEntry(ULevelSequence& Sequence, FBinding& Binding)
 {
 	auto Role = New();
-	if (auto* Definition = UniqueDefinition(*Binding.Mesh))
-		Role->SetStringField(TEXT("skeleton_definition"), Definition->GetPathName());
-	else
-		Role->SetStringField(TEXT("skeleton_definition"), TEXT(""));
+	Role->SetStringField(TEXT("skeleton_definition"), UniqueDefinitionPath(*Binding.Mesh));
 	const auto Playback = Sequence.GetMovieScene()->GetPlaybackRange();
 	if (Playback.HasLowerBound() && Playback.HasUpperBound())
 		Role->SetArrayField(TEXT("range"), {DisplayFrame(Sequence, Playback.GetLowerBoundValue()),
@@ -144,7 +163,7 @@ FObject MarkerTemplate(const FObject& Binding)
 	const auto Surfaces = ObjectAt(Binding.Get(),TEXT("contacts"));
 	auto Names = [](const FObject& Map) {
 		TArray<FString> Keys;
-		if (Map) Map->Values.GetKeys(Keys);
+		if (Map) UaiJson::GetKeys(Map->Values, Keys);
 		Keys.Sort();
 		return Keys;
 	};
@@ -433,7 +452,7 @@ bool SceneQuery(ULevelSequence& Sequence,const FJsonObject& Request,const FJsonO
 					if (!Map || !Map->HasField(B.Alias)) Emit(B.Alias,true);
 			}
 			else if (Want==TEXT("existing") && Map)
-				for (const auto& Pair:Map->Values) Emit(Pair.Key,false);
+				for (const auto& Pair:Map->Values) Emit(UaiJson::Name(Pair.Key),false);
 		}
 		else if (Want==TEXT("existing"))
 		{
@@ -447,7 +466,7 @@ bool SceneQuery(ULevelSequence& Sequence,const FJsonObject& Request,const FJsonO
 				Items.Add(ObjectValue(R));
 			};
 			if (V && V->Type==EJson::Object)
-				for (const auto& KV:V->AsObject()->Values) Emit(KV.Key,Next(Key,KV.Key));
+				for (const auto& KV:V->AsObject()->Values) Emit(UaiJson::Name(KV.Key),Next(Key,UaiJson::Name(KV.Key)));
 			else if (V) Emit(Key.Last(),Key);
 		}
 		Out->SetArrayField(TEXT("items"),MoveTemp(Items));
@@ -1108,7 +1127,7 @@ bool Query(ULevelSequence& Sequence, const FJsonObject& Request, const FPath& Ke
 						FString Native;
 						if (Pair.Value->Type == EJson::Object &&
 						    Pair.Value->AsObject()->TryGetStringField(TEXT("bone"), Native) && Native == Name)
-							Emit({Prefix[0], Prefix[1], TEXT("targets"), Pair.Key}, B, TEXT("used_by"));
+							Emit({Prefix[0], Prefix[1], TEXT("targets"), UaiJson::Name(Pair.Key)}, B, TEXT("used_by"));
 					}
 			}
 			auto Rule = New();

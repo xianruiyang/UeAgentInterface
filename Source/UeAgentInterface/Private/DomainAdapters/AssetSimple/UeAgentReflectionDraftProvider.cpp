@@ -1,4 +1,7 @@
 #include "DomainAdapters/AssetSimple/UeAgentReflectionDraftProvider.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "DomainAdapters/AssetSimple/UeAgentRenderTargetEdit.h"
+#include "UeAgentJsonFields.h"
 #include "DomainAdapters/AssetSimple/UeAgentReflectionAssetHjson.h"
 #include "DomainAdapters/AssetSimple/UeAgentReflectionProfileDocuments.h"
 #include "Utilities/AuthoringCore/UeAgentDraftFactoryDeclaration.h"
@@ -40,9 +43,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 	{
 		bool FromNative(const Contract::FDiagnostic& Error, FIssue& Issue)
 		{
-			Issue.Code = Error.Code;
-			Issue.Message = Error.PublicMessage;
-			return false;
+			return NativeDraftError(Issue, Error);
 		}
 
 		UeAgentDetailsAuthoringService::FCapturePolicy FieldPolicy(const FProfile& Profile, const TSet<FName>* Names = nullptr)
@@ -124,9 +125,10 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 				TSet<FString> Used;
 				if (Prior) for (const auto& Member : (*Prior)->Values)
 				{
+					const FString& MemberName = UaiJson::Name(Member.Key);
 					FString Path;
 					if (Member.Value->Type == EJson::Object && Member.Value->AsObject()->TryGetStringField(TEXT("path"),Path))
-					{ ByPath.Add(Path,Member.Key); Used.Add(Member.Key); }
+					{ ByPath.Add(Path,MemberName); Used.Add(MemberName); }
 				}
 				auto Bindings = MakeShared<FJsonObject>();
 				for (int32 I = 0; I < Native.Num(); ++I)
@@ -322,6 +324,26 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 					return FromNative(WorkspaceError.GetDiagnostic(), Issue);
 				Out.Properties = PropertyRows(*Properties, TEXT("type"), TEXT("kind"));
 				Out.NativeBindings = BindOwnedArrays(*Object,Target,*Out.Properties);
+				Out.FieldContracts=MakeShared<FJsonObject>();
+				for (const auto& Group:Out.Properties->Values)
+				for (const auto& Entry:Group.Value->AsObject()->Values)
+				{
+					const FString& Name=UaiJson::Name(Entry.Key);
+					const auto* Field=FindFProperty<FProperty>(Object->GetClass(),*Name);
+					if (!Field || !Field->GetOwnerStruct()) continue;
+					auto Facts=MakeShared<FJsonObject>();
+					Facts->SetStringField(TEXT("owner"),Field->GetOwnerStruct()->GetPathName());
+					FString T, Inner;
+					T=Field->GetCPPType(&Inner);
+					Facts->SetStringField(TEXT("type"),T+Inner);
+					for (const TCHAR* Id:{TEXT("Units"),TEXT("ForceUnits"),TEXT("EditCondition")})
+						if (Field->HasMetaData(Id)) Facts->SetStringField(Id,Field->GetMetaData(Id));
+					const UEnum* Enum=nullptr;
+					if (const auto* EnumProp=CastField<FEnumProperty>(Field)) Enum=EnumProp->GetEnum();
+					else if (const auto* Byte=CastField<FByteProperty>(Field)) Enum=Byte->Enum;
+					if (Enum) Facts->SetStringField(TEXT("enum"),Enum->GetPathName());
+					Out.FieldContracts->SetObjectField(Name,Facts);
+				}
 				auto Shared = MakeShared<FJsonObject>();
 				for (const auto& Definition : Out.Definitions->Values)
 				{
@@ -377,9 +399,10 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 							const auto Fields = Group.Value->AsObject();
 							for (const auto& Field : Fields->Values)
 							{
-								if (Cause.PropertyPath == Field.Key || Cause.Source.JsonPath.Contains(TEXT("/") + Field.Key + TEXT("/"))
+								const FString& FieldName = UaiJson::Name(Field.Key);
+								if (Cause.PropertyPath == FieldName || Cause.Source.JsonPath.Contains(TEXT("/") + FieldName + TEXT("/"))
 									|| (Changes->Values.Num() == 1 && Fields->Values.Num() == 1))
-								{ Issue.Key = {Group.Key, Field.Key, TEXT("value")}; break; }
+								{ Issue.Key = {UaiJson::Name(Group.Key), FieldName, TEXT("value")}; break; }
 							}
 						}
 						return false;
@@ -412,14 +435,16 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 					const auto* Rows = Draft ? Draft : Observation.Properties.Get();
 					for (const auto& Group : Rows->Values)
 					{
-						if (Group.Value->Type != EJson::Object || (Key.Num() && Group.Key != Key[0])) continue;
+						const FString& GroupName = UaiJson::Name(Group.Key);
+						if (Group.Value->Type != EJson::Object || (Key.Num() && GroupName != Key[0])) continue;
 						for (const auto& Field : Group.Value->AsObject()->Values)
 						{
-							if (!Field.Key.Contains(Text) || (Key.Num() > 1 && Field.Key != Key[1])) continue;
+							const FString& FieldName = UaiJson::Name(Field.Key);
+							if (!FieldName.Contains(Text) || (Key.Num() > 1 && FieldName != Key[1])) continue;
 							auto Item = MakeShared<FJsonObject>();
-							Item->SetStringField(TEXT("_category"),Group.Key);
+							Item->SetStringField(TEXT("_category"),GroupName);
 							Item->SetStringField(TEXT("_kind"),TEXT("field"));
-							Item->SetObjectField(TEXT("at"), FieldAt(Request, Target.Package, {Group.Key, Field.Key}));
+							Item->SetObjectField(TEXT("at"), FieldAt(Request, Target.Package, {GroupName, FieldName}));
 							Items.Add(MakeShared<FJsonValueObject>(Item));
 						}
 					}
@@ -519,7 +544,12 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 					}
 					if (!Draft || !Draft->TryGetObjectField(Key[0], Group) || !(*Group)->TryGetObjectField(Key[1], Row))
 					{ Issue = {TEXT("field_not_found"), TEXT("The selected native declaration has no field at this location."), Key}; return false; }
-					auto Rule = ReflectedFieldRule(*Property, **Row, UeAgentAuthoringReflection::IsEditableProperty(Property, Object) || Profile.AuthorizesProperty(Property));
+					if (Key.Num()>3) return QueryElement(*Object,*Property,**Row,Request,Key,Draft!=Current.Properties.Get(),Target,Result,Issue);
+					auto Rule = ReflectedFieldRule(*Property, **Row, UeAgentAuthoringReflection::IsEditableProperty(Property, Object) || Profile.AuthorizesProperty(Property),
+						{Object->GetClass(),Draft,Object,&Request,&Key,Draft != Current.Properties.Get()});
+					if (Current.Properties && Profile.TypeId==TEXT("render_target") &&
+						(Key[1]==TEXT("SizeX") || Key[1]==TEXT("SizeY") || Key[1]==TEXT("RenderTargetFormat")))
+						UE::UAI::RenderTargetEdit::Inspect(*Object,*Rule);
 					Result->SetObjectField(TEXT("rule"), Rule);
 					return true;
 				}
@@ -561,7 +591,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 					{
 						if (Field.Value->Type != EJson::String)
 						{ Issue = {TEXT("invalid_selection"), TEXT("Use the readable selection fields from the candidate query."), Key}; return false; }
-						Selector.Add(Field.Key, Field.Value->AsString());
+						Selector.Add(UaiJson::Name(Field.Key), Field.Value->AsString());
 					}
 				}
 				for (auto& Candidate : Candidates) Entries.Add(MoveTemp(Candidate.Selection));
@@ -609,6 +639,132 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 				return true;
 			}
 		private:
+			using FObject=TSharedPtr<FJsonObject>;
+			bool QueryElement(UObject& Owner, FProperty& Property, const FJsonObject& Row, const FJsonObject& Request,
+				const TArray<FString>& Key, bool bDraft, const FTarget& Target, FObject& Result, FIssue& Issue) const
+			{
+				auto Missing=[&](const FString& Reason)
+				{
+					Issue={TEXT("field_not_found"),Reason,Key};
+					return false;
+				};
+				const auto Value=Row.TryGetField(TEXT("value"));
+				if (Key[2]!=TEXT("value") || !Value) return Missing(TEXT("Select the value and an existing element."));
+				auto Item=Value;
+				const auto* Array=CastField<FArrayProperty>(&Property);
+				FProperty* Inner=&Property;
+				int32 Cursor=3;
+				int32 At=INDEX_NONE;
+				if (Array)
+				{
+					if (!LexTryParseString(At,*Key[Cursor]) || At<0 || FString::FromInt(At)!=Key[Cursor]
+						|| Value->Type!=EJson::Array || !Value->AsArray().IsValidIndex(At))
+						return Missing(TEXT("The selected array index is absent. Query the collection again."));
+					Item=Value->AsArray()[At];
+					Inner=Array->Inner;
+					++Cursor;
+				}
+				if (Cursor==Key.Num())
+				{
+					FJsonObject Element;
+					Element.SetField(TEXT("value"), Item);
+					Result->SetObjectField(TEXT("rule"),ReflectedFieldRule(*Inner, Element,
+						UeAgentAuthoringReflection::IsEditableProperty(&Property,&Owner) || Profile.AuthorizesProperty(&Property),
+						{Owner.GetClass(),nullptr,&Owner,&Request,&Key,bDraft}));
+					return true;
+				}
+				if (!Item || Item->Type!=EJson::Object) return Missing(TEXT("The selected value is not a structured element."));
+				if (const auto* Structure=CastField<FStructProperty>(Inner))
+				{
+					const FJsonObject* Fields=Item->AsObject().Get();
+					const FObject* Wrapped=nullptr;
+					if (Key[Cursor]==TEXT("fields") && Fields->TryGetObjectField(TEXT("fields"),Wrapped))
+					{ Fields=Wrapped->Get(); ++Cursor; }
+					if (!Key.IsValidIndex(Cursor)) return Missing(TEXT("Select a member of the struct."));
+					auto* Member=FindFProperty<FProperty>(Structure->Struct, FName(*Key[Cursor]));
+					auto Selected=Fields->TryGetField(Key[Cursor++]);
+					if (!Member || !Selected || (Cursor!=Key.Num() && (Cursor+1!=Key.Num() || Key[Cursor]!=TEXT("value"))))
+						return Missing(TEXT("No such member in this struct."));
+					FJsonObject Data;
+					Data.SetField(TEXT("value"),Selected);
+					Result->SetObjectField(TEXT("rule"),ReflectedFieldRule(*Member,Data,
+						Member->HasAnyPropertyFlags(CPF_Edit) && !Member->HasAnyPropertyFlags(CPF_EditConst),
+						{Structure->Struct,nullptr,nullptr,&Request,&Key,bDraft}));
+					return true;
+				}
+				const FObject* Owned=nullptr;
+				auto* Reference=CastField<FObjectPropertyBase>(Inner);
+				if (!Reference || Key[Cursor++]!=TEXT("owned_object") || !Item->AsObject()->TryGetObjectField(TEXT("owned_object"),Owned))
+					return Missing(TEXT("Select an owned object or a struct field."));
+				FString Instance,Name;
+				UClass* Class=nullptr;
+				UObject* Native=nullptr;
+				FObservation Current;
+				if ((*Owned)->TryGetStringField(TEXT("instance"),Instance))
+				{
+					// A draft index can move. Match its exported identity against a fresh view of this parent.
+					if (bDraft)
+					{
+						if (!ObserveFields(Target,{Property.GetFName()},Current,Issue)) return false;
+						const FObject* Group=nullptr; const FObject* LiveRow=nullptr;
+						if (!Current.Properties || !Current.Properties->TryGetObjectField(Key[0],Group) || !(*Group)->TryGetObjectField(Key[1],LiveRow))
+							return Missing(TEXT("The parent has changed. Refresh its members."));
+						const auto Live=(*LiveRow)->TryGetField(TEXT("value"));
+						auto Same=[&](const TSharedPtr<FJsonValue>& Record){
+							const FObject* Desc=nullptr;
+							FString Alias;
+							return Record && Record->Type==EJson::Object && Record->AsObject()->TryGetObjectField(TEXT("owned_object"),Desc)
+								&& (*Desc)->TryGetStringField(TEXT("instance"),Alias) && Alias==Instance;
+						};
+						if (Array)
+						{
+							At=Live && Live->Type==EJson::Array ? Live->AsArray().IndexOfByPredicate(Same) : INDEX_NONE;
+							if (At==INDEX_NONE) return Missing(TEXT("This instance is no longer in its parent."));
+						}
+						else if (!Same(Live)) return Missing(TEXT("The native owned instance has changed."));
+					}
+					const void* Storage=Property.ContainerPtrToValuePtr<void>(&Owner);
+					if (Array)
+					{
+						FScriptArrayHelper Entries(Array,Storage);
+						if (!Entries.IsValidIndex(At)) return Missing(TEXT("The native array changed."));
+						Storage=Entries.GetRawPtr(At);
+					}
+					Native=Reference->GetObjectPropertyValue(Storage);
+					if (!Native || Native->GetOuter()!=&Owner) return Missing(TEXT("The selected object does not belong to this parent."));
+					Class=Native->GetClass();
+				}
+				else if ((*Owned)->TryGetStringField(TEXT("name"),Name))
+				{
+					UeAgentAuthoringObjectApply::FNativeOwnedCreationContext Context;
+					TArray<UeAgentAuthoringObjectApply::FOwnedClassCandidate> Candidates;
+					Contract::FDiagnostic Error;
+					if (!Context.Initialize(&Owner,&Property,true,Error) || !Context.Collect(Candidates,Error)) return FromNative(Error,Issue);
+					TArray<ContentDiscovery::FNameSelectionEntry> Entries;
+					TMap<FString,FString> Selector;
+					const FObject* Select=nullptr;
+					if ((*Owned)->TryGetObjectField(TEXT("select"),Select))
+						for (const auto& Pair:(*Select)->Values) if (Pair.Value->Type==EJson::String) Selector.Add(UaiJson::Name(Pair.Key),Pair.Value->AsString());
+					for (auto& Candidate:Candidates) Entries.Add(MoveTemp(Candidate.Selection));
+					int32 Index=INDEX_NONE;
+					if (!ContentDiscovery::TryResolveNameSelection(Entries,Name,Selector,Index,Error)) { FromNative(Error,Issue); Issue.Key=Key; return false; }
+					Class=Context.Resolve(Entries[Index],Error);
+					if (!Class) { FromNative(Error,Issue); Issue.Key=Key; return false; }
+				}
+				const FObject* Groups=nullptr; const FObject* Group=nullptr; const FObject* MemberRow=nullptr;
+				if (!Class || !Key.IsValidIndex(Cursor+2) || Key[Cursor]!=TEXT("properties") ||
+					!(*Owned)->TryGetObjectField(TEXT("properties"),Groups) || !(*Groups)->TryGetObjectField(Key[Cursor+1],Group) ||
+					!(*Group)->TryGetObjectField(Key[Cursor+2],MemberRow) ||
+					(Cursor+3!=Key.Num() && (Cursor+4!=Key.Num() || Key[Cursor+3]!=TEXT("value"))))
+					return Missing(TEXT("Select an existing field in this member's properties."));
+				auto* Field=FindFProperty<FProperty>(Class,FName(*Key[Cursor+2]));
+				if (!Field) return Missing(FString::Printf(TEXT("No such field on %s."),*Class->GetName()));
+				Result->SetObjectField(TEXT("rule"),ReflectedFieldRule(*Field,**MemberRow,
+					Native ? UeAgentAuthoringReflection::IsEditableProperty(Field,Native) : UeAgentAuthoringReflection::IsEditableDeclaration(Field,Class),
+					{Class,Groups->Get(),Native,&Request,&Key,bDraft}));
+				return true;
+			}
+
 			const FProfile& Profile;
 			FString RootClass;
 		};

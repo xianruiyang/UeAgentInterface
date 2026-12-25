@@ -57,7 +57,7 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 			*NumberDefaultText(PositionAlpha),
 			*NumberDefaultText(RotationAlpha),
 			*NumberDefaultText(StrengthAlpha),
-			FMath::RoundToInt(ChainDepth),
+			FMath::RoundToInt32(ChainDepth),
 			*NumberDefaultText(PullChainAlpha),
 			*NumberDefaultText(PinRotation));
 	}
@@ -239,8 +239,8 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 
 		return FString::Printf(
 			TEXT("(Iterations=%d,SubIterations=%d,MassMultiplier=%s,bAllowStretch=%s,RootBehavior=%s,PrePullRootSettings=%s,GlobalPullChainAlpha=%s,MaxAngle=%s,OverRelaxation=%s)"),
-			FMath::RoundToInt(Iterations),
-			FMath::RoundToInt(SubIterations),
+			FMath::RoundToInt32(Iterations),
+			FMath::RoundToInt32(SubIterations),
 			*NumberDefaultText(MassMultiplier),
 			*BoolDefaultText(bAllowStretch),
 			*RootBehavior,
@@ -290,10 +290,10 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 			*QuoteDefaultString(BoneName),
 			*VectorDefaultText(Position),
 			*NumberDefaultText(PositionAlpha),
-			FMath::RoundToInt(PositionDepth),
+			FMath::RoundToInt32(PositionDepth),
 			*QuatDefaultText(Rotation),
 			*NumberDefaultText(RotationAlpha),
-			FMath::RoundToInt(RotationDepth),
+			FMath::RoundToInt32(RotationDepth),
 			*NumberDefaultText(Pull));
 	}
 
@@ -531,7 +531,7 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 		TSharedPtr<FJsonObject> Obj = MakeShared<FJsonObject>();
 		Obj->SetStringField(TEXT("name"), Shape.ShapeName.ToString());
 		Obj->SetStringField(TEXT("shape_name"), Shape.ShapeName.ToString());
-		Obj->SetStringField(TEXT("static_mesh"), Shape.StaticMesh.ToSoftObjectPath().ToString());
+		Obj->SetStringField(TEXT("static_mesh"), UeAgentRigAccess::ShapeAsset(Shape).ToSoftObjectPath().ToString());
 		Obj->SetObjectField(TEXT("transform"), MakeTransformJson(Shape.Transform));
 		UeAgentAuthoringJson::ApplyAuthoringMetadata(Obj, TEXT("shape_name"), Shape.ShapeName.ToString(), Shape.ShapeName.ToString(), TEXT("Control Rig/Shape Library"), TEXT("shape_definition"));
 		return Obj;
@@ -574,11 +574,11 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 		{
 			if (StaticMeshPath.TrimStartAndEnd().IsEmpty())
 			{
-				InOutShape.StaticMesh = nullptr;
+				UeAgentRigAccess::ShapeAsset(InOutShape) = nullptr;
 			}
 			else if (UStaticMesh* StaticMesh = LoadAsset<UStaticMesh>(StaticMeshPath))
 			{
-				InOutShape.StaticMesh = StaticMesh;
+				UeAgentRigAccess::ShapeAsset(InOutShape) = StaticMesh;
 			}
 			else
 			{
@@ -1547,7 +1547,8 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 		return Out;
 	}
 
-	bool ApplyPreviewJson(UControlRigBlueprint* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
+	template <typename TRig>
+	bool ApplyPreviewJsonImpl(TRig* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
 	{
 		if (!Blueprint || !Obj.IsValid())
 		{
@@ -1579,7 +1580,19 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 		return !HasBlockingIssue(Issues);
 	}
 
-	bool ApplyShapeLibrariesJson(UControlRigBlueprint* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
+	bool ApplyPreviewJson(UControlRigBlueprint* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
+	{
+		return ApplyPreviewJsonImpl(Blueprint, Obj, Path, Issues);
+	}
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	bool ApplyPreviewJson(UControlRigEditorAsset* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
+	{
+		return ApplyPreviewJsonImpl(Blueprint, Obj, Path, Issues);
+	}
+#endif
+
+	template <typename TRig>
+	bool ApplyShapeLibrariesJsonImpl(TRig* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
 	{
 		if (!Blueprint || !Obj.IsValid())
 		{
@@ -1593,7 +1606,7 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 			return !HasBlockingIssue(Issues);
 		}
 
-		Blueprint->ShapeLibraries.Reset();
+		UeAgentRigAccess::ShapeLibraries(*Blueprint).Reset();
 		for (int32 Index = 0; Index < Libraries->Num(); ++Index)
 		{
 			FString LibraryPath;
@@ -1608,11 +1621,22 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 				{
 					UeAgentJsonDiagnostics::AddIssue(Issues, TEXT("warning"), TEXT("asset_reference_not_found"), FString::Printf(TEXT("%s.shape_libraries[%d]"), *Path, Index), FString::Printf(TEXT("Shape library '%s' could not be loaded."), *LibraryPath));
 				}
-				Blueprint->ShapeLibraries.Add(TSoftObjectPtr<UControlRigShapeLibrary>(FSoftObjectPath(ToObjectPath(LibraryPath))));
+				UeAgentRigAccess::ShapeLibraries(*Blueprint).Add(TSoftObjectPtr<UControlRigShapeLibrary>(FSoftObjectPath(ToObjectPath(LibraryPath))));
 			}
 		}
 		return !HasBlockingIssue(Issues);
 	}
+
+	bool ApplyShapeLibrariesJson(UControlRigBlueprint* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
+	{
+		return ApplyShapeLibrariesJsonImpl(Blueprint, Obj, Path, Issues);
+	}
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	bool ApplyShapeLibrariesJson(UControlRigEditorAsset* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
+	{
+		return ApplyShapeLibrariesJsonImpl(Blueprint, Obj, Path, Issues);
+	}
+#endif
 
 	void ApplyBonesJson(UControlRigBlueprint* Blueprint, const TSharedPtr<FJsonObject>& Obj, const FString& Path, TArray<UE::UAI::Contract::FDiagnostic>& Issues)
 	{
@@ -1890,7 +1914,8 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 		}
 	}
 
-	bool ApplyGraphsJson(UControlRigBlueprint* Blueprint, const TSharedPtr<FJsonObject>& Obj, TArray<UE::UAI::Contract::FDiagnostic>& Issues,
+	template <typename TRig>
+	bool ApplyGraphsJsonImpl(TRig* Blueprint, const TSharedPtr<FJsonObject>& Obj, TArray<UE::UAI::Contract::FDiagnostic>& Issues,
 		const TSet<const URigVMNode*>* AddedNodes)
 	{
 		if (!Blueprint || !Obj.IsValid())
@@ -1903,13 +1928,13 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 			UE::UAI::Contract::ESeverity Severity = UE::UAI::Contract::ESeverity::Error) {
 			auto Error = UeAgentAuthoringDiagnostics::MakeValueFailure(Code, Property, Expected, Actual, TEXT("graph_apply"), Reason);
 			Error.SourceKind = TEXT("native_result");
-			Error.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(*Blueprint);
+			Error.TargetPath = UeAgentRigAccess::Path(*Blueprint);
 			Error.SemanticPointer = Pointer;
 			Error.Severity = Severity;
 			Issues.Add(MoveTemp(Error));
 		};
 		const auto AddNodeFailure = [&](UE::UAI::Contract::FDiagnostic Error, const FJsonObject& Node, const FString& Pointer) {
-			UeAgentAuthoringDiagnostics::LocateFailure(Error, Node, TEXT("graph_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(*Blueprint));
+			UeAgentAuthoringDiagnostics::LocateFailure(Error, Node, TEXT("graph_apply"), UeAgentRigAccess::Path(*Blueprint));
 			if (Error.SourceKind == TEXT("native_result")) {
 				if (Error.SemanticPointer.IsEmpty()) Error.SemanticPointer = Pointer;
 			} else if (Error.SourceKind != TEXT("command_input")) {
@@ -1919,7 +1944,7 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 		};
 		const auto LocateIssues = [&]() {
 			for (int32 Index = FirstIssue; Index < Issues.Num(); ++Index)
-				UeAgentAuthoringDiagnostics::LocateFailure(Issues[Index], *Obj, TEXT("graph_apply"), UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(*Blueprint));
+				UeAgentAuthoringDiagnostics::LocateFailure(Issues[Index], *Obj, TEXT("graph_apply"), UeAgentRigAccess::Path(*Blueprint));
 		};
 		UeAgentJsonDiagnostics::WarnUnknownFields(Obj, TEXT("/"), { TEXT("replace_nodes"), TEXT("graphs") }, Issues);
 
@@ -1948,7 +1973,13 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 			URigVMGraph* Graph = GraphName.TrimStartAndEnd().IsEmpty() ? Blueprint->GetDefaultModel() : Blueprint->GetModel(GraphName);
 			if (!Graph)
 			{
-				Graph = Blueprint->AddModel(GraphName.TrimStartAndEnd().IsEmpty() ? TEXT("Rig Graph") : GraphName, true, false);
+				const FString ModelName = GraphName.TrimStartAndEnd().IsEmpty() ? TEXT("Rig Graph") : GraphName;
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+    if constexpr (std::is_same_v<TRig, UControlRigEditorAsset>)
+      Graph = static_cast<URigVMEditorAsset*>(Blueprint)->AddModel(ModelName, true, false);
+    else
+#endif
+      Graph = Blueprint->AddModel(ModelName, true, false);
 			}
 			URigVMController* Controller = Blueprint->GetController(Graph);
 			if (!Graph || !Controller)
@@ -2096,6 +2127,19 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 		LocateIssues();
 		return !HasBlockingIssue(Issues);
 	}
+
+	bool ApplyGraphsJson(UControlRigBlueprint* Blueprint, const TSharedPtr<FJsonObject>& Obj, TArray<UE::UAI::Contract::FDiagnostic>& Issues,
+		const TSet<const URigVMNode*>* AddedNodes)
+	{
+		return ApplyGraphsJsonImpl(Blueprint, Obj, Issues, AddedNodes);
+	}
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	bool ApplyGraphsJson(UControlRigEditorAsset* Blueprint, const TSharedPtr<FJsonObject>& Obj, TArray<UE::UAI::Contract::FDiagnostic>& Issues,
+		const TSet<const URigVMNode*>* AddedNodes)
+	{
+		return ApplyGraphsJsonImpl(Blueprint, Obj, Issues, AddedNodes);
+	}
+#endif
 
 	void MarkControlRigModified(UControlRigBlueprint* Blueprint)
 	{
@@ -2293,7 +2337,7 @@ static FString BuildPBIKEffectorDefaultText(const TSharedPtr<FJsonObject>& Effec
 			return false;
 		}
 
-		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Obj->Values)
+		for (const auto& Pair : Obj->Values)
 		{
 			if (Pair.Key == TEXT("schema") || Pair.Key == TEXT("profile") || Pair.Key == TEXT("apply_policy") || Pair.Key == TEXT("notes"))
 			{
