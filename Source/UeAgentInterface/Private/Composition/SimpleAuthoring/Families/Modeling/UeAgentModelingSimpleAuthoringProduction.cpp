@@ -647,23 +647,33 @@ namespace UE::UAI::Composition::SimpleAuthoring::Modeling
 			OutSize = FVector::ZeroVector;
 			TArray<double> Values;
 			FDiagnostic ProbeError;
-			if (Profile.OperationKey == TEXT("cylinder"))
+			const bool bCylinder = Profile.OperationKey == TEXT("cylinder");
+			const bool bHemisphere = Profile.OperationKey == TEXT("hemisphere");
+			if (bCylinder || bHemisphere || Profile.OperationKey == TEXT("sphere"))
 			{
 				double Radius = 0.0;
-				double Height = 0.0;
-				if (!Payload->TryGetNumberField(
-						TEXT("radius_cm"),
-						Radius)
-					|| !Payload->TryGetNumberField(
-						TEXT("height_cm"),
-						Height))
+				int32 Segments = 0;
+				if (!Payload->TryGetNumberField(TEXT("radius_cm"), Radius)
+					|| !Payload->TryGetNumberField(bCylinder ? TEXT("radial_segments") : TEXT("longitude_segments"), Segments)
+					|| Segments < 3)
 				{
 					return false;
 				}
-				OutSize = FVector(
-					Radius * 2.0,
-					Radius * 2.0,
-					Height);
+
+				double Height = bHemisphere ? Radius : 2.0 * Radius;
+				if (bCylinder && !Payload->TryGetNumberField(TEXT("height_cm"), Height))
+				{
+					return false;
+				}
+
+				// All three generators sample a ring from +X at 2*pi/N intervals.
+				// SphereLatLong uses an odd pole-inclusive latitude count, so the
+				// equator is sampled. X- and Y extrema may fall between vertices.
+				const double HalfStep = UE_DOUBLE_PI / Segments;
+				const double NegativeX = (Segments % 2 == 0) ? 1.0 : FMath::Cos(HalfStep);
+				const int32 QuarterRemainder = Segments % 4;
+				const double YAngle = HalfStep * (0.5 * FMath::Min(QuarterRemainder, 4 - QuarterRemainder));
+				OutSize = FVector(Radius * (1.0 + NegativeX), 2.0 * Radius * FMath::Cos(YAngle), Height);
 				return true;
 			}
 			if (Profile.OperationKey == TEXT("plane"))
@@ -677,37 +687,6 @@ namespace UE::UAI::Composition::SimpleAuthoring::Modeling
 					return false;
 				}
 				OutSize = FVector(Values[0], Values[1], 0.0);
-				return true;
-			}
-			if (Profile.OperationKey == TEXT("sphere"))
-			{
-				double Radius = 0.0;
-				if (!Payload->TryGetNumberField(
-						TEXT("radius_cm"),
-						Radius))
-				{
-					return false;
-				}
-				OutSize = FVector(Radius * 2.0);
-				return true;
-			}
-			if (Profile.OperationKey == TEXT("hemisphere"))
-			{
-				double Radius = 0.0;
-				double Longitude = 0.0;
-				if (!Payload->TryGetNumberField(TEXT("radius_cm"), Radius)
-					|| !Payload->TryGetNumberField(TEXT("longitude_segments"), Longitude)
-					|| Longitude < 3.0 || Longitude > static_cast<double>(MAX_int32))
-				{
-					return false;
-				}
-				const int32 Segments = static_cast<int32>(Longitude);
-				const double HalfSweep = UE_DOUBLE_PI / Segments;
-				const int32 QuarterRemainder = Segments % 4;
-				const double YAngle = HalfSweep * (FMath::Min(QuarterRemainder, 4 - QuarterRemainder) * 0.5);
-				// The equator starts on +X. Other cardinal extrema may lie between vertices.
-				const double NegativeX = (Segments % 2 == 0) ? 1.0 : FMath::Cos(HalfSweep);
-				OutSize = FVector(Radius * (1.0 + NegativeX), Radius * (2.0 * FMath::Cos(YAngle)), Radius);
 				return true;
 			}
 			if (Profile.OperationKey == TEXT("stairs"))

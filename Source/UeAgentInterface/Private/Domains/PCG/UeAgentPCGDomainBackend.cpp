@@ -40,16 +40,20 @@
 #include "PCGGraph.h"
 #include "PCGGraphExecutionInspection.h"
 #include "PCGLevelToAsset.h"
+#include "PCGModule.h"
 #include "PCGNode.h"
 #include "PCGPin.h"
 #include "PCGSettings.h"
 #include "PCGSubsystem.h"
 #include "PCGWorldActor.h"
 #include "Data/PCGBasePointData.h"
+#include "Data/Registry/PCGDataType.h"
 #include "Elements/PCGExecuteBlueprint.h"
+#include "Elements/PCGFilterByType.h"
 #include "Elements/PCGStaticMeshSpawner.h"
 #include "Elements/PCGUserParameterGet.h"
 #include "Grid/PCGPartitionActor.h"
+#include "Helpers/PCGSubgraphHelpers.h"
 #include "MeshSelectors/PCGMeshSelectorBase.h"
 #include "RHI.h"
 #include "ScopedTransaction.h"
@@ -330,7 +334,7 @@ namespace UeAgentPCG
 	{
 		TSharedPtr<FJsonObject> PinObj = MakeShared<FJsonObject>();
 		PinObj->SetStringField(TEXT("label"), PinProperties.Label.ToString());
-		PinObj->SetStringField(TEXT("allowed_types"), EnumValueToString(StaticEnum<EPCGDataType>(), static_cast<int64>(PinProperties.AllowedTypes)));
+		PinObj->SetStringField(TEXT("allowed_types"), PinProperties.AllowedTypes.ToString());
 		PinObj->SetStringField(TEXT("usage"), EnumValueToString(StaticEnum<EPCGPinUsage>(), static_cast<int64>(PinProperties.Usage)));
 		PinObj->SetStringField(TEXT("status"), EnumValueToString(StaticEnum<EPCGPinStatus>(), static_cast<int64>(PinProperties.PinStatus)));
 		PinObj->SetBoolField(TEXT("allow_multiple_data"), PinProperties.bAllowMultipleData);
@@ -432,10 +436,9 @@ namespace UeAgentPCG
 		{
 			Base = TEXT("node");
 		}
-		Base.ReplaceInline(TEXT(" "), TEXT("_"));
-		Base.ReplaceInline(TEXT("."), TEXT("_"));
-		Base.ReplaceInline(TEXT("/"), TEXT("_"));
-		Base.ReplaceInline(TEXT("\\"), TEXT("_"));
+		// Preserve the original dot-to-underscore mapping for existing graph IDs.
+		for (TCHAR& Character : Base)
+			if (Character == TEXT('.') || !IsNodeIdCharacter(Character)) Character = TEXT('_');
 
 		const FString Candidate = UE::UAI::AllocateReadableName(Base, [&](const FString& Name) {
 			return UsedIds.Contains(Name) || Name == InputNodeId || Name == OutputNodeId;
@@ -615,6 +618,45 @@ namespace UeAgentPCG
 		return Pin;
 	}
 
+	// Use the same type registry and precedence as a pin drag in the PCG editor.
+	// The registry can materialize more than one node, including plugin-defined types.
+	static TArray<UPCGNode*> InsertPCGAdapter(UPCGGraph* Graph, UPCGPin* From, UPCGPin* To,
+		EPCGGraphConnectionResult Compatibility)
+	{
+		if (Compatibility == EPCGGraphConnectionResult::RequiresFilter)
+		{
+			UPCGNode* Filter = FPCGSubgraphHelpers::SpawnNodeAndConnect(Graph, From, To,
+				UPCGFilterByTypeSettings::StaticClass(), [To](UPCGSettings* Settings)
+				{
+					CastChecked<UPCGFilterByTypeSettings>(Settings)->TargetType = To->Properties.AllowedTypes;
+					return true;
+				});
+			return Filter ? TArray<UPCGNode*>{Filter} : TArray<UPCGNode*>{};
+		}
+		if (Compatibility != EPCGGraphConnectionResult::RequiresConversion) return {};
+
+		const FPCGDataTypeRegistry& Registry = FPCGModule::GetConstDataTypeRegistry();
+		const FPCGDataTypeIdentifier SourceTypes = From->GetCurrentTypesID();
+		const FPCGDataTypeIdentifier TargetTypes = To->GetCurrentTypesID();
+		for (const auto& Id : SourceTypes.GetIds())
+		{
+			if (const auto* Type = Registry.GetTypeInfo(Id))
+			{
+				auto Nodes = Type->AddConversionNodesTo(SourceTypes, TargetTypes, Graph, From, To);
+				if (Nodes.IsSet()) return MoveTemp(Nodes.GetValue());
+			}
+		}
+		for (const auto& Id : TargetTypes.GetIds())
+		{
+			if (const auto* Type = Registry.GetTypeInfo(Id))
+			{
+				auto Nodes = Type->AddConversionNodesFrom(SourceTypes, TargetTypes, Graph, From, To);
+				if (Nodes.IsSet()) return MoveTemp(Nodes.GetValue());
+			}
+		}
+		return {};
+	}
+
 	static bool HasPCGEdge(UPCGPin* FromPin, UPCGPin* ToPin)
 	{
 		if (!FromPin || !ToPin)
@@ -627,6 +669,31 @@ namespace UeAgentPCG
 			if (Edge && Edge->InputPin == FromPin && Edge->OutputPin == ToPin)
 			{
 				return true;
+			}
+		}
+		return false;
+	}
+
+	// Only a path through this request's own native adapter counts. An unrelated
+	// downstream connection must never satisfy the original pin pair.
+	static bool HasPCGConnection(UPCGPin* From, UPCGPin* To, const TArray<UPCGNode*>* Added)
+	{
+		if (!Added) return HasPCGEdge(From, To);
+		if (!From || !To || Added->IsEmpty()) return false;
+		TArray<UPCGPin*, TInlineAllocator<4>> Pending = {From};
+		TSet<UPCGNode*> Seen;
+		while (!Pending.IsEmpty())
+		{
+			UPCGPin* Output = Pending.Pop(EAllowShrinking::No);
+			for (UPCGEdge* Edge : Output->Edges)
+			{
+				UPCGPin* Input = Edge && Edge->InputPin == Output ? Edge->OutputPin.Get() : nullptr;
+				if (!Input) continue;
+				if (Input == To && Output != From) return true;
+				UPCGNode* Next = Input->Node;
+				if (!Next || !Added->Contains(Next) || Seen.Contains(Next)) continue;
+				Seen.Add(Next);
+				for (UPCGPin* Pin : Next->GetOutputPins()) if (Pin) Pending.Add(Pin);
 			}
 		}
 		return false;
@@ -1180,6 +1247,7 @@ namespace UeAgentPCG
 		if (CountErrors(Issues) != 0) return false;
 		if (ApplyNodeProperties && !(*ApplyNodeProperties)(NodeById)) return false;
 
+		TMap<const FJsonObject*, TArray<UPCGNode*>> Adapters;
 		if (EdgeValues)
 		{
 			for (int32 EdgeIndex = 0; EdgeIndex < EdgeValues->Num(); ++EdgeIndex)
@@ -1224,11 +1292,19 @@ namespace UeAgentPCG
 						EdgeObj->Get(), !SourcePin ? TEXT("from_pin") : TEXT("to_pin"), !SourcePin ? FromId : ToId);
 					continue;
 				}
-				Graph->AddLabeledEdge(*FromNode, FName(*ResolvedFromPin), *ToNode, FName(*ResolvedToPin));
-				if (!HasPCGEdge(SourcePin, TargetPin))
+				FText Reason;
+				const FName OutputLabel(*ResolvedFromPin), InputLabel(*ResolvedToPin);
+				const EPCGGraphConnectionResult Compatibility =
+					Graph->TryAddEdge(*FromNode, OutputLabel, *ToNode, InputLabel, Reason);
+				if (Compatibility == EPCGGraphConnectionResult::RequiresConversion ||
+					Compatibility == EPCGGraphConnectionResult::RequiresFilter)
+				{
+					Adapters.Add(EdgeObj->Get(), InsertPCGAdapter(Graph, SourcePin, TargetPin, Compatibility));
+				}
+				if (!HasPCGConnection((*FromNode)->GetOutputPin(OutputLabel), (*ToNode)->GetInputPin(InputLabel), Adapters.Find(EdgeObj->Get())))
 				{
 					AppendGraphIssue(Issues, GraphFailure(TEXT("add_edge_failed"),
-						FString::Printf(TEXT("Unreal did not retain the requested connection %s.%s -> %s.%s."), *FromId, *ResolvedFromPin, *ToId, *ResolvedToPin),
+						FString::Printf(TEXT("Unreal did not retain the requested connection %s.%s -> %s.%s. %s"), *FromId, *ResolvedFromPin, *ToId, *ResolvedToPin, *Reason.ToString()),
 						TEXT("connection_present"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)), EdgeObj->Get());
 					continue;
 				}
@@ -1236,7 +1312,7 @@ namespace UeAgentPCG
 			}
 		}
 
-		// AddLabeledEdge may keep the newly added edge while evicting an
+		// Native connection creation may keep the new edge while evicting an
 		// earlier one. Re-resolve every original endpoint after the whole batch.
 		if (EdgeValues && CountErrors(Issues) == 0)
 		{
@@ -1251,7 +1327,7 @@ namespace UeAgentPCG
 				if (bHasConnectionIntent && Connections->IsUnchanged(FromId, FromPin, ToId, ToPin)) continue;
 				UPCGPin* Source = ResolvePCGEdgePin(NodeById.FindRef(FromId), FromPin, true, ResolvedFrom, bUseProjectedPinAlias);
 				UPCGPin* Target = ResolvePCGEdgePin(NodeById.FindRef(ToId), ToPin, false, ResolvedTo, bUseProjectedPinAlias);
-				if (!Source || !Target || !HasPCGEdge(Source, Target)) {
+				if (!HasPCGConnection(Source, Target, Adapters.Find(Edge.Get()))) {
 					auto Warning = GraphFailure(TEXT("graph_connection_intent_not_retained"),
 						FString::Printf(TEXT("After the graph update, the requested connection %s.%s -> %s.%s is absent."), *FromId, *FromPin, *ToId, *ToPin),
 						TEXT("connection_present"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));

@@ -94,14 +94,22 @@ public:
 		return true;
 	}
 	const TCHAR* ShardedEntry() const override {return *Entry;}
+	bool SharesCandidateMenu(const FString& File,const TArray<FString>& Key) const override
+	{
+		if (!File.IsEmpty() && File!=Entry) return false;
+		return (Profile.TypeId==TEXT("blackboard") && (Key.IsEmpty() || IsKeyCollection(Key))) ||
+			(UsesItemLayout() && (Key.IsEmpty() || IsItemMenu(Key)));
+	}
 	TArray<FDocumentCollection> Collections() const override
 	{
 		const FString& StateField=Profile.ProfileStateField;
 		TArray<FDocumentCollection> Result{FDocumentCollection::Properties(PropertiesFile,{})};
 		if (UsesAiGraph() || Profile.TypeId==TEXT("deformer_graph"))
 			Result.Add({Entry,{StateField,TEXT("nodes")},TEXT("node"),true,TEXT("name"),UsesAiGraph()});
+		else if (Profile.TypeId==TEXT("blackboard"))
+			Result.Add({Entry,{StateField,TEXT("blackboard_keys")},TEXT("blackboard_key"),true,TEXT("name"),true});
 		else if (UsesItemLayout())
-			Result.Add({Entry,{StateField,TEXT("items")},TEXT("item"),Profile.TypeId==TEXT("smart_object"),TEXT("name"),true});
+			Result.Add({Entry,{StateField,TEXT("items")},TEXT("item"),true,TEXT("name"),true});
 		else if (Profile.TypeId==TEXT("sequence"))
 			Result.Append({
 				{Entry,{StateField,TEXT("bindings")},TEXT("binding"),false,TEXT("name")},
@@ -333,26 +341,28 @@ public:
 			Out=UeAgentDeformerAuthoring::GraphDocument::Candidates(Request,Draft);
 			return true;
 		}
-		if (UsesItemLayout() && Request.TryGetStringField(TEXT("want"),Want) && Want==TEXT("addable")
-			&& Key.Num()>=2 && Key[0]==Profile.ProfileStateField && Key[1]==TEXT("items")
-			&& ((Profile.TypeId==TEXT("state_tree") && Key.Num()==5 && Key[3]==TEXT("properties"))
-				|| (Profile.TypeId==TEXT("smart_object") && Key.Num()<=4)))
+		if (Profile.TypeId==TEXT("deformer_graph") && Draft && Key.Num()>=3 && Key[0]==TEXT("graph") && Key[1]==TEXT("nodes")
+			&& (Key.Num()==3 || Key[3]==TEXT("settings")) && Request.TryGetStringField(TEXT("want"),Want) && Want==TEXT("rules"))
+			return UeAgentDeformerAuthoring::GraphDocument::DescribeSettings(Request,Key,Draft,Out,Issue);
+		if (UsesItemLayout() && IsItemMenu(Key) && Request.TryGetStringField(TEXT("want"),Want) && Want==TEXT("addable"))
 		{
 			FObject Document;
 			FProfileItemLayout Items;
 			if (!ReadBusiness(Target,Document,Items,Issue)) return false;
-			return Items.Find(Request,Key,Out,Issue);
+			return Items.Find(Request,Key,Draft,Out,Issue);
 		}
-		if (UsesAiGraph() && Request.TryGetStringField(TEXT("want"),Want) && Want==TEXT("addable") &&
-			(Key.Num()==2 || Key.Num()==4) && Key[0]==TEXT("graph") && Key[1]==TEXT("nodes"))
+		const bool bKeys=IsKeyCollection(Key);
+		const bool bNodes=UsesAiGraph() && (Key.Num()==2 || Key.Num()==4) && Key[0]==TEXT("graph") && Key[1]==TEXT("nodes");
+		if ((bKeys || bNodes) && Request.TryGetStringField(TEXT("want"),Want) && Want==TEXT("addable"))
 		{
 			FObject Document;FProfileItemLayout Items;AiBehavior::FAiGraphDraftLayout Graph;
-			if (!ReadBusiness(Target,Document,Items,Issue,nullptr,&Graph)) return false;
+			if (bNodes && !ReadBusiness(Target,Document,Items,Issue,nullptr,&Graph)) return false;
 			Contract::FDiagnostic Error;
 			auto Seed=Target.Create ? Declare(Target,Issue) : nullptr;
 			auto* Asset=Seed ? Seed->Object() : Target.Create ? nullptr : LoadAsset(Profile,Target.Package,Error);
 			if (!Asset) {if (!Error.IsEmpty()) Issue={Error.Code,Error.PublicMessage};return false;}
-			return Graph.Find(*Asset,Request,Key,Out,Issue);
+			if (bKeys) return FindBlackboardKeys(*Asset,Request,Key,Draft,Out,Issue);
+			return Graph.Find(*Asset,Request,Key,Draft,Out,Issue);
 		}
 		if (Profile.TypeId==TEXT("sequence") && Request.TryGetStringField(TEXT("want"),Want) && Want==TEXT("addable") && Key.Num()>=2 && Key[0]==Profile.ProfileStateField)
 		{
@@ -378,6 +388,16 @@ public:
 		return true;
 	}
 private:
+	bool IsKeyCollection(const TArray<FString>& Key) const
+	{
+		return Profile.TypeId==TEXT("blackboard") && Key.Num()==2 &&
+			Key[0]==Profile.ProfileStateField && Key[1]==TEXT("blackboard_keys");
+	}
+	bool IsItemMenu(const TArray<FString>& Key) const
+	{
+		return Key.Num()>=2 && Key[0]==Profile.ProfileStateField && Key[1]==TEXT("items")
+			&& (Key.Num()<=4 || (Profile.TypeId==TEXT("state_tree") && Key.Num()==5 && Key[3]==TEXT("properties")));
+	}
 	bool AnimationSource(const FTarget& Target,FObject& Document,FIssue& Issue,FObject* Bindings=nullptr) const
 	{
 		Contract::FDiagnostic Error;
@@ -432,6 +452,7 @@ bool ReadBusiness(const FTarget& Target,FObject& Result,FProfileItemLayout& Item
 				const FObject* Prior=nullptr;
 				if (!Target.Create && Target.Bindings) Target.Bindings->TryGetObjectField(Entry,Prior);
 				FObject View;
+				Items.Declaration=Seed;
 				Items.NativeOwner.Reset(Asset);
 				Items.Project(State->AsObject(),Prior ? *Prior : nullptr,View);
 				Result->SetObjectField(Profile.ProfileStateField,View);

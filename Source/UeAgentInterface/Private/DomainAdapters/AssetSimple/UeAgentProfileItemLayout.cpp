@@ -1,11 +1,15 @@
 #include "DomainAdapters/AssetSimple/UeAgentProfileItemLayout.h"
 #include "QueryOwners/AiBehavior/UeAgentAiBehaviorCandidateQuery.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "Domains/StateTree/Authoring/UeAgentStateTreeDocument.h"
 #include "Domains/SmartObject/Authoring/UeAgentSmartObjectDocument.h"
 #include "StateTree.h"
 #include "SmartObjectDefinition.h"
 #include "UeAgentJsonFields.h"
+#include "UeAgentEditDiscovery.h"
+#include "BehaviorTree/BlackboardData.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType.h"
 #include "UObject/Package.h"
 
 namespace UE::UAI::DomainAdapters::AssetSimple
@@ -14,6 +18,15 @@ namespace
 {
 using FObject=TSharedPtr<FJsonObject>;
 using FValue=TSharedPtr<FJsonValue>;
+bool MatchesSelection(const FObject* Select,const QueryOwners::AiBehavior::FAiBehaviorCandidate& Item)
+{
+	if (Select) for (const auto& Pair:(*Select)->Values)
+	{
+		const auto* Value=Item.SelectionFields.Find(UaiJson::Name(Pair.Key));
+		if (!Value || Pair.Value->Type!=EJson::String || !Value->Equals(Pair.Value->AsString(),ESearchCase::IgnoreCase)) return false;
+	}
+	return true;
+}
 const TCHAR* References[]={TEXT("parent"),TEXT("source"),TEXT("target"),TEXT("linked_slot"),TEXT("linked_state"),TEXT("color_ref")};
 FString Field(const FObject& Row,const TCHAR* Name)
 {
@@ -61,6 +74,88 @@ bool RestoreFields(const FObject& Fields,const FObject& Original,FObject& Result
 	return true;
 }
 }
+bool FindBlackboardKeys(UObject& Asset,const FJsonObject& Request,const TArray<FString>& Key,
+	const FJsonObject* Draft,FObject& Out,AssetEdit::FIssue& Issue)
+{
+	using namespace QueryOwners::AiBehavior;
+	FAiBehaviorCandidateQueryResult Menu;
+	Contract::FDiagnostic Error;
+	// Enumerate the native picker once for this request, including unloaded subclasses.
+	if (!TryQueryAiBehaviorCandidates(Asset,{},Menu,Error))
+		return AssetEdit::NativeDraftError(Issue, Error);
+	const auto& Board=*CastChecked<UBlackboardData>(&Asset);
+	TSet<FName> Used;
+	const FObject* State=nullptr;
+	const FObject* Keys=nullptr;
+	if (Draft && Draft->TryGetObjectField(Key[0],State) && (*State)->TryGetObjectField(Key[1],Keys))
+	{
+		for (const auto& Pair:(*Keys)->Values)
+		{
+			FString Name=UaiJson::Name(Pair.Key);
+			Used.Add(FName(*Name));
+			const FObject* Item=nullptr;
+			if (Pair.Value->TryGetObject(Item) && (*Item)->TryGetStringField(TEXT("name"),Name)) Used.Add(FName(*Name));
+		}
+	}
+	else for (const auto& Item:Board.Keys) Used.Add(Item.EntryName);
+#if WITH_EDITORONLY_DATA
+	for (const auto& Item:Board.ParentKeys) Used.Add(Item.EntryName);
+#endif
+	// The display label is localized. Keep the native class suffix searchable
+	// and use the exact class that ApplyDocument accepts on an existing key.
+	const FString Prefix=UBlackboardKeyType::StaticClass()->GetName()+TEXT("_");
+	TMap<FString,TArray<const FAiBehaviorCandidate*>> Groups;
+	for (const auto& Item:Menu.Candidates)
+	{
+		if (!Item.bSupported || Item.PayloadType.IsEmpty()) continue;
+		FString Name=Item.SelectionFields.FindRef(TEXT("class"));
+		if (!Item.PayloadType.StartsWith(TEXT("/Script/")) || !Name.RemoveFromStart(Prefix))
+			Name=Item.Label.IsEmpty() ? Item.Name : Item.Label;
+		Groups.FindOrAdd(Name).Add(&Item);
+	}
+	auto Lookup=[&](const FJsonObject& Single)
+	{
+		FString Text;Single.TryGetStringField(TEXT("text"),Text);
+		bool Include=false;Single.TryGetBoolField(TEXT("template"),Include);
+		const FObject* Select=nullptr;
+		Single.TryGetObjectField(TEXT("select"),Select);
+		TArray<FValue> Rows;
+		for (const auto& Group:Groups)
+		{
+			const FAiBehaviorCandidate* Match=nullptr;
+			TArray<FValue> Choices;
+			for (const auto* Item:Group.Value)
+			{
+				if (!Text.IsEmpty() && !Group.Key.Contains(Text) && !Item->Name.Contains(Text)
+					&& !Item->Label.Contains(Text) && !Item->PayloadType.Contains(Text)) continue;
+				if (!MatchesSelection(Select,*Item)) continue;
+				auto Choice=MakeShared<FJsonObject>();
+				Choice->SetStringField(TEXT("class_source"),Item->SelectionFields.FindRef(TEXT("class_source")));
+				Choices.Add(MakeShared<FJsonValueObject>(Choice));
+				Match=Item;
+			}
+			if (!Match) continue;
+			auto Row=MakeShared<FJsonObject>();
+			Row->SetStringField(TEXT("name"),Group.Key);
+			if (Choices.Num()>1) Row->SetArrayField(TEXT("choose"),MoveTemp(Choices));
+			else if (Include || Select)
+			{
+				const auto Alias=AssetEdit::AvailableKey(Group.Key,{},[&](const FString& Name){return Used.Contains(FName(*Name));});
+				auto Body=MakeShared<FJsonObject>();
+				Body->SetStringField(TEXT("key_type_class"),Match->PayloadType);
+				AssetEdit::SetCandidateEntry(*Row,MakeShared<FJsonObject>(*Single.GetObjectField(TEXT("at"))),Alias,Body);
+				Used.Add(FName(*Alias));
+			}
+			Rows.Add(MakeShared<FJsonValueObject>(Row));
+		}
+		auto Result=MakeShared<FJsonObject>();
+		Result->SetArrayField(TEXT("items"),MoveTemp(Rows));
+		return Result;
+	};
+	Out=Request.HasField(TEXT("_candidate_names")) ? AssetEdit::ResolveCandidateNames(Request,Lookup) : Lookup(Request);
+	return Out.IsValid();
+}
+
 void FProfileItemLayout::Project(const FObject& State,const FObject& Previous,FObject& Document)
 {
 	Original=State;
@@ -105,14 +200,16 @@ void FProfileItemLayout::Project(const FObject& State,const FObject& Previous,FO
 	}
 	Document->SetObjectField(TEXT("items"),Published);
 }
-bool FProfileItemLayout::Find(const FJsonObject& Request,const TArray<FString>& Key,FObject& Out,AssetEdit::FIssue& Issue) const
+bool FProfileItemLayout::Find(const FJsonObject& Request,const TArray<FString>& Key,const FJsonObject* Draft,FObject& Out,AssetEdit::FIssue& Issue) const
 {
 	using namespace QueryOwners::AiBehavior;
-	const bool IsFunction = NativeOwner->IsA<UStateTree>();
+	const bool Tree=NativeOwner->IsA<UStateTree>();
+	const bool IsFunction=Tree && Key.Num()==5;
 	FAiBehaviorCandidateContext Context;
 	Context.bTargetMenu=true;
-	Context.ParentAlias=Key.Num()>2 ? Key[2] : TEXT("root");
-	if (Context.ParentAlias!=TEXT("root"))
+	Context.bItemCollection=Tree && !IsFunction;
+	Context.ParentAlias=Key.Num()>2 ? Key[2] : Tree ? TEXT("") : TEXT("root");
+	if (!Context.ParentAlias.IsEmpty() && (Tree || Context.ParentAlias!=TEXT("root")))
 		FGuid::Parse(Field(Bindings,*Context.ParentAlias),Context.StateTreeParentId);
 	if (IsFunction)
 	{
@@ -122,71 +219,97 @@ bool FProfileItemLayout::Find(const FJsonObject& Request,const TArray<FString>& 
 		// already identifies the instance, so pass the native relative path to its resolver.
 		Context.TargetPath.RemoveFromStart(TEXT("instance."));
 	}
-	else if (Key.Num()==4) Context.AttachmentKind=Key[3];
-	FString Search;
-	Request.TryGetStringField(TEXT("text"),Search);
+	else if (Key.Num()==4)
+	{
+		Context.AttachmentKind=Key[3];
+		if (Tree && (Key[3]==TEXT("global_task") || Key[3]==TEXT("evaluator")) && Key[2]==TEXT("root"))
+			Context.ParentAlias.Reset();
+	}
 	FAiBehaviorCandidateQueryResult Menu;
 	Contract::FDiagnostic Error;
-	if (!TryQueryAiBehaviorCandidates(*NativeOwner,Search,Menu,Error,{},Context))
-	{Issue.Code=Error.Code;Issue.Message=Error.PublicMessage;return false;}
+	if (!TryQueryAiBehaviorCandidates(*NativeOwner,{},Menu,Error,{},Context))
+		return AssetEdit::NativeDraftError(Issue, Error);
 	TMap<FString,int32> Counts;
 	for (const auto& Item:Menu.Candidates) ++Counts.FindOrAdd(Item.Name);
 	const FObject* At=nullptr;
 	Request.TryGetObjectField(TEXT("at"),At);
-	bool Include=false;
-	Request.TryGetBoolField(TEXT("template"),Include);
-	TArray<FValue> Rows;
-	for (const auto& Item:Menu.Candidates)
+	const FObject* State=nullptr;
+	const FObject* Authored=nullptr;
+	if (Draft && Draft->TryGetObjectField(Key[0],State)) (*State)->TryGetObjectField(TEXT("items"),Authored);
+	TSet<FString> Reserved;
+	auto AliasFor=[&](const FString& Base)
 	{
-		const FString Output=Item.SelectionFields.FindRef(TEXT("output"));
-		const FString Type=Item.SelectionFields.FindRef(TEXT("type"));
-		auto Row=MakeShared<FJsonObject>();
-		Row->SetStringField(TEXT("name"),Item.Name);
-		if (Counts.FindRef(Item.Name)>1 && !Type.IsEmpty()) Row->SetStringField(TEXT("type"),Type);
-		if (!Output.IsEmpty()) Row->SetStringField(TEXT("output"),Output);
-		if (!Item.bSupported) Row->SetStringField(TEXT("pending"),Item.SupportReason);
-		else if (At && Include)
+		auto Alias=AssetEdit::AvailableKey(Base,{},[&](const FString& Name)
+		{return Reserved.Contains(Name) || Bindings->HasField(Name) || (Authored && (*Authored)->HasField(Name));});
+		Reserved.Add(Alias);
+		return Alias;
+	};
+	auto Lookup=[&](const FJsonObject& Single)
+	{
+		FString Search;Single.TryGetStringField(TEXT("text"),Search);
+		const FObject* Select=nullptr;Single.TryGetObjectField(TEXT("select"),Select);
+		bool Include=false;Single.TryGetBoolField(TEXT("template"),Include);
+		TArray<FValue> Rows;
+		for (const auto& Item:Menu.Candidates)
 		{
-			auto Where=MakeShared<FJsonObject>(**At);
-			Where->SetArrayField(TEXT("key"),{MakeShared<FJsonValueString>(Key[0]),MakeShared<FJsonValueString>(TEXT("items"))});
-			auto Candidate=MakeShared<FJsonObject>();
-			Candidate->SetStringField(TEXT("name"),Item.Name);
-			if (Counts.FindRef(Item.Name)>1 && !Type.IsEmpty())
+			if (!MatchesMenuQuery(Item,Search) || !MatchesSelection(Select,Item)) continue;
+			const FString Output=Item.SelectionFields.FindRef(TEXT("output"));
+			const FString Type=Item.SelectionFields.FindRef(TEXT("type"));
+			auto Row=MakeShared<FJsonObject>();
+			Row->SetStringField(TEXT("name"),Item.Name);
+			if (Counts.FindRef(Item.Name)>1 && !Type.IsEmpty()) Row->SetStringField(TEXT("type"),Type);
+			if (!Output.IsEmpty()) Row->SetStringField(TEXT("output"),Output);
+			if (!Item.bSupported) Row->SetStringField(TEXT("pending"),Item.SupportReason);
+			else if (At && (Include || Select))
 			{
-				auto Selection=MakeShared<FJsonObject>();
-				Selection->SetStringField(TEXT("type"),Type);
-				Candidate->SetObjectField(TEXT("select"),Selection);
+				auto Where=MakeShared<FJsonObject>(**At);
+				Where->SetArrayField(TEXT("key"),{MakeShared<FJsonValueString>(Key[0]),MakeShared<FJsonValueString>(TEXT("items"))});
+				auto Candidate=MakeShared<FJsonObject>();
+				Candidate->SetStringField(TEXT("name"),Item.Name);
+				if (Counts.FindRef(Item.Name)>1 && !Type.IsEmpty())
+				{
+					auto Selection=MakeShared<FJsonObject>();
+					if (const FString* Path=Item.SelectionFields.Find(TEXT("type_source")))
+						Selection->SetStringField(TEXT("type_source"),*Path);
+					else Selection->SetStringField(TEXT("type"),Type);
+					Candidate->SetObjectField(TEXT("select"),Selection);
+				}
+				const FString Alias=AliasFor(Item.Name);
+				auto Entry=MakeShared<FJsonObject>();
+				auto NewItem=MakeShared<FJsonObject>();
+				NewItem->SetObjectField(TEXT("candidate"),Candidate);
+				if (Item.Kind!=TEXT("smart_object_binding") && !Context.ParentAlias.IsEmpty())
+					NewItem->SetStringField(TEXT("parent"),Context.ParentAlias);
+				if (!Item.MenuPlacement.IsEmpty()) NewItem->SetStringField(TEXT("placement"),Item.MenuPlacement);
+				if (Item.Kind==TEXT("state_tree_binding"))
+				{
+					for (const TCHAR* Name:{TEXT("source"),TEXT("source_path"),TEXT("target"),TEXT("target_path")})
+						NewItem->SetStringField(Name,TEXT(""));
+				}
+				Entry->SetObjectField(Alias,NewItem);
+				if (IsFunction)
+				{
+					auto Binding=MakeShared<FJsonObject>();
+					auto Choice=MakeShared<FJsonObject>();
+					Choice->SetStringField(TEXT("name"),TEXT("Binding"));
+					Binding->SetObjectField(TEXT("candidate"),Choice);
+					Binding->SetStringField(TEXT("source"),Alias);
+					Binding->SetStringField(TEXT("source_path"),Output);
+					Binding->SetStringField(TEXT("target"),Context.ParentAlias);
+					Binding->SetStringField(TEXT("target_path"),Context.TargetPath);
+					Entry->SetObjectField(AliasFor(Alias+TEXT("Binding")),Binding);
+				}
+				Row->SetObjectField(TEXT("entry"),Entry);
+				Row->SetObjectField(TEXT("into"),Where);
 			}
-			FString Alias=Item.Name;
-			for (int32 N=2; Bindings->HasField(Alias); ++N) Alias=Item.Name+FString::FromInt(N);
-			auto Entry=MakeShared<FJsonObject>();
-			auto NewItem=MakeShared<FJsonObject>();
-			NewItem->SetObjectField(TEXT("candidate"),Candidate);
-			if (Item.Kind!=TEXT("smart_object_binding")) NewItem->SetStringField(TEXT("parent"),Context.ParentAlias);
-			Entry->SetObjectField(Alias,NewItem);
-			if (IsFunction)
-			{
-				NewItem->SetStringField(TEXT("placement"),Context.AttachmentKind);
-				auto Binding=MakeShared<FJsonObject>();
-				auto Choice=MakeShared<FJsonObject>();
-				Choice->SetStringField(TEXT("name"),TEXT("Binding"));
-				Binding->SetObjectField(TEXT("candidate"),Choice);
-				Binding->SetStringField(TEXT("source"),Alias);
-				Binding->SetStringField(TEXT("source_path"),Output);
-				Binding->SetStringField(TEXT("target"),Context.ParentAlias);
-				Binding->SetStringField(TEXT("target_path"),Context.TargetPath);
-				FString Link=Alias+TEXT("Binding");
-				for (int32 N=2; Bindings->HasField(Link); ++N) Link=Alias+TEXT("Binding")+FString::FromInt(N);
-				Entry->SetObjectField(Link,Binding);
-			}
-			Row->SetObjectField(TEXT("entry"),Entry);
-			Row->SetObjectField(TEXT("into"),Where);
+			Rows.Add(MakeShared<FJsonValueObject>(Row));
 		}
-		Rows.Add(MakeShared<FJsonValueObject>(Row));
-	}
-	Out=MakeShared<FJsonObject>();
-	Out->SetArrayField(TEXT("items"),MoveTemp(Rows));
-	return true;
+		auto Result=MakeShared<FJsonObject>();
+		Result->SetArrayField(TEXT("items"),MoveTemp(Rows));
+		return Result;
+	};
+	Out=Request.HasField(TEXT("_candidate_names")) ? AssetEdit::ResolveCandidateNames(Request,Lookup) : Lookup(Request);
+	return Out.IsValid();
 }
 
 bool FProfileItemLayout::ToNative(const FObject& Document,FValue& Native,AssetEdit::FIssue& Issue)
@@ -217,9 +340,8 @@ bool FProfileItemLayout::ToNative(const FObject& Document,FValue& Native,AssetEd
 	}
 	auto Failure=[&](const FString& Key,const Contract::FDiagnostic& Error)
 	{
-		Issue.Code=Error.Code;Issue.Message=Error.PublicMessage;
 		Issue.Key={Tree?TEXT("state_tree"):TEXT("smart_object"),TEXT("items"),Key};
-		return false;
+		return AssetEdit::NativeDraftError(Issue, Error);
 	};
 	for (const auto& FieldValue:Document->Values) if (FieldValue.Key!=TEXT("items")) Result->SetField(FieldValue.Key,FieldValue.Value);
 	for (const auto& Pair:(*Authored)->Values)

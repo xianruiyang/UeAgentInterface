@@ -136,6 +136,36 @@ void ProjectGraph(const FObject& Native,const FObject& Previous,const FObject& M
 		}
 	}
 }
+// Both menu lookup and selector expansion need the parent class, not a
+// registered graph node. Keep the representative alive for the native menu.
+struct FAttachmentParent
+{
+	TStrongObjectPtr<UEdGraph> TemporaryGraph;
+	TStrongObjectPtr<UAIGraphNode> Node;
+
+	bool Bind(UObject& Asset,const FObject& Row,QueryOwners::AiBehavior::FAiBehaviorCandidateContext& Context,AssetEdit::FIssue& Issue)
+	{
+		const FString ClassPath=Str(Row,TEXT("node_class"));
+		if (!Row || !Str(Row,TEXT("parent")).IsEmpty() || ClassPath.IsEmpty())
+			return Invalid(Issue,TEXT("Select a top-level Composite/Task (BehaviorTree) or Option (EQS) in this graph. Save new draft rows before querying."));
+		auto* Tree=Cast<UBehaviorTree>(&Asset);
+		UClass* Class=LoadClass<UAIGraphNode>(nullptr,*ClassPath);
+		if (!Class || Class->HasAnyClassFlags(CLASS_Abstract) ||
+			!(Tree ? Class->IsChildOf<UBehaviorTreeGraphNode>() : Class->IsChildOf<UEnvironmentQueryGraphNode>()))
+			return Invalid(Issue,TEXT("Select a top-level attachment parent in the same graph."));
+		UEdGraph* Graph=Tree ? Tree->BTGraph : CastChecked<UEnvQuery>(&Asset)->EdGraph;
+		if (!Graph)
+		{
+			TemporaryGraph.Reset(NewObject<UEdGraph>(GetTransientPackage(),
+				Tree ? UBehaviorTreeGraph::StaticClass() : UEnvironmentQueryGraph::StaticClass(),NAME_None,RF_Transient));
+			Graph=TemporaryGraph.Get();
+		}
+		Node.Reset(NewObject<UAIGraphNode>(Graph,Class,NAME_None,RF_Transient));
+		Context.Parent=Node.Get();
+		return true;
+	}
+};
+
 // The public graph accepts either a full asset.find entry or a readable
 // selector. Resolve both to the same native shape before assigning node IDs.
 bool ExpandSelector(UObject& Asset,const FString& OwnedId,const FObject& Row,
@@ -156,8 +186,7 @@ bool ExpandSelector(UObject& Asset,const FString& OwnedId,const FObject& Row,
 	Context.AttachmentKind=Str(Row,TEXT("attachment_kind"));
 	Context.ParentAlias=Str(Row,TEXT("parent"));
 	Contract::FDiagnostic Error;
-	TStrongObjectPtr<UEdGraph> TemporaryGraph;
-	TStrongObjectPtr<UAIGraphNode> ProspectiveParent;
+	FAttachmentParent ProspectiveParent;
 	if (!OwnedId.IsEmpty())
 	{
 		if (!Tree || !Context.ParentAlias.IsEmpty() || !Context.AttachmentKind.IsEmpty())
@@ -169,25 +198,7 @@ bool ExpandSelector(UObject& Asset,const FString& OwnedId,const FObject& Row,
 			if (Owned.Id==OwnedId) Context.Graph=const_cast<UEdGraph*>(Owned.NativeGraph);
 		if (!Context.Graph) return Invalid(Issue,TEXT("Create the decorator first, then select a node in its owned graph."));
 	}
-	else if (!Context.ParentAlias.IsEmpty())
-	{
-		const FString ClassPath=Str(Parent,TEXT("node_class"));
-		UClass* Class=ClassPath.IsEmpty() ? nullptr : LoadClass<UAIGraphNode>(nullptr,*ClassPath);
-		if (!Class || Class->HasAnyClassFlags(CLASS_Abstract) ||
-			!(Tree ? Class->IsChildOf<UBehaviorTreeGraphNode>() : Class->IsChildOf<UEnvironmentQueryGraphNode>()))
-			return Invalid(Issue,TEXT("Select a top-level attachment parent in the same graph."));
-		// Use a transient representative under the target graph, even when the
-		// parent is itself part of this edit. Do not register it in the graph.
-		UEdGraph* Graph=Tree ? Tree->BTGraph : CastChecked<UEnvQuery>(&Asset)->EdGraph;
-		if (!Graph)
-		{
-			TemporaryGraph.Reset(NewObject<UEdGraph>(GetTransientPackage(),
-				Tree ? UBehaviorTreeGraph::StaticClass() : UEnvironmentQueryGraph::StaticClass(),NAME_None,RF_Transient));
-			Graph=TemporaryGraph.Get();
-		}
-		ProspectiveParent.Reset(NewObject<UAIGraphNode>(Graph,Class,NAME_None,RF_Transient));
-		Context.Parent=ProspectiveParent.Get();
-	}
+	else if (!Context.ParentAlias.IsEmpty() && !ProspectiveParent.Bind(Asset,Parent,Context,Issue)) return false;
 	FAiBehaviorCandidate Candidate;
 	if (!TryResolveAiBehaviorCandidate(Asset,Selector.Name,{},Candidate,Error,Selector.Select,Context))
 	{
@@ -362,39 +373,37 @@ bool FAiGraphDraftLayout::Resolve(const FObject& Edited,FValue& Value,AssetEdit:
 	Value=MakeShared<FJsonValueObject>(Resolved);
 	return true;
 }
-bool FAiGraphDraftLayout::Find(UObject& Asset,const FJsonObject& Request,const TArray<FString>& Key,FObject& Out,AssetEdit::FIssue& Issue)
+bool FAiGraphDraftLayout::Find(UObject& Asset,const FJsonObject& Request,const TArray<FString>& Key,const FJsonObject* Draft,FObject& Out,AssetEdit::FIssue& Issue)
 {
 	using namespace QueryOwners::AiBehavior;
 	const bool bTree=Asset.IsA<UBehaviorTree>();
 	const auto At=Request.GetObjectField(TEXT("at"));
 	FAiBehaviorCandidateContext Context;Context.TargetPath=Asset.GetPathName();Context.bTargetMenu=true;
 	Contract::FDiagnostic Error;
+	FAttachmentParent ProspectiveParent;
+	FObject DraftNodes;
+	const FObject* Graph=nullptr;
+	if (Draft && Draft->TryGetObjectField(TEXT("graph"),Graph)) DraftNodes=Child(*Graph,TEXT("nodes"));
 	if (Key.Num()==4)
 	{
-		const auto Id=Str(Child(Bindings,TEXT("nodes")),Key[2]);
-		if (bTree)
+		Context.ParentAlias=Key[2];
+		Context.AttachmentKind=Key.Last().ToLower();
+		if (Context.AttachmentKind==TEXT("decorators") || Context.AttachmentKind==TEXT("services") || Context.AttachmentKind==TEXT("tests"))
+			Context.AttachmentKind.LeftChopInline(1);
+		FObject Parent=Draft ? Child(DraftNodes,Key[2]) : Child(Child(Native,TEXT("nodes")),Str(Child(Bindings,TEXT("nodes")),Key[2]));
+		if (Parent && Parent->HasField(TEXT("candidate")) && Str(Parent,TEXT("parent")).IsEmpty())
 		{
-			UeAgentBehaviorTreeAuthoring::FGraphCapture Capture;
-			if (!UeAgentBehaviorTreeAuthoring::CaptureGraph(*CastChecked<UBehaviorTree>(&Asset),Capture,Error))
-			{Issue={Error.Code,Error.PublicMessage};return false;}
-			for (const auto& Node:Capture.Nodes) if (Node.Id==Id) Context.Parent=Cast<UAIGraphNode>(const_cast<UEdGraphNode*>(Node.NativeNode));
+			Parent=MakeShared<FJsonObject>(*Parent);
+			if (!AssetEdit::NormalizeCandidateChoice(Parent,Issue) || !ExpandSelector(Asset,{},Parent,nullptr,Issue)) return false;
 		}
-		else
-		{
-			UeAgentEqsAuthoring::FGraphCapture Capture;
-			if (!UeAgentEqsAuthoring::CaptureGraph(*CastChecked<UEnvQuery>(&Asset),Capture,Error))
-			{Issue={Error.Code,Error.PublicMessage};return false;}
-			for (const auto& Node:Capture.Nodes) if (Node.Id==Id) Context.Parent=Cast<UAIGraphNode>(const_cast<UEdGraphNode*>(Node.NativeNode));
-		}
-		if (!Context.Parent) return Invalid(Issue,TEXT("Select a persisted native node as the attachment parent."));
-		Context.AttachmentKind=Key.Last();Context.ParentAlias=Key[2];
+		if (!ProspectiveParent.Bind(Asset,Parent,Context,Issue)) return false;
 	}
 	FString Search;Request.TryGetStringField(TEXT("text"),Search);
 	FAiBehaviorCandidateQueryResult Result;
 	if (!TryQueryAiBehaviorCandidates(Asset,Search,Result,Error,{},Context))
 	{Issue={Error.Code,Error.PublicMessage};return false;}
 	bool bTemplate=false; Request.TryGetBoolField(TEXT("template"),bTemplate);
-	FItems Rows;
+	FItems Rows, Exact;
 	auto Add=[&](const FString& Name,const FObject& Entry)
 	{
 		auto Row=MakeShared<FJsonObject>();Row->SetStringField(TEXT("name"),Name);
@@ -409,11 +418,23 @@ bool FAiGraphDraftLayout::Find(UObject& Asset,const FJsonObject& Request,const T
 			auto Where=MakeShared<FJsonObject>(*At);
 			Where->SetArrayField(TEXT("key"),{MakeShared<FJsonValueString>(TEXT("graph")),MakeShared<FJsonValueString>(TEXT("nodes"))});
 			auto Items=MakeShared<FJsonObject>();
-			auto Names=Child(Bindings,TEXT("nodes"));
+			auto Names=DraftNodes ? DraftNodes : Child(Bindings,TEXT("nodes"));
 			auto Alias=Name;for(int32 I=2;Names && Names->HasField(Alias);++I) Alias=Name+LexToString(I);
 			Items->SetObjectField(Alias,Entry);Row->SetObjectField(TEXT("into"),Where);Row->SetObjectField(TEXT("entry"),Items);
 		}
 		Rows.Add(MakeShared<FJsonValueObject>(Row));
+		if (bTemplate && !Search.IsEmpty())
+		{
+			const FString Path = Str(Entry, TEXT("payload_class"));
+			const FString Class = FPackageName::ObjectPathToObjectName(Path);
+			const FString Asset = FPackageName::GetLongPackageAssetName(FPackageName::ObjectPathToPackageName(Path));
+			// A generated class can be addressed by the creating asset. Do not
+			// infer identity from a match in a tooltip, category or class source.
+			if (Name.Equals(Search, ESearchCase::IgnoreCase) || Path.Equals(Search, ESearchCase::IgnoreCase)
+				|| Class.Equals(Search, ESearchCase::IgnoreCase)
+				|| (Class == Asset + TEXT("_C") && Asset.Equals(Search, ESearchCase::IgnoreCase)))
+				Exact.Add(Rows.Last());
+		}
 	};
 	auto Position=MakeShared<FJsonObject>();Position->SetNumberField(TEXT("x"),0);Position->SetNumberField(TEXT("y"),0);
 	if (Key.Num()==2 && !Child(Native,TEXT("nodes"))->HasField(TEXT("node:root")) && FString(TEXT("Root")).Contains(Search))
@@ -438,6 +459,7 @@ bool FAiGraphDraftLayout::Find(UObject& Asset,const FJsonObject& Request,const T
 		}
 		Add(Candidate.Name,Entry);
 	}
+	if (!Exact.IsEmpty()) Rows = MoveTemp(Exact);
 	Out=MakeShared<FJsonObject>();Out->SetArrayField(TEXT("items"),MoveTemp(Rows));return true;
 }
 }

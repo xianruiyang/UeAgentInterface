@@ -541,7 +541,8 @@ namespace UeAgentAuthoringIdentity
 			Selector(TEXT("native_action_binding"), 290),
 			Selector(TEXT("input_key"), 300),
 			Selector(TEXT("input_action"), 310),
-			Selector(TEXT("input_axis"), 320)
+			Selector(TEXT("input_axis"), 320),
+			Selector(TEXT("field_binding"), 330)
 		};
 		Catalog.KeyPatterns = {
 			// Native spawner signatures do not always include configured class,

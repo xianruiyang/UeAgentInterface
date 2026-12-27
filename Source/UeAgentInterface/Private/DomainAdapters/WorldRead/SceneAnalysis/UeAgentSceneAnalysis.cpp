@@ -105,7 +105,7 @@ namespace
     {
         FString Id, ActorId, ManagedId, ActorGuid, ComponentName, Class, MeshPath, Parent;
         FString Label, Folder, Representation, Unsupported, Dependencies, BindingDependencies, ContentFingerprint;
-        FString VolumeRelation;
+        FString VolumeRelation, SplineKey;
         FMatrix44d Matrix = FMatrix44d::Identity;
         FMatrix44d InstanceMatrix = FMatrix44d::Identity;
         FVector RegionBuildScale = FVector::OneVector;
@@ -249,6 +249,23 @@ namespace
             && (!bGameView || (!Primitive->bHiddenInGame && !Primitive->GetOwner()->IsHidden()));
     }
 
+    // A spline can change without replacing the mesh or moving the component.
+    // Include the slice inputs even when old and new bounds happen to coincide.
+    FString SplineGeometryKey(const USplineMeshComponent& Spline)
+    {
+        const FSplineMeshParams& P = Spline.SplineParams;
+        const FVector Up = Spline.GetSplineUpDir();
+        const double Values[] = {
+            P.StartPos.X, P.StartPos.Y, P.StartPos.Z, P.EndPos.X, P.EndPos.Y, P.EndPos.Z,
+            P.StartTangent.X, P.StartTangent.Y, P.StartTangent.Z, P.EndTangent.X, P.EndTangent.Y, P.EndTangent.Z,
+            P.StartScale.X, P.StartScale.Y, P.EndScale.X, P.EndScale.Y, P.StartRoll, P.EndRoll,
+            P.StartOffset.X, P.StartOffset.Y, P.EndOffset.X, P.EndOffset.Y,
+            Up.X, Up.Y, Up.Z, Spline.SplineBoundaryMin, Spline.SplineBoundaryMax,
+            double(Spline.GetForwardAxis()), Spline.bSmoothInterpRollScale ? 1.0 : 0.0
+        };
+        return TEXT("|s:") + Hash(BytesToHex(reinterpret_cast<const uint8*>(Values), sizeof(Values)));
+    }
+
     bool HasSourceGeometryProvider(const FShape& Shape)
     {
         return Shape.bGeometry && (Shape.StaticMesh.IsValid() || Shape.Representation == TEXT("dynamic_mesh_snapshot"));
@@ -336,8 +353,21 @@ namespace
                         S.MeshVersion=Cache().Version(Mesh);
                         S.Dependencies+=FString::Printf(TEXT("|%llu"),Cache().Version(Mesh));
                         S.BindingDependencies+=FString::Printf(TEXT("|%llu"),Cache().Version(Mesh));
-                        S.Bounds = S.LocalBounds.TransformBy(S.Matrix);
-                        S.Representation = TEXT("static_mesh_source_lod0"); S.bGeometry = true;
+                        S.bGeometry = true;
+                        if (const auto* Spline = Cast<USplineMeshComponent>(Static))
+                        {
+                            S.SplineKey = SplineGeometryKey(*Spline);
+                            S.Dependencies += S.SplineKey;
+                            S.BindingDependencies += S.SplineKey;
+                            S.Representation = TEXT("spline_mesh_source_lod0");
+                            S.LocalBounds = Spline->CalcBounds(FTransform::Identity).GetBox();
+                            S.Bounds = Spline->CalcBounds(S.ComponentWorld).GetBox();
+                        }
+                        else
+                        {
+                            S.Bounds = S.LocalBounds.TransformBy(S.Matrix);
+                            S.Representation = TEXT("static_mesh_source_lod0");
+                        }
                     }
                     for (int32 I = 0; I < Static->GetNumMaterials(); ++I)
                     {
@@ -449,6 +479,45 @@ namespace
         }
     }
 
+    FVector MeshBuildScale(const UStaticMesh& Mesh)
+    {
+        return Mesh.IsSourceModelValid(0) ? Mesh.GetSourceModel(0).BuildSettings.BuildScale3D : FVector::OneVector;
+    }
+
+    // Same position transform as USplineMeshComponent::PropagateSplineDeformationToMesh.
+    // Work on the owned CPU snapshot only. Render buffers already include build scale.
+    bool ApplySplineSlices(const USplineMeshComponent& Spline, FGeometry& G, const FVector& Scale)
+    {
+        check(IsInGameThread());
+        const auto Axis = Spline.GetForwardAxis();
+        FTransform Slice;
+        TOptional<float> LastDistance;
+        G.CapturedLocalBounds.Init();
+        for (auto& Point : G.Mesh.Vertices)
+        {
+            FVector P = Point * Scale;
+            double& Along = USplineMeshComponent::GetAxisValueRef(P, Axis);
+            const float Distance = static_cast<float>(Along);
+            Along = 0;
+            if (!FMath::IsFinite(Distance)) return false;
+            if (!LastDistance.IsSet() || Distance != LastDistance.GetValue())
+            {
+                Slice = Spline.CalcSliceTransform(Distance);
+                LastDistance = Distance;
+            }
+            Point = Slice.TransformPosition(P);
+            if (Point.ContainsNaN()) return false;
+            G.CapturedLocalBounds += Point;
+        }
+        return true;
+    }
+
+    bool ReverseSplineFacing(const USplineMeshComponent& Spline)
+    {
+        const FVector2D Scale = Spline.GetStartScale();
+        return (Scale.X < 0) != (Scale.Y < 0);
+    }
+
     bool ReserveGeometryMemory(const FSharedGeometry& Geometry,int64 Bytes)
     {
         auto& C=Cache();
@@ -518,7 +587,7 @@ namespace
         if (!Shape.bGeometry || (!bIncludeHidden && !Shape.bVisible) || !Shape.Unsupported.IsEmpty()) return nullptr;
         auto& C = Cache();
         const FString Key = Shape.MeshPath.IsEmpty() ? Shape.Id + FString::Printf(TEXT("|%llu"), Shape.ObjectVersion)
-            : Shape.MeshPath + FString::Printf(TEXT("|%llu"), C.Version(Shape.StaticMesh.Get()));
+            : Shape.MeshPath + FString::Printf(TEXT("|%llu"), C.Version(Shape.StaticMesh.Get())) + Shape.SplineKey;
         if (FSharedGeometry* Existing = C.Geometry.Find(Key)) return *Existing;
         FSharedGeometry G = MakeShared<FGeometry, ESPMode::ThreadSafe>();
         G->Mesh.Revision=++C.Serial;
@@ -542,6 +611,15 @@ namespace
             if (!Description) { Shape.Unsupported = TEXT("source_lod0_unavailable"); return nullptr; }
             if (!ReserveGeometry(Description->Vertices().Num(),Description->Triangles().Num())) return nullptr;
             CopySourceTriangles(*Description,*G);
+            if (Shape.bSplineMesh)
+            {
+                const auto* Spline = Cast<USplineMeshComponent>(Shape.Component.Get());
+                if (!Spline || Spline->GetStaticMesh() != Static || !ApplySplineSlices(*Spline, *G, MeshBuildScale(*Static)))
+                {
+                    Shape.Unsupported = TEXT("spline_deformation_unavailable");
+                    return nullptr;
+                }
+            }
             G->Limitations.Add(TEXT("source_lod0_not_final_render_lod_nanite_or_material_deformation"));
         }
         else if (auto* Dynamic = Cast<UDynamicMeshComponent>(Shape.Component.Get()))
@@ -598,6 +676,13 @@ namespace
     }
     void ProjectStaticMesh(FShape& Shape,UStaticMesh* Mesh)
     {
+        if (Shape.bSplineMesh && Mesh)
+        {
+            // A different asset changes the native slice domain. The live component
+            // cannot describe a future rebuild until the new mesh is installed.
+            if (Shape.StaticMesh.Get() != Mesh) Shape.Unsupported=TEXT("native_property_effect_not_predictable");
+            return;
+        }
         Shape.StaticMesh=Mesh;
         Shape.MeshPath=Mesh ? Mesh->GetPathName() : FString();
         Shape.Geometry.Reset();
@@ -781,7 +866,9 @@ namespace
             {
                 if(S.StaticMesh.IsValid())S.MeshVersion=Cache().Version(S.StaticMesh.Get());
                 S.Matrix=S.InstanceMatrix*S.ComponentWorld.ToMatrixWithScale();
-                if(S.LocalBounds.IsValid)S.Bounds=S.LocalBounds.TransformBy(S.Matrix);
+                if (S.bSplineMesh && S.StaticMesh.IsValid() && S.Component.IsValid())
+                    S.Bounds=S.Component->CalcBounds(S.ComponentWorld).GetBox();
+                else if(S.LocalBounds.IsValid)S.Bounds=S.LocalBounds.TransformBy(S.Matrix);
                 R.Regions.Add(S.Bounds);
             }
             Visited[Index]=2;
@@ -896,14 +983,15 @@ namespace
                 if (S.Unsupported==TEXT("component_geometry_provider_unavailable")) S.Unsupported.Reset();
                 S.Representation=TEXT("landscape_composed_height_mip0");
             }
-            if (S.bSplineMesh) S.Unsupported=TEXT("spline_deformation_unavailable");
             // Conventional ISM raster uses one component cull mode for its batch.
             // The triangle transform still includes each instance's exact matrix.
             S.bRegionReverseWinding=(S.ComponentWorld.GetDeterminant()<0) != S.bExplicitReverseCulling;
+            if (const auto* Spline=Cast<USplineMeshComponent>(S.Component.Get()))
+                S.bRegionReverseWinding ^= ReverseSplineFacing(*Spline);
             if (const UStaticMesh* Mesh=S.StaticMesh.Get()) {
                 // MeshDescription is pre-build. The renderer bakes BuildScale
                 // into positions without changing the component culling flag.
-                if (Mesh->IsSourceModelValid(0)) S.RegionBuildScale=Mesh->GetSourceModel(0).BuildSettings.BuildScale3D;
+                if (!S.bSplineMesh) S.RegionBuildScale=MeshBuildScale(*Mesh);
                 if (S.Instance!=INDEX_NONE && S.InstanceMatrix.Determinant()<0 && Mesh->HasValidNaniteData())
                     S.Unsupported=TEXT("mirrored_instance_nanite_raster_facing_unresolved");
             }
@@ -1006,9 +1094,8 @@ namespace
             S.Unsupported.Reset();
             S.Representation = TEXT("landscape_composed_height_mip0");
         }
-        if (S.bSplineMesh) S.Unsupported = TEXT("spline_deformation_unavailable");
         if (const UStaticMesh* Mesh = S.StaticMesh.Get())
-            if (Mesh->IsSourceModelValid(0)) S.RegionBuildScale = Mesh->GetSourceModel(0).BuildSettings.BuildScale3D;
+            if (!S.bSplineMesh) S.RegionBuildScale = MeshBuildScale(*Mesh);
         if (FMath::Abs(S.RegionToWorld().Determinant()) < UE_DOUBLE_SMALL_NUMBER)
             S.Unsupported = TEXT("singular_component_transform");
         S.Geometry = CaptureMesh(S,Vertices,&Regions,true);
@@ -1565,7 +1652,7 @@ FViewportGeometrySnapshot CaptureViewportGeometry(UWorld& World, const FVector3d
         {
             Row.Limitations.Add(TEXT("static_mesh_compilation_pending"));Out.bScopeComplete=false;Out.Shapes.Add(MoveTemp(Row));continue;
         }
-        const FString Key=Mesh?Mesh->GetPathName()+FString::FromInt(Static->GetForcedLodModel()):S.Id;
+        const FString Key=Mesh?Mesh->GetPathName()+FString::FromInt(Static->GetForcedLodModel())+S.SplineKey:S.Id;
         Row.bReliableRenderSurface=true;
         TArray<UMaterialInterface*> Materials;
         Component->GetUsedMaterials(Materials);
@@ -1591,7 +1678,9 @@ FViewportGeometrySnapshot CaptureViewportGeometry(UWorld& World, const FVector3d
             if (MaterialMesh->GetOverlayMaterial() || Overlays.ContainsByPredicate([](const auto& M){return M!=nullptr;}))
                 Row.Limitations.Add(TEXT("overlay_material_multiple_passes"));
         }
-        if (Static && Static->IsReverseCulling()) Row.Limitations.Add(TEXT("reverse_culling_facing_unresolved"));
+        const auto* Spline=Cast<USplineMeshComponent>(Static);
+        if (Static && (Static->IsReverseCulling() != (Spline && ReverseSplineFacing(*Spline))))
+            Row.Limitations.Add(TEXT("reverse_culling_facing_unresolved"));
         if (Mesh && Static->HasValidNaniteData()) Row.Limitations.Add(TEXT("nanite_fallback_not_actual_nanite_triangles"));
         if (Mesh && Mesh->GetRenderData() && Static->GetForcedLodModel()==0
             && (Mesh->GetRenderData()->LODResources.Num()>1 || Static->GetMinLOD()>0))
@@ -1629,6 +1718,16 @@ FViewportGeometrySnapshot CaptureViewportGeometry(UWorld& World, const FVector3d
                 const auto* D=Mesh->GetMeshDescription(0);
                 if (D && D->Vertices().Num()<=200000 && Out.Triangles+D->Triangles().Num()<=TriangleBudget) CopySourceTriangles(*D,*G);
                 Row.Representation=TEXT("source_lod0_triangles");Row.Limitations.Add(TEXT("render_cpu_triangles_unavailable_source_only"));
+            }
+            if (Spline && !G->Mesh.Triangles.IsEmpty())
+            {
+                if (ApplySplineSlices(*Spline, *G, bRender ? FVector::OneVector : MeshBuildScale(*Mesh)))
+                    Row.Representation += TEXT("_spline_deformed");
+                else
+                {
+                    Row.Limitations.Add(TEXT("spline_deformation_unavailable"));
+                    G->Mesh.Triangles.Reset();
+                }
             }
             if (!G->Mesh.Triangles.IsEmpty()) {Row.Geometry=G;Meshes.Add(Key,G);Representations.Add(Key,Row.Representation);Out.Triangles+=G->Mesh.Triangles.Num();}
         }
@@ -1917,6 +2016,7 @@ TSharedPtr<FJsonObject> InspectStaticMeshReplacement(UWorld& World, UStaticMesh&
     for (auto& S:Inventory)
     {
         if (S.StaticMesh.Get()!=&Target || !IsRegionConsumer(S)) continue;
+        if (S.bSplineMesh) return Incomplete(TEXT("replacement_spline_domain_unpredicted"));
         ++ReferenceCount;
         if (ReferenceCount>MaxSnapshotObjects) return Incomplete(TEXT("replacement_placement_budget"));
         const FBox Original=S.Bounds;

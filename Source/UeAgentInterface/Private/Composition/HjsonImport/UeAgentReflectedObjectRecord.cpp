@@ -1,5 +1,6 @@
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "UeAgentDraftProperties.h"
+#include "UeAgentJsonFields.h"
 
 #include "Composition/HjsonImport/UeAgentSemanticWorkspaceImport.h"
 #include "Core/HjsonWorkspace/UeAgentAuthoringComposition.h"
@@ -44,35 +45,120 @@ namespace UE::UAI::Composition::HjsonImport
 			return true;
 		}
 	}
+namespace
+{
+	struct FExplicitField
+	{
+		FString Category;
+		FString Name;
+		TSharedPtr<FJsonValue> Value;
+	};
+
+	// Only the requested fields supply schema. A matching default never removes an explicit edit.
+	bool ProjectExplicitFields(const UObject& Owner, TConstArrayView<FExplicitField> Fields,
+		const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,
+		TArray<TSharedPtr<FJsonValue>>& Changes, Contract::FDiagnostic& Error)
+	{
+		if (Fields.IsEmpty()) return true;
+		const FName First(*Fields[0].Name);
+		TSet<FName> Names;
+		for (int32 Index=1; Index<Fields.Num(); ++Index) Names.Add(FName(*Fields[Index].Name));
+		auto Selected=Policy;
+		Selected.IncludeProperty=[&,Qualified=Policy.IncludeProperty](const FProperty* Property,const void* Data,const UObject* Source)
+		{
+			return Property && (Property->GetFName()==First || Names.Contains(Property->GetFName()))
+				&& (!Qualified || Qualified(Property,Data,Source));
+		};
+		UeAgentAuthoringState::FStateSnapshot Snapshot;
+		if (!UeAgentDetailsAuthoringService::CaptureObjectSnapshot(&Owner,Selected,Snapshot,Error)) return false;
+		TSharedPtr<FJsonObject> Native,Definitions;
+		HjsonWorkspace::FWorkspaceError Projection;
+		if (!HjsonWorkspace::TryProjectReflectedRecord(Snapshot,Native,Definitions,Projection,true))
+		{ Error=Projection.GetDiagnostic(); return false; }
+		for (const auto& Field : Fields)
+		{
+			const TSharedPtr<FJsonObject>* Group=nullptr;
+			const TSharedPtr<FJsonObject>* Row=nullptr;
+			if (!Native->TryGetObjectField(Field.Category,Group) || !(*Group)->TryGetObjectField(Field.Name,Row))
+			{
+				Error=Contract::FDiagnostic::Failure(TEXT("property_missing"),
+					FString::Printf(TEXT("The selected property '%s.%s' is unavailable at this location."),*Field.Category,*Field.Name));
+				Error.PropertyPath=Field.Name;
+				return false;
+			}
+			(*Row)->SetField(TEXT("value"),AssetEdit::NativePropertyValue(Field.Value));
+		}
+		// The projector replaces its output. Append only after the entire selection succeeds.
+		TArray<TSharedPtr<FJsonValue>> Projected;
+		if (!ProjectRecordChanges(Snapshot,Owner,Native,Projected,Error)) return false;
+		if (Changes.IsEmpty()) Changes = MoveTemp(Projected);
+		else Changes.Append(MoveTemp(Projected));
+		return true;
+	}
+}
+
 bool ProjectObjectFieldEdit(const UObject& Owner,const FString& Field,const FString& Category,
 	const TSharedPtr<FJsonValue>& Value,const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,
-	TArray<TSharedPtr<FJsonValue>>& Changes,UE::UAI::Contract::FDiagnostic& Error)
+	TArray<TSharedPtr<FJsonValue>>& Changes,Contract::FDiagnostic& Error)
 {
-	auto Selected=Policy;
-	Selected.IncludeProperty=[&,Qualified=Policy.IncludeProperty](const FProperty* Property,const void* Data,const UObject* Source)
-	{ return Property && Property->GetFName()==FName(*Field) && (!Qualified || Qualified(Property,Data,Source)); };
-	UeAgentAuthoringState::FStateSnapshot Snapshot;
-	if (!UeAgentDetailsAuthoringService::CaptureObjectSnapshot(&Owner,Selected,Snapshot,Error)) return false;
-	TSharedPtr<FJsonObject> Native,Definitions;
-	HjsonWorkspace::FWorkspaceError Projection;
-	if (!HjsonWorkspace::TryProjectReflectedRecord(Snapshot,Native,Definitions,Projection,true))
-	{ Error=Projection.GetDiagnostic(); return false; }
-	const TSharedPtr<FJsonObject>* Group=nullptr;
-	const TSharedPtr<FJsonObject>* Row=nullptr;
-	if (!Native->TryGetObjectField(Category,Group) || !(*Group)->TryGetObjectField(Field,Row))
+	const FExplicitField Edit{Category,Field,Value};
+	return ProjectExplicitFields(Owner,MakeArrayView(&Edit,1),Policy,Changes,Error);
+}
+
+bool ReadObjectFieldEdits(const UObject& Owner,const TSharedPtr<const FJsonObject>& Spec,
+	const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,TSharedPtr<FJsonObject>& Document,
+	Contract::FDiagnostic& Error)
+{
+	const TSharedPtr<FJsonObject>* Groups=nullptr;
+	if (!Spec || !Spec->TryGetObjectField(TEXT("properties"),Groups)
+		|| (*Groups)->HasTypedField<EJson::String>(TEXT("schema")) || (*Groups)->HasTypedField<EJson::Array>(TEXT("properties")))
+		return UeAgentDetailsAuthoringService::ReadPropertyPayload(Spec,TEXT("properties"),Document,Error);
+
+	Error.Reset();
+	Document.Reset();
+	TArray<FExplicitField> Fields;
+	for (const auto& Group:(*Groups)->Values)
 	{
-		Error=Contract::FDiagnostic::Failure(TEXT("property_missing"),TEXT("The selected property is unavailable at this location."));
-		return false;
+		const FString& Category=UaiJson::Name(Group.Key);
+		const TSharedPtr<FJsonObject>* Rows=nullptr;
+		if (!Group.Value || !Group.Value->TryGetObject(Rows))
+		{
+			Error=Contract::FDiagnostic::Failure(TEXT("invalid_property_group"),
+				FString::Printf(TEXT("Group editable properties under '%s' by field name."),*Category));
+			Error.PropertyPath=Category;
+			return false;
+		}
+		for (const auto& Pair:(*Rows)->Values)
+		{
+			const FString& Field=UaiJson::Name(Pair.Key);
+			const TSharedPtr<FJsonObject>* Row=nullptr;
+			const auto Value=Pair.Value && Pair.Value->TryGetObject(Row) ? (*Row)->TryGetField(TEXT("value")) : nullptr;
+			// JSON null has a value object, unlike a missing member.
+			if (!Value)
+			{
+				Error=Contract::FDiagnostic::Failure(TEXT("invalid_property"),
+					FString::Printf(TEXT("Supply properties.%s.%s.value."),*Category,*Field));
+				Error.PropertyPath=Field;
+				return false;
+			}
+			Fields.Add({Category,Field,Value});
+		}
 	}
-	// Snapshot supplies the outer type. Inline properties inside the edited
-	// value still carry the public row spelling emitted by PropertyRows.
-	(*Row)->SetField(TEXT("value"),AssetEdit::NativePropertyValue(Value));
-	// The record projector replaces its output. A caller editing an owner
-	// accumulates many fields, even when their native descriptors differ.
-	TArray<TSharedPtr<FJsonValue>> FieldChanges;
-	if (!ProjectRecordChanges(Snapshot,Owner,Native,FieldChanges,Error)) return false;
-	if (Changes.IsEmpty()) Changes = MoveTemp(FieldChanges);
-	else Changes.Append(MoveTemp(FieldChanges));
+	if (Fields.IsEmpty()) return true;
+	TArray<TSharedPtr<FJsonValue>> Descriptors;
+	if (!ProjectExplicitFields(Owner,Fields,Policy,Descriptors,Error)) return false;
+	return UeAgentDetailsAuthoringService::NormalizePropertyPayload(
+		MakeShared<FJsonValueArray>(MoveTemp(Descriptors)),Document,Error);
+}
+
+bool PrepareObjectFieldEditsForReplay(const UObject& Owner, const TSharedPtr<FJsonObject>& WorkingSpec,
+	const UeAgentDetailsAuthoringService::FCapturePolicy& Policy, TSharedPtr<FJsonObject>& Document,
+	Contract::FDiagnostic& Error)
+{
+	if (!ReadObjectFieldEdits(Owner, WorkingSpec, Policy, Document, Error)) return false;
+	// Keep the descriptor objects that ApplyScopedProperties updates in place.
+	// Reprojecting the original sparse values would mint new localized text keys.
+	if (Document) WorkingSpec->SetObjectField(TEXT("properties"), Document);
 	return true;
 }
 

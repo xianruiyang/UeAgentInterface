@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "Domains/Level/Authoring/UeAgentLevelAuthoringSpatial.h"
 
 #include "CoreMinimal.h"
 #include "Engine/World.h"
@@ -33,7 +34,8 @@ namespace UeAgentLevelAuthoring
 			FName DesiredName,
 			bool bReuseMatchingComponent,
 			UE::UAI::Contract::FDiagnostic& OutError);
-		void RegisterPreparedActor(const FString& CanonicalKey, AActor& Actor);
+		void RegisterPreparedActor(const FString& CanonicalKey, AActor& Actor,
+			const FTransformPatch* PendingPlacement);
 		AActor* FindPreparedActor(const FString& CanonicalKey) const;
 		void ReleaseForPersistentReadback();
 
@@ -44,6 +46,7 @@ namespace UeAgentLevelAuthoring
 		TStrongObjectPtr<UPackage> ScratchPackage;
 		TStrongObjectPtr<UWorld> ScratchWorld;
 		TMap<FString, TWeakObjectPtr<AActor>> PreparedActors;
+		TMap<TWeakObjectPtr<AActor>, FTransformPatch> PendingRootPlacements;
 		bool bWorldInitialized = false;
 		bool bCleanupPerformed = false;
 	};

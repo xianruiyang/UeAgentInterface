@@ -19,7 +19,7 @@ class UWidgetAnimation;
 
 namespace UeAgentUmgAuthoringUtilities
 {
-	FGuid MakeStableWidgetVariableGuid(const FString& VariableName);
+	FGuid MakeStableWidgetVariableGuid(const FString& VariableName, const TSet<FGuid>& Reserved);
 	int32 SyncWidgetVariableGuidMap(UWidgetBlueprint* WidgetBlueprint);
 	bool SaveWidgetBlueprintPackage(
 		UWidgetBlueprint* WidgetBlueprint,

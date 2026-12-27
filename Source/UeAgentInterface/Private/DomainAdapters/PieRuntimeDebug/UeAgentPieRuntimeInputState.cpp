@@ -171,6 +171,32 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
             return FWidgetPath(PointerWidgets);
         }
 
+        void RestoreVirtualCapture(FSlateApplication& App, const FTarget& Target, const FWidgetPath& Path,
+            const FPointerEvent& Event, const FReply& Reply)
+        {
+            // Slate gates capture on the window type. Our virtual user routes through a
+            // real PIE window, so background input can lose an explicit capture request.
+            const auto Captor = Reply.GetMouseCaptor();
+            if (!Captor.IsValid() || !Reply.IsEventHandled() || Reply.ShouldReleaseMouse() || Reply.GetDragDropContent().IsValid()
+                || App.IsActive() || App.GetHandleDeviceInputWhenApplicationNotActive() || !Path.IsValid() || Path.GetWindow()->IsVirtualWindow()) return;
+
+            const auto User = App.GetUser(Target.User);
+            const uint32 PointerIndex = Event.GetPointerIndex();
+            if (!User.IsValid() || !User->IsVirtualUser() || User->HasCapture(PointerIndex)) return;
+
+            bool bInsideViewport = false;
+            for (int32 Index = 0; Index < Path.Widgets.Num(); ++Index)
+            {
+                const auto& Widget = Path.Widgets[Index].Widget;
+                if (Widget == Target.Viewport) bInsideViewport = true;
+                else if (bInsideViewport && Widget == Captor)
+                {
+                    User->SetPointerCaptor(PointerIndex, Captor.ToSharedRef(), Path);
+                    return;
+                }
+            }
+        }
+
         TSet<FKey> Buttons(const FUeAgentPieRuntimeInputState& State)
         {
             TSet<FKey> Result;
@@ -228,8 +254,13 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
             const FPointerEvent EventValue(Target.Device, 0, Position, Position, Buttons(*this), KeyValue, 0, Modifiers(*this), Target.User);
             const auto Path = Hit(Target, Position);
             if (Event == IE_Released) App.RoutePointerUpEvent(Path, EventValue);
-            else if (Event == IE_DoubleClick) App.RoutePointerDoubleClickEvent(Path, EventValue);
-            else App.RoutePointerDownEvent(Path, EventValue);
+            else
+            {
+                const FReply Reply = Event == IE_DoubleClick
+                    ? App.RoutePointerDoubleClickEvent(Path, EventValue)
+                    : App.RoutePointerDownEvent(Path, EventValue);
+                RestoreVirtualCapture(App, Target, Path, EventValue, Reply);
+            }
             return true;
         }
         const uint32* KeyCode = nullptr;

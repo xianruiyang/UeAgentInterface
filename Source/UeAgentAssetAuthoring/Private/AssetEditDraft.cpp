@@ -989,6 +989,7 @@ bool RefreshEditedDocuments(FDraft& Draft, TMap<FString,FEditedDocument>& Docume
 		auto Index = MakeShared<FJsonObject>();
 		Index->SetStringField(TEXT("entry"), Provider.ShardedEntry());
 		Index->SetObjectField(TEXT("documents"), Writer.Files);
+		if (const int32 Revision=Provider.DocumentRevision(); Revision>0) Index->SetNumberField(TEXT("projection"),Revision);
 		TArray<uint8> Base;
 		Draft.DocumentHashes = MoveTemp(Writer.Hashes);
 		for (const auto& Package : Writer.Packages) Draft.Target.SourcePackages.Add(Package,{});

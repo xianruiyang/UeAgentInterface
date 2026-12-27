@@ -1,9 +1,12 @@
 #include "UeAgentDocumentProvider.h"
+#include "AssetEditDocuments.h"
 #include "UeAgentEditDiscovery.h"
 #include "UeAgentJsonFields.h"
 
 namespace UE::UAI::AssetEdit
 {
+	thread_local FScopedNativeRules* FScopedNativeRules::Active=nullptr;
+
 	void AppendParameterMatches(const FJsonObject& Document, const FString& Root,
 		const FString& File, const FString& Text, TArray<TSharedPtr<FJsonValue>>& Items)
 	{
@@ -102,6 +105,7 @@ namespace UE::UAI::AssetEdit
 		for (const auto& Edit : Edits) Files.Add(Edit.File);
 		FNativeDocuments Native;
 		if (!CaptureDocuments(Target,&Files,Native,Issue)) return false;
+		if (auto* Shared=FScopedNativeRules::Find(*this,Target)) Shared->Documents=Native.Content;
 		TArray<FDocumentEdit> Actual;
 	for (const auto& File : Files)
 		if (!Native.Content.Contains(File) && Target.Bindings && Target.Bindings->HasField(File)) Actual.Add({File,{}});
@@ -141,9 +145,16 @@ bool IDocumentProvider::Query(const FTarget& Target,const FJsonObject& Request,c
 	if (Draft) Document=MakeShared<FJsonObject>(*Draft);
 	else
 	{
-		TSet<FString> Selected{File};FNativeDocuments Native;
-		if (!CaptureDocuments(Target,&Selected,Native,Issue)) return false;
-		Document=Native.Content.FindRef(File);
+			auto* Shared=Want==TEXT("rules") ? FScopedNativeRules::Find(*this,Target) : nullptr;
+			const FObject* Observed=Shared ? Shared->Documents.Find(File) : nullptr;
+			if (Observed) Document=*Observed;
+			else
+			{
+				TSet<FString> Selected{File};FNativeDocuments Native;
+				if (!CaptureDocuments(Target,&Selected,Native,Issue)) return false;
+				Document=Native.Content.FindRef(File);
+				if (Shared) Shared->Documents.Add(File,Document);
+			}
 	}
 	auto V=Document ? ReadDraftValue(Document,Key) : nullptr;
 	if (!V) {Issue={TEXT("location_not_found"),TEXT("The selected location is unavailable."),Key};Issue.File=File;return false;}

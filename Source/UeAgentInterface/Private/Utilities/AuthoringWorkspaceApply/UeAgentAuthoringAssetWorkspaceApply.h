@@ -15,6 +15,10 @@ namespace UeAgentAuthoringAssetWorkspaceApply
 		bool IsSet() const { return !Diagnostic.IsEmpty(); }
 	};
 
+	// Retains the exact contract, workspace and ready operations, never a lookup
+	// by path. Only for a single synchronous draft transaction.
+	using FPreparedCommit = TUniqueFunction<bool(UeAgentAuthoringOperationApply::FApplyWorkspaceResult&, FFailure&)>;
+
 	/**
 	 * Runs the shared single-asset workspace graph, request and transaction
 	 * lifecycle. Domain providers retain mutation preparation and result fields.
@@ -27,7 +31,8 @@ namespace UeAgentAuthoringAssetWorkspaceApply
 		bool bSaveWhenCallerControlled,
 		const UeAgentAuthoringOperationApply::FBackendOptions& BackendOptions,
 		UeAgentAuthoringOperationApply::FApplyWorkspaceResult& OutResult,
-		FFailure& OutFailure);
+		FFailure& OutFailure,
+		FPreparedCommit* Deferred = nullptr);
 
 // Asset providers are short lived. Take ownership of their native mutations during
 // preparation, then give the entire ordered set to a single durable transaction.

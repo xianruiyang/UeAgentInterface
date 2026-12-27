@@ -61,6 +61,11 @@ namespace UeAgentBlueprintAuthoring
 
 	UEAGENTINTERFACE_API bool RegisterApplyContracts(UE::UAI::Contract::FDiagnostic& OutError);
 	UEAGENTINTERFACE_API TSharedRef<UeAgentAuthoringOperationApply::IApplyProvider> MakeApplyProvider(bool bCompactValues = false);
+	// A one-shot publication of a validated independent create in this draft.
+	using FPreparedCreate = TUniqueFunction<bool(FAssetApplyResult&)>;
+	UEAGENTINTERFACE_API bool PrepareCreate(const FAssetApplyRequest& Request,
+		FAssetApplyResult& OutResult, FPreparedCreate& OutCommit);
+
 	UEAGENTINTERFACE_API bool ApplyAsset(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult, const FString& RequestId = FString());
 	UEAGENTINTERFACE_API bool ApplyAssetWorkspace(
 		const FString& WorkspaceRoot,

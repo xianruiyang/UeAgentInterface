@@ -28,7 +28,6 @@ namespace UE::UAI::BlueprintDraft
 
 	FString String(const FJsonObject& Object,const TCHAR* Field);
 	FObject Group(const FObject& Parent,const FString& Name);
-	FValue ValueAt(const FObject& Object,const TArray<FString>& Key);
 	bool Error(FIssue& Issue,const FString& Code,const FString& Message);
 	FString GraphKind(const UBlueprint& Blueprint,UEdGraph* Graph);
 	UBlueprint* OpenBlueprint(const FTarget& Target,UeAgentAuthoringNativeDefaults::FScratchScope& Scratch,FIssue& Issue);
@@ -50,11 +49,11 @@ namespace UE::UAI::BlueprintDraft
 		FLayout(UBlueprint& Blueprint,const FTarget& Target);
 		UEdGraphNode* FindNode(const UEdGraph* Graph,const FString& Key) const;
 	};
-	const FStructProperty* AnimNodeProperty(const UEdGraphNode& Node);
-	void SelectAnimSettings(const UEdGraphNode& Node,const FStructProperty& Property,UeAgentDetailsAuthoringService::FCapturePolicy& Policy);
 	FObject DescribeGraph(const FLayout& Layout,UEdGraph& Graph,FIssue& Issue);
+	void DescribeTemplatePins(const UEdGraphNode& Node,FJsonObject& Row);
 	FObject DescribeEntry(const FLayout& Layout,UBlueprint& Blueprint);
 	bool ReadDocuments(const FTarget&,const TSet<FString>*,IShardWriter&,FIssue&);
+	bool DescribeProposedMember(const FTarget&,const FString&,const FJsonObject&,const TArray<FString>&,const FJsonObject&,FObject&,FIssue&);
 	bool PrepareChanges(const FTarget&,const TArray<FDocumentEdit>&,TUniquePtr<IPreparedWrite>&,FIssue&,TFunction<void(UBlueprint&,const TMap<const UEdGraphNode*,FString>&)> Inspect = {});
 	bool Find(const FTarget&,const FJsonObject&,const TArray<FString>&,const FJsonObject*,FObject&,FIssue&,UBlueprint* Proposed=nullptr);
 }

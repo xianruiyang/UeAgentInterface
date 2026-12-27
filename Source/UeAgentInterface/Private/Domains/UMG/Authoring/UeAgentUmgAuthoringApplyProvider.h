@@ -27,6 +27,7 @@ namespace UeAgentUmgAuthoring
 		TSharedPtr<FJsonObject> ProviderExtension;
 		bool bPreflightOnly = false;
 		TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure&)> FinalReadback;
+		TFunction<void(UBlueprint&, const TMap<const UEdGraphNode*, FString>&)> InspectProposed;
 	};
 
 	struct UEAGENTINTERFACE_API FAssetApplyResult

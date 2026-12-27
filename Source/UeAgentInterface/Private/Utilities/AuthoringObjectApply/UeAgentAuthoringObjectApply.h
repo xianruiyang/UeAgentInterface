@@ -156,6 +156,8 @@ public:
   bool VerifyObject(UObject* RootObject, FApplyResult& OutResult) const;
   bool VerifyStruct(UStruct* RootStruct, void* RootData, UObject* Owner,
                     FApplyResult& OutResult) const;
+  /** Authored paths that matched the prepared object but were reset during publication. */
+  void CollectPublicationResets(UObject& Prepared, UObject& Published, TSet<FString>& OutPaths) const;
 private:
   TSharedPtr<const FImpl> Impl;
   friend class FPreparedApply;

@@ -1105,6 +1105,7 @@ namespace UeAgentDetailsAuthoringService
 					OutError.PropertyPath = Path;
 					OutError.ActualValue = MakeShared<FJsonValueString>(Path);
 					OutError.SubjectId = OwnerKey;
+					OutError.SemanticId = PropertySemanticId;
 					UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *Descriptor->AsObject(), TEXT("property_path"));
 					return false;
 				};
@@ -1145,6 +1146,13 @@ namespace UeAgentDetailsAuthoringService
 		}
 		// Resolve and decode every property before the first mutation. Structure is
 		// already fixed by the domain caller; no display-path parsing chooses owners.
+		auto FailGroup = [&](const FPropertyGroup& Group, const FDiagnostic& Failure)
+		{
+			OutError = Failure;
+			OutError.SemanticId = PropertySemanticId;
+			OutError.SubjectId = Group.Binding->SnapshotIdentityOverride->GetSelector(OwnerSelector);
+			return false;
+		};
 		for (auto& Group : Groups)
 		{
 			const auto& Binding = *Group.Binding;
@@ -1155,14 +1163,14 @@ namespace UeAgentDetailsAuthoringService
 					const_cast<UObject*>(Binding.NotificationOwner), Group.Descriptors, Options, Group.Prepared, Failure)
 				: UeAgentAuthoringObjectApply::PrepareObject(const_cast<UObject*>(Binding.RootObject),
 					Group.Descriptors, Options, Group.Prepared, Failure);
-			if (!bPrepared) { OutError = Failure.Diagnostic; return false; }
+			if (!bPrepared) return FailGroup(Group, Failure.Diagnostic);
 		}
 		for (auto& Group : Groups)
 		{
 			if (TextIdentityPackage) Group.Prepared.SetTextIdentityPackage(TextIdentityPackage);
 			UeAgentAuthoringObjectApply::FApplyResult Result;
 			if (!UeAgentAuthoringObjectApply::ApplyPrepared(Group.Prepared, Result))
-			{ OutError = Result.Diagnostic; return false; }
+				return FailGroup(Group, Result.Diagnostic);
 			if (TextIdentityPackage && Group.Prepared.HasTextSourceEdits())
 			{
 				const auto Resolved = Group.Prepared.GetResolvedPropertyDescriptors();

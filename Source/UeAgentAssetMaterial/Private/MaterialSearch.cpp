@@ -5,6 +5,7 @@
 #include "UeAgentJsonFields.h"
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
 #include "Materials/MaterialExpression.h"
+#include "Materials/MaterialExpressionCustom.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringNativeDefaults.h"
 #include "Utilities/AuthoringCore/UeAgentDraftFieldRule.h"
 #include "UObject/UnrealType.h"
@@ -52,7 +53,19 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 		if (Select) for (const auto& P:(*Select)->Values){if (P.Value->Type!=EJson::String) return Fail(Issue,TEXT("invalid_selection"),TEXT("Use the returned selection fields."));Fields.Add(UaiJson::Name(P.Key),P.Value->AsString());}
 		TArray<FString> Names;
 		for (const auto& Candidate:Results.MatchingCandidates) Names.AddUnique(Candidate.Name);
+		auto KeyBase=[](FString Name){Name.RemoveSpacesInline();return Name;};
 		if ((Template || Select) && Names.Contains(Text)) Names={Text};
+		else if (Template && !Select && !Text.IsEmpty() && !Text.Contains(TEXT(" "))
+			&& Results.TotalMatching==Results.MatchingCandidates.Num())
+		{
+			// Accept the spelling used by our draft keys only if one menu name
+			// explains it. Native homonyms still go through the selector below.
+			const auto Joined=Names.FilterByPredicate([&](const FString& Name)
+			{
+				return KeyBase(Name).Equals(Text,ESearchCase::IgnoreCase);
+			});
+			if (Joined.Num()==1) Names=Joined;
+		}
 		for (const auto& Name:Names)
 		{
 			auto Row=MakeShared<FJsonObject>();
@@ -71,7 +84,7 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 					auto C=MakeShared<FJsonObject>(),Node=MakeShared<FJsonObject>();
 					C->SetStringField(TEXT("name"),Name);if (Select) C->SetObjectField(TEXT("select"),*Select);
 					Node->SetObjectField(TEXT("candidate"),C);
-					FString Base=Name;Base.RemoveSpacesInline();
+					const FString Base=KeyBase(Name);
 					const FObject* Existing=nullptr;
 					if (Draft) Draft->TryGetObjectField(TEXT("nodes"),Existing);
 					const FString Alias=AssetEdit::AvailableKey(Base,TEXT("#"),[&](const FString& Id){return Existing && (*Existing)->HasField(Id);});
@@ -93,6 +106,114 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 	}
 	auto Scope=Keys;
 	if (Scope.IsEmpty() && File==Graph && Want==TEXT("existing")) Scope.Add(TEXT("nodes"));
+	UMaterialExpression* Prototype=nullptr;
+	if (File==Graph && Want==TEXT("rules") && Scope.Num()>=2 && Scope[0]==TEXT("nodes") &&
+		(Scope.Num()==2 || Scope[2]==TEXT("properties") || Scope[2]==TEXT("inputs") ||
+		 Scope[2]==TEXT("outputs") || Scope[2]==TEXT("custom_inputs")))
+	{
+		auto Row=AssetEdit::ReadDraftValue(Doc,{Scope[0],Scope[1]});
+		const bool bInterface=Scope.Num()>=3 && (Scope[2]==TEXT("inputs") || Scope[2]==TEXT("outputs"));
+		const bool bCustomNames=Scope.Num()==3 && Scope[2]==TEXT("custom_inputs");
+		const TCHAR* CustomWrite=TEXT("Set custom_inputs to an array of unique non-empty names. Use the same names in Code and inputs.<name>.from.");
+		auto DescribeNames=[&](const FJsonObject& Node)
+		{
+			auto Rule=MakeShared<FJsonObject>();
+			Rule->SetBoolField(TEXT("editable"),true);
+			Rule->SetStringField(TEXT("type"),TEXT("array"));
+			Rule->SetStringField(TEXT("write"),CustomWrite);
+			if (auto Names=Node.TryGetField(TEXT("custom_inputs"))) Rule->SetField(TEXT("value"),Names);
+			else Rule->SetArrayField(TEXT("value"),TArray<FValue>{});
+			Out->SetObjectField(TEXT("rule"),Rule);
+			return true;
+		};
+		if (Row && Row->Type==EJson::Object)
+		{
+			const FObject Authored=Row->AsObject();
+			const bool bNew=Authored->HasField(TEXT("candidate"));
+			const bool bPins=bInterface || Scope.Num()==2;
+			auto Node=bNew ? MakeShared<FJsonObject>() : MakeShared<FJsonObject>(*Authored);
+			Issue.File=File;Issue.Key={Scope[0],Scope[1]};
+			if (bNew)
+			{
+				if (!Open()) return false;
+				FObject Defaults,Identity;
+				if (!NodeDefaults(*Owner,Authored,Scratch,Prototype,Defaults,Identity,Issue)) return false;
+				Node->SetObjectField(TEXT("properties"),Defaults);
+			}
+
+			// Never rebuild a live graph while answering a draft query. Both new
+			// and existing dynamic interfaces use the authored values on scratch.
+			const bool bCustom=bNew ? Prototype->IsA<UMaterialExpressionCustom>() :
+				Field(*Authored,TEXT("class"))==UMaterialExpressionCustom::StaticClass()->GetPathName();
+			if (bCustom && bCustomNames) return DescribeNames(*Authored);
+			if (bCustom && bPins)
+			{
+				Contract::FDiagnostic Error;
+				if (!Prototype)
+				{
+					Prototype=Cast<UMaterialExpressionCustom>(Scratch.CreateObject(
+						UMaterialExpressionCustom::StaticClass(),nullptr,nullptr,Error));
+					if (!Prototype) return AssetEdit::NativeDraftError(Issue,Error);
+				}
+				auto* Custom=CastChecked<UMaterialExpressionCustom>(Prototype);
+				TArray<FName> Names;
+				if (!UeAgentMaterialAuthoring::ReadCustomInputNames(*Authored,Scope[1],Names,Error))
+				{
+					Issue.Key.Add(TEXT("custom_inputs"));
+					return AssetEdit::NativeDraftError(Issue,Error);
+				}
+				Custom->Inputs.Reset();
+				for (const FName Name:Names) Custom->Inputs.AddDefaulted_GetRef().InputName=Name;
+				const TArray<FString> OutputPath={TEXT("properties"),UMaterialExpressionCustom::StaticClass()->GetName(),
+					GET_MEMBER_NAME_CHECKED(UMaterialExpressionCustom,AdditionalOutputs).ToString(),TEXT("value")};
+				if (auto Outputs=AssetEdit::ReadDraftValue(Authored,OutputPath))
+				{
+					FDocumentEdit Edit;
+					Edit.File=File;Edit.Key=OutputPath;Edit.Desired=Outputs;
+					TArray<FValue> Changes;
+					Issue.Key.Append(OutputPath);
+					if (!ProjectField(*Custom,Edit,0,Changes,Issue)) return false;
+					if (!UeAgentMaterialAuthoring::PreviewPinProperties(*Custom,Changes,Error))
+						return AssetEdit::NativeDraftError(Issue,Error);
+					Issue.Key.SetNum(2);
+				}
+			}
+			if (Prototype && bPins) CapturePins(*Prototype,Scope[1],*Node);
+			if (Scope.Num()==2 || (bNew && Scope.Num()==3 && Scope[2]==TEXT("properties")))
+			{
+				auto Rule=MakeShared<FJsonObject>();
+				Rule->SetStringField(TEXT("write"),Scope[1]==TEXT("Material") ? TEXT("Connect inputs.<pin>.from to {node, pin}.") :
+					TEXT("Keep identity. Set properties.<group>.<field>.value and inputs.<pin>.from: {node, pin}. Outputs are read-only."));
+				if (bCustom) Rule->SetStringField(TEXT("custom_inputs"),CustomWrite);
+				for (const TCHAR* Section:{TEXT("inputs"),TEXT("outputs"),TEXT("properties")})
+					if (auto Value=Node->TryGetField(Section)) Rule->SetField(Section,Value);
+				Out->SetObjectField(TEXT("rule"),Rule);
+				return true;
+			}
+			if (Prototype)
+			{
+				auto Group=MakeShared<FJsonObject>();
+				Group->SetObjectField(Scope[1],Node);
+				Doc=MakeShared<FJsonObject>();
+				Doc->SetObjectField(TEXT("nodes"),Group);
+			}
+		}
+		if (bInterface && Scope.Num()==3)
+		{
+			if (auto Pins=AssetEdit::ReadDraftValue(Doc,Scope))
+			{
+				auto Rule=MakeShared<FJsonObject>();
+				const bool bInput=Scope[2]==TEXT("inputs");
+				Rule->SetBoolField(TEXT("editable"),bInput);
+				Rule->SetField(Scope[2],Pins);
+				Rule->SetStringField(TEXT("write"),bInput ? TEXT("Set inputs.<pin>.from to {node, pin} or null.") : TEXT("Read-only. Connect on the destination input."));
+				Out->SetObjectField(TEXT("rule"),Rule);
+				return true;
+			}
+		}
+		// The connection field is optional even on a declared, connectable pin.
+		if (Scope.Num()==5 && Scope[2]==TEXT("inputs") && Scope[4]==TEXT("from")) Scope.Pop();
+	}
 	auto Current=AssetEdit::ReadDraftValue(Doc,Scope);
 	if (!Current) return Fail(Issue,TEXT("location_not_found"),TEXT("The selected material location is unavailable."));
 	if (Want==TEXT("rules"))
@@ -113,7 +234,8 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 		if (Index>=0 && Scope.IsValidIndex(Index+2) && Open())
 		{
 			UObject* PropertyOwner=Owner;
-			if (File==Graph && Scope.Num()>1)
+			if (Prototype) PropertyOwner=Prototype;
+			else if (File==Graph && Scope.Num()>1)
 			{
 				if (GraphState.Expressions.IsEmpty() && !GraphState.Capture(*Owner,Target,false,Issue)) return false;
 				PropertyOwner=GraphState.Expressions.FindRef(Scope[1]);
@@ -128,13 +250,13 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 					OwnerKey.SetNum(Index+1);
 					auto Groups=AssetEdit::ReadDraftValue(Doc,OwnerKey);
 					Out->SetObjectField(TEXT("rule"),ReflectedFieldRule(*P,*Row->AsObject(),Editable,
-						{PropertyOwner->GetClass(),Groups && Groups->Type==EJson::Object ? Groups->AsObject().Get() : nullptr,PropertyOwner,&Request,&Scope,Draft!=nullptr}));
+						{PropertyOwner->GetClass(),Groups && Groups->Type==EJson::Object ? Groups->AsObject().Get() : nullptr,PropertyOwner,&Request,&Keys,Draft!=nullptr,Index}));
 					return true;
 				}
 			}
 		}
 		if (Scope.Num()>=4 && Scope[2]==TEXT("inputs"))
-		{auto Rule=MakeShared<FJsonObject>();Rule->SetStringField(TEXT("type"),TEXT("expression output"));Rule->SetStringField(TEXT("write"),TEXT("Set from to {node, pin}, or null to disconnect."));Out->SetObjectField(TEXT("rule"),Rule);return true;}
+		{auto Rule=MakeShared<FJsonObject>();Rule->SetStringField(TEXT("type"),TEXT("expression output"));Rule->SetStringField(TEXT("write"),TEXT("Set from to one {node, pin} or [{node, pin}], or null to disconnect."));Out->SetObjectField(TEXT("rule"),Rule);return true;}
 		if (File==Graph && Scope.Num()==4 && Scope[0]==TEXT("nodes") && Scope[2]==TEXT("outputs") && Current->Type==EJson::String)
 		{
 			auto Rule=MakeShared<FJsonObject>();
@@ -156,9 +278,11 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 				const FObject* Inputs=nullptr;if (!N.Value->AsObject()->TryGetObjectField(TEXT("inputs"),Inputs)) continue;
 				for (const auto& P:(*Inputs)->Values)
 				{
-					const FObject* End=nullptr;if (P.Value->Type!=EJson::Object || !P.Value->AsObject()->TryGetObjectField(TEXT("from"),End)) continue;
-					const auto Source=Field(**End,TEXT("node"));const bool Input=NFieldName==Keys[1];if (!Input && Source!=Keys[1]) continue;
-					auto Row=MakeShared<FJsonObject>();Row->SetStringField(TEXT("via"),Input ? TEXT("input_from") : TEXT("output_to"));Row->SetStringField(TEXT("pin"),Input ? UaiJson::Name(P.Key) : Field(**End,TEXT("pin")));
+					if (P.Value->Type!=EJson::Object) continue;
+					auto End=SourceEndpoint(P.Value->AsObject()->TryGetField(TEXT("from")));
+					if (!End) continue;
+					const auto Source=Field(*End,TEXT("node"));const bool Input=NFieldName==Keys[1];if (!Input && Source!=Keys[1]) continue;
+					auto Row=MakeShared<FJsonObject>();Row->SetStringField(TEXT("via"),Input ? TEXT("input_from") : TEXT("output_to"));Row->SetStringField(TEXT("pin"),Input ? UaiJson::Name(P.Key) : Field(*End,TEXT("pin")));
 					Row->SetObjectField(TEXT("at"),Location(Root,File,{TEXT("nodes"),Input ? Source : NFieldName}));Items.Add(MakeShared<FJsonValueObject>(Row));
 				}
 			}

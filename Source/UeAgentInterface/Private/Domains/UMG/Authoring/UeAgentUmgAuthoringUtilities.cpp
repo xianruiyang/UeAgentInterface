@@ -20,7 +20,6 @@
 #include "MovieScene.h"
 #include "Components/Widget.h"
 #include "FileHelpers.h"
-#include "Misc/SecureHash.h"
 #include "WidgetBlueprint.h"
 #include "Sections/MovieSceneColorSection.h"
 #include "Sections/MovieSceneFloatSection.h"
@@ -29,16 +28,19 @@
 
 namespace UeAgentUmgAuthoringUtilities
 {
-	FGuid MakeStableWidgetVariableGuid(const FString& VariableName)
+	FGuid MakeStableWidgetVariableGuid(const FString& VariableName, const TSet<FGuid>& Reserved)
 	{
-		FGuid Result;
+		// UE uses the full UTF-8 key on every platform. Different names could
+		// previously collapse to the same ANSI input before the GUID was built.
 		const FString StableKey =
 			TEXT("uai.umg.variable:") + VariableName.TrimStartAndEnd().ToLower();
-		FGuid::ParseExact(
-			FMD5::HashAnsiString(*StableKey),
-			EGuidFormats::Digits,
-			Result);
-		return Result;
+		// A rename retains its original GUID. Reusing the old name must not
+		// steal that identity, including during a separate scratch preflight.
+		for (uint64 Seed = 0; ; ++Seed)
+		{
+			const FGuid Id = FGuid::NewDeterministicGuid(StableKey, Seed);
+			if (Id.IsValid() && !Reserved.Contains(Id)) return Id;
+		}
 	}
 
 	int32 SyncWidgetVariableGuidMap(UWidgetBlueprint* WidgetBlueprint)
@@ -50,30 +52,21 @@ namespace UeAgentUmgAuthoringUtilities
 
 		int32 FixupCount = 0;
 		TSet<FName> SourceVariableNames;
-		auto EnsureGuidForName =
-			[WidgetBlueprint, &FixupCount, &SourceVariableNames](const FName VariableName)
+		auto RecordName =
+			[&SourceVariableNames](const FName VariableName)
 		{
 			if (VariableName.IsNone())
 			{
 				return;
 			}
 			SourceVariableNames.Add(VariableName);
-			FGuid* ExistingGuid =
-				WidgetBlueprint->WidgetVariableNameToGuidMap.Find(VariableName);
-			if (!ExistingGuid || !ExistingGuid->IsValid())
-			{
-				WidgetBlueprint->WidgetVariableNameToGuidMap.Add(
-					VariableName,
-					MakeStableWidgetVariableGuid(VariableName.ToString()));
-				++FixupCount;
-			}
 		};
 
-		WidgetBlueprint->ForEachSourceWidget([&EnsureGuidForName](UWidget* Widget)
+		WidgetBlueprint->ForEachSourceWidget([&RecordName](UWidget* Widget)
 		{
 			if (Widget)
 			{
-				EnsureGuidForName(Widget->GetFName());
+				RecordName(Widget->GetFName());
 			}
 		});
 
@@ -81,10 +74,12 @@ namespace UeAgentUmgAuthoringUtilities
 		{
 			if (Animation)
 			{
-				EnsureGuidForName(Animation->GetFName());
+				RecordName(Animation->GetFName());
 			}
 		}
 
+		// Reserve all retained identities before filling any missing or
+		// duplicate entries, regardless of native map iteration order.
 		TSet<FGuid> SeenGuids;
 		for (auto It =
 			WidgetBlueprint->WidgetVariableNameToGuidMap.CreateIterator(); It; ++It)
@@ -96,12 +91,18 @@ namespace UeAgentUmgAuthoringUtilities
 				continue;
 			}
 
-			if (!It.Value().IsValid() || SeenGuids.Contains(It.Value()))
+			if (It.Value().IsValid() && !SeenGuids.Contains(It.Value()))
 			{
-				It.Value() = MakeStableWidgetVariableGuid(It.Key().ToString());
-				++FixupCount;
+				SeenGuids.Add(It.Value());
+				SourceVariableNames.Remove(It.Key());
 			}
-			SeenGuids.Add(It.Value());
+		}
+		for (const FName Name : SourceVariableNames)
+		{
+			const FGuid Guid = MakeStableWidgetVariableGuid(Name.ToString(), SeenGuids);
+			WidgetBlueprint->WidgetVariableNameToGuidMap.Add(Name, Guid);
+			SeenGuids.Add(Guid);
+			++FixupCount;
 		}
 
 		if (FixupCount > 0)

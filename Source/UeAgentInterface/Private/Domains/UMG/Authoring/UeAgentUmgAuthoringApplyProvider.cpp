@@ -10,6 +10,7 @@
 #include "Domains/UMG/Authoring/UeAgentUmgAuthoringDescriptors.h"
 #include "Domains/UMG/Authoring/UeAgentUmgAuthoringState.h"
 #include "Domains/UMG/Authoring/UeAgentUmgAuthoringUtilities.h"
+#include "Domains/Blueprint/Authoring/UeAgentBlueprintProposedGraphProvider.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Kismet2/KismetEditorUtilities.h"
@@ -572,6 +573,7 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 		class FAssetLifecycle final : public IReflectionOperationLifecycle
 		{
 		public:
+			UeAgentBlueprintAuthoring::FProposedGraphInspector Inspect;
 			virtual bool PrepareLifecycle(
 				const FPrepareRequest& Request,
 				TUniquePtr<IReflectionOperationLifecycleState>& OutState,
@@ -727,6 +729,7 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 					return false;
 				}
 
+				if (Inspect && ValidationTarget && Mutation) Inspect(*ValidationTarget, Mutation->GetProposedKeys());
 				OutState = MakeUnique<FAssetLifecycleState>(
 					PackagePath,
 					Operation,
@@ -922,7 +925,8 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 			const FString& ExpectedAssetPath,
 			FAssetApplyResult& OutResult,
 			const FString& RequestId,
-			const TFunction<bool(FOperationFailure&)>& FinalReadback = {}, bool bPreflightOnly = false)
+			const TFunction<bool(FOperationFailure&)>& FinalReadback = {}, bool bPreflightOnly = false,
+			UeAgentBlueprintAuthoring::FProposedGraphInspector Inspect = {})
 		{
 			OutResult = FAssetApplyResult();
 			OutResult.Status = TEXT("failed");
@@ -963,10 +967,20 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 				"UeAgentInterface", "UmgAssetWorkspaceApply", "Apply UMG asset workspace");
 			FApplyWorkspaceResult ApplyResult;
 			UeAgentAuthoringAssetWorkspaceApply::FFailure ApplyFailure;
+			FProviderRegistry LocalProviders;
+			const FProviderRegistry* Providers = &FProviderRegistry::Get();
+			if (bPreflightOnly && Inspect)
+			{
+				UeAgentAuthoringOperationApply::ERegistrationResult Registered;
+				const auto Provider = UeAgentBlueprintAuthoring::MakeGraphInspectionProvider<FAssetLifecycle>(
+					ApplyProviderId, false, MoveTemp(Inspect));
+				if (!LocalProviders.RegisterProvider(Provider, Registered, OutResult.Diagnostic)) return false;
+				Providers = &LocalProviders;
+			}
 			const bool bApplied = UeAgentAuthoringAssetWorkspaceApply::Execute(
 				WorkspaceContract,
 				LoadResult.Workspace,
-				FProviderRegistry::Get(),
+				*Providers,
 				RequestId,
 				ReadBool(Input.ProviderExtension, TEXT("save"), false),
 				BackendOptions,
@@ -1034,7 +1048,7 @@ void SetFailure(FOperationFailure& OutFailure, const FString& FallbackCode,
 			Request.AssetPath,
 			OutResult,
 			RequestId,
-			Request.FinalReadback, Request.bPreflightOnly);
+			Request.FinalReadback, Request.bPreflightOnly, Request.InspectProposed);
 	}
 
 	bool ApplyAssetWorkspace(

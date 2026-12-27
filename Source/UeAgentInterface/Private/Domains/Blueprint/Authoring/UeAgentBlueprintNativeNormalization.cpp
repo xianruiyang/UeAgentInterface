@@ -1,6 +1,11 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintNativeNormalization.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
+#include "Animation/AnimNodeBase.h"
+#include "EdGraph/EdGraphNode.h"
+#include "EdGraph/EdGraphPin.h"
+#include "UObject/UnrealType.h"
+#include "Utilities/AuthoringCore/UeAgentDetailsAuthoringService.h"
 
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Utilities/AuthoringCore/UeAgentNativeNormalizationIntent.h"
@@ -17,6 +22,29 @@
 
 namespace UeAgentBlueprintAuthoring
 {
+    const FStructProperty* AnimNodeProperty(const UEdGraphNode& Node)
+    {
+        for (TFieldIterator<FStructProperty> It(Node.GetClass()); It; ++It)
+            if (It->Struct->IsChildOf(FAnimNode_Base::StaticStruct())) return *It;
+        return nullptr;
+    }
+
+    void SelectAnimSettings(const UEdGraphNode& Node,const FStructProperty& Property,UeAgentDetailsAuthoringService::FCapturePolicy& Policy)
+    {
+        // UE writes exposed inputs back into this struct. Projecting the same
+        // field twice would also verify a stale value after the pin was changed.
+        TSet<FName> Inputs;
+        for (const UEdGraphPin* Pin:Node.Pins)
+            if (Pin && Pin->Direction==EGPD_Input && !Pin->bOrphanedPin &&
+                (!Pin->bDefaultValueIsIgnored || !Pin->LinkedTo.IsEmpty())) Inputs.Add(Pin->PinName);
+        Policy.IncludeProperty=[Only=&Property](const FProperty* P,const void*,const UObject*) {return P==Only;};
+        const UScriptStruct* Runtime=Property.Struct;
+        Policy.StructFieldFilter=[Runtime,Inputs=MoveTemp(Inputs)](const UScriptStruct* Struct,const FProperty* Field)
+        {
+            return Struct!=Runtime || !Inputs.Contains(Field->GetFName());
+        };
+    }
+
 bool IsNativeGeneratedGraph(const UEdGraph& Graph)
 {
     const auto* Expression = Cast<UK2Node_MathExpression>(Graph.GetOuter());

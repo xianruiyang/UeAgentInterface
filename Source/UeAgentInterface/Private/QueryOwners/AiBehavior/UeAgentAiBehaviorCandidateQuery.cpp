@@ -898,6 +898,43 @@ namespace UE::UAI::QueryOwners::AiBehavior
 					return ForwardDiagnostic(Error, CandidateCatalogIncomplete(TEXT("This StateTree placement requires a native menu context outside the node-type picker."), Target.GetPathName()));
 				if (!ResolveStateTreeNodeMenu(Target, *Data, Context, Observed, SelectedFamily, Error)) return false;
 			}
+			// An item menu has a concrete owner. Reuse the editor's placement
+			// decisions per family, before enumerating any types or generating templates.
+			const bool bScoped=Context.bItemCollection && SelectedFamily.IsEmpty();
+			const bool bRootMenu=bScoped && Context.ParentAlias.IsEmpty();
+			const UStateTreeState* ItemState=bScoped && !bRootMenu ? Data->GetStateByID(Context.StateTreeParentId) : nullptr;
+			TMap<FString,FString> Placements;
+			if (bScoped)
+			{
+				auto Offer=[&](const TCHAR* Placement)
+				{
+					auto Probe=Context;
+					Probe.AttachmentKind=Placement;
+					FString Family;
+					FAiBehaviorCandidateQueryError Unavailable;
+					if (ResolveStateTreeNodeMenu(Target,*Data,Probe,Observed,Family,Unavailable))
+						Placements.Add(Family,Placement);
+				};
+				if (bRootMenu)
+				{
+					Offer(TEXT("global_task"));
+					if (Data->Schema->AllowEvaluators()) Offer(TEXT("evaluator"));
+				}
+				else if (ItemState)
+				{
+					if (Data->Schema->AllowMultipleTasks()) Offer(TEXT("task"));
+					else if (!ItemState->SingleTask.Node.IsValid()) Offer(TEXT("single_task"));
+					if (Data->Schema->AllowEnterConditions()) Offer(TEXT("enter_condition"));
+					if (Data->Schema->AllowUtilityConsiderations()) Offer(TEXT("consideration"));
+				}
+				else
+				{
+					auto Probe=Context; Probe.AttachmentKind=TEXT("transition_condition");
+					FString Family;
+					if (!ResolveStateTreeNodeMenu(Target,*Data,Probe,Observed,Family,Error)) return false;
+					Placements.Add(Family,Probe.AttachmentKind);
+				}
+			}
 			const auto Cache = FStateTreeEditorModule::GetModule().GetNodeClassCache();
 			auto Add = [&](const FString& Name, const FString& Kind, const UStruct* Type, const FString& Output = FString()) {
 				auto& Candidate = Catalog.Entries.AddDefaulted_GetRef().Candidate;
@@ -905,6 +942,7 @@ namespace UE::UAI::QueryOwners::AiBehavior
 				Candidate.Label = Type ? Type->GetDisplayNameText().ToString() : Name;
 				Candidate.Kind = Kind;
 				Candidate.ActionKind = TEXT("state_tree_native_builder");
+				Candidate.MenuPlacement = bScoped ? Placements.FindRef(Kind) : Context.AttachmentKind;
 				Candidate.PayloadType = Type ? Type->GetPathName() : FString();
 				Candidate.Category = Type ? Type->GetMetaData(TEXT("Category")) : TEXT("Structure");
 				Candidate.SelectionFields.Add(TEXT("kind"), Kind);
@@ -932,11 +970,14 @@ namespace UE::UAI::QueryOwners::AiBehavior
 					bHasTransition = !State.Transitions.IsEmpty();
 					return bHasTransition ? EStateTreeVisitor::Break : EStateTreeVisitor::Continue;
 				});
-			if (SelectedFamily.IsEmpty() && (!Add(TEXT("State"), TEXT("state_tree_state"), nullptr)
-				|| ((!bDiscover || bHasState) && !Add(TEXT("Transition"), TEXT("state_tree_transition"), nullptr))
-				|| !Add(TEXT("Binding"), TEXT("state_tree_binding"), nullptr)
-				|| !Add(TEXT("Color"), TEXT("state_tree_color"), nullptr))) return false;
-			if (bFunctionMenu || (bDiscover && SelectedFamily.IsEmpty()))
+			if (SelectedFamily.IsEmpty())
+			{
+				if ((!bScoped || bRootMenu || ItemState) && !Add(TEXT("State"),TEXT("state_tree_state"),nullptr)) return false;
+				if ((bScoped ? ItemState!=nullptr : !bDiscover || bHasState) && !Add(TEXT("Transition"),TEXT("state_tree_transition"),nullptr)) return false;
+				if ((!bScoped || bRootMenu) && (!Add(TEXT("Binding"),TEXT("state_tree_binding"),nullptr)
+					|| !Add(TEXT("Color"),TEXT("state_tree_color"),nullptr))) return false;
+			}
+			if (bFunctionMenu || (bDiscover && SelectedFamily.IsEmpty() && !Context.bItemCollection))
 			{
 				FGuid Owner;
 				if (bFunctionMenu && !ResolvePlacementOwner(Target, Context, Observed, Owner, Error)) return false;
@@ -965,7 +1006,8 @@ namespace UE::UAI::QueryOwners::AiBehavior
 			};
 			for (const auto& Family : Families)
 			{
-				if (!Family.Allowed || (!SelectedFamily.IsEmpty() && SelectedFamily != Family.Kind)) continue;
+				if (!Family.Allowed || (!SelectedFamily.IsEmpty() && SelectedFamily != Family.Kind)
+					|| (bScoped && !Placements.Contains(Family.Kind))) continue;
 				TArray<TSharedPtr<FStateTreeNodeClassData>> Types;
 				Cache->GetScripStructs(Family.Struct, Types);
 				if (Family.Class)
@@ -1315,6 +1357,11 @@ bool IsStateTreeNodePlacement(const FString& Placement)
 		|| Placement == TEXT("enter_condition") || Placement == TEXT("transition_condition")
 		|| Placement == TEXT("consideration") || Placement == TEXT("evaluator");
 }
+
+	bool MatchesMenuQuery(const FAiBehaviorCandidate& Candidate, const FString& Text)
+	{
+		return MatchesNativeSearch(Candidate,Text);
+	}
 
 	bool TryQueryAiBehaviorCandidates(
 		UObject& Target,

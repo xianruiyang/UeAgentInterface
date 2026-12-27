@@ -5988,6 +5988,33 @@ bool ExecuteAssetWorkspaceSource(
 }
 } // namespace
 
+bool PreviewNewModule(UObject& Source, UPackage& Package, const FString& AssetPath,
+                      const TSharedPtr<FJsonObject>& Stages, UObject*& Preview,
+                      UNiagaraNodeFunctionCall*& Node, UE::UAI::Contract::FDiagnostic& OutError) {
+  using namespace UeAgentNiagaraStageModuleAuthoring;
+  if (!ValidateAssetForDuplication(&Source, OutError)) return false;
+  Preview = StaticDuplicateObject(&Source, &Package, NAME_None, RF_Transient);
+  auto Extension = MakeShared<FJsonObject>();
+  Extension->SetObjectField(TEXT("stages"), Stages);
+  TArray<FStagePatch> Patches;
+  if (!ParseStagePatches(Preview, AssetPath, Extension, Patches, OutError)) return false;
+  if (Patches.Num() != 1 || Patches[0].Modules.Num() != 1) return false;
+  const auto& Stage = Patches[0].Stage;
+  // Shared source graphs must never be edited by a query.
+  if (!Stage.Asset || !Stage.OutputNode || !Stage.Graph || !Stage.ScriptSource ||
+      Stage.Asset->GetOutermost() != &Package || Stage.OutputNode->GetOutermost() != &Package ||
+      Stage.Graph->GetOutermost() != &Package || Stage.ScriptSource->GetOutermost() != &Package) {
+    OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("niagara_module_preview_unavailable"),
+        TEXT("The selected stage does not have a separate graph in the preview package."));
+    return false;
+  }
+  if (!ApplyStagePatches(Patches, OutError)) return false;
+  FModuleSelector Selector;
+  Selector.NodeGuid = Patches[0].Modules[0].ModuleGuid;
+  int32 Position = INDEX_NONE;
+  return Selector.NodeGuid.IsValid() && ResolveModule(*Stage.OutputNode, Selector, Node, Position, OutError);
+}
+
 FString GetApplyFailureMessage(const FAssetApplyResult& Result) {
   return Result.Diagnostic.PublicMessage;
 }

@@ -23,8 +23,7 @@ namespace
 UeAgentDetailsAuthoringService::FCapturePolicy FieldsFor(const UObject& Object)
 {
 	UeAgentDetailsAuthoringService::FCapturePolicy Fields;
-	if (Object.IsA<UWidget>()) Fields.ExcludedProperties = UeAgentUmgAuthoring::WidgetStructuralProperties();
-	else Fields.ExcludedProperties = {TEXT("Content"), TEXT("Parent")};
+	Fields.ExcludedProperties = UeAgentUmgAuthoring::TreeStructuralProperties(Object);
 	return Fields;
 }
 bool PutFields(UObject& Owner, const FObject& Row, FIssue& Issue)
@@ -66,21 +65,6 @@ bool SetWidgetField(UObject& Object, const FObject& Record, const TArray<FString
 	Contract::FDiagnostic Cause;
 	if (!Composition::HjsonImport::ProjectObjectFieldEdit(Object,Path[1],Path[0],Value,FieldsFor(Object),Values,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 	Record->SetArrayField(TEXT("properties"),Values);
-	return true;
-}
-bool PutNewProperties(UObject& Object, const FObject& Authored, const FObject& Record, FIssue& Issue)
-{
-	for (const auto& Category : Authored->Values)
-	{
-		const FObject* Fields=nullptr;
-		if (!Category.Value->TryGetObject(Fields)) return Error(Issue,TEXT("widget_property_group_invalid"),TEXT("A property group must contain named fields."));
-		for (const auto& Field : (*Fields)->Values)
-		{
-			const FObject* Row=nullptr;
-			if (!Field.Value->TryGetObject(Row)) return Error(Issue,TEXT("widget_property_invalid"),TEXT("A property must contain its typed value."));
-			if (!SetWidgetField(Object,Record,{UaiJson::Name(Category.Key),UaiJson::Name(Field.Key),TEXT("value")},(*Row)->TryGetField(TEXT("value")),Issue)) return false;
-		}
-	}
 	return true;
 }
 }
@@ -162,7 +146,9 @@ bool WidgetChoices(UWidgetBlueprint& BP,const FJsonObject& Request,FObject& Out,
 				return Proposed.Contains(Key) || BP.WidgetTree->FindWidget(Key)!=nullptr;
 			});
 			auto Row=MakeShared<FJsonObject>();
-			Row->SetObjectField(TEXT("candidate"),Selector); Row->SetStringField(TEXT("name"),Name);
+			// PrepareWidgetEdits uses the caller's final map key as the default
+			// instance name. Only an explicit name should override that key.
+			Row->SetObjectField(TEXT("candidate"),Selector);
 			if (UWidget* Root=BP.WidgetTree->RootWidget) Row->SetStringField(TEXT("parent"),Root->GetName());
 			Item=MakeShared<FJsonObject>();
 			const FObject* At=nullptr;
@@ -208,15 +194,8 @@ bool PrepareWidgetEdits(UWidgetBlueprint& BP,const TArray<FDocumentEdit>& Edits,
 				Row->Values=Declaration->Values;
 				Row->SetStringField(TEXT("operation"),Widget ? TEXT("update") : TEXT("create"));
 				if (!Row->HasField(TEXT("name"))) Row->SetStringField(TEXT("name"),Name);
-				const FObject* Properties=nullptr;
-				if (Row->TryGetObjectField(TEXT("properties"),Properties))
-				{
-					FObject Authored=*Properties;
-					Row->RemoveField(TEXT("properties"));
-					UClass* Class=Widget ? Widget->GetClass() : FSoftClassPath(String(*Row,TEXT("class"))).TryLoadClass<UWidget>();
-					if (!Class) return Error(Issue,TEXT("widget_class_required"),TEXT("Choose a native widget class to initialize its properties."));
-					if (!PutNewProperties(*Class->GetDefaultObject(),Authored,Row,Issue)) return false;
-				}
+				// Keep both property groups until the palette action and parent panel
+				// have supplied the actual widget and its slot.
 				continue;
 			}
 			if (!Widget) return Error(Issue,TEXT("widget_missing"),TEXT("The selected widget does not exist on this asset."));

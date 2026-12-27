@@ -25,6 +25,7 @@ namespace UE::UAI::QueryOwners::AiBehavior
 		FString FunctionOutput; // Binding source path when resolving an authored output.
 		FGuid StateTreeParentId; // Resolved keyed row on the HJSON import path.
 		bool bTargetMenu = false; // Discovery covers currently available placements. New-item planning may introduce an owner.
+		bool bItemCollection = false; // Unscoped functions do not belong to the public item collection.
 	};
 
 	struct UEAGENTINTERFACE_API FAiBehaviorCandidate
@@ -45,6 +46,7 @@ namespace UE::UAI::QueryOwners::AiBehavior
 		Contract::FDiagnostic SupportDiagnostic;
 		FString PayloadType;
 		FString GraphNodeType;
+		FString MenuPlacement; // Native placement for a scoped item template, not part of its identity.
 		FString LogicMode;
 		int32 DefaultInputCount = 0;
 		bool bSupported = false;
@@ -58,6 +60,9 @@ namespace UE::UAI::QueryOwners::AiBehavior
 		FString RequiredContext;
 		FString BindingRevision;
 	};
+
+	/** Apply the native keyword filter to a single already-built menu. */
+	bool MatchesMenuQuery(const FAiBehaviorCandidate& Candidate, const FString& Text);
 
 	struct UEAGENTINTERFACE_API FAiBehaviorCandidateQueryResult
 	{

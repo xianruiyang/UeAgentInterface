@@ -1,4 +1,6 @@
 #include "Utilities/AuthoringCore/UeAgentDraftFieldRule.h"
+#include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringReflectionDescriptors.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
@@ -91,7 +93,9 @@ namespace
 	{
 		const auto Declaration = UeAgentAuthoringReflection::CaptureFieldDeclaration(&Property);
 		const auto Type = Declaration->GetObjectField(TEXT("type"));
-		if (bInner) Rule.SetStringField(TEXT("kind"), Property.GetCPPType());
+		// Reflected bitfields can use uint8 storage while the JSON codec reads and writes booleans.
+		if (CastField<FBoolProperty>(&Property)) Rule.SetStringField(bInner ? TEXT("kind") : TEXT("type"), TEXT("bool"));
+		else if (bInner) Rule.SetStringField(TEXT("kind"), Property.GetCPPType());
 		for (const TCHAR* Field : {TEXT("struct_path"), TEXT("enum_path"), TEXT("allowed_class"),
 			TEXT("fixed_length"), TEXT("hash_source"), TEXT("element_type"), TEXT("key_type"),
 			TEXT("mapped_type"), TEXT("inner_type")})
@@ -164,10 +168,11 @@ namespace
 		TArray<FValue> Key;
 		if (C.Key)
 		{
-			int32 End = C.Key->FindLast(TEXT("properties"));
+			const int32 End = C.StructMembers ? C.Key->Num()-2 :
+				(C.CollectionDepth != INDEX_NONE ? C.CollectionDepth : C.Key->FindLast(TEXT("properties")));
 			for (int32 I = 0; I <= End; ++I) Key.Add(MakeShared<FJsonValueString>((*C.Key)[I]));
 		}
-		Key.Add(MakeShared<FJsonValueString>(Group));
+		if (!C.StructMembers) Key.Add(MakeShared<FJsonValueString>(Group));
 		Key.Add(MakeShared<FJsonValueString>(Name));
 		Address->SetArrayField(TEXT("key"), MoveTemp(Key));
 		return Address;
@@ -273,9 +278,11 @@ namespace
 			Visited.Add(Field->GetFName());
 			FString Group;
 			auto D = MakeShared<FJsonObject>();
-			if (const auto* Row = Sibling(C.Groups, Field->GetName(), Group))
+			const auto* Row = Sibling(C.Groups, Field->GetName(), Group);
+			if (C.StructMembers || Row)
 			{
-				auto V = Row->TryGetField(TEXT("value"));
+				auto V = C.StructMembers ? C.StructMembers->TryGetField(Field->GetName()) : Row->TryGetField(TEXT("value"));
+				if (!V) return Unknown(TEXT("Missing condition field ") + Name);
 				if (!ProjectScalar(*Field, V, Storage.GetData())) return Unknown(TEXT("Check the value of ") + Name);
 				D->SetObjectField(TEXT("at"), DependencyAt(C, Group, Field->GetName()));
 				D->SetField(TEXT("value"), V);
@@ -300,6 +307,161 @@ namespace
 		Rule.SetStringField(TEXT("source"), C.bDraft ? TEXT("draft") : TEXT("ue"));
 	}
 #endif
+}
+
+// A selected field may be a struct or array. Follow the exact public
+// representation and the declaration together. Never turn a JSON key
+// alone into a claim about the native property or load another object.
+FObject NestedValueRule(const FProperty& Root, FValue Value, bool bEditable,
+	const FFieldRuleContext& Context)
+{
+	if (Context.StructMembers || !Context.Key || !Value) return nullptr;
+	const auto& Key = *Context.Key;
+	const int32 GroupRoot = Context.CollectionDepth != INDEX_NONE
+		? Context.CollectionDepth : Key.FindLast(TEXT("properties"));
+	int32 I = GroupRoot + 3;
+	if (!Key.IsValidIndex(I + 1) || Key[I] != TEXT("value") || Key[I-1] != Root.GetName()) return nullptr;
+	++I;
+	const FProperty* Field = &Root;
+	const UStruct* Scope = Context.Scope;
+	const FJsonObject* Siblings = nullptr;
+	while (I < Key.Num() && Field && Value)
+	{
+		if (const auto* Array = CastField<FArrayProperty>(Field))
+		{
+			int32 Index = INDEX_NONE;
+			if (Value->Type != EJson::Array || !LexTryParseString(Index, *Key[I])
+				|| FString::FromInt(Index) != Key[I] || !Value->AsArray().IsValidIndex(Index)) return nullptr;
+			++I;
+			Field = Array->Inner;
+			Value = Value->AsArray()[Index];
+			Siblings = nullptr;
+			continue;
+		}
+		const auto* Struct = CastField<FStructProperty>(Field);
+		if (!Struct || !Struct->Struct || Value->Type != EJson::Object) return nullptr;
+		const auto* Fields = Value->AsObject().Get();
+		const FObject* Wrapped = nullptr;
+		if (Key[I] == TEXT("fields") && Fields->TryGetObjectField(TEXT("fields"), Wrapped))
+		{
+			if (!Key.IsValidIndex(++I)) return nullptr;
+			Fields = Wrapped->Get();
+		}
+		Scope = Struct->Struct;
+		Siblings = Fields;
+		Field = FindFProperty<FProperty>(Scope, *Key[I]);
+		Value = Fields->TryGetField(Key[I++]);
+		if (!Field || !Value) return nullptr;
+		bEditable &= UeAgentAuthoringReflection::IsEditableDeclaration(Field, Scope);
+	}
+	if (!Field || !Value || I != Key.Num()) return nullptr;
+	FJsonObject Leaf;
+	Leaf.SetField(TEXT("value"), Value);
+	return ReflectedFieldRule(*Field, Leaf, bEditable,
+		{Scope, nullptr, nullptr, Context.Request, Siblings ? Context.Key : nullptr, Context.bDraft, INDEX_NONE, Siblings});
+}
+
+TSharedPtr<FJsonObject> DraftMember(const FJsonObject* Document, const TArray<FString>& Key, int32 Depth)
+{
+	if (Depth <= 0 || Key.Num() < Depth) return nullptr;
+	const TSharedPtr<FJsonObject>* Member = nullptr;
+	for (int32 Index = 0; Index < Depth; ++Index)
+	{
+		if (!Document || !Document->TryGetObjectField(Key[Index], Member)) return nullptr;
+		Document = Member->Get();
+	}
+	return *Member;
+}
+
+bool DescribeMemberProperties(const UObject& Owner, const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,
+	const FJsonObject& Request, const TArray<FString>& Key, int32 Depth, TSharedPtr<FJsonObject>& Out, FIssue& Issue, const FJsonObject* Draft, const TCHAR* Collection)
+{
+	using FJson = TSharedPtr<FJsonObject>;
+	FJson Fields, Definitions;
+	Contract::FDiagnostic Error;
+	if (!Composition::HjsonImport::CaptureReflectedObjectRecord(Owner, Policy, Fields, Definitions, Error))
+		return NativeDraftError(Issue, Error);
+	// Only the authored values overlay the prototype. Never inherit editable flags
+	// or rule metadata from the HJSON. EditCondition needs the same sibling values.
+	const FJson Member = DraftMember(Draft, Key, Depth);
+	const FJson* Groups = nullptr;
+	if (Member && Member->TryGetObjectField(Collection, Groups))
+	{
+		for (const auto& Category : (*Groups)->Values)
+		{
+			const FJson* Rows = nullptr;
+			const FJson* Native = nullptr;
+			if (!Category.Value->TryGetObject(Rows) || !Fields->TryGetObjectField(UaiJson::Name(Category.Key), Native)) continue;
+			for (const auto& Pair : (*Rows)->Values)
+			{
+				const FJson* Input = nullptr;
+				const FJson* Row = nullptr;
+				if (!Pair.Value->TryGetObject(Input) || !(*Native)->TryGetObjectField(UaiJson::Name(Pair.Key), Row)) continue;
+				if (const auto Value = (*Input)->TryGetField(TEXT("value"))) (*Row)->SetField(TEXT("value"), Value);
+			}
+		}
+	}
+	const bool bGroup = Key.IsValidIndex(Depth + 1);
+	const FJson* Group = nullptr;
+	if (bGroup && !Fields->TryGetObjectField(Key[Depth+1], Group))
+	{
+		Issue = {TEXT("field_not_found"), TEXT("Choose a property group on the selected member."), Key};
+		return false;
+	}
+	Out = MakeShared<FJsonObject>();
+	if (Key.IsValidIndex(Depth + 2))
+	{
+		const FString& Name = Key[Depth+2];
+		const FJson* Row = nullptr;
+		const auto* Property = FindFProperty<FProperty>(Owner.GetClass(), *Name);
+		if (!Property || !(*Group)->TryGetObjectField(Name, Row))
+		{
+			Issue = {TEXT("field_not_found"), TEXT("Choose a field from the selected property group."), Key};
+			return false;
+		}
+		bool bEditable = true;
+		(*Row)->TryGetBoolField(TEXT("editable"), bEditable);
+		Out->SetObjectField(TEXT("rule"), ReflectedFieldRule(*Property, **Row, bEditable,
+			{Owner.GetClass(), Fields.Get(), &Owner, &Request, &Key, true, Depth}));
+		return true;
+	}
+
+	// Discovery lists names only. Explicit group/field queries opt in to the values.
+	auto Rule = MakeShared<FJsonObject>();
+	Rule->SetStringField(TEXT("write"), FString::Printf(TEXT("Keep the member selector. Set %s.<group>.<field>.value. Query the group or field for values."), Collection));
+	FString Text;
+	Request.TryGetStringField(TEXT("text"), Text);
+	auto Selected = MakeShared<FJsonObject>();
+	for (const auto& Category : Fields->Values)
+	{
+		const FString& Name = UaiJson::Name(Category.Key);
+		if (bGroup && Name != Key[Depth+1]) continue;
+		const FJson* Entries = nullptr;
+		if (!Category.Value->TryGetObject(Entries)) continue;
+		auto Values = MakeShared<FJsonObject>();
+		TArray<TSharedPtr<FJsonValue>> Names;
+		for (const auto& Pair : (*Entries)->Values)
+		{
+			const FJson* Row = nullptr;
+			const FString& Field = UaiJson::Name(Pair.Key);
+			if (!Pair.Value->TryGetObject(Row) || !(*Row)->HasField(TEXT("value"))) continue;
+			bool bEditable = true;
+			(*Row)->TryGetBoolField(TEXT("editable"), bEditable);
+			if (!bEditable || (!Text.IsEmpty() && !Name.Contains(Text) && !Field.Contains(Text))) continue;
+			if (bGroup)
+			{
+				auto Entry = MakeShared<FJsonObject>();
+				Entry->SetField(TEXT("value"), (*Row)->TryGetField(TEXT("value")));
+				Values->SetObjectField(Field, Entry);
+			}
+			else Names.Add(MakeShared<FJsonValueString>(Field));
+		}
+		if (!Names.IsEmpty()) Selected->SetArrayField(Name, MoveTemp(Names));
+		if (!Values->Values.IsEmpty()) Selected->SetObjectField(Name, Values);
+	}
+	Rule->SetObjectField(bGroup ? Collection : TEXT("fields"), Selected);
+	Out->SetObjectField(TEXT("rule"), Rule);
+	return true;
 }
 
 TSharedRef<FJsonObject> ReflectedFieldRule(const FProperty& Property, const FJsonObject& Row, bool bEditable,
@@ -375,6 +537,15 @@ TSharedRef<FJsonObject> ReflectedFieldRule(const FProperty& Property, const FJso
 	}
 
 #endif
+	if (auto Leaf = NestedValueRule(Property, Row.TryGetField(TEXT("value")), bEditable, Context))
+	{
+		// A disabled container still prevents editing its selected member.
+		bool bEnabled = true;
+		if (Rule->TryGetBoolField(TEXT("enabled"), bEnabled) && !bEnabled) Leaf->SetBoolField(TEXT("enabled"), false);
+		for (const TCHAR* Name : {TEXT("pending"), TEXT("condition"), TEXT("depends_on"), TEXT("visible")})
+			if (!Leaf->HasField(Name)) if (const auto V = Rule->TryGetField(Name)) Leaf->SetField(Name, V);
+		return Leaf.ToSharedRef();
+	}
 	return Rule;
 }
 }

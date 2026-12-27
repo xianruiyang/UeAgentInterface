@@ -12,6 +12,16 @@ namespace UE::UAI::Composition::HjsonImport
 	UEAGENTINTERFACE_API bool ProjectObjectFieldEdit(const UObject& Owner,const FString& Field,const FString& Category,
 		const TSharedPtr<FJsonValue>& Value,const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,
 		TArray<TSharedPtr<FJsonValue>>& Changes,UE::UAI::Contract::FDiagnostic& Error);
+	/** Resolve a whole member's grouped rows on the initialized native instance.
+	 * Already projected descriptors keep the direct-apply contract and validation. */
+	UEAGENTINTERFACE_API bool ReadObjectFieldEdits(const UObject& Owner, const TSharedPtr<const FJsonObject>& Spec,
+		const UeAgentDetailsAuthoringService::FCapturePolicy& Policy, TSharedPtr<FJsonObject>& Document,
+		Contract::FDiagnostic& Error);
+	/** Resolve grouped input once on a private mutation copy. Scoped application
+	 * can write native identities into that same document for the live replay. */
+	UEAGENTINTERFACE_API bool PrepareObjectFieldEditsForReplay(const UObject& Owner, const TSharedPtr<FJsonObject>& WorkingSpec,
+		const UeAgentDetailsAuthoringService::FCapturePolicy& Policy, TSharedPtr<FJsonObject>& Document,
+		Contract::FDiagnostic& Error);
 	/** Native owners supply qualification policy; the public property pipeline owns representation and decoding. */
 	UEAGENTINTERFACE_API bool CaptureReflectedObjectRecord(const UObject& Object,
 		const UeAgentDetailsAuthoringService::FCapturePolicy& Policy,

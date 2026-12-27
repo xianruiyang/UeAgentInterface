@@ -1,5 +1,6 @@
 #include "BlueprintDraft.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
+#include "Utilities/AuthoringCore/UeAgentDraftFieldRule.h"
 #include "Misc/Paths.h"
 #include "Core/HjsonWorkspace/UeAgentDraftServices.h"
 #include "EdGraph/EdGraphNode.h"
@@ -38,16 +39,6 @@ namespace UE::UAI::BlueprintDraft
 		const FObject* Existing=nullptr;
 		if (Parent->TryGetObjectField(Name,Existing)) return *Existing;
 		auto Added=MakeShared<FJsonObject>(); Parent->SetObjectField(Name,Added); return Added;
-	}
-	FValue ValueAt(const FObject& Object,const TArray<FString>& Key)
-	{
-		FValue Value=MakeShared<FJsonValueObject>(Object);
-		for (const auto& Part : Key)
-		{
-			if (!Value || Value->Type!=EJson::Object) return nullptr;
-			Value=Value->AsObject()->TryGetField(Part);
-		}
-		return Value;
 	}
 	bool Error(FIssue& Issue,const FString& Code,const FString& Message)
 	{ Issue={Code,Message}; return false; }
@@ -350,9 +341,27 @@ namespace UE::UAI::BlueprintDraft
 			for (const auto& File : Files) Edits.Add({File,{}});
 			return true;
 		}
+		bool SharesCandidateMenu(const FString& File,const TArray<FString>& Key) const override
+		{
+			return File.StartsWith(TEXT("graphs/")) || File==Components ||
+				(File==Entry && Key.Num()==2 && Key[0]==TEXT("graphs"));
+		}
 		bool Query(const FTarget& Target,const FJsonObject& Request,const TArray<FString>& Key,const FJsonObject* Draft,FObject& Result,FIssue& Issue) const override
 		{
 			const FObject* At=nullptr;
+		if (Draft && Key.Num()>=2 && String(Request,TEXT("want"))==TEXT("rules") &&
+			String(Request,TEXT("source"))!=TEXT("ue") && Request.TryGetObjectField(TEXT("at"),At))
+		{
+			const FString Document=String(**At,TEXT("file"));
+			const bool Widget=Document==Widgets && Key[0]==TEXT("widgets");
+			const bool Supported=Widget || (Document==Components && Key[0]==TEXT("components")) ||
+				(Family==EFamily::Animation && Document.StartsWith(TEXT("graphs/")) && Key[0]==TEXT("nodes"));
+			const bool Fields=Key.Num()==2 || Key[2]==TEXT("properties") ||
+				(Widget && Key[2]==TEXT("slot") && (Key.Num()==3 || Key[3]==TEXT("properties")));
+			if (Supported && Fields)
+				if (const auto Row=DraftMember(Draft,Key); Row && Row->HasField(TEXT("candidate")))
+					return DescribeProposedMember(Target,Document,Request,Key,*Draft,Result,Issue);
+		}
 			if (Family == EFamily::Widget && Request.TryGetObjectField(TEXT("at"),At) && String(**At,TEXT("file"))==Widgets)
 			{
 				if (String(Request,TEXT("want"))!=TEXT("addable") || Key!=TArray<FString>{TEXT("widgets")})
@@ -367,13 +376,24 @@ namespace UE::UAI::BlueprintDraft
 			// A declaration describes the draft format. Discover it even while a member
 			// is incomplete. Only native action menus need a proposed Blueprint.
 			const bool bNativeMenu=Want==TEXT("addable") && (File!=Entry || Key.Num()>=2);
-			if (Family==EFamily::Blueprint && Draft && !Target.DraftDirectory.IsEmpty() && String(Request,TEXT("source"))!=TEXT("ue") &&
+			if ((Family==EFamily::Blueprint || File.StartsWith(TEXT("graphs/")) ||
+			(File==Entry && Key.Num()==2 && Key[0]==TEXT("graphs"))) &&
+			Draft && !Target.DraftDirectory.IsEmpty() && String(Request,TEXT("source"))!=TEXT("ue") &&
 				(bNativeMenu || (File.StartsWith(TEXT("graphs/")) &&
 					(Want==TEXT("rules") || (Key.Num()>=2 && Key[0]==TEXT("nodes"))))))
 			{
 				FTarget Authored;
 				TArray<FDocumentEdit> Edits;
 				if (!ReadDocumentIntents(Target.DraftDirectory,Target.Package,*this,HjsonWorkspace::GetDraftServices(),Authored,Edits,Issue)) return false;
+				// An unbound insertion menu depends on declarations, the class and the
+				// component hierarchy. Replaying unfinished node/edge edits here also
+				// blocks discovery of the very candidates needed to fix them. A drag
+				// from a pin, node rules and apply still see the complete proposed graph.
+				const bool GraphMenu = bNativeMenu &&
+					((File.StartsWith(TEXT("graphs/")) && (Key.IsEmpty() || Key==TArray<FString>{TEXT("nodes")})) ||
+					 (File==Entry && Key.Num()==2 && Key[0]==TEXT("graphs")));
+				if (GraphMenu)
+					Edits.RemoveAll([](const FDocumentEdit& Edit){return Edit.File.StartsWith(TEXT("graphs/"));});
 				if (!Edits.IsEmpty())
 				{
 					TUniquePtr<IPreparedWrite> NeverCommit;
@@ -395,24 +415,7 @@ namespace UE::UAI::BlueprintDraft
 							View.Bindings=Ids;
 							Inspected=Find(View,Request,Key,Draft,Result,QueryIssue,&Proposed);
 						};
-					if (!PrepareChanges(Authored,Edits,NeverCommit,Issue,InspectMenu))
-					{
-						// A failed node selection must not block the palette needed to
-						// correct it. Keep draft declarations and components. Pin menus
-						// still require the proposed nodes and their actual types.
-						const bool GraphMenu = bNativeMenu &&
-							((File.StartsWith(TEXT("graphs/")) && (Key.IsEmpty() || Key==TArray<FString>{TEXT("nodes")})) ||
-							 (File==Entry && Key.Num()==2 && Key[0]==TEXT("graphs")));
-						const bool SelectionFailed = Issue.Code==TEXT("blueprint_action_candidate_not_found") ||
-							(Issue.Code==TEXT("candidate_ambiguous") && Issue.File.StartsWith(TEXT("graphs/")));
-						if (!GraphMenu || !SelectionFailed || Inspected) return false;
-						if (!Edits.RemoveAll([](const FDocumentEdit& Edit){return Edit.File.StartsWith(TEXT("graphs/"));})) return false;
-						Issue=FIssue{};
-						QueryIssue=FIssue{};
-						Result.Reset();
-						if (Edits.IsEmpty()) return Find(Target,Request,Key,Draft,Result,Issue);
-						if (!PrepareChanges(Authored,Edits,NeverCommit,Issue,InspectMenu)) return false;
-					}
+					if (!PrepareChanges(Authored,Edits,NeverCommit,Issue,InspectMenu)) return false;
 					if (Inspected) return true;
 					if (!QueryIssue.Code.IsEmpty()) { Issue=MoveTemp(QueryIssue); return false; }
 					return Error(Issue,TEXT("blueprint_context_unavailable"),TEXT("The proposed graph did not produce an inspectable context."));

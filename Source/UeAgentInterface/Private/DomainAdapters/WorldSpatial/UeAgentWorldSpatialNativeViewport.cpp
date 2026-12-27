@@ -9,6 +9,8 @@
 #include "Core/EditorViewport/UeAgentViewportViewMode.h"
 #include "Core/EditorViewport/UeAgentViewportRealtimeState.h"
 #include "Core/EditorCapture/UeAgentSlateWindowCapture.h"
+#include "Core/EditorViewport/UeAgentViewportSelection.h"
+#include "LevelEditorViewport.h"
 
 #include "Components/PrimitiveComponent.h"
 #include "Dom/JsonObject.h"
@@ -1354,7 +1356,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 			Patch.CameraTransformMode = TEXT("absolute");
 			Patch.FovDegrees = State.Camera.FovDegrees;
 			Patch.ViewMode = State.Camera.ViewMode;
-			Patch.Realtime = State.bRealtime;
+			Patch.Realtime = State.RealtimeConfigured.Get(State.bRealtime);
 			Patch.GameView = State.bGameView;
 			Patch.ShowFlags = State.ShowFlags;
 			Patch.Interaction = State.Interaction;
@@ -2672,11 +2674,13 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 					}
 					TArray<FUeAgentCanonicalValueRef> InstanceItems;
 					TArray<FString> Fingerprints;
+					const auto* CaptureClient = UE::UAI::EditorViewport::GetPreferredLevelViewportClient();
 					for (const FString& Identity : Identities)
 					{
 						FViewportBinding InstanceBinding;
 						FUeAgentCanonicalValuePtr Ref;
 						FUeAgentCanonicalValuePtr Type;
+						FUeAgentCanonicalValuePtr CaptureActive;
 						FUeAgentCanonicalValuePtr Camera;
 						FUeAgentCanonicalValuePtr Instance;
 						if (!TryResolveViewportIdentityForCatalog(
@@ -2692,12 +2696,14 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 								Context,
 								Type,
 								OutError)
+							|| !TryMakeBooleanValue(InstanceBinding.Client == CaptureClient, Context, CaptureActive, OutError)
 							|| !TryMakeViewportCameraValue(
 								InstanceBinding, Context, Camera, OutError)
 							|| !TryMakeObject(
 								{
 									{TEXT("viewport_ref"), Ref.ToSharedRef()},
 									{TEXT("viewport_type"), Type.ToSharedRef()},
+									{TEXT("capture_active"), CaptureActive.ToSharedRef()},
 									{TEXT("camera"), Camera.ToSharedRef()},
 								},
 								Context,
@@ -2707,7 +2713,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 							return false;
 						}
 						InstanceItems.Add(Instance.ToSharedRef());
-						Fingerprints.Add(CameraFingerprint(InstanceBinding));
+						Fingerprints.Add(CameraFingerprint(InstanceBinding) + (InstanceBinding.Client == CaptureClient ? TEXT(":capture") : TEXT("")));
 					}
 					FUeAgentCanonicalValuePtr Instances;
 					if (!TryMakeArray(
@@ -2952,10 +2958,13 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 				else
 				{
 					FWorldSpatialViewportStatePatch Expected;
+					TOptional<bool> SavedPreference;
 					if (Request.GetPayload().IsType<FViewportStateRestoreRequestInput>())
 					{
-						Expected = MakePatch(Request.GetPayload()
-							.Get<FViewportStateRestoreRequestInput>().Snapshot);
+						const auto& Snapshot = Request.GetPayload().Get<FViewportStateRestoreRequestInput>().Snapshot;
+						Expected = MakePatch(Snapshot);
+						SavedPreference = Snapshot.RealtimeConfigured;
+						Expected.Realtime = Snapshot.bRealtime;
 					}
 					else if (Request.GetPayload().IsType<FViewportStateUpdateRequestInput>())
 					{
@@ -3063,6 +3072,20 @@ namespace UE::UAI::DomainAdapters::WorldSpatial::Private
 					}
 					if (Expected.Realtime.IsSet())
 					{
+						if (SavedPreference.IsSet())
+						{
+							bool bConfigured = false;
+							if (!TryReadBooleanValue(After, TEXT("viewport_state.realtime_configured"), bConfigured, OutError))
+							{
+								return false;
+							}
+							if (SavedPreference.GetValue() != bConfigured)
+							{
+								AddDifference(TEXT("viewport_state.realtime_configured"),
+									MakeShared<FJsonValueBoolean>(SavedPreference.GetValue()),
+									MakeShared<FJsonValueBoolean>(bConfigured));
+							}
+						}
 						bool Actual = false;
 						if (!TryReadBooleanValue(
 								After, TEXT("viewport_state.realtime"), Actual, OutError))

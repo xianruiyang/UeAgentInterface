@@ -42,6 +42,11 @@ namespace UeAgentMaterialAuthoring
 	};
 
 	UEAGENTINTERFACE_API FString NormalizeExpressionPinName(const FString& PinName);
+	// Apply the same property projection as graph staging to an isolated pin probe.
+	UEAGENTINTERFACE_API bool PreviewPinProperties(UMaterialExpression& Scratch,
+		const TArray<TSharedPtr<FJsonValue>>& Properties, UE::UAI::Contract::FDiagnostic& OutError);
+	UEAGENTINTERFACE_API bool ReadCustomInputNames(const FJsonObject& Source, const FString& Node,
+		TArray<FName>& OutNames, UE::UAI::Contract::FDiagnostic& OutError);
 	UEAGENTINTERFACE_API bool ParseMaterialProperty(const FString& PropertyName, EMaterialProperty& OutProperty);
 	UEAGENTINTERFACE_API FString MaterialPropertyToString(EMaterialProperty Property);
 	UEAGENTINTERFACE_API TArray<EMaterialProperty> GetSupportedMaterialProperties();

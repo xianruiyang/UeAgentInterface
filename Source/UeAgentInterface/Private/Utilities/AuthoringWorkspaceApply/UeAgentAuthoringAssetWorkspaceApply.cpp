@@ -6,6 +6,24 @@
 
 namespace UeAgentAuthoringAssetWorkspaceApply
 {
+	static bool ProjectFailure(const UeAgentAuthoringOperationApply::FApplyWorkspaceResult& OutResult, FFailure& OutFailure)
+	{
+		using namespace UeAgentAuthoringOperationApply;
+		FApplyFailureProjection Failure;
+		if (TryProjectApplyFailure(OutResult, Failure))
+		{
+			OutFailure.Phase = Failure.Phase;
+			OutFailure.Diagnostic = Failure.Diagnostic;
+		}
+		else
+		{
+			OutFailure.Phase = TEXT("execution");
+			OutFailure.Diagnostic = UeAgentAuthoringDiagnostics::FDiagnostic::Failure(
+                TEXT("asset_workspace_apply_failed"), TEXT("The asset workspace failed without reporting a diagnostic."));
+		}
+		return false;
+	}
+
 	bool Execute(
 		const UeAgentApplyWorkspaceContract::FContract& WorkspaceContract,
 		const UeAgentAuthoringWorkspaceRouter::FWorkspace& Workspace,
@@ -14,9 +32,11 @@ namespace UeAgentAuthoringAssetWorkspaceApply
 		const bool bSaveWhenCallerControlled,
 		const UeAgentAuthoringOperationApply::FBackendOptions& BackendOptions,
 		UeAgentAuthoringOperationApply::FApplyWorkspaceResult& OutResult,
-		FFailure& OutFailure)
+		FFailure& OutFailure,
+		FPreparedCommit* Deferred)
 	{
 		using namespace UeAgentAuthoringOperationApply;
+		if (Deferred) *Deferred = nullptr;
 
 		OutResult = FApplyWorkspaceResult();
 		OutFailure = FFailure();
@@ -57,23 +77,29 @@ namespace UeAgentAuthoringAssetWorkspaceApply
 			BackendOptions,
 			OutResult))
 		{
+			if (Deferred && BackendOptions.bPreflightOnly)
+			{
+				// Keep the native proposal alive, including its private validation
+				// package. A discarded batch simply destroys it without publishing.
+				const int32 Count = OutResult.Preflight.UnitsChecked;
+				*Deferred = [WorkspaceContract, Workspace, Graph = MoveTemp(Graph), ExecutionOptions,
+					Options = BackendOptions, Prepared = MoveTemp(OutResult)]
+					(FApplyWorkspaceResult& Result, FFailure& Failure) mutable
+				{
+					Result = MoveTemp(Prepared);
+					Options.bPreflightOnly = false;
+					if (!ExecutePreparedWorkspace(WorkspaceContract, Workspace, Graph, ExecutionOptions, Options, Result))
+						return ProjectFailure(Result, Failure);
+					return true;
+				};
+				OutResult = FApplyWorkspaceResult();
+				OutResult.Preflight.UnitsChecked = Count;
+			}
 			return true;
 		}
 
-		FApplyFailureProjection Failure;
-		if (TryProjectApplyFailure(OutResult, Failure))
-		{
-			OutFailure.Phase = Failure.Phase;
-			OutFailure.Diagnostic = Failure.Diagnostic;
-		}
-		else
-		{
-			OutFailure.Phase = TEXT("execution");
-			OutFailure.Diagnostic = UeAgentAuthoringDiagnostics::FDiagnostic::Failure(
-                TEXT("asset_workspace_apply_failed"), TEXT("The asset workspace failed without reporting a diagnostic."));
-		}
-		return false;
-}
+		return ProjectFailure(OutResult, OutFailure);
+	}
 
 bool FGroup::Append(const FString& Package, const UeAgentApplyWorkspaceContract::FContract& SourceContract,
 	const UeAgentAuthoringWorkspaceRouter::FWorkspace& Source,

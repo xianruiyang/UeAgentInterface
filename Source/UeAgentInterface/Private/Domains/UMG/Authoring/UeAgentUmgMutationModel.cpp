@@ -44,6 +44,7 @@
 #include "Templates/WidgetTemplateClass.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
 #include "Utilities/AuthoringCore/UeAgentDetailsAuthoringService.h"
+#include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Utilities/AuthoringOperationApply/UeAgentApplyInputContract.h"
 #include "UObject/StrongObjectPtr.h"
 #include "WidgetBlueprint.h"
@@ -464,8 +465,9 @@ bool ValidateGeneratedMemberName(UWidgetBlueprint& Blueprint, UClass& MemberClas
 	}
 	else
 	{
-		const auto* Property = Blueprint.ParentClass
-			? CastField<FObjectPropertyBase>(Blueprint.ParentClass->FindPropertyByName(FName(*Name))) : nullptr;
+		const FProperty* Inherited = Blueprint.ParentClass
+			? Blueprint.ParentClass->FindPropertyByName(FName(*Name)) : nullptr;
+		const auto* Property = CastField<FObjectPropertyBase>(Inherited);
 		const bool bBinding = Property && (bAnimation
 			? FWidgetBlueprintEditorUtils::IsBindWidgetAnimProperty(Property)
 			: FWidgetBlueprintEditorUtils::IsBindWidgetProperty(Property));
@@ -480,7 +482,12 @@ bool ValidateGeneratedMemberName(UWidgetBlueprint& Blueprint, UClass& MemberClas
 			FKismetNameValidator Validator(&Blueprint, CurrentName);
 			const EValidatorResult Result = Validator.IsValid(Name);
 			if (Result != EValidatorResult::Ok)
+			{
 				Error = FKismetNameValidator::GetErrorString(Name, Result);
+				if (Inherited)
+					Error += FString::Printf(TEXT(" '%s' is an inherited property of %s."), *Name,
+						*GetNameSafe(Inherited->GetOwnerClass()));
+			}
 		}
 	}
 	if (Error.IsEmpty()) return true;
@@ -489,7 +496,7 @@ bool ValidateGeneratedMemberName(UWidgetBlueprint& Blueprint, UClass& MemberClas
 	Diagnostic.Stage = TEXT("workspace_preflight");
 	Diagnostic.TargetPath = UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint);
 	Diagnostic.CandidateName = Name;
-	Diagnostic.PublicMessage = Error;
+	Diagnostic.PublicMessage = Error.Contains(Name) ? Error : FString::Printf(TEXT("'%s' — %s"), *Name, *Error);
 	UeAgentAuthoringDiagnostics::LocateAuthoringSource(Diagnostic, Spec);
 	OutError = Diagnostic;
 	return false;
@@ -560,19 +567,26 @@ bool ApplyWidgetTree(UWidgetBlueprint& Blueprint,
 		ResolvedCandidates;
 	TMap<FString, TSharedPtr<FJsonObject>> WidgetProperties, SlotProperties;
 	TArray<FString> WidgetPropertyOrder, SlotPropertyOrder;
-	TMap<const FJsonObject*, TSharedPtr<FJsonObject>> NormalizedProperties;
 	TMap<FString, int32> WidgetIndices;
-	auto CollectProperties = [&NormalizedProperties, &OutError, &Blueprint](const FString& Name, const TSharedPtr<FJsonObject>& Spec,
+	auto CollectProperties = [&OutError, &Blueprint, TextIdentityPackage](const FString& Name, const UObject& Owner, const TSharedPtr<FJsonObject>& Spec,
 		TMap<FString, TSharedPtr<FJsonObject>>& Documents, TArray<FString>& Order, int32& Count)
 	{
-		const auto Document = NormalizedProperties.FindRef(Spec.Get());
-		if (!Document) {
-			if (!Spec || !Spec->HasField(TEXT("properties"))) return true;
-			SetError(OutError, TEXT("umg_normalized_properties_missing"), TEXT("The authored properties have no prepared property document."), Name);
+		if (!Spec || !Spec->HasField(TEXT("properties"))) return true;
+		UeAgentDetailsAuthoringService::FCapturePolicy Policy;
+		Policy.ExcludedProperties = TreeStructuralProperties(Owner);
+		TSharedPtr<FJsonObject> Document;
+		using namespace UE::UAI::Composition::HjsonImport;
+		const bool bPrepared = TextIdentityPackage
+			? PrepareObjectFieldEditsForReplay(Owner, Spec, Policy, Document, OutError)
+			: ReadObjectFieldEdits(Owner, Spec, Policy, Document, OutError);
+		if (!bPrepared) {
+			OutError.SubjectId = Name;
+			OutError.SemanticId = Owner.IsA<UPanelSlot>() ? SlotPropertySemanticId : WidgetPropertySemanticId;
 			UeAgentAuthoringDiagnostics::LocateFailure(OutError, *Spec, TEXT("widget_tree_apply"),
 				UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint), TEXT("properties"));
 			return false;
 		}
+		if (!Document) return true;
 		Documents.Add(Name, Document);
 		Order.Add(Name);
 		Count += Document->GetArrayField(TEXT("properties")).Num();
@@ -589,12 +603,6 @@ bool ApplyWidgetTree(UWidgetBlueprint& Blueprint,
 			 {TEXT("make_variable"), EJson::Boolean}, {TEXT("slot"), EJson::Object}}, OutError)
 			|| !UeAgentAuthoringJsonFields::ReadInt32Field(*Entry.Spec, TEXT("index"), Index, OutError)) return false;
 		WidgetIndices.Add(Entry.Key, Index);
-		TSharedPtr<FJsonObject> PropertyDocument;
-		if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Entry.Spec, TEXT("properties"), PropertyDocument, OutError)) return false;
-		NormalizedProperties.Add(Entry.Spec.Get(), PropertyDocument);
-		const auto Slot = GetObject(Entry.Spec, TEXT("slot"));
-		if (Slot && !UeAgentDetailsAuthoringService::ReadPropertyPayload(Slot, TEXT("properties"), PropertyDocument, OutError)) return false;
-		if (Slot) NormalizedProperties.Add(Slot.Get(), PropertyDocument);
 		if (!ValidateAuthoredEntryFields(Entry,
 				{TEXT("operation"),
 					TEXT("name"),
@@ -719,6 +727,9 @@ bool ApplyWidgetTree(UWidgetBlueprint& Blueprint,
 			return false;
 		}
 
+	TSet<FGuid> ReservedWidgetGuids;
+	for (const auto& Pair : Blueprint.WidgetVariableNameToGuidMap)
+		ReservedWidgetGuids.Add(Pair.Value);
 	TSet<FString> Pending;
 	struct FWidgetOrderIntent
 	{
@@ -814,9 +825,10 @@ bool ApplyWidgetTree(UWidgetBlueprint& Blueprint,
 				TryGetBool(Entry.Spec, TEXT("make_variable"), bMakeVariable);
 				Widget->bIsVariable = bMakeVariable;
 				Blueprint.OnVariableAdded(Widget->GetFName());
-				Blueprint.WidgetVariableNameToGuidMap.Add(Widget->GetFName(),
-					UeAgentUmgAuthoringUtilities::MakeStableWidgetVariableGuid(
-						Widget->GetName()));
+				const FGuid NewId = UeAgentUmgAuthoringUtilities::MakeStableWidgetVariableGuid(
+					Widget->GetName(), ReservedWidgetGuids);
+				ReservedWidgetGuids.Add(NewId);
+				Blueprint.WidgetVariableNameToGuidMap.Add(Widget->GetFName(), NewId);
 				++OutCounters.WidgetsAdded;
 			}
 			else
@@ -868,7 +880,7 @@ bool ApplyWidgetTree(UWidgetBlueprint& Blueprint,
 			if (Index >= 0 && Widget->GetParent())
 				DesiredWidgetOrder.Add({Index, Widget, &Entry});
 
-			if (!CollectProperties(Widget->GetName(), Entry.Spec, WidgetProperties,
+			if (!CollectProperties(Widget->GetName(), *Widget, Entry.Spec, WidgetProperties,
 				WidgetPropertyOrder, OutCounters.WidgetPropertiesApplied)) return false;
 			const TSharedPtr<FJsonObject> SlotSpec = GetObject(Entry.Spec, TEXT("slot"));
 			if (Entry.Spec->HasField(TEXT("slot")) && !SlotSpec.IsValid())
@@ -903,7 +915,7 @@ bool ApplyWidgetTree(UWidgetBlueprint& Blueprint,
 						UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Blueprint), TEXT("class"));
 					return false;
 				}
-				if (!CollectProperties(Widget->GetName(), SlotSpec, SlotProperties,
+				if (!CollectProperties(Widget->GetName(), *Widget->Slot, SlotSpec, SlotProperties,
 					SlotPropertyOrder, OutCounters.SlotPropertiesApplied)) return false;
 			}
 			Pending.Remove(Entry.Key);
@@ -1830,17 +1842,14 @@ bool FPreparedUmgMutation::Prepare(UWidgetBlueprint& ScratchBlueprint,
 			MakeShared<FJsonObject>(*ProviderExtension)))->AsObject() : nullptr;
 	NewImpl->CanonicalAssetPath = CanonicalAssetPath.IsEmpty() ? ScratchBlueprint.GetOutermost()->GetName() : CanonicalAssetPath;
 	const TSharedPtr<FJsonObject> BlueprintExtension = BuildBlueprintExtension(ProviderExtension);
-	if (!UeAgentBlueprintAuthoring::FPreparedBlueprintMutation::Prepare(ScratchBlueprint,
-			BlueprintExtension,
-			NewImpl->BlueprintMutation,
-			OutExpectedCounters.Blueprint,
-			OutError))
-	{
-		return false;
-	}
-	if (!ApplyDomainBeforeCompile(
-			ScratchBlueprint, NewImpl->CanonicalAssetPath, NewImpl->Extension, OutExpectedCounters,
-			OutError, NewImpl->MovieSceneCreationStates, NewImpl->PropertyIntents, FindPackage(nullptr, *NewImpl->CanonicalAssetPath)))
+		const auto DeclareGenerated = [&]()
+		{
+			return ApplyDomainBeforeCompile(ScratchBlueprint, NewImpl->CanonicalAssetPath, NewImpl->Extension,
+				OutExpectedCounters, OutError, NewImpl->MovieSceneCreationStates, NewImpl->PropertyIntents,
+				FindPackage(nullptr, *NewImpl->CanonicalAssetPath));
+		};
+		if (!UeAgentBlueprintAuthoring::FPreparedBlueprintMutation::Prepare(ScratchBlueprint,
+			BlueprintExtension, NewImpl->BlueprintMutation, OutExpectedCounters.Blueprint, OutError, DeclareGenerated))
 	{
 		return false;
 	}
@@ -1872,7 +1881,12 @@ bool FPreparedUmgMutation::Prepare(UWidgetBlueprint& ScratchBlueprint,
 	return true;
 }
 
-bool FPreparedUmgMutation::ApplyTo(
+	const TMap<const UEdGraphNode*, FString>& FPreparedUmgMutation::GetProposedKeys() const
+	{
+		return Impl->BlueprintMutation->GetProposedKeys();
+	}
+
+	bool FPreparedUmgMutation::ApplyTo(
 	UWidgetBlueprint& Blueprint, FMutationCounters& OutCounters, UE::UAI::Contract::FDiagnostic& OutError) const
 {
 	OutCounters = FMutationCounters();
@@ -1881,9 +1895,12 @@ bool FPreparedUmgMutation::ApplyTo(
 		SetError(OutError, TEXT("umg_prepared_mutation_missing"), TEXT("No prepared widget Blueprint mutation is available for this operation."));
 		return false;
 	}
-	if (!Impl->BlueprintMutation->ApplyTo(Blueprint, OutCounters.Blueprint, OutError)) return false;
-	if (!ApplyDomainBeforeCompile(Blueprint, Impl->CanonicalAssetPath, Impl->Extension, OutCounters, OutError,
-		Impl->MovieSceneCreationStates, Impl->PropertyIntents)) return false;
+		const auto DeclareGenerated = [&]()
+		{
+			return ApplyDomainBeforeCompile(Blueprint, Impl->CanonicalAssetPath, Impl->Extension, OutCounters,
+				OutError, Impl->MovieSceneCreationStates, Impl->PropertyIntents);
+		};
+		if (!Impl->BlueprintMutation->ApplyTo(Blueprint, OutCounters.Blueprint, OutError, DeclareGenerated)) return false;
 	if (!ApplyInitializedAnimationIdentities(Blueprint, Impl->AnimationIdentities, OutError))
 	{ return false; }
 	return true;

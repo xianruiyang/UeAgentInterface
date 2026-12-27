@@ -1,6 +1,7 @@
 #include "QueryOwners/AudioGraph/UeAgentAudioGraphCandidateQuery.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Core/ContentDiscovery/UeAgentReadOnlyCandidateBatch.h"
+#include "Core/ContentDiscovery/UeAgentDraftCandidateSelector.h"
 #include "Templates/UniquePtr.h"
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
 #include "Core/ContentDiscovery/UeAgentNativeTypeDiscovery.h"
@@ -577,7 +578,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 		FAudioGraphCandidateQueryError& OutError,
 		ContentDiscovery::FReadOnlyCandidateBatch* Batch,
 		TFunctionRef<bool(const FAudioGraphCandidate&)> MatchesNativeContext,
-		bool bForCreation = true)
+		bool bForCreation = true, TSharedPtr<FJsonObject>* OutSelector = nullptr)
 	{
 		OutResult = {};
 		OutError = {};
@@ -707,6 +708,25 @@ namespace UE::UAI::QueryOwners::AudioGraph
 			// have the same readable label and semantic scope.
 			return Matches[A].NativeClassName.Compare(Matches[B].NativeClassName, ESearchCase::IgnoreCase) < 0;
 		});
+		if (OutSelector && MatchedIndices.Num() == 1)
+		{
+			// Use the catalog already captured for dependency projection. Calling the
+			// creation menu here would capture this same graph recursively.
+			const int32 Selected = MatchedIndices[0];
+			const FString& Name = Matches[Selected].Name;
+			TArray<ContentDiscovery::FNameSelectionEntry> Entries;
+			int32 LocalIndex = INDEX_NONE;
+			for (int32 I = 0; I < Matches.Num(); ++I)
+			{
+				if (!Matches[I].Name.Equals(Name, ESearchCase::IgnoreCase)) continue;
+				if (I == Selected) LocalIndex = Entries.Num();
+				auto& Entry = Entries.Add_GetRef(AudioSelectionEntry(Matches[I]));
+				Entry.Name = Name; // Native audio lookup is case insensitive.
+			}
+			Contract::FDiagnostic SelectionError;
+			if (!ContentDiscovery::DraftCandidateSelector(Entries, LocalIndex, *OutSelector, SelectionError))
+				return ForwardDiagnostic(OutError, MoveTemp(SelectionError));
+		}
 		OutResult.TotalMatches = MatchedIndices.Num();
 		for (int32 MatchIndex = 0; MatchIndex < MatchedIndices.Num(); ++MatchIndex)
 		{
@@ -727,7 +747,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 	bool TryResolveAudioGraphNativeCandidate(
 		UObject& Target, const FString& NativeClassName, const int32 MajorVersion, const int32 MinorVersion,
 		FAudioGraphCandidate& OutCandidate, FAudioGraphCandidateQueryError& OutError,
-		ContentDiscovery::FReadOnlyCandidateBatch* Batch)
+		ContentDiscovery::FReadOnlyCandidateBatch* Batch, TSharedPtr<FJsonObject>* OutSelector)
 	{
 		OutCandidate = {};
 		FAudioGraphCandidateQueryResult Result;
@@ -736,7 +756,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 			{
 				return Candidate.NativeClassName == NativeClassName
 					&& Candidate.MajorVersion == MajorVersion && Candidate.MinorVersion == MinorVersion;
-			}, false)) return false;
+			}, false, OutSelector)) return false;
 		if (Result.Candidates.Num() != 1)
 		{
 			auto Diagnostic = CandidateDiagnostic(Result.Candidates.IsEmpty()

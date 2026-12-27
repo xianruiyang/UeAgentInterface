@@ -160,25 +160,6 @@ bool ValidateExtensionFields(const TSharedPtr<const FJsonObject> &Extension,
        {TEXT("preserve_existing_nodes"), EJson::Boolean}, {TEXT("compile"), EJson::Boolean}, {TEXT("save"), EJson::Boolean}}, OutError);
 }
 
-bool GraphDocumentHasNodeProperties(
-    const TSharedPtr<const FJsonObject> &Document) {
-  const TSharedPtr<FJsonObject> *Nodes = nullptr;
-  if (!Document.IsValid() ||
-      !Document->TryGetObjectField(TEXT("nodes"), Nodes) || !Nodes ||
-      !Nodes->IsValid())
-    return false;
-  for (const auto& Pair : (*Nodes)->Values) {
-    const TSharedPtr<FJsonObject> Node =
-        Pair.Value.IsValid() ? Pair.Value->AsObject() : nullptr;
-    const TArray<TSharedPtr<FJsonValue>> *Properties = nullptr;
-    if (Node.IsValid() &&
-        Node->TryGetArrayField(TEXT("properties"), Properties) && Properties &&
-        !Properties->IsEmpty())
-      return true;
-  }
-  return false;
-}
-
 bool RestoreGraph(UPCGGraph &Target, UPCGGraph &RollbackSource,
                   UE::UAI::Contract::FDiagnostic& OutError) {
   TSharedPtr<FJsonObject> Document;
@@ -654,7 +635,7 @@ public:
 
     bool bGraphNoOp = !GraphDocument.IsValid();
     if (Operation == EOperation::Update && GraphDocument.IsValid() &&
-        !GraphDocumentHasNodeProperties(GraphDocument)) {
+        GraphResult.NodePropertiesApplied == 0) {
       TSharedPtr<FJsonObject> Current;
       TSharedPtr<FJsonObject> ProposedDocument;
       if (BuildGraphDocument(*Existing, Current, Error, PackagePath) &&

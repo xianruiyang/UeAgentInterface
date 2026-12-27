@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringMemberStorage.h"
 #include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentPropertyReadScope.h"
 #include "Utilities/AuthoringCore/UeAgentPropertyIdentityBinding.h"
@@ -1461,7 +1462,7 @@ EReadOutcome ReadPropertyStateImpl(const FReadRequest &Request,
     Target.NotificationOwner = Object;
     Target.Property = Target.RootProperty = Request.SelectedRootProperty;
     Target.PropertyScope = Request.SelectedRootClass;
-    Target.ValuePtr = Target.Property->ContainerPtrToValuePtr<void>(Object);
+    Target.ValuePtr = UeAgentAuthoringMemberStorage::ValuePtr(*Target.Property, Object);
     Target.NotificationChain.Add(Target.Property);
     const FString CurrentOwnerPath = Object->GetPathName();
     if (bAuthoringExportLiterals && Request.SnapshotIdentityOverride.IsSet()) {
@@ -2879,7 +2880,7 @@ static bool AppendEditableObjectPropertyReadRequestsImpl(
              RootObject))) {
       return EPropertyReadSupport::Unsupported;
     }
-    const void *ValuePtr = Property->ContainerPtrToValuePtr<void>(RootObject);
+    const void *ValuePtr = UeAgentAuthoringMemberStorage::ValuePtr(*Property, RootObject);
 	if (Options.IncludeProperty
 		&& !Options.IncludeProperty(Property, ValuePtr, RootObject)) {
 		return EPropertyReadSupport::Unsupported;

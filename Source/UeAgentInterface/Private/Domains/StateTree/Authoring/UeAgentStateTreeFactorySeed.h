@@ -6,5 +6,6 @@ class FJsonObject;
 class UPackage;
 namespace UeAgentStateTreeAuthoring
 {
+	TArray<FString> LoadedSchemaChoices();
 	UObject* CreateConfiguredSeed(UPackage&, const FJsonObject&, FName, EObjectFlags, UE::UAI::Contract::FDiagnostic&);
 }

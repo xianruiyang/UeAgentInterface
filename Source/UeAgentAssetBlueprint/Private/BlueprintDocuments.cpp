@@ -1,4 +1,5 @@
 #include "BlueprintDraft.h"
+#include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "InputAction.h"
 #include "K2Node_EnhancedInputAction.h"
@@ -14,7 +15,7 @@
 #include "EdGraph/EdGraphPin.h"
 #include "Engine/Blueprint.h"
 #include "Animation/AnimBlueprint.h"
-#include "Animation/AnimNodeBase.h"
+#include "Domains/Blueprint/Authoring/UeAgentBlueprintNativeNormalization.h"
 #include "UObject/UnrealType.h"
 #include "AnimationEditorUtils.h"
 #include "Domains/Animation/Authoring/UeAgentAnimationAuthoringDocuments.h"
@@ -64,7 +65,7 @@ namespace UE::UAI::BlueprintDraft
 		{
 			UeAgentDetailsAuthoringService::FCapturePolicy Policy;
 			Policy.bShowDefaultsOnly=bDefaults;
-			if (Only) SelectAnimSettings(*CastChecked<UEdGraphNode>(&Owner),*Only,Policy);
+			if (Only) UeAgentBlueprintAuthoring::SelectAnimSettings(*CastChecked<UEdGraphNode>(&Owner),*Only,Policy);
 			FObject Native,Definitions;
 			Contract::FDiagnostic Cause;
 			if (!Composition::HjsonImport::CaptureReflectedObjectRecord(Owner,Policy,Native,Definitions,Cause))
@@ -103,7 +104,7 @@ namespace UE::UAI::BlueprintDraft
 				if (bAnim)
 				{
 					if (!RuntimeProperties.Contains(Node->GetClass()))
-						RuntimeProperties.Add(Node->GetClass(),AnimNodeProperty(*Node));
+						RuntimeProperties.Add(Node->GetClass(),UeAgentBlueprintAuthoring::AnimNodeProperty(*Node));
 					if (const FStructProperty* Runtime=RuntimeProperties.FindRef(Node->GetClass()))
 					{
 						FObject Fields;
@@ -145,6 +146,36 @@ namespace UE::UAI::BlueprintDraft
 		}
 	}
 
+void DescribeTemplatePins(const UEdGraphNode& Node,FJsonObject& Row)
+{
+	const auto TypeName=[](FName Category,FName Kind,const UObject* Type)
+	{
+		if (Type) return Category.ToString()+TEXT("<")+Type->GetName()+TEXT(">");
+		return Kind.IsNone() ? Category.ToString() : Kind.ToString();
+	};
+	auto Inputs=MakeShared<FJsonObject>(),Outputs=MakeShared<FJsonObject>();
+	TArray<FValue> Wired;
+	for (const UEdGraphPin* Pin:Node.Pins)
+	{
+		if (!Pin || Pin->bOrphanedPin || Pin->bHidden || Pin->ParentPin) continue;
+		const auto& T=Pin->PinType;
+		FString Value=TypeName(T.PinCategory,T.PinSubCategory,T.PinSubCategoryObject.Get());
+		if (T.IsArray()) Value+=TEXT("[]");
+		if (T.IsSet()) Value=TEXT("set<")+Value+TEXT(">");
+		if (T.IsMap())
+		{
+			const auto& V=T.PinValueType;
+			Value=TEXT("map<")+Value+TEXT(",")+TypeName(V.TerminalCategory,V.TerminalSubCategory,V.TerminalSubCategoryObject.Get())+TEXT(">");
+		}
+		const FString Name=PinKey(*Pin);
+		(Pin->Direction==EGPD_Input ? Inputs : Outputs)->SetStringField(Name,Value);
+		if (UeAgentPaletteSearch::NeedsBlueprintConnection(*Pin)) Wired.Add(MakeShared<FJsonValueString>(Name));
+	}
+	Row.SetObjectField(TEXT("inputs"),Inputs);
+	Row.SetObjectField(TEXT("outputs"),Outputs);
+	if (!Wired.IsEmpty()) Row.SetArrayField(TEXT("connect"),MoveTemp(Wired));
+}
+
 FString GraphKind(const UBlueprint& Blueprint,UEdGraph* Graph)
 {
 	if (Blueprint.IsA<UAnimBlueprint>() && AnimationEditorUtils::IsAnimGraph(Graph)) return TEXT("anim");
@@ -153,28 +184,6 @@ FString GraphKind(const UBlueprint& Blueprint,UEdGraph* Graph)
 	return Blueprint.UbergraphPages.Contains(Graph) ? TEXT("event_graph") : TEXT("graph");
 }
 
-const FStructProperty* AnimNodeProperty(const UEdGraphNode& Node)
-{
-	for (TFieldIterator<FStructProperty> It(Node.GetClass()); It; ++It)
-		if (It->Struct->IsChildOf(FAnimNode_Base::StaticStruct())) return *It;
-	return nullptr;
-}
-
-void SelectAnimSettings(const UEdGraphNode& Node,const FStructProperty& Property,UeAgentDetailsAuthoringService::FCapturePolicy& Policy)
-{
-	// UE writes exposed inputs back into this struct. Projecting the same
-	// field twice would also verify a stale value after the pin was changed.
-	TSet<FName> Inputs;
-	for (const UEdGraphPin* Pin:Node.Pins)
-		if (Pin && Pin->Direction==EGPD_Input && !Pin->bOrphanedPin &&
-			(!Pin->bDefaultValueIsIgnored || !Pin->LinkedTo.IsEmpty())) Inputs.Add(Pin->PinName);
-	Policy.IncludeProperty=[Only=&Property](const FProperty* P,const void*,const UObject*) {return P==Only;};
-	const UScriptStruct* Runtime=Property.Struct;
-	Policy.StructFieldFilter=[Runtime,Inputs=MoveTemp(Inputs)](const UScriptStruct* Struct,const FProperty* Field)
-	{
-		return Struct!=Runtime || !Inputs.Contains(Field->GetFName());
-	};
-}
 
 FObject DescribeGraph(const FLayout& Layout,UEdGraph& Graph,FIssue& Issue) {return GraphDocument(Layout,Graph,Issue);}
 

@@ -65,6 +65,7 @@ namespace UeAgentUmgAuthoring
 		bool RequiresCompile() const;
 		bool VerifyPropertyIntent(UWidgetBlueprint& Blueprint, UE::UAI::Contract::FDiagnostic& OutError) const;
 		bool VerifyIntent(UWidgetBlueprint& Blueprint, UE::UAI::Contract::FDiagnostic& OutError) const;
+		const TMap<const UEdGraphNode*, FString>& GetProposedKeys() const;
 
 	private:
 		struct FImpl;

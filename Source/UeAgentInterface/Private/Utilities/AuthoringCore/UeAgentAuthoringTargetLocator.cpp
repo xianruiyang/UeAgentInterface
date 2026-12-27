@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Utilities/AuthoringCore/UeAgentAuthoringTargetLocator.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringMemberStorage.h"
 
 #include "Utilities/AuthoringCore/UeAgentPropertyIdentityBinding.h"
 #include "Containers/ArrayView.h"
@@ -693,7 +694,9 @@ namespace UeAgentAuthoringTargetLocator
 					return false;
 				}
 				if (Index == 0) OutTarget.RootProperty = Property;
-				void* ValuePtr = Property->ContainerPtrToValuePtr<void>(CurrentContainer);
+				void* ValuePtr = bOwnerRoot && CurrentOwner == CurrentContainer
+					? UeAgentAuthoringMemberStorage::ValuePtr(*Property, CurrentOwner)
+					: Property->ContainerPtrToValuePtr<void>(CurrentContainer);
 				if (bOwnerRoot) NotificationChain.Add(Property);
 				if (ElementIndex != INDEX_NONE)
 				{

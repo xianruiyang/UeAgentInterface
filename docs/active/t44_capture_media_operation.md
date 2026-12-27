@@ -54,7 +54,7 @@ object without a nested schema (`schema_available: false`); the internal
 `x-uai-policy-contracts` metadata is not exposed by that CLI/SDK descriptor.
 Use the policy contract below and, for native asset preview, the exported `preview/`
 fields. SDK invocation and operation examples live in the
-[CMD guide](../../../../UeAgentInterfaceCMD/docs/active/t44_capture_media_operation.md).
+[CMD guide](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.28/docs/active/t44_capture_media_operation.md).
 
 ## Asset folder contact sheets
 
@@ -407,8 +407,17 @@ The managed workspace owns revision and identity; see [T26](t26_level_world_doma
 preview. Use `capture-subject:asset:<object-path>` and `parameters={"mode":"single"}`
 or `{"mode":"sequence"}`; `target` optionally selects a named target from the
 exported `preview/index.hjson`. Camera, environment and capture settings belong to
-the asset workspace and are applied with `workspace.import_changes()`. Capture
+the asset workspace and are applied with `asset.apply(..., scope="preview")`. Capture
 does not import pending local edits or accept a second copy of these settings.
+
+Material preview capture prepares the bound mesh and active shader resources
+in the requested view before the first sample. It waits for two completed
+draws on stable resources. The configured warmup runs concurrently.
+`capture.material_preroll_draws` counts the preparatory draws and
+`capture.material_ready_delay_seconds` reports time beyond `warmup_seconds`.
+Realtime sampling shifts its first request by that delay and preserves the
+requested spacing. Inspect actual sample timestamps and pixels. The process
+does not remove blank samples or synthesize replacements.
 
 The current native adapter determines available groups and actions. Three-dimensional
 previews use their own Editor viewport; Texture previews use their own image viewport.
@@ -643,7 +652,7 @@ public request creates a new plan, authorization, service, and invocation
 context. A successful start returns a handle in `start_result.operation`; it is not an artifact
 terminal result. Advance a finite capture with `handle.resume()` until terminal;
 `handle.status()` only observes. Read the receipt and materialize its artifacts before
-`handle.release()`. Cancel and recovery details belong to the [T32 SDK flow](../../../../UeAgentInterfaceCMD/docs/active/t32_long_running.md).
+`handle.release()`. Cancel and recovery details belong to the [T32 SDK flow](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.28/docs/active/t32_long_running.md).
 After release, a cached receipt or an already materialized file remains usable, but
 the released handle cannot query the server or advance the operation. Unknown state
 does not authorize replay of the initiating command.

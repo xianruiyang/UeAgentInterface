@@ -491,7 +491,7 @@ static constexpr ANSICHAR GWorldSpatialDescriptorSpecJson4[] = R"UAIWSD4(type":"
     {
       "capability_id":"viewport.instance.list","descriptor_id":"uai.query.viewport.instance.list","operation_kind":"query","provider_binding":"world_spatial.viewport_session.list_instances","query_kind":"catalog","state_planes":["authoring_memory"],"required_facets":[],"resolution_policy":"explicit_only","transient_access_policy":"read_only","oracle_kind":"editor_viewport_client_catalog",
       "input_fields":[],
-      "result_fields":[{"name":"instances","required":true,"schema":{"type":"array","items":{"type":"object","properties":{"viewport_ref":{"component":"target_ref"},"viewport_type":{"type":"string","minLength":1},"camera":{"component":"viewport_camera_state"}},"required":["viewport_ref","viewport_type","camera"],"additionalProperties":false},"minItems":1}}]
+      "result_fields":[{"name":"instances","required":true,"schema":{"type":"array","items":{"type":"object","properties":{"viewport_ref":{"component":"target_ref"},"viewport_type":{"type":"string","minLength":1},"capture_active":{"type":"boolean"},"camera":{"component":"viewport_camera_state"}},"required":["viewport_ref","viewport_type","camera"],"additionalProperties":false},"minItems":1}}]
     },
     {
       "capability_id":"viewport.state.update","descriptor_id":"uai.operation.viewport.state.update","operation_kind":"operation","state_planes":["authoring_memory"],"required_facets":["viewport"],"resolution_policy":"explicit_only","transient_access_policy":"temporary_mutation_allowed","oracle_kind":"same_viewport_typed_patch_readback",

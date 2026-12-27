@@ -1,4 +1,5 @@
 #include "MaterialDraft.h"
+#include "UeAgentJsonFields.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "Composition/GraphCompound/UeAgentCompileReadback.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
@@ -130,6 +131,31 @@ bool CaptureEntry(UObject& Object,FObject& Out,FIssue& Issue)
 }
 namespace
 {
+// Native value decoding runs after the new expressions have been assigned ids.
+// Recover the public field only from the failing expression and its actual row.
+void LocateNewField(const FObject& Ids,const TArray<FDocumentEdit>& Edits,const Contract::FDiagnostic& Failure,FIssue& Issue)
+{
+	if (!Ids) return;
+	for (const auto* Cause=&Failure;Cause;Cause=Cause->PublicCause.Get())
+	{
+		if (Cause->SubjectId.IsEmpty() || Cause->PropertyPath.IsEmpty()) continue;
+		for (const auto& Edit:Edits)
+		{
+			if (Edit.File!=Graph || Edit.Key.Num()!=2 || !Edit.Desired || Edit.Desired->Type!=EJson::Object ||
+				Field(*Ids,*Edit.Key[1])!=Cause->SubjectId) continue;
+			const FObject* Groups=nullptr;
+			if (!Edit.Desired->AsObject()->TryGetObjectField(TEXT("properties"),Groups)) continue;
+			for (const auto& Group:(*Groups)->Values)
+			{
+				if (Group.Value->Type!=EJson::Object || !Group.Value->AsObject()->HasField(Cause->PropertyPath)) continue;
+				Issue.File=Edit.File;
+				Issue.Key={TEXT("nodes"),Edit.Key[1],TEXT("properties"),UaiJson::Name(Group.Key),Cause->PropertyPath,TEXT("value")};
+				return;
+			}
+		}
+	}
+}
+
 class FWrite final : public IPreparedWrite
 {
 public:
@@ -176,7 +202,7 @@ bool PrepareMaterial(const FString& Kind,const FTarget& Target,const TArray<FDoc
 	if (Edits.ContainsByPredicate([](const FDocumentEdit& E){return E.File==Graph;}))
 	{
 		FGraph State;
-		if (!State.Capture(*Owner,Target,false,Issue) || !State.Prepare(Edits,R.Graph,Issue)) return false;
+		if (!State.Capture(*Owner,Target,false,Issue) || !State.Prepare(*Owner,Edits,R.Graph,Issue)) return false;
 		R.GraphContext=MoveTemp(State.Context);
 		Write->Expressions=State.Ids;
 	}
@@ -208,6 +234,7 @@ bool PrepareMaterial(const FString& Kind,const FTarget& Target,const TArray<FDoc
 		// The native batch may reject any field. The previous loop's last edit
 		// is not evidence for its location.
 		if (Edits.Num() != 1) { Issue.File.Reset(); Issue.Key.Reset(); }
+		LocateNewField(Write->Expressions,Edits,Checked.Diagnostic,Issue);
 		return AssetEdit::NativeDraftError(Issue, Checked.Diagnostic);
 	}
 	Out=MoveTemp(Write);return true;

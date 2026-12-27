@@ -1,4 +1,7 @@
 #include "Domains/PCG/Authoring/UeAgentPcgDraft.h"
+#include "Utilities/AuthoringCore/UeAgentDraftFieldRule.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringNativeDefaults.h"
+#include "UObject/Package.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentEditDiscovery.h"
 #include "UeAgentJsonFields.h"
@@ -33,6 +36,42 @@ bool Invalid(FIssue& Issue, const TCHAR* Message)
 	Issue.Code = TEXT("pcg_draft_invalid");
 	Issue.Message = Message;
 	return false;
+}
+// PCG creates and may relabel pins when applying settings. Use the native projection
+// for both the compact node overview and a specific pin's connection rules.
+bool DescribePins(UPCGGraph& Graph, UPCGNode& Node, const TArray<FString>& Key, FObject& Out, FIssue& Issue)
+{
+	const auto State = BuildNodeState(Graph, Node);
+	const bool bOverview = Key.Num() == 2;
+	if (!bOverview)
+	{
+		Out = MakeShared<FJsonObject>();
+		Out->SetObjectField(TEXT("rule"), MakeShared<FJsonObject>());
+	}
+	const FObject Rule = Out->GetObjectField(TEXT("rule"));
+	for (const TCHAR* Side : {TEXT("inputs"), TEXT("outputs")})
+	{
+		if (!bOverview && Key[2] != Side) continue;
+		const bool bInput = FCString::Strcmp(Side, TEXT("inputs")) == 0;
+		const auto Pins = State->GetObjectField(bInput ? TEXT("input_pins") : TEXT("output_pins"));
+		if (Key.Num() == 4)
+		{
+			const FObject* Pin = nullptr;
+			if (!Pins->TryGetObjectField(Key[3], Pin))
+				return Invalid(Issue, TEXT("Unknown pin. Query rules on the inputs or outputs of this draft node for its current names."));
+			Out->SetObjectField(TEXT("rule"), *Pin);
+			return true;
+		}
+		const auto Names = MakeShared<FJsonObject>();
+		for (const auto& Pair : Pins->Values)
+		{
+			const FObject Pin = Pair.Value->AsObject();
+			if (bOverview && Pin->GetBoolField(TEXT("advanced"))) continue;
+			Names->SetStringField(UaiJson::Name(Pair.Key), Pin->GetStringField(TEXT("allowed_types")));
+		}
+		Rule->SetObjectField(Side, Names);
+	}
+	return true;
 }
 class FPcgWrite final : public IPreparedWrite
 {
@@ -106,6 +145,30 @@ public:
 	{
 		FString Want, Search;
 		Request.TryGetStringField(TEXT("want"), Want);
+        const bool bPins = (Key.Num() == 3 || Key.Num() == 4) && (Key[2] == TEXT("inputs") || Key[2] == TEXT("outputs"));
+        if (Want == TEXT("rules") && Key.Num() >= 2 && Key[0] == TEXT("nodes") && (Key.Num()==2 || bPins || Key[2]==TEXT("properties")))
+        {
+            auto Row = DraftMember(Draft, Key);
+            if (Row && Row->HasField(TEXT("candidate")))
+            {
+                TSharedPtr<IDraftDeclaration> Seed;
+                auto* Source = Cast<UPCGGraph>(Native(Target, Seed, Issue));
+                if (!Source) return false;
+                Contract::FDiagnostic Cause;
+                if (!RegisterAuthoring(Cause)) return Failed(Cause, Issue);
+                UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
+                auto* Package = Scratch.CreateScratchPackage(Cause);
+                auto* Preview = Package ? DuplicateObject<UPCGGraph>(Source, Package) : nullptr;
+                if (!Preview || !Scratch.AdoptObjectFromScratchPackage(Preview, Cause)) return Failed(Cause, Issue);
+                FObject Spec = MakeShared<FJsonObject>(*Row);
+                if (!NormalizeCandidateChoice(Spec, Issue)) return false;
+                auto* Node = PreviewCandidateNode(*Preview, Spec, Cause, (bPins || Key.Num() == 2) ? Key[1] : FString());
+                if (!Node) return Failed(Cause, Issue);
+                if (!Node->GetSettings()) return Invalid(Issue, TEXT("The selected node has no settings."));
+                if (!bPins && !DescribeMemberProperties(*Node->GetSettings(), {}, Request, Key, 2, Out, Issue, Draft)) return false;
+                return (!bPins && Key.Num() > 2) || DescribePins(*Preview, *Node, Key, Out, Issue);
+            }
+        }
 		if (Want != TEXT("addable") || Key != TArray<FString>{TEXT("nodes")})
 			return IDocumentProvider::Query(Target, Request, Key, Draft, Out, Issue);
 		Request.TryGetStringField(TEXT("text"), Search);
@@ -139,7 +202,8 @@ public:
 				Alias=AvailableKey(Base,{},[&](const FString& Id){return Existing && (*Existing)->HasField(Id);});
 				auto Node = MakeShared<FJsonObject>();
 				Node->SetObjectField(TEXT("candidate"), Selector);
-				Node->SetStringField(TEXT("authored_title"), Alias);
+				// A reusable template must not pin the suggested key as a display title.
+				// New nodes default to the actual map key unless the author supplies a title.
 				Item = MakeShared<FJsonObject>();
 				SetCandidateEntry(*Item,At ? *At : nullptr,Alias,Node);
 			}

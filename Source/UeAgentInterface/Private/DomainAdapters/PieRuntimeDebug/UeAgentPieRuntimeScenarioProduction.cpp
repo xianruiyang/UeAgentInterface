@@ -445,7 +445,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		if (!Source || (*Source)->GetKind() != EUeAgentValueKind::String)
 			return Reject(TEXT("pie_runtime_scenario_capture_invalid"), TEXT("/source"), TEXT("The capture source must be a string."),
 				Source, TEXT("pie_output_surface, pie_player_camera, or scene_camera"));
-		if (!Format || (*Format)->GetKind() != EUeAgentValueKind::String || (*Format)->GetText() != TEXT("png"))
+		if (Format && ((*Format)->GetKind() != EUeAgentValueKind::String || (*Format)->GetText() != TEXT("png")))
 			return Reject(TEXT("pie_runtime_scenario_capture_invalid"), TEXT("/format"), TEXT("PIE captures require PNG format."),
 				Format, TEXT("png"));
 		const FString SourceText = (*Source)->GetText();
@@ -614,6 +614,8 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			double AtGameSeconds = 0.0;
 			int32 AfterWait = INDEX_NONE;
 			double WaitSeconds = 0.0;
+			FString WaitOp;
+			TSharedPtr<FJsonValue> WaitTarget;
 			FKey Key;
 			EInputEvent InputEvent = IE_Pressed;
 			double Amount = 1.0;
@@ -739,6 +741,8 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			int32 PlanIndex = 0;
 			int32 DeclarationIndex = 0;
 			bool bFinishWait = false;
+			double Deadline = 0.0;
+			TSharedPtr<FJsonValue> InitialValue = nullptr;
 
 			bool operator<(const FScheduledStep& Other) const
 			{
@@ -934,6 +938,34 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						TEXT("This field is not supported by the scenario step."), Step.Index, TEXT("/") + PointerToken(Field),
 						MakeShared<FJsonValueString>(Field), MakeShared<FJsonValueString>(TEXT("supported field for ") + Type)));
 				};
+				const auto ReadAddress = [&](const FUeAgentCanonicalValueRef& Address, const FString& AddressField)
+				{
+					Step.PropertyAddressPointer = StepPointer(Step.Index) + AddressField;
+					if (Address->GetKind() != EUeAgentValueKind::Object)
+						return RejectStep(TEXT("pie_runtime_scenario_property_write_invalid"), TEXT("A property reference must be an object."),
+							AddressField, &Address, TEXT("object containing alias and property"));
+					if (!TryString(Address, TEXT("alias"), Step.ActorRef))
+						return RejectStep(TEXT("pie_runtime_scenario_property_write_invalid"), TEXT("A property reference needs a nonempty alias."),
+							AddressField + TEXT("/alias"), FindField(Address, TEXT("alias")), TEXT("nonempty alias"));
+					if (!TryString(Address, TEXT("property"), Step.Property))
+						return RejectStep(TEXT("pie_runtime_scenario_property_write_invalid"), TEXT("A property reference needs a nonempty property name."),
+							AddressField + TEXT("/property"), FindField(Address, TEXT("property")), TEXT("nonempty property name"));
+					if (const FUeAgentCanonicalValueRef* Path = FindField(Address, TEXT("path")))
+					{
+						TSharedPtr<FJsonValue> PathJson;
+						UE::UAI::Contract::FDiagnostic PathError;
+						if ((*Path)->GetKind() != EUeAgentValueKind::Array)
+							return RejectStep(TEXT("pie_runtime_property_path_invalid"), TEXT("A property path must be an array."),
+								AddressField + TEXT("/path"), Path, TEXT("array"));
+						if (!CanonicalJson::TryToJsonValue(Path->Get(), PathJson, PathError))
+						{
+							PrefixInputFailure(PathError, Step.PropertyAddressPointer + TEXT("/path"));
+							return Fail(OutError, MoveTemp(PathError));
+						}
+						Step.PropertyPath = PathJson->AsArray();
+					}
+					return true;
+				};
 				if (StepValue->GetKind() != EUeAgentValueKind::Object)
 					return RejectStep(TEXT("pie_runtime_scenario_timeline_invalid"), TEXT("A scenario step must be an object."),
 						TEXT(""), &StepValue, TEXT("object"));
@@ -950,7 +982,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					FString Unexpected;
 					if (!HasOnlyFields(
 							StepValue,
-						{TEXT("type"), TEXT("at_seconds"), TEXT("duration_ms"), TEXT("duration")},
+						{TEXT("type"), TEXT("at_seconds"), TEXT("duration_ms"), TEXT("duration"), TEXT("until")},
 							Unexpected))
 						return RejectUnexpected(Unexpected);
 					Step.Type = ETimelineStepType::Wait;
@@ -967,6 +999,31 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						return RejectStep(TEXT("pie_runtime_scenario_wait_invalid"), TEXT("The wait duration must be a finite nonnegative number."),
 							TEXT("/") + FString(DurationField), FindField(StepValue, DurationField), TEXT("finite number >= 0"));
 					Step.WaitSeconds = bMilliseconds ? Duration / 1000.0 : Duration;
+					if (const auto* Condition = FindField(StepValue, TEXT("until")))
+					{
+						const auto* Ref = FindField(*Condition, TEXT("ref"));
+						const auto* Target = FindField(*Condition, TEXT("value"));
+						if (!Ref || !HasOnlyFields(*Condition, {TEXT("ref"), TEXT("op"), TEXT("value")}, Unexpected)
+							|| !TryString(*Condition, TEXT("op"), Step.WaitOp))
+							return RejectStep(TEXT("pie_wait_condition_invalid"), TEXT("Use a property ref and one comparison operator."),
+								TEXT("/until"), Condition, TEXT("{ref, op, value?}"));
+						if (!ReadAddress(*Ref, TEXT("/until/ref"))) return false;
+						const bool bEqual = Step.WaitOp == TEXT("eq") || Step.WaitOp == TEXT("ne");
+						const bool bChanged = Step.WaitOp == TEXT("changed");
+						if (!bEqual && !bChanged && Step.WaitOp != TEXT("lt") && Step.WaitOp != TEXT("le")
+							&& Step.WaitOp != TEXT("gt") && Step.WaitOp != TEXT("ge"))
+							return RejectStep(TEXT("pie_wait_condition_invalid"), TEXT("Unknown comparison operator."),
+								TEXT("/until/op"), FindField(*Condition, TEXT("op")), TEXT("eq, ne, lt, le, gt, ge, changed"));
+						double Threshold = 0.0;
+						if (bEqual && Target && (*Target)->GetKind() == EUeAgentValueKind::Boolean)
+							Step.WaitTarget = MakeShared<FJsonValueBoolean>((*Target)->GetBoolean());
+						else if (TryNumber(*Condition, TEXT("value"), Threshold) && (!bChanged || Threshold > 0.0))
+							Step.WaitTarget = Number(Threshold);
+						else if (!bChanged || Target)
+							return RejectStep(TEXT("pie_wait_condition_invalid"), TEXT("Value must match the comparison operator."),
+								TEXT("/until/value"), Target, bChanged ? TEXT("positive absolute change or omitted") :
+								bEqual ? TEXT("finite number or boolean") : TEXT("finite number"));
+					}
 					Cursor = Step.AtGameSeconds + Step.WaitSeconds;
 					CursorWait = Step.Index;
 					if (!FMath::IsFinite(Cursor)) return Fail(OutError, StepInput(TEXT("pie_runtime_scenario_wait_invalid"),
@@ -1146,32 +1203,8 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						return Fail(OutError, StepInput(TEXT("pie_runtime_scenario_property_write_invalid"), TEXT("This field is not supported by a property operation."),
 							Step.Index, TEXT("/") + PointerToken(Unexpected), MakeShared<FJsonValueString>(Unexpected),
 							MakeShared<FJsonValueString>(TEXT("type, at_seconds, alias, property, ref, or value"))));
-					Step.PropertyAddressPointer = StepPointer(Step.Index) + (Ref ? TEXT("/ref") : TEXT(""));
-					const FString AddressField = Ref ? TEXT("/ref") : TEXT("");
-					if (Address->GetKind() != EUeAgentValueKind::Object)
-						return RejectStep(TEXT("pie_runtime_scenario_property_write_invalid"), TEXT("A property reference must be an object."),
-							AddressField, &Address, TEXT("object containing alias and property"));
-					if (!TryString(Address, TEXT("alias"), Step.ActorRef))
-						return RejectStep(TEXT("pie_runtime_scenario_property_write_invalid"), TEXT("A property reference needs a nonempty alias."),
-							AddressField + TEXT("/alias"), FindField(Address, TEXT("alias")), TEXT("nonempty alias"));
-					if (!TryString(Address, TEXT("property"), Step.Property))
-						return RejectStep(TEXT("pie_runtime_scenario_property_write_invalid"), TEXT("A property reference needs a nonempty property name."),
-							AddressField + TEXT("/property"), FindField(Address, TEXT("property")), TEXT("nonempty property name"));
+					if (!ReadAddress(Address, Ref ? TEXT("/ref") : TEXT(""))) return false;
 					Step.bRawPropertyValue = Type == TEXT("property_set");
-					if (const FUeAgentCanonicalValueRef* Path = FindField(Address, TEXT("path")))
-					{
-						TSharedPtr<FJsonValue> PathJson;
-						UE::UAI::Contract::FDiagnostic PathError;
-						if ((*Path)->GetKind() != EUeAgentValueKind::Array)
-							return RejectStep(TEXT("pie_runtime_property_path_invalid"), TEXT("A property path must be an array."),
-								AddressField + TEXT("/path"), Path, TEXT("array"));
-						if (!CanonicalJson::TryToJsonValue(Path->Get(), PathJson, PathError))
-						{
-							PrefixInputFailure(PathError, Step.PropertyAddressPointer + TEXT("/path"));
-							return Fail(OutError, MoveTemp(PathError));
-						}
-						Step.PropertyPath = PathJson->AsArray();
-					}
 					if (Type == TEXT("property_get"))
 					{
 						Step.Type = ETimelineStepType::PropertyGet;
@@ -1786,7 +1819,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				for (const FTimelineStep& Step : Plan.Steps)
 				{
 					const auto Ref = MakeShared<FJsonObject>();
-					if (Step.Type == ETimelineStepType::PropertyGet || Step.Type == ETimelineStepType::PropertyWrite)
+					if (Step.Type == ETimelineStepType::PropertyGet || Step.Type == ETimelineStepType::PropertyWrite || !Step.WaitOp.IsEmpty())
 					{
 						if (!Registry->ValidatePropertyOperation(Snapshot.SessionRef,
 							Step.ActorRef, Step.Property, Step.PropertyPath,
@@ -2352,6 +2385,36 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					const FTimelineStep& Step = Plan.Steps[Scheduled.PlanIndex];
 					if (Scheduled.bFinishWait)
 					{
+						if (!Step.WaitOp.IsEmpty())
+						{
+							bool bMatched = false;
+							TSharedPtr<FJsonValue> Actual;
+							if (!EvaluateWait(Step, Snapshot, Scheduled.InitialValue, Actual, bMatched))
+							{
+								FailedOperation = Step.Index;
+								bTerminal = true;
+								Outcome = EUeAgentPieScenarioStepResult::Failed;
+								break;
+							}
+							if (!bMatched && GameElapsed < Scheduled.Deadline)
+							{
+								// Only one sample per game tick. Other events retain their absolute times.
+								Scheduled.AtSeconds = FMath::Min(Scheduled.Deadline, GameElapsed + 1.e-6);
+								ScheduledSteps.HeapPush(MoveTemp(Scheduled));
+								continue;
+							}
+							bFinishedWaitEarly |= GameElapsed < Scheduled.Deadline;
+							const auto Item = MakeShared<FJsonObject>();
+							Item->SetStringField(TEXT("type"), TEXT("wait"));
+							Item->SetStringField(TEXT("status"), TEXT("succeeded"));
+							Item->SetNumberField(TEXT("operation"), Step.Index);
+							Item->SetNumberField(TEXT("game_seconds"), GameElapsed);
+							Item->SetBoolField(TEXT("matched"), bMatched);
+							Item->SetField(TEXT("actual"), Actual);
+							if (Scheduled.InitialValue) Item->SetField(TEXT("initial"), Scheduled.InitialValue);
+							FScopeLock Lock(&Mutex);
+							Results.Add(MakeShared<FJsonValueObject>(Item));
+						}
 						TimingByOperation[Step.Index]->SetNumberField(TEXT("completed_ms"), GameElapsed * 1000.0);
 						CompleteStep(Scheduled.PlanIndex, GameElapsed);
 						continue;
@@ -2393,7 +2456,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						Timing->SetNumberField(TEXT("wait_ms"), Step.WaitSeconds * 1000.0);
 						const double Deadline = GameElapsed + Step.WaitSeconds;
 						RuntimeEndGameSeconds = FMath::Max(RuntimeEndGameSeconds, Deadline);
-						ScheduledSteps.HeapPush({Deadline, Scheduled.PlanIndex, Step.Index, true});
+						ScheduledSteps.HeapPush({Step.WaitOp.IsEmpty() ? Deadline : GameElapsed, Scheduled.PlanIndex, Step.Index, true, Deadline});
 					}
 					else CompleteStep(Scheduled.PlanIndex, GameElapsed);
 				}
@@ -2405,7 +2468,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					bTerminal = true;
 					Outcome = EUeAgentPieScenarioStepResult::Failed;
 				}
-				if (!bTerminal && CompletedOperations.Num() == Plan.Steps.Num() && GameElapsed >= RuntimeEndGameSeconds)
+				if (!bTerminal && CompletedOperations.Num() == Plan.Steps.Num() && (bFinishedWaitEarly || GameElapsed >= RuntimeEndGameSeconds))
 				{
 					bTerminal = true;
 					Outcome = EUeAgentPieScenarioStepResult::Succeeded;
@@ -2593,6 +2656,51 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			{
 				for (FCaptureCollection& Collection : Collections)
 					if (Collection.bOpen) CloseCollection(Collection, Reason, Collection.CaptureStep.Index);
+			}
+
+			bool EvaluateWait(const FTimelineStep& Step, const FUeAgentPieRuntimeDebugSnapshot& Snapshot,
+				TSharedPtr<FJsonValue>& Initial, TSharedPtr<FJsonValue>& Actual, bool& bMatched)
+			{
+				TSharedPtr<FJsonValue> Property;
+				StepError.Reset();
+				if (!Registry->TryReadProperty(Snapshot.SessionRef, Snapshot.PauseEpoch, Snapshot.WorkspaceRevision,
+					Step.ActorRef, Step.Property, Property, StepError, Step.PropertyPath))
+				{
+					BindPropertyStepInput(StepError, Step);
+					return false;
+				}
+				const TSharedPtr<FJsonObject>* Encoded = nullptr;
+				if (Property->AsObject()->TryGetObjectField(TEXT("value"), Encoded))
+					Actual = (*Encoded)->TryGetField(TEXT("literal"));
+				const auto& Target = Step.WaitTarget;
+				if (!Actual || (Actual->Type != EJson::Boolean && Actual->Type != EJson::Number)
+					|| (Target && Target->Type != Actual->Type))
+				{
+					StepError = StepInput(TEXT("pie_wait_property_type_invalid"),
+						TEXT("Select a numeric or boolean property. For a struct, select a scalar field in ref.path."),
+						Step.Index, TEXT("/until/ref"), Property->AsObject()->TryGetField(TEXT("kind")), MakeShared<FJsonValueString>(
+							!Target ? TEXT("number or boolean") : Target->Type == EJson::Boolean ? TEXT("boolean") : TEXT("number")));
+					return false;
+				}
+				const auto Scalar = [](const TSharedPtr<FJsonValue>& V)
+				{
+					return V->Type == EJson::Boolean ? (V->AsBool() ? 1.0 : 0.0) : V->AsNumber();
+				};
+				const double Current = Scalar(Actual);
+				if (Step.WaitOp == TEXT("changed"))
+				{
+					if (!Initial) Initial = Actual;
+					const double Delta = FMath::Abs(Current - Scalar(Initial));
+					bMatched = Target ? Delta >= Scalar(Target) : Delta > 0.0;
+					return true;
+				}
+				const double Expected = Scalar(Target);
+				bMatched = Step.WaitOp == TEXT("eq") ? Current == Expected :
+					Step.WaitOp == TEXT("ne") ? Current != Expected :
+					Step.WaitOp == TEXT("lt") ? Current < Expected :
+					Step.WaitOp == TEXT("le") ? Current <= Expected :
+					Step.WaitOp == TEXT("gt") ? Current > Expected : Current >= Expected;
+				return true;
 			}
 
 			bool ApplyStep(
@@ -2911,6 +3019,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			TArray<TSharedPtr<FJsonObject>> TimingByOperation;
 			TArray<TSharedPtr<FJsonValue>> OperationTimes;
 			double RuntimeEndGameSeconds = 0.0;
+			bool bFinishedWaitEarly = false;
 			int32 FailedOperation = INDEX_NONE;
 			bool bStopRequested = false;
 			bool bDispatchStopped = false;

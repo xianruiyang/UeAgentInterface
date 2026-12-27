@@ -29,6 +29,36 @@ row = next(item for item in menu.payload["items"] if "entry" in item)
 
 Merge `row["entry"]` into the collection at `row["into"]`, then call `client.asset.apply([draft])`. For a drag-from menu extend the key to `["nodes", node, "outputs", pin]` or its input counterpart. The returned template preserves that context. Query the graph again after committing a newly declared graph.
 
+For several actions in the same context, use
+`client.asset.find(at=position, want="addable", where={"names": names})`.
+The [shared lookup contract](../UeAgentInterface_Usage.md) defines selection and pagination.
+A template lookup accepts exact UE function and event symbols, including
+overloads registered for a promotable operator. The returned entry carries
+any selector needed to resolve the public name again. The concrete type of
+a wildcard pin still depends on its links. Ambiguous choices remain explicit.
+
+The resolver can reuse a native menu within this request. Changing the graph,
+declarations or source pin can change the candidates. Read each row by its
+position, including repeated names. Returned node keys are distinct within
+the page. Reconcile keys and links when combining separate pages or requests.
+
+When applying a graph, UAI groups independent action names before asking
+Kismet to filter them. A Blueprint change invalidates the affected menu
+generation. Unknown names fall back to full discovery. Independent creates
+with a native parent can publish their validated proposal once within the
+same apply request. A separately checked draft, an existing target or a
+dependency on another draft requires fresh preparation. Compilation, save,
+rollback and readback use the same transaction path.
+
+Use `inputs` and `outputs` to inspect template pins. Inputs marked `connect`
+require a link. A row with `pins: inspect_after_creation` needs the actual
+node to determine the interface. The graph compiler still checks types and
+links after the node is built. On a failed insertion, inspect the first
+issue and its optional `related` rows together. These rows can identify other
+independent insertions with ambiguous names, spelling suggestions or a
+literal where a connection is required. They neither commit edits nor
+predict the types of nodes whose dependencies have yet to be created.
+
 On first apply, factory-created default nodes are matched against the actual
 graph by class and stable event identity. Temporary preview GUIDs cannot
 identify those nodes in the saved asset. An existing graph keeps native GUIDs.

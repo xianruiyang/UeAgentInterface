@@ -65,7 +65,7 @@ namespace UeAgentNiagaraStackValidation
 		TSharedPtr<FJsonObject> Observed;
 	};
 	void InspectModuleInputs(UNiagaraNodeFunctionCall& Module, TMap<FString, FInputState>& Out,
-		const FString& ChoiceName = FString(), FInputChoices* Choices = nullptr);
+		const FString& ChoiceName = FString(), FInputChoices* Choices = nullptr, bool bReadAll = false);
 	void CollectInheritedInputs(UNiagaraSystem& System, TMap<UNiagaraNodeFunctionCall*, TSet<FString>>& Out);
 	bool InspectInputSource(UNiagaraNodeFunctionCall& Module, const FString& Name, bool bReset,
 		bool& bInheritedModule, bool& bDiffersFromBase, bool& bHasLocalOverride, FInputChoices* Choices = nullptr);

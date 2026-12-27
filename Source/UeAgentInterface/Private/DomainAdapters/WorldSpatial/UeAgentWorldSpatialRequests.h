@@ -202,6 +202,8 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 		TArray<FString> ShowFlags;
 		FWorldSpatialViewportInteractionState Interaction;
 		FWorldSpatialRevision ObservedRevision;
+		// An editor override can suppress realtime without changing the saved preference.
+		TOptional<bool> RealtimeConfigured;
 
 		bool TryValidate(FUeAgentWorldSpatialExecutionError& OutError) const;
 		bool IsValid() const;

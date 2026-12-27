@@ -12,6 +12,7 @@
 #include "UObject/UnrealType.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringPropertyValues.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTargetLocator.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringMemberStorage.h"
 #include "Utilities/UeAgentPropertyValueCodec.h"
 #include "Utilities/UeAgentEnvTraceDataValue.h"
 
@@ -47,7 +48,7 @@ void FSnapshot::Capture(UObject& Object, FProperty& Property)
     Value.Type = Property.GetCPPType();
     for (int32 Index = 0; Index < Property.ArrayDim; ++Index)
         Property.ExportText_Direct(Value.Elements.AddDefaulted_GetRef(),
-            Property.ContainerPtrToValuePtr<void>(&Object, Index), nullptr, &Object, PPF_None);
+            UeAgentAuthoringMemberStorage::ValuePtr(Property, &Object, Index), nullptr, &Object, PPF_None);
     UPackage* Package = Object.GetPackage();
     PackageDirtyStates.FindOrAdd(Package->GetName(), Package->IsDirty());
 }
@@ -97,7 +98,9 @@ bool FSnapshot::Restore(UE::UAI::Contract::FDiagnostic& OutError)
                 OutError.ActualValue = MakeShared<FJsonValueString>(Value.Elements[Element]);
                 return false;
             }
-        Property->CopyCompleteValue(Property->ContainerPtrToValuePtr<void>(Object), Storage->GetValuePtr());
+        void* const ValuePtr = UeAgentAuthoringMemberStorage::ValuePtr(*Property, Object);
+        if (!UeAgentAuthoringMemberStorage::WriteMappedValue(Object, Property, ValuePtr, Storage->GetValuePtr()))
+            Property->CopyCompleteValue(ValuePtr, Storage->GetValuePtr());
         Restored.Add(Object);
     }
     RefreshInstances(Restored);
@@ -124,7 +127,7 @@ void Gather(UObject& Template, FProperty& Member, const FString& PropertyPath, F
     UeAgentAuthoringTargetLocator::FResolveResult Resolution;
     if (!UeAgentAuthoringTargetLocator::ResolvePropertyPath(&Template, PropertyPath, Source, Resolution)) return;
     TArray<UObject*> Candidates;
-    if (PropertyPath == Member.GetName())
+    if (PropertyPath == Member.GetName() && Source.ValuePtr == Member.ContainerPtrToValuePtr<void>(&Template))
         PropertyAccessUtil::GetArchetypeInstancesInheritingPropertyValue(&Member, &Template, Candidates);
     else
     {
@@ -195,7 +198,8 @@ bool Apply(UObject& Template, const TArray<FInheritedField>& Fields, UE::UAI::Co
             // direct edit of the instance. Match UE's archetype propagation branch:
             // copy compatible values without reapplying instance edit permissions
             // (EditDefaultsOnly must still propagate). Gather preserved overrides.
-            if (!PropertyAccessUtil::CopyCompletePropertyValue(
+            if (!UeAgentAuthoringMemberStorage::WriteMappedValue(Instance, Field.Property, Field.ValuePtr, Source.ValuePtr)
+                && !PropertyAccessUtil::CopyCompletePropertyValue(
                 Source.Property, Source.ValuePtr, Field.Property, Field.ValuePtr))
             {
                 OutError = UE::UAI::Contract::FDiagnostic::Failure(TEXT("template_instance_property_apply_failed"), TEXT("The native property copier rejected the template value for the inherited instance."), TEXT("template_propagation"));

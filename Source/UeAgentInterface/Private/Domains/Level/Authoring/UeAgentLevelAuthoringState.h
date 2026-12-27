@@ -35,7 +35,8 @@ namespace UeAgentLevelAuthoring
 		FLevelSemanticFactsSet* Previous = nullptr;
 	};
 	inline constexpr TCHAR SceneEditingProfileId[] = TEXT("scene_editing");
-	/** Reflected Actor/Component properties in the optional scene-editing projection.
+	TSharedRef<FJsonObject> BuildPlacementStateExample(const UObject& Prototype, const FString& Key, bool bSceneEditing);
+/** Reflected Actor/Component properties in the optional scene-editing projection.
 	 * Spatial state and hierarchy keep their existing dedicated contracts. */
 	UEAGENTINTERFACE_API bool IsSceneEditingProperty(const FString& PropertyPath, bool bComponent);
 	UEAGENTINTERFACE_API bool IsSceneEditingProperty(const FString& PropertyPath, bool bComponent, const UClass* TargetClass);
@@ -137,6 +138,8 @@ namespace UeAgentLevelAuthoring
 		TArray<UeAgentAuthoringState::FReadRequest>& OutRequests,
 		UE::UAI::Contract::FDiagnostic& OutError,
 		bool bSceneEditing = false);
+	TSet<FName> ActorStructuralProperties();
+	bool IncludeLevelProperty(const FProperty* Property, const void* Value, const UObject* Owner, bool bComponent, bool bSceneEditing);
 	TSet<FName> ComponentStructuralProperties(const UActorComponent& Component);
 	bool BuildActorExportReadRequests(AActor& Actor,
 		TArray<UeAgentAuthoringState::FReadRequestBinding>& OutRequests,

@@ -154,6 +154,12 @@ namespace UE::UAI::Module::CommandRegistration::ModelingGeometry
 						TEXT("projection"), TEXT("payload"),
 						TEXT("effect_outcome")}},
 				};
+				if (Id.StartsWith(TEXT("mesh.primitive.")))
+				{
+					Result.ResultFields.Add({TEXT("actor_ref"), TEXT("string"), true, true,
+						TEXT("Exact created actor path for subsequent operations when supplied by the native effect.")});
+					Result.ModelResultFields.Add({TEXT("actor_ref"), {TEXT("actor_ref")}});
+				}
 			}
 			Result.Errors = {
 				{TEXT("modeling_geometry_authority_required"), TEXT("uai:operate is required.")},

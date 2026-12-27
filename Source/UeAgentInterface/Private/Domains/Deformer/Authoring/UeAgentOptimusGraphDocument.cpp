@@ -5,6 +5,8 @@
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 #include "Utilities/AuthoringCore/UeAgentDetailsAuthoringService.h"
+#include "Utilities/AuthoringCore/UeAgentDraftFieldRule.h"
+#include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "Utilities/AuthoringOperationApply/UeAgentAuthoringDirectApply.h"
 #include "OptimusDeformer.h"
 #include "OptimusNode.h"
@@ -109,9 +111,26 @@ struct FLayout
 		return true;
 	}
 };
+template<typename TClasses>
+UClass* FindNodeClass(const TClasses& Classes,const FString& Type,FError& Error)
+{
+	UClass* Result=nullptr;
+	for (UClass* Class:Classes)
+	{
+		if (!Class || Class->HasAnyClassFlags(CLASS_Abstract|CLASS_Deprecated) || Class->GetName()!=Type) continue;
+		if (Result)
+		{
+			Fail(Error,TEXT("The selected Optimus class name is ambiguous."));
+			return nullptr;
+		}
+		Result=Class;
+	}
+	if (!Result) Fail(Error,TEXT("The selected Optimus class is absent from the native node menu."));
+	return Result;
+}
 bool WriteSettings(UOptimusNode& Node,const FObject& Settings,const FObject& Before,FError& Error)
 {
-	TArray<FValue> Changes;
+	FObject Changes=MakeShared<FJsonObject>();
 	for (const auto& GroupItem:Settings->Values)
 	{
 		const FString& GroupItemName = UaiJson::Name(GroupItem.Key);
@@ -125,12 +144,14 @@ bool WriteSettings(UOptimusNode& Node,const FObject& Settings,const FObject& Bef
 			auto Old=Child(Child(Before,GroupItemName),SettingName);
 			const auto Value=Field->TryGetField(TEXT("value"));
 			if (Old && Same(Old->TryGetField(TEXT("value")),Value)) continue;
-			if (!Composition::HjsonImport::ProjectObjectFieldEdit(Node,SettingName,GroupItemName,Value,NodePolicy(),Changes,Error)) return false;
+			Group(Changes,GroupItemName)->SetObjectField(SettingName,Field);
 		}
 	}
-	if (Changes.IsEmpty()) return true;
+	if (Changes->Values.IsEmpty()) return true;
+	auto Spec=MakeShared<FJsonObject>();
+	Spec->SetObjectField(TEXT("properties"),Changes);
 	FObject Payload;
-	if (!UeAgentDetailsAuthoringService::NormalizePropertyPayload(MakeShared<FJsonValueArray>(Changes),Payload,Error)) return false;
+	if (!Composition::HjsonImport::ReadObjectFieldEdits(Node,Spec,NodePolicy(),Payload,Error)) return false;
 	UeAgentAuthoringObjectApply::FOptions Options;
 	// The node comes from this deformer's update graph, including a transient
 	// transaction preview in its own package.
@@ -181,6 +202,9 @@ bool Apply(UObject& Object,const FValue& Value,const FString& Target,FError& Err
 		auto Row=Child(Rows,PairName);
 		FString Type;
 		if (!Row || !Row->TryGetStringField(TEXT("type"),Type)) return Fail(Error,TEXT("Choose an Optimus node type from its menu."));
+		for (const TCHAR* Field:{TEXT("settings"),TEXT("inputs"),TEXT("position")})
+			if (Row->HasField(Field) && !Child(Row,Field))
+				return Fail(Error,TEXT("Optimus settings, inputs and position must each be an object when supplied."));
 		auto& Item=Edit.Nodes.AddDefaulted_GetRef();
 		Item.Identity=PairName;
 		if (auto* Old=Before.ByAlias.FindRef(PairName))
@@ -190,12 +214,8 @@ bool Apply(UObject& Object,const FValue& Value,const FString& Target,FError& Err
 		}
 		else
 		{
-			for (auto* Class:Classes) if (Class && !Class->HasAnyClassFlags(CLASS_Abstract) && Class->GetName()==Type)
-			{
-				if (Item.CreateClass) return Fail(Error,TEXT("The selected Optimus class name is ambiguous."));
-				Item.CreateClass=Class;
-			}
-			if (!Item.CreateClass) return Fail(Error,TEXT("The selected Optimus class is absent from the native node menu."));
+			Item.CreateClass=FindNodeClass(Classes,Type,Error);
+			if (!Item.CreateClass) return false;
 		}
 		if (auto Pos=Child(Row,TEXT("position")))
 		{
@@ -245,6 +265,24 @@ bool Compile(UObject& Object,FError& Error)
 {
 	auto* Asset=Cast<UOptimusDeformer>(&Object);
 	return (Asset && Asset->Compile()) || Fail(Error,TEXT("The native Optimus graph failed to compile."));
+}
+bool DescribeSettings(const FJsonObject& Request,const TArray<FString>& Key,const FJsonObject* Draft,
+	FObject& Out,AssetEdit::FIssue& Issue)
+{
+	const auto Row=AssetEdit::DraftMember(Draft,Key,3);
+	FString Type;
+	if (!Row || !Row->TryGetStringField(TEXT("type"),Type))
+	{
+		Issue={TEXT("deformer_graph_invalid"),TEXT("Choose an Optimus node type from its menu."),Key};
+		return false;
+	}
+	FError Error;
+	const auto* Class=FindNodeClass(UOptimusNode::GetAllNodeClasses(),Type,Error);
+	if (!Class) return AssetEdit::NativeDraftError(Issue,Error);
+	if (!AssetEdit::DescribeMemberProperties(*Class->GetDefaultObject<UOptimusNode>(),NodePolicy(),Request,Key,3,
+		Out,Issue,Draft,TEXT("settings"))) return false;
+	Out->GetObjectField(TEXT("rule"))->SetStringField(TEXT("prototype"),TEXT("class_defaults"));
+	return true;
 }
 TSharedRef<FJsonObject> Candidates(const FJsonObject& Request,const FJsonObject* Draft)
 {

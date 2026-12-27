@@ -60,8 +60,11 @@ namespace UE::UAI::Module::CommandRegistration::Query
 					EmptyInput, EmptyInputError);
 			FString MinimumInput;
 			Contract::FUeAgentContractValue CanonicalMinimum{FString()};
-		const bool bDomainExample = bInputRequired && Route.ExampleInputJson;
-		if (bInputRequired && !(bDomainExample
+		// A route may need one of several scopes even though every individual
+		// property is optional. Keep the example independent of wire requiredness.
+		const bool bDomainExample = !Route.bUsesObjectPath && Route.ExampleInputJson;
+		const bool bShowInput = bInputRequired || bDomainExample;
+		if (bShowInput && !(bDomainExample
 			? Contract::TryFormatContractExample(InputContract,
 				Contract::FUeAgentContractValue(Route.ExampleInputJson), CanonicalMinimum, MinimumInput, OutError)
 			: Contract::TryBuildMinimalContractExample(InputContract, CanonicalMinimum, MinimumInput, OutError)))
@@ -198,7 +201,7 @@ namespace UE::UAI::Module::CommandRegistration::Query
 			{
 				ExampleArguments.Add(TEXT("target"));
 			}
-			if (bInputRequired)
+			if (bShowInput)
 			{
 				ExampleArguments.Add(TEXT("input=") + MinimumInput);
 			}

@@ -6,6 +6,7 @@
 #include "Utilities/UeAgentJsonDiagnostics.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringEncodedTypes.h"
 #include "Utilities/AuthoringCore/UeAgentDetailsAuthoringService.h"
+#include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringJsonFields.h"
 
 #include "Domains/PCG/UeAgentPCGDomainBackend.h"
@@ -29,6 +30,21 @@
 
 namespace UeAgentPCGAuthoring
 {
+	TSharedRef<FJsonObject> BuildPinState(const UPCGPin& Pin)
+	{
+		const auto State = MakeShared<FJsonObject>();
+		State->SetStringField(TEXT("allowed_types"), Pin.Properties.AllowedTypes.ToString());
+		State->SetStringField(TEXT("usage"), StaticEnum<EPCGPinUsage>()->GetNameStringByValue(
+			static_cast<int64>(Pin.Properties.Usage)));
+		State->SetStringField(TEXT("status"), StaticEnum<EPCGPinStatus>()->GetNameStringByValue(
+			static_cast<int64>(Pin.Properties.PinStatus)));
+		State->SetBoolField(TEXT("allow_multiple_data"), Pin.Properties.bAllowMultipleData);
+		State->SetBoolField(TEXT("allow_multiple_connections"), Pin.Properties.AllowsMultipleConnections());
+		State->SetBoolField(TEXT("advanced"), Pin.Properties.IsAdvancedPin());
+		State->SetBoolField(TEXT("required"), Pin.Properties.IsRequiredPin());
+		return State;
+	}
+
 	namespace
 	{
 		void BindLogicalGraphTarget(UE::UAI::Contract::FDiagnostic& Error, const UPCGGraph& Graph, const FString& LogicalTarget)
@@ -123,13 +139,7 @@ namespace UeAgentPCGAuthoring
 		{
 			if (Value.IsEmpty()) return false;
 			for (const TCHAR Character : Value)
-			{
-				const bool bAllowed = FChar::IsAlnum(Character)
-					|| Character == TEXT('_')
-					|| Character == TEXT('-')
-					|| Character == TEXT('.');
-				if (!bAllowed) return false;
-			}
+				if (!UeAgentPCG::IsNodeIdCharacter(Character)) return false;
 			return true;
 		}
 
@@ -185,26 +195,7 @@ namespace UeAgentPCGAuthoring
 			{
 				const UPCGPin* Pin = PinPtr.Get();
 				if (!Pin || Pin->Properties.Label.IsNone()) continue;
-				TSharedRef<FJsonObject> Value = MakeShared<FJsonObject>();
-				Value->SetStringField(
-					TEXT("allowed_types"),
-					StaticEnum<EPCGDataType>()->GetNameStringByValue(
-						static_cast<int64>(Pin->Properties.AllowedTypes)));
-				Value->SetStringField(
-					TEXT("usage"),
-					StaticEnum<EPCGPinUsage>()->GetNameStringByValue(
-						static_cast<int64>(Pin->Properties.Usage)));
-				Value->SetStringField(
-					TEXT("status"),
-					StaticEnum<EPCGPinStatus>()->GetNameStringByValue(
-						static_cast<int64>(Pin->Properties.PinStatus)));
-				Value->SetBoolField(TEXT("allow_multiple_data"), Pin->Properties.bAllowMultipleData);
-				Value->SetBoolField(
-					TEXT("allow_multiple_connections"),
-					Pin->Properties.AllowsMultipleConnections());
-				Value->SetBoolField(TEXT("advanced"), Pin->Properties.IsAdvancedPin());
-				Value->SetBoolField(TEXT("required"), Pin->Properties.IsRequiredPin());
-				Result->SetObjectField(Pin->Properties.Label.ToString(), Value);
+				Result->SetObjectField(Pin->Properties.Label.ToString(), BuildPinState(*Pin));
 			}
 			UeAgentAuthoringEncodedTypes::FScope::RecordNameKeyedObject(Result);
 			return Result;
@@ -423,9 +414,9 @@ namespace UeAgentPCGAuthoring
 			if (!IsValidIdentityKey(NodeId) || !Source.IsValid())
 			{
 				OutError = GraphAuthoringFailure(TEXT("pcg_node_identity_invalid"), !IsValidIdentityKey(NodeId)
-					? TEXT("The node key must be non-empty and contain only letters, digits, underscores, hyphens or dots.") : TEXT("The node declaration must be an object."),
+					? TEXT("The node key must be non-empty and contain only letters, digits, underscores, hyphens, dots or #.") : TEXT("The node declaration must be an object."),
 					FString(), !IsValidIdentityKey(NodeId) ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(NodeId)) : nullptr,
-					MakeShared<FJsonValueString>(!IsValidIdentityKey(NodeId) ? TEXT("a non-empty alphanumeric, _, - or . node key") : TEXT("a node object")));
+					MakeShared<FJsonValueString>(!IsValidIdentityKey(NodeId) ? TEXT("a non-empty alphanumeric, _, -, . or # node key") : TEXT("a node object")));
 				OutError.CandidateName = NodeId;
 				return false;
 			}
@@ -583,6 +574,45 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 			return true;
 		}
 
+		bool ApplyNodeSettings(UPCGNode& Node, const FString& PairName, const TSharedPtr<FJsonObject>& NodeDocument,
+			UE::UAI::Contract::FDiagnostic& OutError, FGraphPropertyIntent* Intent = nullptr, int32* OutApplied = nullptr)
+		{
+			UPCGSettings* Settings = Node.GetSettings();
+			if (!Settings)
+			{
+				OutError = GraphAuthoringFailure(TEXT("pcg_node_properties_target_missing"), TEXT("The node has no settings to configure."),
+					TEXT("settings_available"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true), true);
+				OutError.CandidateName = PairName;
+				return false;
+			}
+			// The creation action can configure the settings and its pins. Resolve
+			// sparse HJSON on that instance, before UpdateAfterSettingsChangeDuringCreation.
+			TSharedPtr<FJsonObject> Properties;
+			if (!UE::UAI::Composition::HjsonImport::ReadObjectFieldEdits(*Settings, NodeDocument, {}, Properties, OutError))
+			{
+				OutError.CandidateName = PairName;
+				return false;
+			}
+			if (!Properties) return true;
+			UeAgentAuthoringObjectApply::FOptions Options;
+			Options.bAllowDomainAuthorizedOwners = true;
+			Options.bCompactValues = true;
+			UeAgentAuthoringDirectApply::FResult ApplyResult;
+			if (!UeAgentDetailsAuthoringService::ApplyObjectProperties(Settings, Properties, Options, ApplyResult))
+			{
+				OutError = ApplyResult.Diagnostic;
+				return false;
+			}
+			if (Intent)
+			{
+				Intent->Nodes.Add(Node.GetFName(), MoveTemp(ApplyResult.PropertyIntents));
+				Intent->AuthoredNodeIds.Add(Node.GetFName(), PairName);
+			}
+			if (OutApplied) *OutApplied += ApplyResult.PropertiesSeen;
+			Node.UpdateAfterSettingsChangeDuringCreation();
+			return true;
+		}
+
 		bool ApplyNodeProperties(
 			UPCGGraph& Graph,
 			const TSharedPtr<const FJsonObject>& CanonicalDocument,
@@ -606,9 +636,7 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 				const TSharedPtr<FJsonObject> NodeDocument = Pair.Value.IsValid()
 					? Pair.Value->AsObject()
 					: nullptr;
-				TSharedPtr<FJsonObject> Properties;
-				if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(NodeDocument, TEXT("properties"), Properties, OutError)) return false;
-				if (!Properties) continue;
+				if (!NodeDocument || !NodeDocument->HasField(TEXT("properties"))) continue;
 				UPCGNode* const* NodePtr = NodeById.Find(PairName);
 				UPCGSettings* Settings = NodePtr && *NodePtr ? (*NodePtr)->GetSettings() : nullptr;
 				if (!Settings)
@@ -620,23 +648,20 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 					if (OutError.TargetPath.IsEmpty() && Graph.IsAsset()) OutError.TargetPath = Graph.GetPathName();
 					return false;
 				}
-				UeAgentAuthoringObjectApply::FOptions Options;
-				Options.bAllowDomainAuthorizedOwners = true;
-				Options.bCompactValues = true;
-				UeAgentAuthoringDirectApply::FResult ApplyResult;
-				if (!UeAgentDetailsAuthoringService::ApplyObjectProperties(Settings, Properties, Options, ApplyResult))
-				{
-					OutError = ApplyResult.Diagnostic;
-					return false;
-				}
-				OutApplied += ApplyResult.PropertiesSeen;
-				Intent.Nodes.Add((*NodePtr)->GetFName(), MoveTemp(ApplyResult.PropertyIntents));
-				Intent.AuthoredNodeIds.Add((*NodePtr)->GetFName(), PairName);
-				(*NodePtr)->UpdateAfterSettingsChangeDuringCreation();
+				if (!ApplyNodeSettings(**NodePtr, PairName, NodeDocument, OutError, &Intent, &OutApplied)) return false;
 			}
 			return true;
 		}
 	}
+
+    UPCGNode* PreviewCandidateNode(UPCGGraph& ScratchGraph, const TSharedPtr<FJsonObject>& Candidate, UE::UAI::Contract::FDiagnostic& Error, const FString& NodeKey)
+    {
+        auto Result = CreateCandidateNode(ScratchGraph, Candidate);
+        if (!Result.Node) Error = MoveTemp(Result.Diagnostic);
+        else if (!NodeKey.IsEmpty() && Candidate->HasField(TEXT("properties"))
+            && !ApplyNodeSettings(*Result.Node, NodeKey, Candidate, Error)) return nullptr;
+        return Result.Node;
+    }
 
 	TSharedRef<FJsonObject> BuildNodeState(
 		UPCGGraph& Graph,
@@ -701,7 +726,7 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 			{
 				OutError = GraphAuthoringFailure(TEXT("pcg_export_node_identity_invalid"), !Pair.Value ? TEXT("The native export node map contains an unavailable node.") : TEXT("The native export node key is not a supported graph identity."),
 					!Pair.Value ? TEXT("node_available") : TEXT("node_id"), !Pair.Value ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueBoolean>(false)) : TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(Pair.Key)),
-					!Pair.Value ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueBoolean>(true)) : TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(TEXT("a non-empty alphanumeric, _, - or . key"))), true);
+					!Pair.Value ? TSharedPtr<FJsonValue>(MakeShared<FJsonValueBoolean>(true)) : TSharedPtr<FJsonValue>(MakeShared<FJsonValueString>(TEXT("a non-empty alphanumeric, _, -, . or # key"))), true);
 				OutError.TargetPath = LogicalTarget;
 				if (OutError.TargetPath.IsEmpty() && Graph.IsAsset()) OutError.TargetPath = Graph.GetPathName();
 				return false;
@@ -938,13 +963,6 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 		}
 		UeAgentAuthoringDiagnostics::FScopedSourceLocations BackendSourceScope(BackendDocument.Get(),
 			[&BackendSources](const FString& Pointer) { return UeAgentAuthoringDiagnostics::FScopedSourceLocations::ResolveProjection(BackendSources, Pointer); });
-		const TSharedPtr<FJsonObject>* SeedNodes = nullptr;
-		if (CanonicalDocument->TryGetObjectField(TEXT("nodes"), SeedNodes))
-			for (const auto& Pair : (*SeedNodes)->Values)
-			{
-				TSharedPtr<FJsonObject> Properties;
-				if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Pair.Value->AsObject(), TEXT("properties"), Properties, OutError)) return false;
-			}
 		TArray<UE::UAI::Contract::FDiagnostic> Issues;
 		const UeAgentPCG::FGraphNodeCreationOverride NodeCreationOverride =
 			CreateCandidateNode;
@@ -1071,9 +1089,9 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
 			Source->TryGetStringField(TEXT("id"), NativeNodeId);
 			if (!IsValidIdentityKey(NativeNodeId))
 			{
-				OutError = GraphAuthoringFailure(TEXT("pcg_semantic_node_id_invalid"), TEXT("The resolved native node id must contain only letters, digits, underscores, hyphens or dots and must not be empty."),
+				OutError = GraphAuthoringFailure(TEXT("pcg_semantic_node_id_invalid"), TEXT("The resolved native node id must contain only letters, digits, underscores, hyphens, dots or # and must not be empty."),
 					TEXT("/nodes/") + PointerToken(PairName) + (Source->HasField(TEXT("id")) ? TEXT("/id") : TEXT("")),
-					MakeShared<FJsonValueString>(NativeNodeId), MakeShared<FJsonValueString>(TEXT("a non-empty alphanumeric, _, - or . node id")));
+					MakeShared<FJsonValueString>(NativeNodeId), MakeShared<FJsonValueString>(TEXT("a non-empty alphanumeric, _, -, . or # node id")));
 				OutError.CandidateName = PairName;
 				UeAgentAuthoringDiagnostics::LocateAuthoringSource(OutError, *GraphState, TEXT("nodes"));
 				return false;

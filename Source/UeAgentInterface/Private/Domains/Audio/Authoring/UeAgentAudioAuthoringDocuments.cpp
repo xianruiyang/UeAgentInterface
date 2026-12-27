@@ -15,6 +15,7 @@
 
 #include "Domains/Audio/Authoring/UeAgentAudioSoundCueAuthoring.h"
 #include "Core/ContentDiscovery/UeAgentReadOnlyCandidateBatch.h"
+#include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
 #include "Core/HjsonWorkspace/UeAgentGraphAuthoringProjection.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "DomainAdapters/AudioGraph/UeAgentAudioGraphCandidateBindingNormalizer.h"
@@ -45,6 +46,7 @@
 #include "UObject/UnrealType.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
 #include "Utilities/AuthoringCore/UeAgentDetailsAuthoringService.h"
+#include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Utilities/AuthoringOperationApply/UeAgentAuthoringDirectApply.h"
 
 namespace UeAgentAudioAuthoring {
@@ -163,7 +165,10 @@ bool ApplyEditableProperties(UObject &Object,
                              FMutationStats &OutStats, UE::UAI::Contract::FDiagnostic& OutError,
                              TArray<FNodePropertyIntent>& OutIntents) {
   TSharedPtr<FJsonObject> Properties;
-  if (!UeAgentDetailsAuthoringService::ReadPropertyPayload(Owner, TEXT("properties"), Properties, OutError)) return false;
+  if (!Owner || !Owner->HasField(TEXT("properties"))) return true;
+  UeAgentDetailsAuthoringService::FCapturePolicy Policy;
+  Policy.ExcludedProperties = SoundNodeStructuralProperties();
+  if (!UE::UAI::Composition::HjsonImport::ReadObjectFieldEdits(Object, Owner, Policy, Properties, OutError)) return false;
   if (!Properties) return true;
   UeAgentAuthoringObjectApply::FOptions Options;
   Options.bAllowDomainAuthorizedOwners = true;
@@ -529,6 +534,7 @@ TSharedPtr<FJsonObject> BuildMetaSoundDocument(UObject &Asset,
     FString ClassName;
     FString CandidateName;
     FString StableBase;
+    TSharedPtr<FJsonObject> Selector;
   };
   TArray<FNodeRecord> Records;
   UE::UAI::ContentDiscovery::FReadOnlyCandidateBatch CandidateBatch;
@@ -569,7 +575,7 @@ TSharedPtr<FJsonObject> BuildMetaSoundDocument(UObject &Asset,
       FAudioGraphCandidateQueryError QueryError;
       if (!TryResolveAudioGraphNativeCandidate(
               Asset, Record.ClassName, Dependency->Metadata.GetVersion().Major,
-              Dependency->Metadata.GetVersion().Minor, Candidate, QueryError, &CandidateBatch)) {
+              Dependency->Metadata.GetVersion().Minor, Candidate, QueryError, &CandidateBatch, &Record.Selector)) {
         OutError = MoveTemp(QueryError);
         if (OutError.SourceKind.IsEmpty()) OutError.SourceKind = TEXT("native_result");
         return nullptr;
@@ -637,9 +643,7 @@ TSharedPtr<FJsonObject> BuildMetaSoundDocument(UObject &Asset,
     Item->SetStringField(TEXT("kind"), Record.Kind);
     if (Record.Kind == TEXT("external")) {
       Item->SetStringField(TEXT("name"), Record.CandidateName);
-      TSharedRef<FJsonObject> Candidate = MakeShared<FJsonObject>();
-      Candidate->SetStringField(TEXT("name"), Record.CandidateName);
-      Item->SetObjectField(TEXT("candidate"), Candidate);
+      Item->SetObjectField(TEXT("candidate"), Record.Selector);
     }
 #if WITH_EDITORONLY_DATA
     if (const FVector2D *Location = Record.Node->Style.Display.Locations.Find(
@@ -1792,6 +1796,7 @@ bool ApplyMetaSoundDocument(UObject &Asset,
       TArray<TSharedPtr<FJsonValue>> Nodes;
       TArray<FString> NodeAliases;
       UaiJson::GetKeys((*PublicNodes)->Values, NodeAliases);
+      UE::UAI::ContentDiscovery::FReadOnlyCandidateBatch ResolveBatch;
       NodeAliases.Sort();
       for (const FString &Alias : NodeAliases) {
         const TSharedPtr<FJsonObject> *Node = nullptr;
@@ -1863,8 +1868,27 @@ bool ApplyMetaSoundDocument(UObject &Asset,
           UE::UAI::QueryOwners::AudioGraph::FAudioGraphCandidate Resolved;
           UE::UAI::QueryOwners::AudioGraph::FAudioGraphCandidateQueryError
               ResolveError;
-          if (!UE::UAI::QueryOwners::AudioGraph::TryResolveAudioGraphCandidate(
-                  Asset, CandidateName, Resolved, ResolveError, nullptr, CandidateSelector.Select)) {
+          using namespace UE::UAI::QueryOwners::AudioGraph;
+          // An unchanged dependency already has an exact class and version.
+          // Older minor versions may legitimately be absent from today's palette.
+          bool ReuseDependency = false;
+          if (const auto* Existing = Builder->GetBuilder().FindNode(NativeGuid)) {
+            if (const auto* Dependency = Builder->GetBuilder().FindDependency(Existing->ClassID)) {
+              const auto& Meta = Dependency->Metadata;
+              if (TryResolveAudioGraphNativeCandidate(Asset, Meta.GetClassName().ToString(), Meta.GetVersion().Major,
+                    Meta.GetVersion().Minor, Resolved, ResolveError, &ResolveBatch)
+                  && Resolved.Name.Equals(CandidateName, ESearchCase::IgnoreCase)) {
+                const auto Entry = AudioSelectionEntry(Resolved);
+                ReuseDependency = true;
+                for (const auto& Refiner : CandidateSelector.Select) {
+                  const auto* Actual = Entry.Select.Find(Refiner.Key);
+                  if (!Actual || *Actual != Refiner.Value) { ReuseDependency = false; break; }
+                }
+              }
+            }
+          }
+          if (!ReuseDependency && !TryResolveAudioGraphCandidate(
+                  Asset, CandidateName, Resolved, ResolveError, &ResolveBatch, CandidateSelector.Select)) {
             OutError = MoveTemp(ResolveError);
             UeAgentAuthoringDiagnostics::LocateFailure(OutError, **CandidateObject, TEXT("audio_graph_apply"));
             return false;
@@ -2396,7 +2420,7 @@ bool ApplySoundCueDocument(USoundCue &Cue,
     Params->SetArrayField(TEXT("nodes"), CandidateNodes);
     UE::UAI::HjsonWorkspace::FWorkspaceError Error;
     const FString Target = CanonicalAssetPath.IsEmpty() ? Cue.GetPathName() : CanonicalAssetPath;
-    if (!UE::UAI::DomainAdapters::AudioGraph::TryNormalizeAudioGraphCandidateBindings(Target, Params, Error)) {
+    if (!UE::UAI::DomainAdapters::AudioGraph::TryNormalizeAudioGraphCandidateBindings(Target, Params, Error, &Cue)) {
       OutError = Error.GetDiagnostic();
       LocateBatchError(OutError, CandidateSources, TEXT("/root/operation/params/nodes/"));
       return false;

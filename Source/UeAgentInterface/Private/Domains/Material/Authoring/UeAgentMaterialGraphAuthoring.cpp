@@ -576,9 +576,21 @@ bool PrepareProperties(
     OutError = ApplyResult.Diagnostic;
     return false;
   }
+  // Per-expression editor notifications are intentionally deferred. Bring
+  // derived output slots up to date before resolving any authored edge.
+  if (auto* Custom = Cast<UMaterialExpressionCustom>(&Expression)) {
+    Custom->RebuildOutputs();
+  }
   return true;
 }
 } // namespace
+
+bool PreviewPinProperties(UMaterialExpression& Scratch,
+                          const TArray<TSharedPtr<FJsonValue>>& Properties,
+                          UE::UAI::Contract::FDiagnostic& OutError) {
+  TUniquePtr<UeAgentAuthoringObjectApply::FPreparedApply> Prepared;
+  return PrepareProperties(Scratch, Properties, Prepared, nullptr, OutError, true);
+}
 
 struct FPreparedGraph::FImpl {
   TSharedPtr<const FJsonObject> SourceDocument;
@@ -874,6 +886,7 @@ OutError = GraphFailure(TEXT("material_graph_owner_type_invalid"),
       if (!PrepareProperties(*Expression, Spec.Properties, PropertyPlan,
                              bValidation ? &Spec.ResolvedProperties : &Resolved,
                              OutError, true)) {
+        if (OutError.SubjectId.IsEmpty()) OutError.SubjectId = Spec.Id;
         if (bValidation) continue;
         return false;
       }
@@ -1013,6 +1026,46 @@ OutError = GraphFailure(TEXT("material_graph_owner_type_invalid"),
     return true;
   }
 };
+
+bool ReadCustomInputNames(const FJsonObject& Source, const FString& Node, TArray<FName>& OutNames,
+                          UE::UAI::Contract::FDiagnostic& OutError) {
+  OutNames.Reset();
+  if (!Source.HasField(TEXT("custom_inputs"))) return true;
+  const TArray<TSharedPtr<FJsonValue>>* CustomInputs = nullptr;
+  if (!Source.TryGetArrayField(TEXT("custom_inputs"), CustomInputs)) {
+    OutError = GraphFailure(TEXT("material_custom_inputs_array_invalid"), FString::Printf(TEXT("Node '%s' custom_inputs must be an array."), *Node),
+        TEXT("custom_inputs"), Source.TryGetField(TEXT("custom_inputs")), MakeShared<FJsonValueString>(TEXT("array")), &Source, TEXT("custom_inputs"));
+    return false;
+  }
+  TSet<FName> SeenInputNames;
+  for (int32 Index = 0; Index < CustomInputs->Num(); ++Index) {
+    const auto& Value = (*CustomInputs)[Index];
+    const FString InputPointer = FString::Printf(TEXT("/custom_inputs/%d"), Index);
+    FString Name;
+    if (Value.IsValid() && Value->Type == EJson::String) {
+      Name = Value->AsString();
+    } else {
+      const TSharedPtr<FJsonObject> *InputObject = nullptr;
+      if (!Value.IsValid() || !Value->TryGetObject(InputObject) ||
+          !InputObject || !InputObject->IsValid() ||
+          (!(*InputObject)->TryGetStringField(TEXT("name"), Name) &&
+           !(*InputObject)->TryGetStringField(TEXT("input_name"), Name))) {
+        OutError = GraphFailure(TEXT("material_custom_input_invalid"), FString::Printf(TEXT("Node '%s' has a custom input that is neither a string nor an object with name/input_name."), *Node),
+            TEXT("custom_inputs"), Value, MakeShared<FJsonValueString>(TEXT("string or named input object")), &Source, TEXT("custom_inputs"), FString(), InputPointer);
+        return false;
+      }
+    }
+    Name = NormalizeExpressionPinName(Name);
+    if (Name.IsEmpty() || SeenInputNames.Contains(FName(*Name))) {
+      OutError = GraphFailure(TEXT("material_custom_input_name_invalid"), FString::Printf(TEXT("Node '%s' custom input name is %s."), *Node, Name.IsEmpty() ? TEXT("empty after normalization") : TEXT("duplicated")),
+          TEXT("custom_inputs"), MakeShared<FJsonValueString>(Name), MakeShared<FJsonValueString>(TEXT("unique non-empty input name")), &Source, TEXT("custom_inputs"), FString(), InputPointer);
+      return false;
+    }
+    SeenInputNames.Add(FName(*Name));
+    OutNames.Add(FName(*Name));
+  }
+  return true;
+}
 
 FString NormalizeExpressionPinName(const FString &PinName) {
   const FString Result = PinName.TrimStartAndEnd();
@@ -1540,6 +1593,11 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
           CollectError(*Connection, TEXT("edge_prepare"));
           continue;
         }
+        // Draft edits record native node/pin pairs. Projected graphs already
+        // have formatted endpoints. Check each in its original encoding.
+        const bool bUnchanged = Impl->bHasConnectionIntent &&
+            (ApplyContext.Connections->IsUnchanged(FromAlias, FromPin, ToAlias, ToPin) ||
+             ApplyContext.Connections->IsUnchanged(From, To));
         if (RootNodeAliases.Contains(ToAlias)) {
           TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
           Root->SetStringField(TEXT("material_property"), ToPin);
@@ -1547,7 +1605,7 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
           RootFrom->SetStringField(TEXT("node"), NodeIds.FindRef(FromAlias));
           RootFrom->SetStringField(TEXT("output"), FromPin);
           Root->SetObjectField(TEXT("from"), RootFrom);
-          if (Impl->bHasConnectionIntent && ApplyContext.Connections->IsUnchanged(From, To)) ContextConnections.Add(&Root.Get());
+          if (bUnchanged) ContextConnections.Add(&Root.Get());
           if (const auto Source = Connection->TryGetField(TEXT("authoring_source")); Source.IsValid())
             Root->SetField(TEXT("authoring_source"), Source);
           Impl->DerivedSources.Add(Root, *Connection,
@@ -1562,7 +1620,7 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
           EdgeTo->SetStringField(TEXT("node"), NodeIds.FindRef(ToAlias));
           EdgeTo->SetStringField(TEXT("input"), ToPin);
           Edge->SetObjectField(TEXT("from"), EdgeFrom);
-          if (Impl->bHasConnectionIntent && ApplyContext.Connections->IsUnchanged(From, To)) ContextConnections.Add(&Edge.Get());
+          if (bUnchanged) ContextConnections.Add(&Edge.Get());
           Edge->SetObjectField(TEXT("to"), EdgeTo);
           if (const auto Source = Connection->TryGetField(TEXT("authoring_source")); Source.IsValid())
             Edge->SetField(TEXT("authoring_source"), Source);
@@ -1698,44 +1756,8 @@ bool FPreparedGraph::Prepare(UObject &ValidationOwner,
     if (Properties) Spec.Properties = Properties->GetArrayField(TEXT("properties"));
 
     Spec.LayerStack = (*ExpressionObject)->TryGetField(TEXT("layer_stack"));
-    const TArray<TSharedPtr<FJsonValue>> *CustomInputs = nullptr;
-    if ((*ExpressionObject)->HasField(TEXT("custom_inputs")) &&
-        !(*ExpressionObject)->TryGetArrayField(TEXT("custom_inputs"), CustomInputs)) {
-      OutError = GraphFailure(TEXT("material_custom_inputs_array_invalid"), FString::Printf(TEXT("Node '%s' custom_inputs must be an array."), *Spec.Id),
-          TEXT("custom_inputs"), (*ExpressionObject)->TryGetField(TEXT("custom_inputs")), MakeShared<FJsonValueString>(TEXT("array")), Spec.Source.Get(), TEXT("custom_inputs"));
-      return false;
-    }
-    if ((*ExpressionObject)
-            ->TryGetArrayField(TEXT("custom_inputs"), CustomInputs) &&
-        CustomInputs) {
-      Spec.bHasCustomInputs = true;
-      TSet<FName> SeenInputNames;
-      for (const TSharedPtr<FJsonValue> &Value : *CustomInputs) {
-        const FString InputPointer = FString::Printf(TEXT("/custom_inputs/%d"), CustomInputs->IndexOfByKey(Value));
-        FString Name;
-        if (Value.IsValid() && Value->Type == EJson::String) {
-          Name = Value->AsString();
-        } else {
-          const TSharedPtr<FJsonObject> *InputObject = nullptr;
-          if (!Value.IsValid() || !Value->TryGetObject(InputObject) ||
-              !InputObject || !InputObject->IsValid() ||
-              (!(*InputObject)->TryGetStringField(TEXT("name"), Name) &&
-               !(*InputObject)->TryGetStringField(TEXT("input_name"), Name))) {
-            OutError = GraphFailure(TEXT("material_custom_input_invalid"), FString::Printf(TEXT("Node '%s' has a custom input that is neither a string nor an object with name/input_name."), *Spec.Id),
-                TEXT("custom_inputs"), Value, MakeShared<FJsonValueString>(TEXT("string or named input object")), Spec.Source.Get(), TEXT("custom_inputs"), FString(), InputPointer);
-            return false;
-          }
-        }
-        Name = NormalizeExpressionPinName(Name);
-        if (Name.IsEmpty() || SeenInputNames.Contains(FName(*Name))) {
-          OutError = GraphFailure(TEXT("material_custom_input_name_invalid"), FString::Printf(TEXT("Node '%s' custom input name is %s."), *Spec.Id, Name.IsEmpty() ? TEXT("empty after normalization") : TEXT("duplicated")),
-              TEXT("custom_inputs"), MakeShared<FJsonValueString>(Name), MakeShared<FJsonValueString>(TEXT("unique non-empty input name")), Spec.Source.Get(), TEXT("custom_inputs"), FString(), InputPointer);
-          return false;
-        }
-        SeenInputNames.Add(FName(*Name));
-        Spec.CustomInputs.Add(FName(*Name));
-      }
-    }
+    Spec.bHasCustomInputs = (*ExpressionObject)->HasField(TEXT("custom_inputs"));
+    if (!ReadCustomInputNames(**ExpressionObject, Spec.Id, Spec.CustomInputs, OutError)) return false;
     return true;
     };
     if (!ReadExpression()) {

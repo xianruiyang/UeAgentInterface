@@ -134,11 +134,14 @@ namespace UeAgentLevelAuthoring
 			return Component;
 		}
 
+		// A new owner is spawned from this template. UE duplicates its instanced
+		// components, including RF_Transient. Keep the scratch package, world and
+		// owner transient, but do not propagate that flag to newly authored parts.
 		UActorComponent* Result = NewObject<UActorComponent>(
 			&ScratchOwner,
 			Template.GetClass(),
 			DesiredName,
-			RF_Transient,
+			RF_NoFlags,
 			const_cast<UActorComponent*>(&Template));
 		if (!Result)
 		{
@@ -153,16 +156,30 @@ namespace UeAgentLevelAuthoring
 		Result->OnComponentCreated();
 		if (USceneComponent* Scene = Cast<USceneComponent>(Result))
 		{
-			if (!ScratchOwner.GetRootComponent()) ScratchOwner.SetRootComponent(Scene);
+			if (!ScratchOwner.GetRootComponent() && ScratchOwner.SetRootComponent(Scene))
+			{
+				// An actor with no native root cannot carry its placement until
+				// the first scene component becomes that root. Only update the
+				// authored axes, before any component-specific edits are applied.
+				FTransformPatch Placement;
+				if (PendingRootPlacements.RemoveAndCopyValue(&ScratchOwner, Placement))
+				{
+					FTransform Value = Scene->GetRelativeTransform();
+					ApplyTransformPatch(Placement, Value);
+					ScratchOwner.SetActorTransform(Value, false, nullptr, ETeleportType::TeleportPhysics);
+				}
+			}
 		}
 		return Result;
 	}
 
 	void FLevelAuthoringScratchWorld::RegisterPreparedActor(
 		const FString& CanonicalKey,
-		AActor& Actor)
+		AActor& Actor,
+		const FTransformPatch* PendingPlacement)
 	{
 		PreparedActors.Add(CanonicalKey, &Actor);
+		if (PendingPlacement) PendingRootPlacements.Add(&Actor, *PendingPlacement);
 	}
 
 	AActor* FLevelAuthoringScratchWorld::FindPreparedActor(const FString& CanonicalKey) const
@@ -263,6 +280,7 @@ namespace UeAgentLevelAuthoring
 		if (bCleanupPerformed) return;
 		bCleanupPerformed = true;
 		PreparedActors.Reset();
+		PendingRootPlacements.Reset();
 		if (ScratchWorld.IsValid() && bWorldInitialized)
 		{
 			ScratchWorld->CleanupWorld();

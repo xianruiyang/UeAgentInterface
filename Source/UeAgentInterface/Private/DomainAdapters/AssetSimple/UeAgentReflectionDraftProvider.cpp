@@ -218,6 +218,13 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 					Need->SetArrayField(TEXT("key"),{MakeShared<FJsonValueString>(TEXT("inputs")),MakeShared<FJsonValueString>(bSchema ? TEXT("schema") : TEXT("class"))});
 					Need->SetStringField(TEXT("type"),bSchema ? TEXT("StateTreeSchema") : TEXT("CurveBase"));
 					Need->SetStringField(TEXT("reason"),bSchema ? TEXT("Choose the native StateTree schema.") : TEXT("Choose a concrete curve class."));
+					if (bSchema)
+					{
+						TArray<TSharedPtr<FJsonValue>> Values;
+						for (const FString& Path:UeAgentStateTreeAuthoring::LoadedSchemaChoices())
+							Values.Add(MakeShared<FJsonValueString>(Path));
+						if (!Values.IsEmpty()) Need->SetArrayField(TEXT("values"),MoveTemp(Values));
+					}
 					if (!bSchema) Need->SetArrayField(TEXT("values"),{MakeShared<FJsonValueString>(TEXT("/Script/Engine.CurveFloat")),MakeShared<FJsonValueString>(TEXT("/Script/Engine.CurveVector")),MakeShared<FJsonValueString>(TEXT("/Script/Engine.CurveLinearColor"))});
 					return {MakeShared<FJsonValueObject>(Need)};
 				}
@@ -650,6 +657,13 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 				};
 				const auto Value=Row.TryGetField(TEXT("value"));
 				if (Key[2]!=TEXT("value") || !Value) return Missing(TEXT("Select the value and an existing element."));
+				if (const auto Rule=NestedValueRule(Property,Value,
+					UeAgentAuthoringReflection::IsEditableProperty(&Property,&Owner) || Profile.AuthorizesProperty(&Property),
+					{Owner.GetClass(),nullptr,&Owner,&Request,&Key,bDraft}))
+				{
+					Result->SetObjectField(TEXT("rule"),Rule);
+					return true;
+				}
 				auto Item=Value;
 				const auto* Array=CastField<FArrayProperty>(&Property);
 				FProperty* Inner=&Property;

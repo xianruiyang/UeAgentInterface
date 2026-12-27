@@ -35,6 +35,11 @@
 namespace UeAgentUmgAuthoring
 {
 	TSet<FName> WidgetStructuralProperties() { return {TEXT("Slot"), TEXT("bIsVariable")}; }
+	TSet<FName> TreeStructuralProperties(const UObject& Owner)
+	{
+		if (Owner.IsA<UWidget>()) return WidgetStructuralProperties();
+		return {TEXT("Content"), TEXT("Parent")};
+	}
 	namespace
 	{
 		FString GuidText(const FGuid& Guid)

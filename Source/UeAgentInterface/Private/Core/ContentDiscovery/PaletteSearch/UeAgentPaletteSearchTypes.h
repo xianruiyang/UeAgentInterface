@@ -10,6 +10,9 @@
 class FJsonObject;
 class AActor;
 class UBlueprint;
+class UEdGraphNode;
+class UEdGraphPin;
+class UFunction;
 class ULevel;
 class USCS_Node;
 class USceneComponent;
@@ -28,8 +31,10 @@ namespace UeAgentPaletteSearch
 	class UEAGENTINTERFACE_API FBlueprintActionBatchScope final
 	{
 	public:
-		FBlueprintActionBatchScope();
+		explicit FBlueprintActionBatchScope(bool bReadOnlyMenu = false);
 		~FBlueprintActionBatchScope();
+		// Declare all unbound candidates before the first node is applied.
+		void IncludeName(const FString& Name);
 		FBlueprintActionBatchScope(const FBlueprintActionBatchScope&) = delete;
 		FBlueprintActionBatchScope& operator=(const FBlueprintActionBatchScope&) = delete;
 	private:
@@ -97,6 +102,8 @@ namespace UeAgentPaletteSearch
 		int32 UiOrder;
 		double Score;
 		TMap<FString, FString> AuthoringSelectors;
+		// Public disambiguator proven by exact symbol lookup. Copy into the draft.
+		TMap<FString, FString> ResolvedSelect;
 		UeAgentAuthoringIdentity::FCanonicalIdentity Identity;
 
 		FString GetCandidateId() const;
@@ -155,7 +162,12 @@ namespace UeAgentPaletteSearch
 		const FString& Name,
 		const FString& Id,
 		FCandidate& OutCandidate,
-		FDiagnostic& OutError);
+		FDiagnostic& OutError,
+		const TFunction<void(const UEdGraphNode&)>& InspectPins = {},
+		const TFunction<TArray<FName>()>& DeclaredInputs = {});
+	/** K2 reference/container inputs which require an incoming edge instead of a literal. */
+	UEAGENTINTERFACE_API UFunction* ReferenceLiteralFunction(const UEdGraphPin& Pin);
+	UEAGENTINTERFACE_API bool NeedsBlueprintConnection(const UEdGraphPin& Pin);
 	/** Resolve and invoke that exact native menu action. */
 	UEAGENTINTERFACE_API bool TryPerformBlueprintActionCandidate(
 		const FSearchParams& Params,

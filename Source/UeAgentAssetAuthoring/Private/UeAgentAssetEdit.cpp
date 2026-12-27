@@ -10,6 +10,7 @@
 #include "AssetEditMerge.h"
 #include "AssetEditDocuments.h"
 #include "AssetEditSearch.h"
+#include "UeAgentEditDiscovery.h"
 #include "AssetRegistry/AssetData.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "HAL/FileManager.h"
@@ -43,10 +44,11 @@ namespace UE::UAI::AssetEdit
 			TArray<FString> Key;
 			TArray<TSharedPtr<FJsonValue>> SourceKey;
 			bool bFolder = false;
+			bool bUseEntry = false;
 		};
 
 
-		bool ReadLocation(const FJsonObject& Request, FLocation& At)
+		bool ReadLocation(const FJsonObject& Request, FLocation& At, bool bForFind = false)
 		{
 			const auto Value = Request.TryGetField(TEXT("at"));
 			if (!Value) return true;
@@ -59,7 +61,10 @@ namespace UE::UAI::AssetEdit
 			if (Object->HasField(TEXT("key")))
 			{
 				const TArray<TSharedPtr<FJsonValue>>* Key = nullptr;
-				if (At.File.IsEmpty() || !Object->TryGetArrayField(TEXT("key"), Key)) return false;
+				// A bare key selects the provider's entry, including [] for its root.
+				// A plain root without a key continues to search the whole workspace.
+				At.bUseEntry = bForFind && !At.bFolder && !Object->HasField(TEXT("file"));
+				if ((!At.bUseEntry && At.File.IsEmpty()) || !Object->TryGetArrayField(TEXT("key"), Key)) return false;
 				for (const auto& Part : *Key)
 				{
 					if (Part->Type == EJson::String) At.Key.Add(Part->AsString());
@@ -121,7 +126,7 @@ namespace UE::UAI::AssetEdit
 			if (Issue.Current) Out->SetField(TEXT("current"),Issue.Current);
 			if (Issue.Desired) Out->SetField(TEXT("desired"),Issue.Desired);
 			if (Issue.ConstraintEvidence)
-				for (const TCHAR* Name:{TEXT("classification"),TEXT("window"),TEXT("expected"),TEXT("actual"),TEXT("unit"),TEXT("reference"),TEXT("control"),TEXT("missing"),TEXT("iterations"),TEXT("expected_type"),TEXT("actual_type"),TEXT("choices"),TEXT("fix")})
+				for (const TCHAR* Name:{TEXT("classification"),TEXT("window"),TEXT("expected"),TEXT("actual"),TEXT("unit"),TEXT("reference"),TEXT("control"),TEXT("missing"),TEXT("iterations"),TEXT("expected_type"),TEXT("actual_type"),TEXT("choices"),TEXT("fix"),TEXT("related"),TEXT("options")})
 					if (const auto Detail=Issue.ConstraintEvidence->TryGetField(Name)) Out->SetField(Name,Detail);
 			AppendRemedy(Issue, *Out);
 			return Out;
@@ -149,12 +154,24 @@ namespace UE::UAI::AssetEdit
 			return FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
 		}
 
+		// Merging zero optional inputs must preserve the factory's original
+		// selection, also when reopening a draft written by an older client.
+		TSharedPtr<FJsonObject> CreationSelection(const TSharedPtr<FJsonObject>& Create)
+		{
+			const TSharedPtr<FJsonObject>* Inputs = nullptr;
+			if (!Create || !Create->TryGetObjectField(TEXT("inputs"), Inputs) || !(*Inputs)->Values.IsEmpty()) return Create;
+			auto Result = MakeShared<FJsonObject>(*Create);
+			Result->RemoveField(TEXT("inputs"));
+			return Result;
+		}
+
 		// A factory may load a package by its short reference, while the native
 		// document records the full object path. Use one identity for both the
 		// creation request and its saved draft. Never reinterpret arbitrary strings
 		// or drop the object name of an explicitly selected export.
-		TSharedPtr<FJsonObject> CanonicalCreation(const TSharedPtr<FJsonObject>& Create, const IRootProvider& Provider)
+		TSharedPtr<FJsonObject> CanonicalCreation(const TSharedPtr<FJsonObject>& Selection, const IRootProvider& Provider)
 		{
+			auto Create = CreationSelection(Selection);
 			const TSharedPtr<FJsonObject>* Inputs = nullptr;
 			if (!Create || !Create->TryGetObjectField(TEXT("inputs"), Inputs)) return Create;
 			TSharedPtr<FJsonObject> Updated;
@@ -432,7 +449,7 @@ namespace UE::UAI::AssetEdit
 			{
 				if (!ParsePackage(At.Root, Draft.Target.Package)) return Reject({TEXT("invalid_location"), TEXT("Use a valid UE asset package path.")}, At.Root);
 				Draft.Directory = DraftPath(Draft.Target.Package);
-				Draft.Target.Create = Create ? *Create : nullptr;
+				Draft.Target.Create = Create ? CreationSelection(*Create) : nullptr;
 				Draft.Target.ProfileId = Profile;
 				if (!Profile.IsEmpty())
 				{
@@ -629,48 +646,75 @@ namespace UE::UAI::AssetEdit
 									auto Row=MakeShared<FJsonObject>();auto Create=MakeShared<FJsonObject>();
 									Create->SetStringField(TEXT("type"),Choice->GetStringField(TEXT("type")));
 									Row->SetObjectField(TEXT("create"),Create);Row->SetStringField(TEXT("_factory"),Factory);
-									Row->SetStringField(TEXT("_kind"),ContextClass);Menu.Add(Row);
+									Row->SetStringField(TEXT("_kind"),ContextClass);
+									if (const auto Path=Choice->TryGetField(TEXT("_class_path")))
+										Row->SetField(TEXT("_class_path"),Path);
+									Menu.Add(Row);
 								}
 							}
 						}
-					const TSharedPtr<FJsonObject>* Selected=nullptr;
-					Request.TryGetObjectField(TEXT("select"),Selected);
-					// Browsing exposes the native menu. A template is a recipe the
-					// draft provider can consume, including its required inputs.
-					TArray<TSharedPtr<FJsonValue>> Related;
-					FString RequestedKind;
-					Request.TryGetStringField(TEXT("_kind_filter"),RequestedKind);
-					bool bUnboundMatch=false;
-					FString Query=Text;
-					Query.RemoveSpacesInline();
-					for (const auto& Row : Menu)
+					// Build the menu once per request. A batch resolves each spelling
+					// against the same catalog, keeping every exact homonym.
+					const bool bBatch=Request.HasField(TEXT("_candidate_names"));
+					auto Lookup=[&](const FJsonObject& QueryRequest)->TSharedRef<FJsonObject>
 					{
-						const auto Choice=Row->GetObjectField(TEXT("create"));
-						const FString Label=Choice->GetStringField(TEXT("type"));
-						const FString ClassName=Row->GetStringField(TEXT("_kind"));
-						if (!Label.Contains(Text) && !ClassName.Contains(Query)) continue;
-						if (bTemplate && !RequestedKind.IsEmpty() && !ClassName.Equals(RequestedKind,ESearchCase::IgnoreCase)) continue;
-						if (Selected)
+						const TSharedPtr<FJsonObject>* Selected=nullptr;
+						QueryRequest.TryGetObjectField(TEXT("select"),Selected);
+						FString RequestedKind, Name;
+						QueryRequest.TryGetStringField(TEXT("_kind_filter"),RequestedKind);
+						QueryRequest.TryGetStringField(TEXT("text"),Name);
+						FString Compact=Name;
+						Compact.RemoveSpacesInline();
+						TArray<TSharedPtr<FJsonValue>> Exact, Related;
+						bool bUnboundMatch=false, bUnboundExact=false;
+						for (const auto& Candidate : Menu)
 						{
-							const TSharedPtr<FJsonObject>* Pick=nullptr;
-							if (!Choice->TryGetObjectField(TEXT("select"),Pick) || !FJsonValue::CompareEqual(FJsonValueObject(*Pick),FJsonValueObject(*Selected))) continue;
+							if (!MatchesSearchKind(*Candidate,RequestedKind)) continue;
+							const auto Choice=Candidate->GetObjectField(TEXT("create"));
+							const FString ClassName=Candidate->GetStringField(TEXT("_kind"));
+							const bool bExact=MatchesSearchKind(*Candidate,Name) || ClassName.Equals(Compact,ESearchCase::IgnoreCase);
+							if (!bExact && !Choice->GetStringField(TEXT("type")).Contains(Name) && !ClassName.Contains(Compact)) continue;
+							if (Selected)
+							{
+								const TSharedPtr<FJsonObject>* Pick=nullptr;
+								if (!Choice->TryGetObjectField(TEXT("select"),Pick) ||
+									!FJsonValue::CompareEqual(FJsonValueObject(*Pick),FJsonValueObject(*Selected))) continue;
+							}
+							const auto* Claimed=ActiveFactories.Find(Candidate->GetStringField(TEXT("_factory")));
+							if (bTemplate && !Claimed)
+							{
+								bUnboundMatch=true;
+								bUnboundExact|=bExact;
+								continue;
+							}
+							// Search strips private fields on the returned rows. Never
+							// mutate the catalog while another name still needs them.
+							auto Row=MakeShared<FJsonObject>(*Candidate);
+							Row->RemoveField(TEXT("_factory"));
+							if (!Claimed) Row->SetStringField(TEXT("pending"),TEXT("The native menu offers this factory; its draft creation inputs have not been bound."));
+							else if (bTemplate)
+							{
+								auto Needs=(*Claimed)->CreationInputs();
+								if (!Needs.IsEmpty()) Row->SetArrayField(TEXT("needs"),MoveTemp(Needs));
+							}
+							((bTemplate || bBatch) && !bExact ? Related : Exact).Add(MakeShared<FJsonValueObject>(Row));
 						}
-						const auto* Claimed=ActiveFactories.Find(Row->GetStringField(TEXT("_factory")));
-						Row->RemoveField(TEXT("_factory"));
-						if (bTemplate && !Claimed) { bUnboundMatch=true; continue; }
-						if (!Claimed) Row->SetStringField(TEXT("pending"),TEXT("The native menu offers this factory; its draft creation inputs have not been bound."));
-						else if (bTemplate)
+						if (!bBatch || (Exact.IsEmpty() && !bUnboundExact)) Exact.Append(MoveTemp(Related));
+						auto Result=MakeShared<FJsonObject>();
+						if (Exact.IsEmpty())
 						{
-							auto Needs=(*Claimed)->CreationInputs();
-							if (!Needs.IsEmpty()) Row->SetArrayField(TEXT("needs"),MoveTemp(Needs));
+							auto Scope=MakeShared<FJsonObject>();
+							Scope->SetStringField(TEXT("folder"),Folder);
+							Result->SetObjectField(TEXT("scope"),Scope);
+							if (bUnboundMatch) Result->SetStringField(TEXT("pending"),TEXT("Matching native factories have no draft templates. Omit template to browse them."));
 						}
-						const bool bExact=Query.IsEmpty() || Label.Equals(Text,ESearchCase::IgnoreCase) || ClassName.Equals(Query,ESearchCase::IgnoreCase);
-						if (bTemplate && !bExact) Related.Add(MakeShared<FJsonValueObject>(Row));
-						else Items.Add(MakeShared<FJsonValueObject>(Row));
-					}
-					Items.Append(MoveTemp(Related));
-					if (Items.IsEmpty() && bUnboundMatch)
-						Out->SetStringField(TEXT("pending"),TEXT("Matching native factories have no draft templates. Omit template to browse them."));
+						Result->SetArrayField(TEXT("items"),MoveTemp(Exact));
+						return Result;
+					};
+					if (bBatch)
+						return ResolveCandidateNames(Request,[&](const FJsonObject& Single)->TSharedPtr<FJsonObject>
+						{ return Search(Single,Lookup); }).ToSharedRef();
+					return Lookup(Request);
 				}
 				else return Reject({TEXT("unsupported_query"), TEXT("Select an asset field for relationships or filling rules.")}, Folder);
 				if (Items.IsEmpty())
@@ -708,7 +752,7 @@ namespace UE::UAI::AssetEdit
 				}
 				if (!Choices.IsEmpty()) Dir=Choices[0];
 			}
-			if (bPath || ((Source != TEXT("ue") || !At.File.IsEmpty()) && IFileManager::Get().DirectoryExists(*Dir)))
+			if (bPath || ((Source != TEXT("ue") || !At.File.IsEmpty() || At.bUseEntry) && IFileManager::Get().DirectoryExists(*Dir)))
 			{
 				if (!ReadDraft(Dir, Draft, Codec, Issue)) return MissingSource(Issue, Dir);
 				RememberOpenedDraft(Draft,false);
@@ -730,6 +774,16 @@ namespace UE::UAI::AssetEdit
 			}
 			else Provider=Resolve(Draft.Target,Issue);
 			if (!Provider) return MissingSource(Issue, At.Root);
+			if (At.bUseEntry)
+			{
+				// Resolve after profile disambiguation. Reuse the same document as
+				// asset.open, independent of the client cwd or any previous selection.
+				const TCHAR* Entry = Provider->ShardedEntry();
+				At.File = LocalFile = Entry ? Entry : PropertyFile;
+			}
+			if (Request.HasField(TEXT("_candidate_names")) && !Provider->SharesCandidateMenu(LocalFile,At.Key))
+				return ResolveCandidateNames(Request,[&](const FJsonObject& Single)->TSharedPtr<FJsonObject>
+				{ return Search(Single,[&](const FJsonObject& Q){return Find(Q,At,Codec);}); }).ToSharedRef();
 			const FString QueryRoot=!bPath && !Draft.Target.ProfileId.IsEmpty() ? Dir : At.Root;
 			const auto Routes=Want==TEXT("addable") && !bPreview ? Provider->Collections() : TArray<FDocumentCollection>{};
 			const auto* Creation=CreationScope(Routes,Request,LocalFile,At.Key);
@@ -841,10 +895,10 @@ namespace UE::UAI::AssetEdit
 			FJsonObject Query(Request);
 			Query.RemoveField(TEXT("_across_documents"));
 			if (bAcross) Query.SetBoolField(TEXT("_across_documents"),true);
-			if (bPreview || Creation || QueryRoot!=At.Root)
+			if (bPreview || Creation || At.bUseEntry || QueryRoot!=At.Root)
 			{
 				auto Address=Location(QueryRoot,LocalFile,At.Key);
-				if (!At.SourceKey.IsEmpty()) Address->SetArrayField(TEXT("key"),At.SourceKey);
+				if (!At.SourceKey.IsEmpty() || At.bUseEntry) Address->SetArrayField(TEXT("key"),At.SourceKey);
 				Query.SetObjectField(TEXT("at"),Address);
 			}
 			if (!Result && !Provider->Query(Draft.Target,Query,At.Key,Properties.Get(),Result,Issue))
@@ -892,7 +946,7 @@ namespace UE::UAI::AssetEdit
 				{
 					if (!Item || Item->Type!=EJson::Object) continue;
 					const auto Row=Item->AsObject();
-					if (!Row->HasField(TEXT("_kind"))) Row->SetStringField(TEXT("_kind"),Creation->Kind);
+					if (!Request.HasField(TEXT("_candidate_names")) && !Row->HasField(TEXT("_kind"))) Row->SetStringField(TEXT("_kind"),Creation->Kind);
 					if (Row->HasField(TEXT("entry")) && !Row->HasField(TEXT("into")))
 						Row->SetField(TEXT("into"),Query.TryGetField(TEXT("at")));
 				}
@@ -964,6 +1018,11 @@ namespace UE::UAI::AssetEdit
 			for (const FPending& Plan : Plans)
 			{
 				if (Plan.EffectFields.IsEmpty() || !Plan.Provider) continue;
+				// Earlier assets might have changed during a later commit. In that
+				// case take one new observation per file during this feedback pass.
+				TOptional<FScopedNativeRules> Batch;
+				if (bSaved && Plan.Provider->ShardedEntry() && !FScopedNativeRules::Find(*Plan.Provider,Plan.Draft.Target))
+					Batch.Emplace(*Plan.Provider,Plan.Draft.Target);
 				TSet<FString> Seen;
 				auto Read = [&](const FString& File,TArray<FString> Key,const FJsonObject* Author)
 				{
@@ -1410,6 +1469,7 @@ namespace UE::UAI::AssetEdit
 				}
 				if (!Rows.IsEmpty()) Reply.SetArrayField(TEXT("readback"), MoveTemp(Rows));
 			};
+			TOptional<FScopedNativeRules> FinalObservation;
 	TMap<FString,FWriteResult> JointResults;
 	TArray<FString> Joined;
 	if (Bindings.JointCommit)
@@ -1474,6 +1534,10 @@ namespace UE::UAI::AssetEdit
 						Plan.Draft.Target.Bindings->SetObjectField(File.Key,File.Value);
 						SavedBindings.SetObjectField(File.Key,File.Value);
 					}
+					// Only the last commit's native readback is still current when
+					// feedback is collected. Never treat an authored draft as readback.
+					if (Index==Plans.Num()-1 && !Plan.EffectFields.IsEmpty())
+						FinalObservation.Emplace(*Plan.Provider,Plan.Draft.Target);
 					const double RefreshStart = FPlatformTime::Seconds();
 					if (!RecordNativeSave(Plan.Draft,Plan.Intent.ToSharedRef(),Codec,Issue,Applied.PackageIdentity,&SavedBindings) ||
 						!UpdateDocuments(Plan.Draft,*Plan.Provider,Codec,Plan.Documents,Conflicts,Issue,true))
@@ -1613,10 +1677,13 @@ namespace UE::UAI::AssetEdit
 	{
 		if (Command == TEXT("asset.apply")) return ApplyScope(Request,Codec);
 		FLocation At;
-		if (!ReadLocation(Request, At)) return Reject({TEXT("invalid_location"), TEXT("Use an asset path, a folder, or a root with an optional file and key.")});
-		if (Command == TEXT("asset.find")) return Search(Request,[&](const FJsonObject& Input){
+		const bool bFind = Command == TEXT("asset.find");
+		if (!ReadLocation(Request, At, bFind)) return Reject({TEXT("invalid_location"), bFind
+			? TEXT("Use an asset path, {folder}, or {root, key:[names or indices]}. Specify file for a child document.")
+			: TEXT("Select an asset or draft. A key needs both root and file.")});
+		if (bFind) return Search(Request,[&](const FJsonObject& Input){
 			FLocation Selected;
-			if (!ReadLocation(Input,Selected)) return Reject({TEXT("invalid_location"),TEXT("Select an asset or a readable file and key.")});
+			if (!ReadLocation(Input,Selected,true)) return Reject({TEXT("invalid_location"),TEXT("Select an asset or a readable file and key.")});
 			return Find(Input,Selected,Codec);
 		});
 		if (Command == TEXT("asset.open")) return Open(Request, At, Codec);

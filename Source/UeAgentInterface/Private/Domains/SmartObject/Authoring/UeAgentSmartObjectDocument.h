@@ -15,6 +15,8 @@ namespace UE::UAI::HjsonWorkspace { class FHjsonNode; }
 
 namespace UeAgentSmartObjectAuthoring
 {
+	// Match PostLoad's inherited precondition schema before exposing a new factory draft.
+	void InitializeFactoryDefaults(UObject& Asset);
 	// Root, slot and new-item defaults share the native condition compilation boundary.
 	bool InitializeConditionQuery(FWorldConditionQueryDefinition& Query, const UObject& Owner,
 		const FString& PropertyPath, UE::UAI::Contract::FDiagnostic& OutError);

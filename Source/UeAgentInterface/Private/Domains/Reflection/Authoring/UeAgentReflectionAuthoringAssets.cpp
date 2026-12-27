@@ -7,6 +7,7 @@
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Domains/Reflection/Authoring/UeAgentReflectionAuthoringDescriptors.h"
+#include "Domains/SmartObject/Authoring/UeAgentSmartObjectDocument.h"
 #include "Factories/Factory.h"
 #include "AssetRegistry/AssetData.h"
 #include "UObject/Class.h"
@@ -222,6 +223,7 @@ namespace UeAgentReflectionAuthoring
 			OutError.InternalContext = Outer->GetPathName();
 			return nullptr;
 		}
+		UeAgentSmartObjectAuthoring::InitializeFactoryDefaults(*Asset);
 		EnsureAssetFlags(Asset);
 		OutError.Reset();
 		return Asset;

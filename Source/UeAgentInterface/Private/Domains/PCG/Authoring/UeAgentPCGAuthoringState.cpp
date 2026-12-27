@@ -81,22 +81,6 @@ namespace UeAgentPCGAuthoring
 				: MakeShared<FJsonObject>();
 		}
 
-		TSharedRef<FJsonObject> BuildPinState(const UPCGPin& Pin)
-		{
-			TSharedRef<FJsonObject> State = MakeShared<FJsonObject>();
-			State->SetStringField(TEXT("allowed_types"), StaticEnum<EPCGDataType>()->GetNameStringByValue(
-				static_cast<int64>(Pin.Properties.AllowedTypes)));
-			State->SetStringField(TEXT("usage"), StaticEnum<EPCGPinUsage>()->GetNameStringByValue(
-				static_cast<int64>(Pin.Properties.Usage)));
-			State->SetStringField(TEXT("status"), StaticEnum<EPCGPinStatus>()->GetNameStringByValue(
-				static_cast<int64>(Pin.Properties.PinStatus)));
-			State->SetBoolField(TEXT("allow_multiple_data"), Pin.Properties.bAllowMultipleData);
-			State->SetBoolField(TEXT("allow_multiple_connections"), Pin.Properties.AllowsMultipleConnections());
-			State->SetBoolField(TEXT("advanced"), Pin.Properties.IsAdvancedPin());
-			State->SetBoolField(TEXT("required"), Pin.Properties.IsRequiredPin());
-			return State;
-		}
-
 		TSharedRef<FJsonObject> BuildPinInterface(
 			const TSharedPtr<FJsonObject>& Node)
 		{

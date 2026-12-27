@@ -92,7 +92,7 @@ bool FNativeDocumentDraft::QueryWithRootProperties(const FTarget& Target, const 
 	const UeAgentDetailsAuthoringService::FCapturePolicy& Policy) const
 {
 	FString Want;
-	if ((Key.Num() != 3 && Key.Num() != 4) || Key[0] != TEXT("properties")
+	if (Key.Num() < 3 || Key[0] != TEXT("properties") || (Key.Num()>4 && Key[3]!=TEXT("value"))
 		|| !Request.TryGetStringField(TEXT("want"), Want) || Want != TEXT("rules"))
 		return IDocumentProvider::Query(Target, Request, Key, Draft, Out, Issue);
 
@@ -128,6 +128,14 @@ bool FNativeDocumentDraft::QueryWithRootProperties(const FTarget& Target, const 
 	}
 	const bool bEditable = UeAgentAuthoringReflection::IsEditableDeclaration(Field, AssetClass)
 		|| (Policy.AuthorizeProperty && Policy.AuthorizeProperty(Field));
+	if (Key.Num() > 4)
+	{
+		if (const auto Root = DraftMember(Draft, Key, 3))
+			if (const auto Member = NestedValueRule(*Field, Root->TryGetField(TEXT("value")), bEditable,
+				{AssetClass, nullptr, RuleOwner, &Request, &Key, !RuleOwner, 0}))
+				Out->SetObjectField(TEXT("rule"), Member);
+		return true;
+	}
 	const TSharedPtr<FJsonObject>* Groups = nullptr;
 	Draft->TryGetObjectField(TEXT("properties"), Groups);
 	auto Rule = ReflectedFieldRule(*Field, *Row, bEditable,

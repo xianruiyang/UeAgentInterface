@@ -1,10 +1,21 @@
 #include "BlueprintDraft.h"
+#include "UeAgentDraftBindings.h"
+#include "Misc/PackageName.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "Composition/GraphCompound/UeAgentCompileReadback.h"
 #include "UeAgentJsonFields.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Components/ActorComponent.h"
-#include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
+#include "Utilities/AuthoringCore/UeAgentDraftFieldRule.h"
+#include "Domains/Blueprint/Authoring/UeAgentBlueprintMutationModel.h"
+#include "Domains/UMG/Authoring/UeAgentUmgMutationModel.h"
+#include "Domains/UMG/Authoring/UeAgentUmgAuthoringDescriptors.h"
+#include "Utilities/AuthoringCore/UeAgentDetailsAuthoringService.h"
+#include "Domains/UMG/Authoring/UeAgentUmgAuthoringState.h"
+#include "Blueprint/WidgetTree.h"
+#include "Components/PanelSlot.h"
+#include "Components/Widget.h"
+#include "Domains/Blueprint/Authoring/UeAgentBlueprintNativeNormalization.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringApplyProvider.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringIdentity.h"
@@ -38,6 +49,126 @@ namespace
 	{
 		bool Remove = false;
 		return Value && Value->Type == EJson::Object && Value->AsObject()->TryGetBoolField(TEXT("$delete"), Remove) && Remove;
+	}
+
+	// UE names a generated member in some diagnostics and a palette action in
+	// others. Map only a unique authored declaration, even for a graph query
+	// whose prerequisite edits came from another file.
+	bool LocateNamedEdit(const Contract::FDiagnostic& Cause, const TArray<FDocumentEdit>& Edits, FIssue& Issue)
+	{
+		if (Cause.CandidateName.IsEmpty()) return false;
+		const bool bWidget = Cause.Code == TEXT("umg_widget_name_invalid")
+			|| Cause.Code == TEXT("umg_widget_name_conflict") || Cause.Code == TEXT("umg_widget_rename_failed");
+		const bool bAnimation = Cause.Code == TEXT("umg_animation_name_invalid");
+		const bool bGraphRename = Cause.Code == TEXT("blueprint_graph_rename_name_invalid");
+		const bool bMemberRename = Cause.Code == TEXT("blueprint_variable_rename_name_invalid")
+			|| Cause.Code == TEXT("blueprint_delegate_rename_name_invalid");
+		const FDocumentEdit* Selected = nullptr;
+		TArray<FString> Path;
+		for (const auto& Edit : Edits)
+		{
+			if (!Edit.Desired || Removed(Edit.Desired)) continue;
+			const auto& Key = Edit.Key;
+			const FObject* Row = nullptr;
+			Edit.Desired->TryGetObject(Row);
+			TArray<FString> Match;
+			if (bGraphRename || bMemberRename)
+			{
+				// Native Blueprint rename failures identify the original member.
+				if (Edit.File != Entry || Key.Num() < 2 || Key[1] != Cause.CandidateName
+					|| Key[0] != (bGraphRename ? TEXT("graphs") : TEXT("members"))) continue;
+				if (Key.Num() == 2 && Row && (*Row)->HasField(TEXT("name")))
+					Match = {Key[0], Key[1], TEXT("name")};
+				else if (Key.Num() == 3 && Key[2] == TEXT("name")) Match = Key;
+				else continue;
+			}
+			else if (bWidget || bAnimation)
+			{
+				if (Edit.File != Widgets || Key.Num() < 2
+					|| Key[0] != (bWidget ? TEXT("widgets") : TEXT("animations"))) continue;
+				FString Name;
+				if (Key.Num() == 2 && Row)
+				{
+					Match = Key;
+					if ((*Row)->TryGetStringField(TEXT("name"), Name) && !Name.IsEmpty()) Match.Add(TEXT("name"));
+					else Name = Key[1];
+				}
+				else if (Key.Num() == 3 && Key[2] == TEXT("name") && Edit.Desired->TryGetString(Name)) Match = Key;
+				else continue;
+				if (Name != Cause.CandidateName) continue;
+			}
+			else
+			{
+				const FObject* Candidate = nullptr;
+				FString Name;
+				if (!Row || !(*Row)->TryGetObjectField(TEXT("candidate"), Candidate)
+					|| !(*Candidate)->TryGetStringField(TEXT("name"), Name) || Name != Cause.CandidateName) continue;
+				Match = Key;
+				Match.Add(TEXT("candidate"));
+				if (!Cause.CandidateChoices) Match.Add(TEXT("name"));
+			}
+			if (Selected) return false;
+			Selected = &Edit;
+			Path = MoveTemp(Match);
+		}
+		if (!Selected) return false;
+		Issue.File = Selected->File;
+		Issue.Key = MoveTemp(Path);
+		return true;
+	}
+
+	// A graph palette query can fail while staging a different document. Resolve
+	// the native property owner before looking up the field in its authored row.
+	bool LocateWidgetProperty(const Contract::FDiagnostic& Cause, const TArray<FDocumentEdit>& Edits, FIssue& Issue)
+	{
+		const bool bSlot = Cause.SemanticId == UeAgentUmgAuthoring::SlotPropertySemanticId;
+		if (Cause.SubjectId.IsEmpty() || (!bSlot && Cause.SemanticId != UeAgentUmgAuthoring::WidgetPropertySemanticId)) return false;
+		TArray<FString> Path;
+		for (const auto& Edit : Edits)
+		{
+			const auto& Key = Edit.Key;
+			if (Edit.File != Widgets || Key.Num() < 2 || Key[0] != TEXT("widgets") ||
+				!Edit.Desired || Removed(Edit.Desired)) continue;
+			if (Key.Num() > 2)
+			{
+				const int32 Start = bSlot ? 3 : 2;
+				if (Key[1] != Cause.SubjectId || (bSlot && Key[2] != TEXT("slot")) || Key.Num() <= Start + 2 ||
+					Key[Start] != TEXT("properties") || Key[Start + 2] != Cause.PropertyPath) continue;
+				if (!Path.IsEmpty()) return false;
+				Path = Key;
+				continue;
+			}
+			const FObject* Row = nullptr;
+			if (!Edit.Desired->TryGetObject(Row)) continue;
+			FString Name;
+			if (!(*Row)->TryGetStringField(TEXT("name"), Name) || Name.IsEmpty()) Name = Key[1];
+			if (Name != Cause.SubjectId) continue;
+			if (bSlot && !(*Row)->TryGetObjectField(TEXT("slot"), Row)) continue;
+			const FValue Groups = (*Row)->TryGetField(TEXT("properties"));
+			if (!Groups) continue;
+			if (!Path.IsEmpty()) return false;
+			Path = Key;
+			if (bSlot) Path.Add(TEXT("slot"));
+			Path.Add(TEXT("properties"));
+			Contract::FDiagnostic Field;
+			Field.PropertyPath = Cause.PropertyPath;
+			UeAgentDetailsAuthoringService::LocateReadablePropertyFailure(Field, Groups, FString());
+			TArray<FString> Parts;
+			Field.Source.JsonPath.ParseIntoArray(Parts, TEXT("/"), true);
+			for (auto& Part : Parts) Path.Add(Part.Replace(TEXT("~1"), TEXT("/")).Replace(TEXT("~0"), TEXT("~")));
+		}
+		if (Path.IsEmpty()) return false;
+		Issue.File = Widgets;
+		Issue.Key = MoveTemp(Path);
+		return true;
+	}
+
+	bool BlueprintDraftError(FIssue& Issue, const Contract::FDiagnostic& Diagnostic, const TArray<FDocumentEdit>& Edits)
+	{
+		AssetEdit::NativeDraftError(Issue, Diagnostic);
+		for (auto* Cause = &Diagnostic; Cause; Cause = Cause->PublicCause.Get())
+			if (LocateWidgetProperty(*Cause, Edits, Issue) || LocateNamedEdit(*Cause, Edits, Issue)) break;
+		return false;
 	}
 
 	bool CheckRemovalUsers(const FLayout& Layout,const TArray<FDocumentEdit>& Edits,FIssue& Issue)
@@ -80,6 +211,13 @@ namespace
 	{
 	public:
 		FAssetApplyRequest Request;
+		FPreparedCreate Prepared;
+		bool Independent() const
+		{
+			const auto* Bindings = UE::UAI::AssetEdit::FDraftBindings::Current();
+			return Bindings && Bindings->Required(Request.AssetPath).IsEmpty()
+				&& Bindings->Parents(Request.AssetPath).IsEmpty();
+		}
 		bool bWidget = false;
 		FObject AnimDocument;
 		bool Execute(FAssetApplyResult& Result)
@@ -97,6 +235,7 @@ namespace
 				Anim.bSave = true;
 				if (Request.bPreflightOnly)
 				{
+					Anim.InspectProposed = Request.InspectProposed;
 					UeAgentAnimationAuthoring::FWorkspaceInspectResult Checked;
 					const bool Valid = UeAgentAnimationAuthoring::InspectAssetDraft(Anim, Checked);
 					Result.Diagnostic = MoveTemp(Checked.Diagnostic);
@@ -111,13 +250,36 @@ namespace
 				Result.Diagnostic = MoveTemp(Native.Diagnostic);
 				return Saved;
 			}
-			if (!bWidget) return ApplyAsset(Request,Result);
+			if (!bWidget)
+			{
+				if (Request.bPreflightOnly && !Request.InspectProposed && Independent())
+				{
+					const bool Valid = UeAgentBlueprintAuthoring::PrepareCreate(Request, Result, Prepared);
+					// Resolving the graph can itself discover another draft dependency.
+					if (!Independent()) Prepared = nullptr;
+					return Valid;
+				}
+				if (Prepared)
+				{
+					// Only a fresh, independent target can use the original proposal.
+					// Never carry provisional class bindings into publication.
+					if (Independent() && !FPackageName::DoesPackageExist(Request.AssetPath)
+						&& !UeAgentBlueprintAssetLifecycle::LoadBlueprint(Request.AssetPath))
+					{
+						auto Publish = MoveTemp(Prepared);
+						return Publish(Result);
+					}
+					Prepared = nullptr;
+				}
+				return ApplyAsset(Request,Result);
+			}
 			UeAgentUmgAuthoring::FAssetApplyRequest Widget;
 			Widget.AssetPath = Request.AssetPath;
 			Widget.Operation = Request.Operation;
 			Widget.ProviderExtension = Request.ProviderExtension;
 			Widget.Properties = Request.Properties;
 			Widget.bPreflightOnly = Request.bPreflightOnly;
+			if (Widget.bPreflightOnly) Widget.InspectProposed = Request.InspectProposed;
 			Widget.FinalReadback = [](auto&) {return true;};
 			UeAgentUmgAuthoring::FAssetApplyResult Native;
 			const bool bOk = UeAgentUmgAuthoring::ApplyAsset(Widget,Native);
@@ -177,10 +339,10 @@ namespace
 		const FString& Field = Edit.Key[Index+2];
 		if (auto* Node=Cast<UEdGraphNode>(&Owner))
 		{
-			const auto* Runtime=AnimNodeProperty(*Node);
+			const auto* Runtime=UeAgentBlueprintAuthoring::AnimNodeProperty(*Node);
 			if (!Runtime || Runtime->GetName()!=Field)
 				return Error(Issue,TEXT("property_missing"),TEXT("Choose a reflected setting of this animation node."));
-			SelectAnimSettings(*Node,*Runtime,Policy);
+			UeAgentBlueprintAuthoring::SelectAnimSettings(*Node,*Runtime,Policy);
 		}
 		TArray<FValue> Changes;
 		if (!Composition::HjsonImport::ProjectObjectFieldEdit(Owner,Field,Category,Edit.Desired,Policy,Changes,Cause))
@@ -214,31 +376,8 @@ namespace
 				if (Field.Key==TEXT("parent")) { if (!ParentValue(Layout,Field.Value,Spec,Issue)) return false; }
 				else if (Field.Key==TEXT("properties") && Field.Value->Type==EJson::Object)
 				{
-					FString ClassPath=String(*Input,TEXT("class"));
-					const FObject* Candidate=nullptr;
-					if (Input->TryGetObjectField(TEXT("candidate"),Candidate))
-					{
-						UeAgentPaletteSearch::FCandidate Resolved;Contract::FDiagnostic ErrorCause;TMap<FString,FString> Select;
-						const FObject* Choice=nullptr;
-						if ((*Candidate)->TryGetObjectField(TEXT("select"),Choice)) for (const auto& P:(*Choice)->Values)
-							if (P.Value->Type==EJson::String) Select.Add(UaiJson::Name(P.Key),P.Value->AsString());
-						if (!UeAgentPaletteSearch::TryResolveActorComponentCandidate(String(**Candidate,TEXT("name")),{},Resolved,ErrorCause,Select))
-							return AssetEdit::NativeDraftError(Issue, ErrorCause);
-						ClassPath=Resolved.AuthoringSelectors.FindRef(TEXT("component_class"));
-					}
-					auto* Class=ClassPath.IsEmpty() ? nullptr : LoadObject<UClass>(nullptr,*ClassPath);
-					if (!Class || !Class->IsChildOf(UActorComponent::StaticClass())) return Error(Issue,TEXT("invalid_component_class"),TEXT("Choose a native component class before setting its properties."));
-					for (const auto& Category:Field.Value->AsObject()->Values)
-					{
-						if (Category.Value->Type!=EJson::Object) return Error(Issue,TEXT("invalid_component_properties"),TEXT("Group component properties by category."));
-						for (const auto& P:Category.Value->AsObject()->Values)
-						{
-							const FValue Desired=P.Value->Type==EJson::Object ? P.Value->AsObject()->TryGetField(TEXT("value")) : nullptr;
-							if (!Desired) return Error(Issue,TEXT("invalid_property"),TEXT("Supply the native component property value."));
-							FDocumentEdit New=Edit;New.Key.Append({TEXT("properties"),UaiJson::Name(Category.Key),UaiJson::Name(P.Key),TEXT("value")});New.Desired=Desired;
-							if (!PropertyChange(*Class->GetDefaultObject(),false,New,2,Spec,TEXT("properties"),Issue)) return false;
-						}
-					}
+					// Resolve once on the template returned by the actual SCS or palette action.
+					Spec->SetField(Field.Key,Field.Value);
 				}
 				else if (Field.Key==TEXT("class") || Field.Key==TEXT("candidate") || Field.Key==TEXT("name")) Spec->SetField(Field.Key,Field.Value);
 				else return Error(Issue,TEXT("invalid_component_field"),TEXT("Select a native component candidate and edit its published properties."));
@@ -346,6 +485,7 @@ namespace
 			{
 				if (F.Key==TEXT("x") || F.Key==TEXT("y")) Group(Node,TEXT("pos"))->SetField(F.Key,F.Value);
 				else if (F.Key==TEXT("candidate")) Node->SetField(F.Key,F.Value);
+				else if (F.Key==TEXT("properties") && F.Value->Type==EJson::Object) Node->SetField(F.Key,F.Value);
 				else if (F.Key==TEXT("inputs") && F.Value->Type==EJson::Object)
 				{
 					for (const auto& Pair:F.Value->AsObject()->Values)
@@ -381,12 +521,37 @@ namespace
 					if (!Context->TryGetStringField(TEXT("node"),Source) || !Context->TryGetStringField(TEXT("pin"),Pin))
 						return Error(Issue,TEXT("invalid_candidate_context"),TEXT("Choose the node and pin whose action menu was used."));
 					auto Bound=PinEndpoint(Layout,Graph,Source,Pin,Spec);
-
+					// The menu origin is a default connection, not an additional source.
+					// Keep even an explicit empty list, which emits no edge operations.
+					const TSharedPtr<FJsonObject>* Inputs=nullptr;
+					if (Declaration->TryGetObjectField(TEXT("inputs"),Inputs))
+					{
+						auto Overrides=MakeShared<FJsonObject>();
+						for (const auto& Pair:(*Inputs)->Values)
+						{
+							const TSharedPtr<FJsonObject>* Input=nullptr;
+							if (!Pair.Value->TryGetObject(Input)) continue;
+							const TArray<FValue>* From=nullptr;
+							if ((*Input)->TryGetArrayField(TEXT("from"),From))
+							{
+								if (From->ContainsByPredicate([&](const FValue& V)
+								{
+									const TSharedPtr<FJsonObject>* End=nullptr;
+									return V && V->TryGetObject(End) && String(**End,TEXT("node"))==Source
+										&& String(**End,TEXT("pin"))==Pin;
+								})) continue;
+							}
+							else if (!(*Input)->HasField(TEXT("value"))) continue;
+							const FString Key=UaiJson::Name(Pair.Key);
+							Overrides->SetObjectField(Key,PinEndpoint(Layout,Graph,K[1],Key,Spec));
+						}
+						if (!Overrides->Values.IsEmpty()) Bound->SetObjectField(TEXT("explicit_inputs"),Overrides);
+					}
 					Node->SetObjectField(F.Key,Bound);
 				}
 				else
 				{
-					Issue={TEXT("invalid_node_field"),TEXT("Use the addable entry with candidate, optional x/y and inputs. UE creates a function's entry automatically."),
+					Issue={TEXT("invalid_node_field"),TEXT("Use the addable entry with candidate, optional x/y, inputs and exposed animation settings. UE creates a function's entry automatically."),
 						{TEXT("nodes"),K[1],UaiJson::Name(F.Key)}};
 					return false;
 				}
@@ -484,6 +649,101 @@ namespace
 	}
 }
 
+	bool DescribeProposedMember(const FTarget& Target, const FString& File, const FJsonObject& Request,
+		const TArray<FString>& Key, const FJsonObject& Draft, FObject& Result, FIssue& Issue)
+	{
+		using namespace UeAgentBlueprintAssetLifecycle;
+		UeAgentAuthoringNativeDefaults::FScratchScope Seed;
+		UBlueprint* Source=OpenBlueprint(Target,Seed,Issue);
+		if (!Source) return false;
+		Contract::FDiagnostic Cause;
+		FScratchBlueprintPreflightTransaction Transaction;
+		if (!Transaction.Begin(Target.Package,Cause)) return AssetEdit::NativeDraftError(Issue,Cause);
+		FScratchBlueprintPackages Packages;
+		auto* Preview=DuplicateBlueprint(Source,Packages.Create(TEXT("MemberRules")),NAME_None,true,&Cause);
+		if (!Preview) return AssetEdit::NativeDraftError(Issue,Cause);
+		FLayout Layout(*Preview,Target);
+		auto* Tree=Cast<UWidgetBlueprint>(Preview);
+		auto* Graph=Layout.GraphFiles.FindRef(File);
+		auto Extension=MakeShared<FJsonObject>();
+		// Replay just the declaration and pending parents. Unfinished values, links and
+		// unrelated draft edits must not block discovery of their own input schema.
+		TArray<FDocumentEdit> Edits;
+		TSet<FString> Seen;
+		FString Id=Key[1];
+		while (!Id.IsEmpty() && !Seen.Contains(Id))
+		{
+			Seen.Add(Id);
+			if (File==Components && Layout.NodesByKey.Contains(Id)) break;
+			if (File==Widgets && Tree && Tree->WidgetTree && Tree->WidgetTree->FindWidget(FName(*Id))) break;
+			if (Graph && Layout.FindNode(Graph,Id)) break;
+			const auto Row=DraftMember(&Draft,{Key[0],Id});
+			if (!Row) break;
+			auto Declaration=MakeShared<FJsonObject>();
+			for (const TCHAR* Part : {TEXT("candidate"),TEXT("class"),TEXT("name"),TEXT("parent")})
+				if (auto Value=Row->TryGetField(Part)) Declaration->SetField(Part,Value);
+			FDocumentEdit Edit;
+			Edit.File=File;
+			Edit.Key={Key[0],Id};
+			Edit.Desired=MakeShared<FJsonValueObject>(Declaration);
+			Edits.Insert(MoveTemp(Edit),0);
+			if (Graph) break;
+			Id=String(*Declaration,TEXT("parent"));
+			const FObject* Choice=nullptr;
+			if (Declaration->TryGetObjectField(TEXT("parent"),Choice)) Id=String(**Choice,TEXT("component"));
+		}
+		const auto Spec=DraftMember(&Draft,Key);
+		const FString Name=Spec && !String(*Spec,TEXT("name")).IsEmpty() ? String(*Spec,TEXT("name")) : Key[1];
+		if (File==Widgets && Tree && Tree->WidgetTree)
+		{
+			TUniquePtr<UeAgentUmgAuthoring::FPreparedUmgMutation> Plan;
+			if (!Edits.IsEmpty())
+			{
+				if (!PrepareWidgetEdits(*Tree,Edits,Extension,Issue)) return false;
+				UeAgentUmgAuthoring::FMutationCounters Counts;
+				if (!UeAgentUmgAuthoring::FPreparedUmgMutation::Prepare(*Tree,Extension,Plan,Counts,Cause,Target.Package))
+					return BlueprintDraftError(Issue,Cause,Edits);
+			}
+			auto* Widget=Tree->WidgetTree->FindWidget(FName(*Name));
+			const bool bSlot=Key.IsValidIndex(2) && Key[2]==TEXT("slot");
+			const UObject* Owner=bSlot && Widget ? static_cast<UObject*>(Widget->Slot.Get()) : static_cast<UObject*>(Widget);
+			if (!Owner) return Error(Issue,TEXT("location_not_found"),TEXT("Choose a widget or a slot available under its parent."));
+			UeAgentDetailsAuthoringService::FCapturePolicy Policy;
+			Policy.ExcludedProperties=UeAgentUmgAuthoring::TreeStructuralProperties(*Owner);
+			const bool Ok=DescribeMemberProperties(*Owner,Policy,Request,Key,bSlot ? 3 : 2,Result,Issue,&Draft);
+			if (Ok && !bSlot && Widget->Slot && Key.Num()==2)
+				Result->GetObjectField(TEXT("rule"))->SetStringField(TEXT("slot"),TEXT("Query slot for fields provided by the parent."));
+			return Ok;
+		}
+		for (const auto& Edit : Edits)
+		{
+			if (File==Components) { if (!ComponentChange(Layout,Edit,Extension,Issue)) return false; }
+			else if (!Graph || !GraphChange(Layout,Graph,Edit,GraphSpec(Extension,*Graph),Issue)) return false;
+		}
+		TUniquePtr<FPreparedBlueprintMutation> Plan;
+		FMutationCounters Counts;
+		if (!Edits.IsEmpty() && !FPreparedBlueprintMutation::Prepare(*Preview,Extension,Plan,Counts,Cause))
+			return BlueprintDraftError(Issue,Cause,Edits);
+		if (File==Components && Preview->SimpleConstructionScript)
+		{
+			for (const auto* Node : Preview->SimpleConstructionScript->GetAllNodes())
+				if (Node && Node->GetVariableName()==FName(*Name) && Node->ComponentTemplate)
+					return DescribeMemberProperties(*Node->ComponentTemplate,{},Request,Key,2,Result,Issue,&Draft);
+		}
+		else if (Graph)
+		{
+			const UEdGraphNode* Node=Layout.FindNode(Graph,Key[1]);
+			if (Plan) for (const auto& Pair : Plan->GetProposedKeys()) if (Pair.Value==Key[1]) { Node=Pair.Key; break; }
+			if (Node) if (const auto* Settings=AnimNodeProperty(*Node))
+			{
+				UeAgentDetailsAuthoringService::FCapturePolicy Policy;
+				SelectAnimSettings(*Node,*Settings,Policy);
+				return DescribeMemberProperties(*Node,Policy,Request,Key,2,Result,Issue,&Draft);
+			}
+		}
+		return Error(Issue,TEXT("field_not_found"),TEXT("No reflected settings on this member. Select an input pin if available."));
+	}
+
 bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUniquePtr<IPreparedWrite>& Out,FIssue& Issue,TFunction<void(UBlueprint&,const TMap<const UEdGraphNode*,FString>&)> Inspect)
 {
 	UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
@@ -580,32 +840,29 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 	}
 	if (!Valid)
 	{
-		AssetEdit::NativeDraftError(Issue, Checked.Diagnostic);
-		if (Edits.Num()==1) {Issue.File=Edits[0].File;Issue.Key=Edits[0].Key;}
+		BlueprintDraftError(Issue, Checked.Diagnostic, Edits);
+		if (Issue.File.IsEmpty() && Edits.Num()==1) {Issue.File=Edits[0].File;Issue.Key=Edits[0].Key;}
 		const auto& Diagnostic=Checked.Diagnostic;
-		// Multiple edits can be preflighted at once. Attribute an unresolved
-		// candidate only if a single authored entry carries that exact name.
-		if (!Diagnostic.CandidateName.IsEmpty())
+		for (auto* Cause=&Diagnostic; Cause; Cause=Cause->PublicCause.Get())
 		{
-			const FDocumentEdit* Selected=nullptr;
-			for (const auto& Edit:Edits)
+			if (Cause->Code==TEXT("blueprint_action_candidate_not_found") && Cause->ExpectedValue &&
+				Cause->ExpectedValue->Type==EJson::Array)
 			{
-				if (!Edit.Desired || Edit.Desired->Type!=EJson::Object) continue;
-				const FObject* Candidate=nullptr;
-				FString Name;
-				if (!Edit.Desired->AsObject()->TryGetObjectField(TEXT("candidate"),Candidate)
-					|| !Candidate || !(*Candidate)->TryGetStringField(TEXT("name"),Name)
-					|| Name!=Diagnostic.CandidateName) continue;
-				if (Selected) {Selected=nullptr;break;}
-				Selected=&Edit;
+				if (!Issue.ConstraintEvidence) Issue.ConstraintEvidence=MakeShared<FJsonObject>();
+				Issue.ConstraintEvidence->RemoveField(TEXT("expected_type"));
+				Issue.ConstraintEvidence->SetField(TEXT("options"),Cause->ExpectedValue);
 			}
-			if (Selected)
+			TArray<FValue> Suggestions;
+			for (const auto& Source:Cause->RelatedSources)
 			{
-				Issue.File=Selected->File;
-				Issue.Key=Selected->Key;
-				Issue.Key.Add(TEXT("candidate"));
-				if (!Diagnostic.CandidateChoices) Issue.Key.Add(TEXT("name"));
+				const FObject* Detail=nullptr;
+				if (Source && Source->TryGetObject(Detail) && (*Detail)->HasField(TEXT("query")) &&
+					(*Detail)->HasField(TEXT("graph")) && (*Detail)->HasField(TEXT("node"))) Suggestions.Add(Source);
 			}
+			if (Suggestions.IsEmpty()) continue;
+			if (!Issue.ConstraintEvidence) Issue.ConstraintEvidence=MakeShared<FJsonObject>();
+			Issue.ConstraintEvidence->SetArrayField(TEXT("related"),MoveTemp(Suggestions));
+			break;
 		}
 		FString Rejected;
 		if (Diagnostic.Code==TEXT("reference_not_found_or_wrong_class") && Diagnostic.ActualValue)

@@ -15,4 +15,10 @@ namespace UE::UAI::DomainAdapters::AudioGraph
 		const FString& TargetIdentity,
 		const TSharedPtr<FJsonObject>& NativeParams,
 		HjsonWorkspace::FWorkspaceError& OutError);
+	/** Candidate selection for a graph already built by the current authoring transaction. */
+	bool TryNormalizeAudioGraphCandidateBindings(
+		const FString& TargetIdentity,
+		const TSharedPtr<FJsonObject>& NativeParams,
+		HjsonWorkspace::FWorkspaceError& OutError,
+		UObject* NativeOwner);
 }

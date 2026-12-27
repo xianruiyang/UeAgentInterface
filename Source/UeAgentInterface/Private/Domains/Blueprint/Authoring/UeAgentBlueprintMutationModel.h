@@ -61,12 +61,15 @@ namespace UeAgentBlueprintAuthoring
 		FPreparedBlueprintMutation& operator=(const FPreparedBlueprintMutation&) = delete;
 
 		const TMap<const UEdGraphNode*,FString>& GetProposedKeys() const;
+		// Native owners can declare generated members after regular declarations
+		// and removals but before any graph is resolved. Run synchronously on both copies.
+		using FDeclareGenerated = TFunction<bool()>;
 		static bool Prepare(
 			UBlueprint& ScratchBlueprint,
 			const TSharedPtr<const FJsonObject>& ProviderExtension,
 			TUniquePtr<FPreparedBlueprintMutation>& OutMutation,
 			FMutationCounters& OutExpectedCounters,
-			FDiagnostic& OutError);
+			FDiagnostic& OutError, FDeclareGenerated DeclareGenerated = {});
 
 		/** Read-only graph name identity and native rename effects, before scratch or asset writes. */
 		static bool ValidateGraphNames(
@@ -101,7 +104,7 @@ namespace UeAgentBlueprintAuthoring
 		bool ApplyTo(
 			UBlueprint& Blueprint,
 			FMutationCounters& OutCounters,
-			FDiagnostic& OutError) const;
+			FDiagnostic& OutError, FDeclareGenerated DeclareGenerated = {}) const;
 
 		bool FinalizeAfterCompile(
 			UBlueprint& Blueprint,

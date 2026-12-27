@@ -78,6 +78,12 @@ namespace UeAgentPCG
 		const FString& PathPrefix);
 	UClass* ResolvePCGSettingsClass(const FString& ClassPathInput);
 	TSharedPtr<FJsonObject> SettingsClassToCatalogJson(UClass* Class);
+	// Exported IDs include the public readable-name allocator's # ordinal.
+	inline bool IsNodeIdCharacter(TCHAR Character)
+	{
+		return FChar::IsAlnum(Character) || Character == TEXT('_') || Character == TEXT('-')
+			|| Character == TEXT('.') || Character == TEXT('#');
+	}
 	FString MakeStableNodeId(UPCGGraph* Graph, UPCGNode* Node, TSet<FString>& UsedIds);
 	UEAGENTINTERFACE_API TMap<FString, UPCGNode*> BuildExportNodeMapById(UPCGGraph* Graph);
 	UEAGENTINTERFACE_API TSharedPtr<FJsonObject> NodeToJson(

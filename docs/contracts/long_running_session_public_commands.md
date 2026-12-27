@@ -147,7 +147,8 @@ session 才在 operation 结果的 `latest_signal.payload.phase` 报告 `active`
 `phase` 仍为 `running`，不能用它判断 PIE 就绪。当前 workspace 固定为
 `Saved/UeAgentInterface/RuntimeDebug/PIE_<instance>/Current`；同一 PIE session 每次刷新只覆盖
 `current.hjson`、标准 `.uai/workspace.hjson` 与 owner 标记，不累积按 revision 命名的副本。普通
-`current.hjson` 使用 `uai.pie.runtime/2`、短 alias、对象关系和 `{kind,value}` 摘要；完整 UObject path、
+`current.hjson` 的 Actor 记录以 `root_component` 指向该 Actor 的实际根组件别名，无有效根组件时为空字符串。
+快照使用 `uai.pie.runtime/2`、短 alias、对象关系和 `{kind,value}` 摘要。完整 UObject path、
 session GUID、surface context identity 和 hash 不进入模型面。alias 到精确运行时对象的映射只由当前
 session registry 持有，`.uai` manifest 只保存 target、base revision、entry 和完整性信息，不成为第二
 对象索引。Current HJSON 是暂停态快照，不是持久资产 apply 入口。
@@ -172,14 +173,16 @@ SDK 托管推进、终态领取、释放和恢复记录；中断后 `session.res
 `runtime-session:pie-debug:<instance>:<guid>`、pause epoch 和 workspace revision，
 模型不得读取、复制或回传这些值。参数包含 `steps`；`limits`（`wall_seconds`、`game_seconds`、`frame_count`）
 仅在调用方主动设置执行界限时提供，0 表示未设该界限。显式 `at_seconds` 是本段起点的绝对游戏秒。
-省略时刻采用从 0 开始的顺序执行；`wait.duration_ms` 从实际派发时开始等待，完成后放行后续顺序操作。
+省略时刻采用从 0 开始的顺序执行。`wait.duration_ms` 从实际派发时开始等待，完成后放行后续顺序操作。
 显式时刻可落在等待区间内；同刻已就绪操作按声明顺序执行，卡顿不预先消耗后续等待。
 收据 `execution.operation_times_ms` 记录 `operation/game_ms`，等待另有 `wait_ms/completed_ms`；
 SDK 在发送前注入最新 fence，服务端仍在恢复 PIE 前拒绝过期状态。
 
 当前可执行 step 只有：
 
-- `wait`：非负 `duration_ms` 使用毫秒，可选 `at_seconds`；等待不独占调度。不要求调用方填写帧数。旧 `duration` 仍按秒兼容，不能与 `duration_ms` 同时出现；
+- `wait` 的非负 `duration_ms` 使用毫秒，可选 `at_seconds`。等待不独占调度。旧 `duration` 仍按秒兼容，不能与 `duration_ms` 同时出现。
+  - 可选 `until={ref,op,value?}` 复用 `property_get` 的标量引用和路径。数字支持 `lt/le/gt/ge/eq/ne`，布尔支持 `eq/ne`。两者都可用 `changed` 判断相对实际派发值的变化，数字可给正数 `value` 表示最小绝对变化量。
+  - 派发时及后续游戏帧取样，首次命中或到时继续，绝对调度不变。仅条件等待有 `type=wait` 结果，含 `operation/game_seconds/status/matched/actual`，`changed` 另含 `initial`。到时未命中返回 `matched=false`，仍执行后续操作。引用失效或类型不兼容按该步骤诊断。帧内短暂变化可能无法采到。
 - `input_key`：声明 UE `key`、`pressed|released|repeat|axis` 和可选 `amount`；鼠标按钮另支持 `double_click`；
 - `input_pointer`：`position: [x,y]` 为 PIE 视口内像素，或 `delta: [dx,dy]` 为一次相对像素位移，两者互斥；
 - `input_scroll`：`delta` 为一次纵向滚轮增量，正值向上；

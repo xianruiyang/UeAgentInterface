@@ -6,6 +6,7 @@
 #include "Core/DomainCapability/DelegatedCommandOperation/UeAgentDelegatedCommandOperation.h"
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingGeometryMechanicsBoundary.h"
 #include "DomainAdapters/ModelingGeometry/UeAgentModelingVoxelGrid.h"
+#include "DomainAdapters/ModelingGeometryEffect/UeAgentPrimitiveReceipt.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -148,6 +149,7 @@ namespace UE::UAI::OperationOwners::ModelingGeometry
 				InvocationFailure(TEXT("modeling_geometry_runtime_unavailable"), Request.GetCommandId(), InvocationError));
 		}
 
+		DomainAdapters::ModelingGeometryEffect::FScopedPrimitiveReceipt Primitive;
 		FOperationLifecycleReceipt Receipt;
 		if (!Invocation.GetService()->Run(
 			*Invocation.GetPlan(), *Invocation.GetAuthorization(), Receipt))
@@ -163,6 +165,20 @@ namespace UE::UAI::OperationOwners::ModelingGeometry
 			Receipt, Payload, PayloadError))
 		{
 			return FUeAgentCommandResult::ProtocolError(Request.GetCorrelationId(), Request.GetRequestId(), Request.GetCommandId(), Request.GetCommandBindingHash(), ProjectionFailure(TEXT("modeling_geometry_operation_result_invalid"), PayloadError, Receipt));
+		}
+		// Publish the path only after verification. A rolled-back actor must never
+		// escape in an error or a subsequent command.
+		if (Request.GetCommandId().StartsWith(TEXT("mesh.primitive.")) && Request.GetCommandId().EndsWith(TEXT(".create")))
+		{
+			TSharedPtr<FJsonObject> Result;
+			if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Payload), Result) && Result)
+			{
+				if (!Primitive.GetActorRef().IsEmpty()) Result->SetStringField(TEXT("actor_ref"), Primitive.GetActorRef());
+				else Result->SetField(TEXT("actor_ref"), MakeShared<FJsonValueNull>());
+				FString Body;
+				if (FJsonSerializer::Serialize(Result.ToSharedRef(), TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Body)))
+					Payload = MoveTemp(Body);
+			}
 		}
 		return FUeAgentCommandResult::Success(Request, MoveTemp(Payload));
 	}

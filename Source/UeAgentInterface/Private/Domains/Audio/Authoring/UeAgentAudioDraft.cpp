@@ -1,6 +1,7 @@
 #include "Domains/Audio/Authoring/UeAgentAudioDraft.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentEditDiscovery.h"
+#include "UeAgentJsonFields.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Core/ContentDiscovery/UeAgentDraftCandidateSelector.h"
 #include "Domains/Audio/Authoring/UeAgentAudioAuthoringApplyProvider.h"
@@ -10,7 +11,12 @@
 #include "QueryOwners/AudioGraph/UeAgentAudioGraphCandidateQuery.h"
 #include "Sound/SoundCue.h"
 #include "Sound/SoundNode.h"
+#include "Utilities/AuthoringCore/UeAgentDraftFieldRule.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringNativeDefaults.h"
 #include "UObject/Package.h"
+#include "DomainAdapters/AudioGraph/UeAgentAudioGraphCandidateBindingNormalizer.h"
+#include "DomainAdapters/AudioMediaGraph/UeAgentAudioMediaGraphSoundCueNativeHook.h"
+#include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDocumentDraft.h"
 #include "Utilities/AuthoringCore/UeAgentNativeGraphDraftLayout.h"
 
@@ -44,7 +50,8 @@ class FAudioDraft final : public FNativeDocumentDraft
 public:
 	FAudioDraft(const TCHAR* Type,const TCHAR* Label,UClass* Class,EAssetKind InKind)
 		: FNativeDocumentDraft(Type,Label,TEXT("graph.hjson"),Class),Kind(InKind) {}
-	TArray<FDocumentCollection> Collections() const override
+	int32 DocumentRevision() const override { return Kind==EAssetKind::MetaSound ? 1 : 0; }
+		TArray<FDocumentCollection> Collections() const override
 	{
 		return {{ShardedEntry(),{TEXT("nodes")},TEXT("node"),true,TEXT("name")},
 			FDocumentCollection::Properties(ShardedEntry()),
@@ -102,7 +109,23 @@ public:
 				!Composition::HjsonImport::ProjectObjectFieldEdit(*Owner,Key[Start+1],Key[Start],ReadDraftValue(Edited,Path),Policy,Changes,Cause)) return Failed(Issue,Cause);
 		}
 		Edited->RemoveField(TEXT("properties"));
-		for (const auto& P:Edited->GetObjectField(TEXT("nodes"))->Values) if (P.Value->Type==EJson::Object) P.Value->AsObject()->RemoveField(TEXT("properties"));
+		// New nodes arrive as one member, so there are no property leaf edits.
+		// Preserve the authored rows across topology projection, then bind them to
+		// the USoundNode created by the selected action.
+		TMap<FString,FValue> InitialProperties;
+		for (const auto& P:Edited->GetObjectField(TEXT("nodes"))->Values)
+		{
+			if (P.Value->Type!=EJson::Object) continue;
+			const auto Node=P.Value->AsObject();
+			const FString& Name=UaiJson::Name(P.Key);
+			if (const auto Fields=Node->TryGetField(TEXT("properties")); Fields && !Nodes->HasField(Name))
+			{
+				if (Kind!=EAssetKind::SoundCue)
+				{ Issue={TEXT("property_owner_missing"),TEXT("Use the node's input values for this graph."),{TEXT("nodes"),Name,TEXT("properties")}};return false; }
+				InitialProperties.Add(Name,Fields);
+			}
+			Node->RemoveField(TEXT("properties"));
+		}
 		if (Target.Create && Kind==EAssetKind::MetaSound)
 		{
 			Prepared->FactoryGraph=Edited;
@@ -110,6 +133,13 @@ public:
 			Request.Document->SetField(TEXT("settings"),Edited->TryGetField(TEXT("settings")));
 		}
 		else if (!NativeGraph::Resolve(Native,Edited,Edits,Request.Document,Issue)) return false;
+		for (const auto& P:InitialProperties)
+		{
+			const FObject* Node=nullptr;
+			if (!Request.Document->GetObjectField(TEXT("nodes"))->TryGetObjectField(P.Key,Node))
+			{ Issue={TEXT("property_owner_missing"),TEXT("The new node did not resolve in this graph."),{TEXT("nodes"),P.Key}};return false; }
+			(*Node)->SetField(TEXT("properties"),P.Value);
+		}
 		for (const auto& P:NodeProperties) Request.Document->GetObjectField(TEXT("nodes"))->GetObjectField(P.Key)->SetArrayField(TEXT("properties"),P.Value);
 		FAssetApplyResult Check;
 		if (!ExecuteAssetDraft(Request,Check,Prepared->FactoryGraph,true)) return Failed(Issue,Check.Diagnostic);
@@ -119,6 +149,39 @@ public:
 	bool Query(const FTarget& Target,const FJsonObject& Request,const TArray<FString>& Key,const FJsonObject* Draft,FObject& Out,FIssue& Issue) const override
 	{
 		FString Want,Search;Request.TryGetStringField(TEXT("want"),Want);
+        if (Kind==EAssetKind::SoundCue && Want==TEXT("rules") && Key.Num()>=2 &&
+            Key[0]==TEXT("nodes") && (Key.Num()==2 || Key[2]==TEXT("properties")))
+        {
+            const auto Row=DraftMember(Draft,Key);
+            if (Row && Row->HasField(TEXT("candidate")))
+            {
+                using namespace DomainAdapters::AudioMediaGraph;
+                FObject Node = MakeShared<FJsonObject>();
+                Node->SetField(TEXT("candidate"), Row->TryGetField(TEXT("candidate")));
+                if (!NormalizeCandidateChoice(Node, Issue)) return false;
+                Node->SetStringField(TEXT("intent"), TEXT("create"));
+                auto Params = MakeShared<FJsonObject>();
+                Params->SetArrayField(TEXT("nodes"), {MakeShared<FJsonValueObject>(Node)});
+                Contract::FDiagnostic Cause;
+                UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
+                auto* Package = Scratch.CreateScratchPackage(Cause);
+                auto* Cue = Package ? Cast<USoundCue>(Scratch.CreateObject(USoundCue::StaticClass(), Package, nullptr, Cause)) : nullptr;
+                if (!Cue) return Failed(Issue, Cause);
+                HjsonWorkspace::FWorkspaceError Error;
+                if (!DomainAdapters::AudioGraph::TryNormalizeAudioGraphCandidateBindings(Target.Package, Params, Error, Cue))
+                    return Failed(Issue, Error.GetDiagnostic());
+                if (!Cue->GetGraph()) Cue->CreateGraph();
+                TArray<FAudioMediaGraphSoundCueNodeMutation> Creates;
+                Creates.Emplace(Cue->GetPathName()+TEXT(":PreviewNode"),Node->GetStringField(TEXT("native_class_ref")),EAudioMediaGraphMutationIntent::Create);
+                FAudioMediaGraphError NativeError;
+                if (!FAudioMediaGraphSoundCueNativeHook().TryApplyNodeMutations(*Cue, Creates, NativeError)) return Failed(Issue, NativeError);
+                const auto* Prototype=FindObject<USoundNode>(Cue,TEXT("PreviewNode"));
+                if (!Prototype) { Issue={TEXT("sound_cue_created_node_missing"),TEXT("The selected node was not created in preview."),Key}; return false; }
+                UeAgentDetailsAuthoringService::FCapturePolicy Policy;
+                Policy.ExcludedProperties=SoundNodeStructuralProperties();
+                return DescribeMemberProperties(*Prototype,Policy,Request,Key,2,Out,Issue,Draft);
+            }
+        }
 		const bool bPin = Kind==EAssetKind::SoundCue && Key.Num()==4 && Key[0]==TEXT("nodes")
 			&& (Key[2]==TEXT("inputs") || Key[2]==TEXT("outputs"));
 		if (Want!=TEXT("addable") || (!bPin && Key!=TArray<FString>{TEXT("nodes")})) return IDocumentProvider::Query(Target,Request,Key,Draft,Out,Issue);

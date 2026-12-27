@@ -5,9 +5,12 @@
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Dom/JsonObject.h"
+#include "Misc/PackageName.h"
 #include "UObject/Class.h"
 #include "UObject/Object.h"
 #include "UObject/Package.h"
+#include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectHash.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringIdentity.h"
 #include "Utilities/AuthoringCore/UeAgentNativeNormalizationIntent.h"
 #include "Utilities/AuthoringObjectApply/UeAgentPrimitiveComponentNormalization.h"
@@ -16,6 +19,12 @@ namespace {
 using namespace UeAgentAuthoringOperationApply;
 
 using FDiagnostic = UeAgentAuthoringDiagnostics::FDiagnostic;
+
+bool PublishesNewRoot(const IReflectionOperationLifecycleState& Lifecycle) {
+  using UeAgentApplyInputContract::EOperation;
+  const auto Operation = Lifecycle.GetResolvedOperation();
+  return Operation == EOperation::Create || Operation == EOperation::Clone;
+}
 
 FDiagnostic NativeFailure(const FString& Code, const FString& Reason, const FString& InternalContext) {
   auto Diagnostic = FDiagnostic::Failure(Code, Reason, TEXT("reflection_operation"), InternalContext);
@@ -187,6 +196,17 @@ public:
   }
 
   virtual bool CaptureRollback(FOperationFailure &OutFailure) override {
+    // Only a publication into an empty destination can own a newly dirtied
+    // package. Never take ownership of a pre-existing asset or unsaved changes.
+    if (PublishesNewRoot(*LifecycleState)) {
+      const FString Key = GetTargetKey();
+      if (FPackageName::IsValidLongPackageName(Key)) {
+        UPackage *Package = FindPackage(nullptr, *Key);
+        if (!Package || (!Package->IsDirty() &&
+                         !FindObject<UObject>(Package, *FPackageName::GetLongPackageAssetName(Key))))
+          NewPackageName = Key;
+      }
+    }
     return LifecycleState->CaptureRollback(OutFailure);
   }
 
@@ -205,7 +225,15 @@ public:
         if (!IdentityPackage) {
           TArray<FPackageDurablePlan> Plans;
           if (!LifecycleState->BuildDurablePackagePlans(Plans, OutFailure)) return false;
-          if (Plans.Num() == 1) IdentityPackage = FindPackage(nullptr, *Plans[0].PackageName);
+        if (Plans.Num() == 1) {
+          const auto& Plan = Plans[0];
+          IdentityPackage = FindPackage(nullptr, *Plan.PackageName);
+          // An absent destination is expected at this point. Only materialize
+          // the validated save package when assigning localizable text IDs.
+          if (!IdentityPackage && PublishesNewRoot(*LifecycleState)
+              && Plan.BeforePresence == EPackageBeforePresence::Absent && Plan.Intent == EPackageDurableIntent::Save)
+            IdentityPackage = CreatePackage(*Plan.PackageName);
+        }
         }
         if (!IdentityPackage) {
           SetFailure(OutFailure, NativeFailure(TEXT("text_source_identity_package_unresolved"),
@@ -278,11 +306,24 @@ public:
       AttachPropertyFailureSource(OutFailure, LifecycleState->GetActualRoot(), SourceDescriptors);
       return false;
     }
-    if (!bHasPropertyApply ||
-        !LifecycleState->ShouldApplyPropertiesToActualRoot())
-      return true;
-
+    const bool bDirectApply = bHasPropertyApply && LifecycleState->ShouldApplyPropertiesToActualRoot();
+    if (!bDirectApply && (!PublishesNewRoot(*LifecycleState) || PropertyDescriptors.IsEmpty())) return true;
     const FReflectionRoot ActualRoot = LifecycleState->GetActualRoot();
+    if (!bDirectApply) {
+      const FReflectionRoot Preview = LifecycleState->GetProposedRoot();
+      if (!Preview.Object || !ActualRoot.Object || Preview.Object == ActualRoot.Object) return true;
+      TSet<FString> Resets;
+      if (ProposedPropertyIntent) ProposedPropertyIntent->CollectPublicationResets(*Preview.Object, *ActualRoot.Object, Resets);
+      if (UnchangedPropertyIntent) UnchangedPropertyIntent->CollectPublicationResets(*Preview.Object, *ActualRoot.Object, Resets);
+      if (Resets.IsEmpty()) return true;
+      // Preserve the authored order and any sparse struct/container edits.
+      PropertyDescriptors.RemoveAll([&Resets](const auto& Item) {
+        FString Path;
+        return !Item || Item->Type != EJson::Object || !Item->AsObject()->TryGetStringField(TEXT("property_path"), Path)
+            || !Resets.Contains(Path);
+      });
+      if (PropertyDescriptors.IsEmpty()) return true;
+    }
     if (!ActualRoot.IsValid()) {
       SetFailure(OutFailure, NativeFailure(TEXT("reflection_operation_actual_root_missing"),
           TEXT("The live reflection root is unavailable after the lifecycle operation."), LifecycleState->GetTargetKey()));
@@ -310,7 +351,7 @@ public:
       AttachPropertyFailureSource(OutFailure, ActualRoot, SourceDescriptors);
       return false;
     }
-    if (!FreezeIntent(ActualPropertyApply, ActualPropertyIntent, OutFailure)) return false;
+    if (bDirectApply && !FreezeIntent(ActualPropertyApply, ActualPropertyIntent, OutFailure)) return false;
     if (!ObjectApplyOptions.bEmitEditorNotifications) {
       UObject *NotificationOwner =
           ActualRoot.Kind == EReflectionRootKind::Object
@@ -333,7 +374,9 @@ public:
     }
     // Rebind the frozen decoded intent even when native notifications replaced
     // the root. A new snapshot is an observation, never a new authored intent.
-    return VerifyIntent(ActualPropertyIntent.GetValue(), SettledRoot, OutFailure);
+    // A repair touches only a subset. Keep verifying the original, complete intent.
+    return bDirectApply ? VerifyIntent(ActualPropertyIntent.GetValue(), SettledRoot, OutFailure)
+                        : VerifyActualIntent(OutFailure);
   }
 
   virtual bool Compile(FOperationFailure &OutFailure) override {
@@ -420,9 +463,18 @@ public:
           UeAgentAuthoringObjectApply::RollbackPrepared(ActualPropertyApply,
                                                         ActualPropertyResult);
     }
+    TWeakObjectPtr<UObject> Published;
+    if (!NewPackageName.IsEmpty()) {
+      const FReflectionRoot Root = LifecycleState->GetActualRoot();
+      if (Root.Kind == EReflectionRootKind::Object && IsValid(Root.Object) &&
+          Root.Object->GetOuter() == FindPackage(nullptr, *NewPackageName) &&
+          Root.Object->GetName() == FPackageName::GetLongPackageAssetName(NewPackageName))
+        Published = Root.Object;
+    }
     FOperationFailure LifecycleFailure;
     const bool bLifecycleRolledBack =
-        LifecycleState->Rollback(LifecycleFailure);
+        LifecycleState->Rollback(LifecycleFailure) &&
+        (Published.IsExplicitlyNull() || FinishNewAssetRollback(Published, LifecycleFailure));
     bool bProposedPropertiesRolledBack = true;
     UeAgentAuthoringObjectApply::FApplyResult ProposedPropertyResult;
     if (bHasPropertyApply && PropertyApply.HasBeenApplied()) {
@@ -446,6 +498,35 @@ public:
   }
 
 private:
+  // DeleteSingleObject unregisters an asset, clears its public flags and
+  // dirties the package, but can leave the native name occupied until GC.
+  // Release just that retired instance. Don't unload the workspace or forget
+  // another asset that has appeared at the same destination.
+  bool FinishNewAssetRollback(TWeakObjectPtr<UObject> Published, FOperationFailure &Failure) const {
+    UPackage *Package = FindPackage(nullptr, *NewPackageName);
+    if (!Package) return true;
+    const FString Name = FPackageName::GetLongPackageAssetName(NewPackageName);
+    if (UObject *Object = FindObject<UObject>(Package, *Name)) {
+      if (Object == Published.Get() && !Object->HasAnyFlags(RF_Public | RF_Standalone)) {
+        const FName Retired = MakeUniqueObjectName(GetTransientPackage(), Object->GetClass(), Object->GetFName());
+        if (Object->Rename(*Retired.ToString(), GetTransientPackage(),
+                           REN_DontCreateRedirectors | REN_DoNotDirty | REN_NonTransactional))
+          Object->SetFlags(RF_Transient);
+      }
+    }
+    TArray<UObject *> Remaining;
+    GetObjectsWithOuter(Package, Remaining, EGetObjectsFlags::None);
+    if (FindObject<UObject>(Package, *Name) ||
+        Remaining.ContainsByPredicate([](const UObject *Object) { return Object && Object->IsAsset(); })) {
+      SetFailure(Failure, NativeFailure(TEXT("asset_publication_rollback_incomplete"),
+          TEXT("The new asset destination is still occupied after rollback."), NewPackageName));
+      Failure.Diagnostic.TargetPath = NewPackageName;
+      return false;
+    }
+    if (Package->IsDirty()) Package->SetDirtyFlag(false);
+    return true;
+  }
+
   bool FreezeIntent(const UeAgentAuthoringObjectApply::FPreparedApply& Plan,
       TOptional<UeAgentAuthoringObjectApply::FPropertyIntent>& OutIntent,
       FOperationFailure& OutFailure) {
@@ -485,6 +566,7 @@ private:
         && (!UnchangedPropertyIntent.IsSet() || VerifyIntent(UnchangedPropertyIntent.GetValue(), LifecycleState->GetActualRoot(), OutFailure));
   }
 
+  FString NewPackageName;
   TUniquePtr<IReflectionOperationLifecycleState> LifecycleState;
   UeAgentAuthoringObjectApply::FPreparedApply PropertyApply;
   UeAgentAuthoringObjectApply::FPreparedApply ActualPropertyApply;
@@ -706,6 +788,10 @@ bool FReflectionApplyProvider::PrepareOperation(
       }
     }
     bHasPropertyApply = !EffectivePropertyDescriptors.IsEmpty();
+    // A value equal to the preview is a no-op there, but can still be reset
+    // by PostDuplicate. Keep its descriptor without emitting a preview write.
+    if (!bHasPropertyApply && PublishesNewRoot(*LifecycleState))
+      EffectivePropertyDescriptors = MoveTemp(ProjectedPropertyDescriptors);
     if (bHasPropertyApply) {
       if (bUseActualBaseline && LifecycleState->UsesProposedPropertyPreview()) {
         PrepareFailure = UeAgentAuthoringObjectApply::FFailure();

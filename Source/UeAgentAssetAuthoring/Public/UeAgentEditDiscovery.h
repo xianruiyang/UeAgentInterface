@@ -9,6 +9,9 @@ namespace UE::UAI::AssetEdit
 		TFunctionRef<bool(const FString&)> Taken);
 	UEAGENTASSETAUTHORING_API void SetCandidateEntry(FJsonObject& Candidate,
 		const TSharedPtr<FJsonObject>& Into, const FString& Key, const TSharedPtr<FJsonObject>& Declaration);
+	/** Project a page of independent creation lookups. The callback owns the native menu lifetime. */
+	UEAGENTASSETAUTHORING_API TSharedPtr<FJsonObject> ResolveCandidateNames(const FJsonObject& Request,
+		TFunctionRef<TSharedPtr<FJsonObject>(const FJsonObject&)> Lookup);
 	/** Only for native candidate declarations. Copy on write, never rewrite user properties or the saved draft. */
 	UEAGENTASSETAUTHORING_API bool NormalizeCandidateChoice(TSharedPtr<FJsonObject>& Declaration, FIssue& Issue);
 

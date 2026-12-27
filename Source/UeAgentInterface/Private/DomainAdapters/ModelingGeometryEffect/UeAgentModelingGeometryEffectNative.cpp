@@ -1,4 +1,5 @@
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingGeometryEffectCapabilities.h"
+#include "DomainAdapters/ModelingGeometryEffect/UeAgentPrimitiveReceipt.h"
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingGeometryEffectBoundarySemantics.h"
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingGeometryEffectBoolean.h"
 #include "DomainAdapters/ModelingGeometryEffect/UeAgentModelingProfileGeometry.h"
@@ -3606,6 +3607,7 @@ namespace UE::UAI::DomainAdapters::ModelingGeometryEffect
 					});
 				Component->SetMaterial(0, Action.PrimitiveMaterial.Get());
 				UE::UAI::ModelingMetricMaterial::Initialize(*Component, FBox(Action.WorkingMesh.GetBounds().Min, Action.WorkingMesh.GetBounds().Max), Action.PrimitiveColor);
+				FScopedPrimitiveReceipt::Created(*Actor);
 				return true;
 			}
 

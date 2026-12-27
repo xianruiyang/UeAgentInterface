@@ -6,6 +6,7 @@
 #include "BlueprintEditorLibrary/BlueprintReferences.h"
 #endif
 #include "Kismet/BlueprintFunctionLibrary.h"
+#include "Kismet/KismetSystemLibrary.h"
 #include "K2Node_VariableSet.h"
 #include "K2Node_VariableGet.h"
 #include "Core/ContentDiscovery/UeAgentNativeNodeAction.h"
@@ -29,6 +30,7 @@
 #include "BlueprintActionDatabase.h"
 #include "BlueprintActionFilter.h"
 #include "BlueprintActionMenuBuilder.h"
+#include "BlueprintTypePromotion.h"
 #include "BlueprintActionMenuItem.h"
 #include "BlueprintActionMenuUtils.h"
 #include "BlueprintAssetNodeSpawner.h"
@@ -46,10 +48,12 @@
 #include "Engine/BlueprintGeneratedClass.h"
 #include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
+#include "Internationalization/Text.h"
 #include "K2Node.h"
 #include "K2Node_ComponentBoundEvent.h"
 #include "K2Node_MacroInstance.h"
 #include "K2Node_CallFunction.h"
+#include "K2Node_FunctionResult.h"
 #include "K2Node_PromotableOperator.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
@@ -464,9 +468,13 @@ namespace
 		// Empty means the actual full catalog. Never answer a broad search
 		// using the reduced static-library palette.
 		FString NarrowName;
+		bool bRequestedOnly = false;
 		TArray<FString> Warnings;
 		TArray<FBlueprintActionEntry> Entries;
 		TArray<TSharedPtr<FBatchProjection>> Projections;
+		// Built only after an exact miss. Indices refer to this menu, never to
+		// other graphs, other draft versions or the global action registry.
+		TMultiMap<FString,int32> LookupNames;
 	};
 	struct FBatchState
 	{
@@ -485,6 +493,9 @@ namespace
 				}
 		}
 		FBatchState* Previous = nullptr;
+		bool bReadOnlyMenu = false;
+		TSet<FString> RequestedNames;
+		FString LastName;
 		TArray<TSharedPtr<FBatchCatalog>> Catalogs;
 		TMap<const UBlueprint*, TSharedPtr<FBlueprintLibraries>> Libraries;
 		TMap<TWeakObjectPtr<UBlueprint>, FBlueprintNotifications> Notifications;
@@ -500,9 +511,15 @@ namespace
 		// Native actions can regenerate the skeleton while applying a node.
 		// Skeleton-only compilation broadcasts Changed, not Compiled. Retire all
 		// cached spawners/projections before another action consumes their fields.
-		const auto Invalidate = [](UBlueprint*) { InvalidateBlueprintActionBatch(); };
-		Notifications.Changed = Blueprint.OnChanged().AddLambda(Invalidate);
-		Notifications.Compiled = Blueprint.OnCompiled().AddLambda(Invalidate);
+		const auto Invalidate = [](const TCHAR* Reason)
+		{
+			if (ActiveBatch && !ActiveBatch->Catalogs.IsEmpty())
+				UE_LOG(LogTemp, Display, TEXT("Asset edit blueprint_menu_refresh signal=%s after=%.80s"),
+					Reason, *ActiveBatch->LastName);
+			InvalidateBlueprintActionBatch();
+		};
+		Notifications.Changed = Blueprint.OnChanged().AddLambda([Invalidate](UBlueprint*) { Invalidate(TEXT("changed")); });
+		Notifications.Compiled = Blueprint.OnCompiled().AddLambda([Invalidate](UBlueprint*) { Invalidate(TEXT("compiled")); });
 	}
 
 	TSharedPtr<FBlueprintLibraries> PrepareBlueprintLibraries(const UBlueprint& Blueprint)
@@ -603,6 +620,20 @@ namespace
 			? ReadableBlueprintEventName(CanonicalKey) : ReadableSemanticName(CanonicalKey);
 	}
 
+	// Field spawners also carry reflected UObject types. Their native actions
+	// share a node class, but have different pins and creation semantics.
+	static const UObject* BoundFieldType(const FFieldVariant& Field)
+	{
+		const UObject* Type=Field.ToUObject();
+		return Type && (Type->IsA<UEnum>() || Type->IsA<UScriptStruct>()) ? Type : nullptr;
+	}
+
+	static FString QualifyFieldType(FString Name,const UObject* Type)
+	{
+		if (Type) Name += TEXT(" [") + Type->GetName() + TEXT("]");
+		return Name;
+	}
+
 	static bool TryBuildBlueprintActionCandidate(
 		const FSearchParams& Params,
 		const UBlueprint* ContextBlueprint,
@@ -659,6 +690,7 @@ namespace
 		AuthoringSelectors.Add(
 			TEXT("native_action_signature"), NativeActionSignature);
 		FString BoundAssetName;
+		const UObject* BoundField = nullptr;
 		FString BoundClassName;
 		if (const auto* AssetSpawner = Cast<UBlueprintAssetNodeSpawner>(Spawner))
 		{
@@ -807,6 +839,10 @@ namespace
 				StableId = RawField->GetPathName();
 				CanonicalKey = RawField->GetName();
 			}
+			else if ((BoundField = BoundFieldType(Field)) != nullptr)
+			{
+				AuthoringSelectors.Add(TEXT("field_binding"), BoundField->GetPathName());
+			}
 		}
 
 		// Specialization adds to the shared node form and bound context. A
@@ -819,8 +855,8 @@ namespace
 		// Native events already have a stable readable semantic name. Menu text is
 		// localized UI state and may be unavailable or malformed in commandlets,
 		// so it must not replace the name used for discovery and re-resolution.
-		Candidate.Name = BuildCandidateBaseName(Type, CanonicalKey, StableSemanticName);
-		if (!BoundAssetName.IsEmpty()) Candidate.Name += TEXT(" [") + BoundAssetName + TEXT("]");
+		Candidate.Name = QualifyFieldType(BuildCandidateBaseName(Type, CanonicalKey, StableSemanticName), BoundField);
+		if (!BoundAssetName.IsEmpty() && (!BoundField || BoundField->GetName()!=BoundAssetName)) Candidate.Name += TEXT(" [") + BoundAssetName + TEXT("]");
 		if (!BoundClassName.IsEmpty()) Candidate.Name += TEXT(" [") + BoundClassName + TEXT("]");
 		Candidate.FullName = StableId;
 		// Name is the stable semantic lookup term. DisplayName is deliberately
@@ -890,6 +926,7 @@ bool UeAgentPaletteSearch::IsPublicBlueprintCandidateSemanticField(
 		|| Field == TEXT("node_class")
 		|| Field == TEXT("asset_override")
 		|| Field == TEXT("class_binding")
+		|| Field == TEXT("field_binding")
 		|| Field == TEXT("operation_name")
 		|| Field == TEXT("input_key")
 		|| Field == TEXT("input_action")
@@ -984,7 +1021,7 @@ bool UeAgentPaletteSearch::TryBuildBlueprintActionScopedDiscoveryEntry(
 	}
 	for (const TCHAR* OwnerField : {
 		TEXT("function_owner_class"), TEXT("event_class"),
-		TEXT("member_parent_class"), TEXT("node_class"), TEXT("class_binding")})
+		TEXT("member_parent_class"), TEXT("node_class"), TEXT("class_binding"), TEXT("field_binding")})
 	{
 		const FString Owner = Candidate.AuthoringSelectors.FindRef(OwnerField);
 		if (!Owner.IsEmpty())
@@ -1015,7 +1052,90 @@ namespace
 			|| CatalogType.Equals(TEXT("blueprint_variable_node"));
 	}
 
+	// Only discard entries when the same authoritative name used by candidate
+	// construction excludes them. Binding suffixes do not change this prefix.
+	static FString NativeNamePrefix(const UBlueprint* Blueprint, const UBlueprintNodeSpawner& Spawner)
+	{
+		const UClass* Node = Spawner.NodeClass.Get();
+		if (!Node || Node->IsChildOf(UK2Node_MacroInstance::StaticClass())
+			|| Node->IsChildOf(UK2Node_PromotableOperator::StaticClass())) return {};
+		if (const auto* Call = Cast<UBlueprintFunctionNodeSpawner>(&Spawner))
+		{
+			if (const UFunction* Fn = Call->GetFunction())
+			{
+				const FString& Display = Fn->GetMetaData(FBlueprintMetadata::MD_DisplayName);
+				return Display.IsEmpty() ? FName::NameToDisplayString(Fn->GetName(), false) : Display;
+			}
+		}
+		else if (const auto* Event = Cast<UBlueprintEventNodeSpawner>(&Spawner))
+		{
+			if (const UFunction* Fn = Event->GetEventFunction())
+				return BuildCandidateBaseName(TEXT("blueprint_event"), Fn->GetName(), {});
+		}
+		else if (const auto* Var = Cast<UBlueprintVariableNodeSpawner>(&Spawner))
+		{
+			if (const FProperty* Property = Var->GetVarProperty())
+			{
+				const FString Key = Property->GetName();
+				const FString Stable = IsAuthoringSelfClass(Blueprint, Property->GetOwnerClass())
+					? ReadableSemanticName(Key) + TEXT(" (Self)") : FString();
+				return (Node->GetName().Contains(TEXT("Set")) ? TEXT("Set ") : TEXT("Get "))
+					+ BuildCandidateBaseName(TEXT("blueprint_variable_node"), Key, Stable);
+			}
+		}
+		else if (const auto* Field = Cast<UBlueprintFieldNodeSpawner>(&Spawner))
+		{
+			if (const auto* Raw = Field->GetField().ToField())
+				return BuildCandidateBaseName(TEXT("blueprint_node"), Raw->GetName(), {});
+			if (const UObject* Type=BoundFieldType(Field->GetField()))
+				return QualifyFieldType(BuildCandidateBaseName(TEXT("blueprint_node"),Node->GetName(),{}),Type);
+		}
+		return BuildCandidateBaseName(TEXT("blueprint_node"), Node->GetName(), {});
+	}
+
 #if !UE_VERSION_OLDER_THAN(5, 9, 0)
+	// Let Kismet set up its normal palette/context sections, deferring expansion.
+	// Feed just the potential matches to those same native sections, in registry
+	// order. No saved action, UObject or filter survives this menu generation.
+	struct FRequestedMenu final : FBlueprintActionMenuBuilder
+	{
+		using FMatches = TArray<TPair<UObject*, UBlueprintNodeSpawner*>>;
+		explicit FRequestedMenu(bool bDeferred)
+			: FBlueprintActionMenuBuilder(bDeferred ? UseTimeSlicing : DefaultConfig) {}
+
+		static FMatches Select(const UBlueprint* Blueprint, const TSet<FString>& Names)
+		{
+			FMatches Matches;
+			const auto& Registry = FBlueprintActionDatabase::Get().GetAllActions();
+			TArray<FObjectKey> Keys;
+			Registry.GetKeys(Keys);
+			for (const auto& Key : Keys)
+			{
+				UObject* Owner = Key.ResolveObjectPtr();
+				if (!Owner) continue;
+				for (int32 I = 0; ; ++I)
+				{
+					const auto* List = Registry.Find(Key);
+					if (!List || !List->IsValidIndex(I)) break;
+					UBlueprintNodeSpawner* S = (*List)[I].Get();
+					if (!S) continue;
+					const FString Prefix = NativeNamePrefix(Blueprint, *S).TrimStartAndEnd();
+					if (Prefix.IsEmpty() || Names.Contains(Prefix)) Matches.Emplace(Owner, S);
+				}
+			}
+			return Matches;
+		}
+
+		void Expand(const FMatches& Matches)
+		{
+			for (const auto& Match : Matches)
+			{
+				FBlueprintActionInfo Action(Match.Key, Match.Value);
+				MakeMenuItems(Action);
+			}
+			BuildCompleted();
+		}
+	};
 	// The ordinary background palette has no target classes or pin bindings.
 	// Use the native palette filter for exact static functions and native
 	// class/asset spawners. Other forms or uncertain collisions keep the
@@ -1145,7 +1265,7 @@ namespace
 		const FSearchParams& Params,
 		TArray<FBlueprintActionEntry>& OutEntries,
 		TArray<FString>& OutWarnings,
-		FDiagnostic& OutError, const FString& ExactName, FString& NarrowName)
+		FDiagnostic& OutError, const FString& ExactName, FString& NarrowName, bool& bRequestedOnly)
 	{
 		OutEntries.Reset();
 		if (!IsBlueprintCatalogType(Params.CatalogType))
@@ -1262,10 +1382,10 @@ namespace
 
 		auto AppendBuilder = [
 			&Params, &OutEntries, &OutError, Blueprint, Graph, Pin, Libraries, WorkingActions, &Context, &FinishMenus, &ProjectActions](
-				FBlueprintActionMenuBuilder& Builder, bool bUnboundPalette) -> bool
+				FBlueprintActionMenuBuilder& Builder, bool bUnboundPalette, bool bDrain = true) -> bool
 		{
 			const double StartedDrain=FPlatformTime::Seconds();
-			while (Builder.ProcessPendingActions())
+			while (bDrain && Builder.ProcessPendingActions())
 			{
 			}
 			const double Drained=FPlatformTime::Seconds();
@@ -1310,8 +1430,10 @@ namespace
 			UE_LOG(LogTemp,Display,TEXT("Asset edit native_refs pin=%d count=%d first=%.96s time=%.6fs"),
 				int32(Pin!=nullptr),Matches.Num(),Matches.IsEmpty()?TEXT(""):*Matches[0].Reference,FPlatformTime::Seconds()-Started);
 		}
+		bRequestedOnly = !Pin && Graph && ActiveBatch && !ActiveBatch->bReadOnlyMenu
+			&& !ExactName.IsEmpty() && ActiveBatch->RequestedNames.Contains(ExactName);
 		FExactBackgroundMenu Exact;
-		if (!Pin && Graph && Exact.Build(ExactName,Context,*Graph,Params.bAllowJoinedDisplayName))
+		if (!bRequestedOnly && !Pin && Graph && Exact.Build(ExactName,Context,*Graph,Params.bAllowJoinedDisplayName))
 		{
 			NarrowName=Exact.DisplayName;
 			if (!AppendBuilder(Exact,true)) return false;
@@ -1337,15 +1459,24 @@ namespace
 		}
 		else
 		{
-			FBlueprintActionMenuBuilder PaletteBuilder;
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+			const auto Matches = bRequestedOnly
+				? FRequestedMenu::Select(Blueprint, ActiveBatch->RequestedNames) : FRequestedMenu::FMatches{};
+			FRequestedMenu PaletteBuilder(bRequestedOnly);
+			FRequestedMenu VariableBuilder(bRequestedOnly);
+#else
+			FBlueprintActionMenuBuilder PaletteBuilder, VariableBuilder;
+#endif
 			FBlueprintActionMenuUtils::MakePaletteMenu(
 				Context, nullptr, PaletteBuilder);
-			if (!AppendBuilder(PaletteBuilder, true))
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+			if (bRequestedOnly) PaletteBuilder.Expand(Matches);
+#endif
+			if (!AppendBuilder(PaletteBuilder, true, !bRequestedOnly))
 			{
 				return false;
 			}
 
-			FBlueprintActionMenuBuilder VariableBuilder;
 			const uint32 VariableTargetMask =
 				EContextTargetFlags::TARGET_Blueprint |
 				EContextTargetFlags::TARGET_SubComponents |
@@ -1356,7 +1487,10 @@ namespace
 			FBlueprintActionMenuUtils::MakeContextMenu(
 				Context, Params.bContextSensitive,
 				VariableTargetMask, VariableBuilder);
-			if (!AppendBuilder(VariableBuilder, false))
+#if !UE_VERSION_OLDER_THAN(5, 9, 0)
+			if (bRequestedOnly) VariableBuilder.Expand(Matches);
+#endif
+			if (!AppendBuilder(VariableBuilder, false, !bRequestedOnly))
 			{
 				return false;
 			}
@@ -1417,9 +1551,9 @@ namespace
 				}
 			}
 		}
-		UE_LOG(LogTemp,Display,TEXT("Asset edit blueprint_menu library=%.6f registration=%.6f menu=%.6f drain=%.6f entries=%.6f events=%.6f total=%d"),
+		UE_LOG(LogTemp,Display,TEXT("Asset edit blueprint_menu library=%.6f registration=%.6f menu=%.6f drain=%.6f entries=%.6f events=%.6f total=%d scope=%s"),
 			StartedRegistration-StartedLibraries,StartedContext-StartedRegistration,MenuBuilt,FinishMenus,ProjectActions,
-			FPlatformTime::Seconds()-EndMenus,OutEntries.Num());
+			FPlatformTime::Seconds()-EndMenus,OutEntries.Num(), bRequestedOnly ? TEXT("requested") : !NarrowName.IsEmpty() ? TEXT("exact") : TEXT("full"));
 		return true;
 	}
 
@@ -1451,42 +1585,7 @@ namespace
 			{
 				const auto Item = StaticCastSharedPtr<FBlueprintActionMenuItem>(Entry.Action);
 				const UBlueprintNodeSpawner* Spawner = Item->GetRawAction();
-				// Promotable operators take precedence over function spawners in
-				// candidate construction. Their name comes from the template.
-				if (Spawner && Spawner->NodeClass
-					&& (Spawner->GetClass() == UBlueprintFunctionNodeSpawner::StaticClass()
-						|| Spawner->GetClass() == UBlueprintEventNodeSpawner::StaticClass()
-						|| Spawner->GetClass() == UBlueprintVariableNodeSpawner::StaticClass())
-					&& !Spawner->NodeClass->IsChildOf(UK2Node_PromotableOperator::StaticClass()))
-				{
-					if (const auto* FunctionSpawner = Cast<UBlueprintFunctionNodeSpawner>(Spawner))
-					{
-						if (const UFunction* Function = FunctionSpawner->GetFunction())
-						{
-							Entry.KnownNamePrefix = Function->GetMetaData(FBlueprintMetadata::MD_DisplayName);
-							if (Entry.KnownNamePrefix.IsEmpty())
-								Entry.KnownNamePrefix = FName::NameToDisplayString(Function->GetName(), false);
-						}
-					}
-					else if (const auto* EventSpawner = Cast<UBlueprintEventNodeSpawner>(Spawner))
-					{
-						if (const UFunction* Function = EventSpawner->GetEventFunction())
-							Entry.KnownNamePrefix = BuildCandidateBaseName(TEXT("blueprint_event"), Function->GetName(), FString());
-					}
-					else if (const auto* VariableSpawner = Cast<UBlueprintVariableNodeSpawner>(Spawner))
-					{
-						if (const FProperty* Property = VariableSpawner->GetVarProperty())
-						{
-							FString StableName;
-							const UClass* Owner = Property->GetOwnerClass();
-							if (IsAuthoringSelfClass(Entry.Blueprint, Owner))
-								StableName = ReadableSemanticName(Property->GetName()) + TEXT(" (Self)");
-							const FString Base = BuildCandidateBaseName(TEXT("blueprint_variable_node"), Property->GetName(), StableName);
-							Entry.KnownNamePrefix = (Spawner->NodeClass->GetName().Contains(TEXT("Set"))
-								? FString(TEXT("Set ")) : FString(TEXT("Get "))) + Base;
-						}
-					}
-				}
+				if (Spawner) Entry.KnownNamePrefix = NativeNamePrefix(Entry.Blueprint, *Spawner);
 			}
 			Entry.KnownNamePrefix.TrimStartInline();
 		}
@@ -1546,17 +1645,21 @@ namespace
 	bool CollectForBatch(const FSearchParams& Params, const FString& ExactName,
 		TSharedPtr<FBatchCatalog>& OutCatalog, FDiagnostic& OutError)
 	{
-		// Pin types can evolve during node creation and linking. Those requests
-		// keep their own fresh catalog; they never consume a no-pin snapshot.
+		// Text only ranks/projects candidates. It does not change the UE menu.
+		// A read-only query may share one exact pin context. During mutations
+		// links can change its type, so a pin lookup must rebuild in that case.
 		const bool Cacheable = ActiveBatch && !Params.AssetPath.IsEmpty()
-			&& Params.NodeGuid.IsEmpty() && Params.PinGuid.IsEmpty() && Params.PinName.IsEmpty();
+			&& (ActiveBatch->bReadOnlyMenu || (Params.NodeGuid.IsEmpty() && Params.PinGuid.IsEmpty() && Params.PinName.IsEmpty()));
 		if (Cacheable)
 		{
+			ActiveBatch->LastName = ExactName;
 			for (const TSharedPtr<FBatchCatalog>& Catalog : ActiveBatch->Catalogs)
 			{
 				const FSearchParams& P = Catalog->Params;
+				if (Catalog->bRequestedOnly && !ActiveBatch->RequestedNames.Contains(ExactName)) continue;
 				if ((Catalog->NarrowName.IsEmpty() || Catalog->NarrowName==ExactName) && P.AssetPath == Params.AssetPath && P.GraphName == Params.GraphName
-					&& P.CatalogType == Params.CatalogType && P.SearchText == Params.SearchText
+					&& P.CatalogType == Params.CatalogType && P.NodeGuid == Params.NodeGuid
+					&& P.PinGuid == Params.PinGuid && P.PinName == Params.PinName
 					&& P.bContextSensitive == Params.bContextSensitive)
 				{
 					OutCatalog = Catalog;
@@ -1567,7 +1670,7 @@ namespace
 		auto Catalog = MakeShared<FBatchCatalog>();
 		Catalog->Params = Params;
 		if (!CollectBlueprintActionEntries(Params, Catalog->Entries, Catalog->Warnings,
-			OutError, ExactName, Catalog->NarrowName)) return false;
+			OutError, ExactName, Catalog->NarrowName, Catalog->bRequestedOnly)) return false;
 		if (Cacheable) ActiveBatch->Catalogs.Add(Catalog);
 		OutCatalog = MoveTemp(Catalog);
 		return true;
@@ -1621,6 +1724,7 @@ namespace
                     break;
                 }
             }
+        if (Member.IsEmpty()) return;
         const FName MemberName(*Member);
         const FProperty* SkeletonField = Blueprint->SkeletonGeneratedClass
             ? FindFProperty<FProperty>(Blueprint->SkeletonGeneratedClass, MemberName) : nullptr;
@@ -1669,7 +1773,7 @@ namespace
 			FString Value = Field.Value;
 			if (Field.Key == TEXT("node_class") || Field.Key == TEXT("function_owner_class")
 				|| Field.Key == TEXT("event_class") || Field.Key == TEXT("member_parent_class")
-				|| Field.Key == TEXT("asset_override") || Field.Key == TEXT("class_binding"))
+				|| Field.Key == TEXT("asset_override") || Field.Key == TEXT("class_binding") || Field.Key == TEXT("field_binding"))
 			{
 				if (Value.StartsWith(TEXT("/")))
 				{
@@ -1818,6 +1922,188 @@ namespace
 		return Match;
 	}
 
+	static FString LookupName(FString Text)
+	{
+		Text.TrimStartAndEndInline();
+		Text.ReplaceInline(TEXT(" "),TEXT(""));
+		return Text.ToLower();
+	}
+
+	static void ForEachPromotion(const FBlueprintActionEntry& Entry, TFunctionRef<void(const UFunction&)> Visit)
+	{
+		if (!Entry.Action || Entry.Action->GetTypeId()!=FBlueprintActionMenuItem::StaticGetTypeId()) return;
+		const auto* Spawner = StaticCastSharedPtr<FBlueprintActionMenuItem>(Entry.Action)->GetRawAction();
+		if (!Spawner || !Spawner->NodeClass || !Spawner->NodeClass->IsChildOf(UK2Node_PromotableOperator::StaticClass())) return;
+		const auto* Node = Cast<UK2Node_PromotableOperator>(Spawner->GetTemplateNode(Entry.Graph));
+		if (!Node || Node->GetOperationName().IsNone()) return;
+		TArray<UFunction*> Functions;
+		FTypePromotion::GetAllFuncsForOp(Node->GetOperationName(), Functions);
+		for (const auto* Function : Functions)
+			if (Function) Visit(*Function);
+	}
+
+	static void IndexMenuNames(FBatchCatalog& Catalog)
+	{
+		if (!Catalog.LookupNames.IsEmpty()) return;
+		for (int32 I=0;I<Catalog.Entries.Num();++I)
+		{
+			auto& Entry=Catalog.Entries[I];
+			const auto Add=[&](const FString& Name)
+			{
+				if (!Name.IsEmpty()) Catalog.LookupNames.Add(LookupName(Name),I);
+			};
+			if (Entry.bCandidateAvailable) Add(GetBlueprintActionPublicName(Entry.Candidate));
+			else Add(Entry.KnownNamePrefix);
+			if (!Entry.Action || Entry.Action->GetTypeId()!=FBlueprintActionMenuItem::StaticGetTypeId()) continue;
+			const FText& Title=Entry.Action->GetMenuDescription();
+			Add(Title.ToString());
+			// UE may be localized. The unlocalized title and reflected symbol
+			// are equally discoverable, the stored candidate always stays stable.
+			if (const auto* Source=FTextInspector::GetSourceString(Title)) Add(*Source);
+			// An operator's spawner holds a representative function, not all
+			// overloads. Use only the functions registered for this operation.
+			ForEachPromotion(Entry, [&](const UFunction& Fn) { Add(Fn.GetName()); });
+			const auto* Spawner=StaticCastSharedPtr<FBlueprintActionMenuItem>(Entry.Action)->GetRawAction();
+			if (const auto* Fn=Cast<UBlueprintFunctionNodeSpawner>(Spawner))
+			{
+				if (const UFunction* Function=Fn->GetFunction()) Add(Function->GetName());
+			}
+			else if (const auto* Event=Cast<UBlueprintEventNodeSpawner>(Spawner))
+			{
+				if (const UFunction* Function=Event->GetEventFunction()) Add(Function->GetName());
+			}
+			else if (const auto* Var=Cast<UBlueprintVariableNodeSpawner>(Spawner))
+			{
+				// Index real member names only where the native menu exposes a getter or setter.
+				const FProperty* Property=Var->GetVarProperty();
+				const UClass* Class=Var->NodeClass.Get();
+				if (!Property || !Class) continue;
+				const bool bSet=Class->IsChildOf(UK2Node_VariableSet::StaticClass());
+				if (!bSet && !Class->IsChildOf(UK2Node_VariableGet::StaticClass())) continue;
+				const FString Verb=bSet ? TEXT("Set ") : TEXT("Get ");
+				if (IsAuthoringSelfClass(Entry.Blueprint,Property->GetOwnerClass())) Add(Verb+Property->GetName());
+				if (CastField<FBoolProperty>(Property)) Add(Verb+FName::NameToDisplayString(Property->GetName(),true));
+			}
+		}
+	}
+
+	// A qualifier in a displayed title may identify a native owner. Derive it
+	// only from public selection fields in this exact menu. Ambiguous names
+	// must go back through the normal chooser, never select the first match.
+	static FString QualifiedMenuName(FBatchCatalog& Catalog,const FSearchParams& Params,
+		const FString& Name,TMap<FString,FString>& Selector)
+	{
+		if (!Params.bAllowJoinedDisplayName || !Params.CandidateSelect.IsEmpty() || !Name.EndsWith(TEXT(")"))) return {};
+		int32 Open;
+		if (!Name.FindLastChar(TEXT('('),Open) || Open==0) return {};
+		const FString Scope=Name.Mid(Open+1,Name.Len()-Open-2).TrimStartAndEnd();
+		if (Scope.IsEmpty()) return {};
+		const FString Key=LookupName(Name.Left(Open));
+		FString Public,Field,Value;
+		for (auto It=Catalog.LookupNames.CreateConstKeyIterator(Key);It;++It)
+		{
+			auto& Entry=Catalog.Entries[It.Value()];
+			FDiagnostic Failure;
+			if (!PrepareCandidate(Params,Entry,It.Value(),Failure))
+			{
+				if (!Failure.IsEmpty()) return {};
+				continue;
+			}
+			if (!Entry.Candidate.bSupportedInContext) continue;
+			const auto Fields=BlueprintPublicSelectionFields(Entry.Candidate);
+			for (const TCHAR* Owner : {TEXT("component_name"),TEXT("function_owner_class"),TEXT("member_parent_class"),TEXT("event_class")})
+			{
+				const auto* Actual=Fields.Find(Owner);
+				if (!Actual || !Scope.Equals(*Actual, ESearchCase::IgnoreCase)) continue;
+				const auto Label=GetBlueprintActionPublicName(Entry.Candidate);
+				if (!Public.IsEmpty() && (Public!=Label || Field!=Owner || Value!=*Actual)) return {};
+				Public=Label;Field=Owner;Value=*Actual;
+			}
+		}
+		if (!Public.IsEmpty()) Selector.Add(Field,Value);
+		return Public;
+	}
+
+	static FString ResolveMenuAlias(FBatchCatalog& Catalog,const FSearchParams& Params,const FString& Name,
+		TMap<FString,FString>& Select)
+	{
+		IndexMenuNames(Catalog);
+		const FString Key=LookupName(Name);
+		FString Canonical;
+		bool bConflictingSymbols = false;
+		for (auto It=Catalog.LookupNames.CreateConstKeyIterator(Key);It;++It)
+		{
+			auto& Entry=Catalog.Entries[It.Value()];
+			FDiagnostic Error;
+			if (!PrepareCandidate(Params,Entry,It.Value(),Error))
+			{
+				if (!Error.IsEmpty()) return {};
+				continue;
+			}
+			if (!Entry.Candidate.bSupportedInContext) continue;
+			const FString Public=GetBlueprintActionPublicName(Entry.Candidate);
+			if (Public.Equals(Name,ESearchCase::IgnoreCase)) return {};
+			if (!Canonical.IsEmpty() && !Canonical.Equals(Public,ESearchCase::IgnoreCase)) return {};
+			Canonical=Public;
+			if (!Params.bAllowJoinedDisplayName || !Params.CandidateSelect.IsEmpty()) continue;
+			const auto& Fields = Entry.Candidate.AuthoringSelectors;
+			const auto Remember = [&](const TCHAR* Field)
+			{
+				const auto* Value = Fields.Find(Field);
+				if (!Value || Value->IsEmpty()) return;
+				if (!Select.IsEmpty() && Select.FindRef(Field) != *Value) bConflictingSymbols = true;
+				Select.Add(Field, *Value);
+			};
+			for (const auto* Field : {TEXT("function_name"), TEXT("event_name")})
+				if (Fields.FindRef(Field).Equals(Name, ESearchCase::IgnoreCase)) Remember(Field);
+			if (Fields.Contains(TEXT("operation_name")))
+				ForEachPromotion(Entry, [&](const UFunction& Fn)
+				{
+					if (Fn.GetName().Equals(Name, ESearchCase::IgnoreCase)) Remember(TEXT("operation_name"));
+				});
+		}
+		if (bConflictingSymbols) Select.Reset();
+		return Canonical;
+	}
+
+	// Suggestions are deliberately not binding aliases. Rank matching words
+	// against this menu and expand only promising entries into real candidates.
+	static void SuggestMenuNames(FBatchCatalog& Catalog,const FSearchParams& Params,const FString& Name,FDiagnostic& Error)
+	{
+		TArray<FString> Words;
+		FName::NameToDisplayString(Name,false).ToLower().ParseIntoArrayWS(Words);
+		if (Words.IsEmpty()) return;
+		const FString Whole=LookupName(Name);
+		struct FHit { int32 Score; FString Name; };
+		TArray<FHit> Best;
+		TSet<int32> Seen;
+		for (const auto& Pair:Catalog.LookupNames)
+		{
+			int32 Count=0;
+			for (const auto& Word:Words) Count+=int32(Pair.Key.Contains(Word,ESearchCase::CaseSensitive));
+			if (Count==0 || Count*3<Words.Num()*2) continue;
+			const int32 Score=Count*1000+(Pair.Key.Contains(Whole,ESearchCase::CaseSensitive)?250:0)
+				-FMath::Abs(Pair.Key.Len()-Whole.Len());
+			if ((Best.Num()>=5 && Score<Best.Last().Score) || Seen.Contains(Pair.Value)) continue;
+			Seen.Add(Pair.Value);
+			auto& Entry=Catalog.Entries[Pair.Value];
+			FDiagnostic Ignored;
+			if (!PrepareCandidate(Params,Entry,Pair.Value,Ignored) || !Entry.Candidate.bSupportedInContext) continue;
+			const FString Public=GetBlueprintActionPublicName(Entry.Candidate);
+			if (!UE::UAI::ContentDiscovery::IsReadableDiscoveryName(Public) ||
+				Best.ContainsByPredicate([&](const FHit& Hit){return Hit.Name==Public;})) continue;
+			Best.Add({Score,Public});
+			Best.Sort([](const FHit& A,const FHit& B){return A.Score!=B.Score ? A.Score>B.Score : A.Name<B.Name;});
+			if (Best.Num()>5) Best.Pop(EAllowShrinking::No);
+		}
+		if (Best.IsEmpty()) return;
+		TArray<TSharedPtr<FJsonValue>> Alternatives;
+		for (const auto& Hit:Best) Alternatives.Add(MakeShared<FJsonValueString>(Hit.Name));
+		Error.ExpectedValue=MakeShared<FJsonValueArray>(MoveTemp(Alternatives));
+		Error.ExpectedValuePresent=true;
+		Error.SuggestedFix=TEXT("Check the suggested names. Resolve these or other names at the same collection with asset.find(want='addable',where={'names':[...]}) before editing.");
+	}
+
 	bool TryResolveBlueprintActionEntry(
 		const FSearchParams& Params,
 		const FString& Name,
@@ -1825,7 +2111,8 @@ namespace
 		FBlueprintActionEntry& OutEntry,
 		FDiagnostic& OutError,
 		bool bAllowRegistrationRecovery = true,
-		const TFunction<TArray<FName>()>& DeclaredInputs = {})
+		const TFunction<TArray<FName>()>& DeclaredInputs = {},
+		bool bAllowAlias = true)
 	{
 		OutEntry = {};
 		if (Name.TrimStartAndEnd().IsEmpty()
@@ -1857,7 +2144,8 @@ namespace
 				Projection->RequiredSelectors = Params.RequiredAuthoringSelectors;
 				Projection->QueryName = QueryName;
 				auto& ScopedToEntry = Projection->ScopedToEntry;
-				Projection->Names.Reserve(Entries.Num());
+				// This projection holds only the exact-name group, not the palette.
+				Projection->Names.Reserve(4);
 				for (FBlueprintActionEntry& Entry : Entries)
 				{
                     if (!MayMatchNativeName(Entry, QueryName)) continue;
@@ -1921,6 +2209,50 @@ namespace
 				if (ScopedError.IsEmpty()
 					|| ScopedError.Code == TEXT("candidate_name_not_found"))
 				{
+					if (Catalog->bRequestedOnly && ActiveBatch)
+					{
+						// Localized titles, aliases and diagnostics require the complete
+						// context. Fall back at most once for this batch.
+						ActiveBatch->RequestedNames.Reset();
+						ActiveBatch->Catalogs.RemoveSingle(Catalog);
+						Catalog.Reset();
+						return TryResolveBlueprintActionEntry(Params, Name, Id, OutEntry, OutError,
+							bAllowRegistrationRecovery, DeclaredInputs, bAllowAlias);
+					}
+					const bool CheckAlias=bAllowAlias && Id.IsEmpty() && Catalog->NarrowName.IsEmpty()
+						&& Params.RequiredAuthoringSelectors.IsEmpty();
+					if (CheckAlias)
+					{
+						TMap<FString,FString> Symbol;
+						const FString Canonical=ResolveMenuAlias(*Catalog,Params,QueryName,Symbol);
+						// Always run the complete public name group through the usual
+						// selection and context rules. An alias cannot bypass overloads.
+						if (!Canonical.IsEmpty())
+						{
+							if (TryResolveBlueprintActionEntry(Params,Canonical,Id,OutEntry,OutError,
+								bAllowRegistrationRecovery,DeclaredInputs,false)) return true;
+							if (Symbol.IsEmpty() || OutError.Code != TEXT("candidate_ambiguous")) return false;
+							FSearchParams Qualified = Params;
+							Qualified.CandidateSelect = Symbol;
+							FDiagnostic Reason;
+							if (!TryResolveBlueprintActionEntry(Qualified, Canonical, Id, OutEntry, Reason,
+								bAllowRegistrationRecovery, DeclaredInputs, false)) return false;
+							OutEntry.Candidate.ResolvedSelect = MoveTemp(Symbol);
+							OutError.Reset();
+							return true;
+						}
+					Symbol.Reset();
+					const auto QualifiedName=QualifiedMenuName(*Catalog,Params,QueryName,Symbol);
+					if (!QualifiedName.IsEmpty())
+					{
+						FSearchParams Qualified=Params;
+						Qualified.CandidateSelect=Symbol;
+						if (!TryResolveBlueprintActionEntry(Qualified,QualifiedName,Id,OutEntry,OutError,
+							bAllowRegistrationRecovery,DeclaredInputs,false)) return false;
+						OutEntry.Candidate.ResolvedSelect=MoveTemp(Symbol);
+						return true;
+					}
+					}
 					FDiagnostic RegistrationError;
 					if (bAllowRegistrationRecovery
 						&& TryRegisterSelectedBlueprintCast(Params, QueryName, RegistrationError))
@@ -1932,10 +2264,11 @@ namespace
 					}
 					if (Params.RequiredAuthoringSelectors.IsEmpty()
 						|| !TryBuildBlueprintSelectionFailure(Params, Entries, QueryName, OutError))
-                    {
-                        ReportMissingBlueprintMember(Params, Name, Entries);
-                        SetBlueprintCandidateResolutionFailure(Params, Name, TEXT("blueprint_action_candidate_not_found"), OutError);
-                    }
+					{
+						ReportMissingBlueprintMember(Params, Name, Entries);
+						SetBlueprintCandidateResolutionFailure(Params, Name, TEXT("blueprint_action_candidate_not_found"), OutError);
+						if (CheckAlias) SuggestMenuNames(*Catalog,Params,Name,OutError);
+					}
 				}
 				else
 				{
@@ -2025,12 +2358,24 @@ namespace
 	}
 }
 
-FBlueprintActionBatchScope::FBlueprintActionBatchScope()
+FBlueprintActionBatchScope::FBlueprintActionBatchScope(bool bReadOnlyMenu)
 {
 	auto* Batch = new FBatchState();
+	Batch->bReadOnlyMenu = bReadOnlyMenu;
 	Batch->Previous = ActiveBatch;
 	ActiveBatch = Batch;
 	State = Batch;
+}
+
+void FBlueprintActionBatchScope::IncludeName(const FString& Name)
+{
+	auto& Names = static_cast<FBatchState*>(State)->RequestedNames;
+	FString Full = Name.TrimStartAndEnd();
+	if (Full.IsEmpty()) return;
+	Names.Add(Full);
+	// A bound class or asset appends one or more bracketed qualifiers.
+	for (int32 At = Full.Find(TEXT(" [")); At != INDEX_NONE; At = Full.Find(TEXT(" ["), ESearchCase::CaseSensitive, ESearchDir::FromStart, At + 2))
+		Names.Add(Full.Left(At).TrimEnd());
 }
 
 FBlueprintActionBatchScope::~FBlueprintActionBatchScope()
@@ -2118,19 +2463,98 @@ bool CollectBlueprintCandidates(
 	return true;
 }
 
+static bool RequiresReferenceInput(const UEdGraphPin& Pin)
+{
+	if (Pin.Direction!=EGPD_Input || (!Pin.PinType.bIsReference && !Pin.PinType.IsContainer()) ||
+		UEdGraphSchema_K2::IsAutoCreateRefTerm(&Pin)) return false;
+	const UEdGraphNode* Node=Pin.GetOwningNodeUnchecked();
+	if (!Node || Node->IsA<UK2Node_FunctionResult>()) return false;
+	const UBlueprint* Owner=FBlueprintEditorUtils::FindBlueprintForNode(Node);
+	return !Owner || Owner->BlueprintType!=BPTYPE_Interface;
+}
+
+UFunction* ReferenceLiteralFunction(const UEdGraphPin& Pin)
+{
+	// Use exactly the same test in menu projection, preflight and application. Mutable
+	// references require real storage. Never synthesize conversions or replace links.
+	const FEdGraphPinType& Type = Pin.PinType;
+	if (!Type.bIsReference || Type.IsContainer() || Type.PinSubCategoryObject.IsValid()
+		|| Pin.ParentPin || !Pin.SubPins.IsEmpty() || !Pin.LinkedTo.IsEmpty()
+		|| !RequiresReferenceInput(Pin)) return nullptr;
+	const UK2Node_CallFunction* Call = Cast<UK2Node_CallFunction>(Pin.GetOwningNodeUnchecked());
+	const UFunction* Function = Call ? Call->GetTargetFunction() : nullptr;
+	const FProperty* Param = Function ? Function->FindPropertyByName(Pin.PinName) : nullptr;
+	if (!Param || !Param->HasAllPropertyFlags(CPF_Parm | CPF_ConstParm)) return nullptr;
+
+	const FName Kind = Type.PinCategory == UEdGraphSchema_K2::PC_Real ? Type.PinSubCategory : Type.PinCategory;
+	const FName Constructor(*(FString(TEXT("MakeLiteral")) + Kind.ToString()), FNAME_Find);
+	if (Constructor.IsNone()) return nullptr;
+	UFunction* Make = UKismetSystemLibrary::StaticClass()->FindFunctionByName(Constructor);
+	if (!Make || !Make->HasAllFunctionFlags(FUNC_Static | FUNC_BlueprintPure)
+		|| Make->NumParms != 2 || !Make->GetReturnProperty()) return nullptr;
+	FEdGraphPinType Output;
+	if (!GetDefault<UEdGraphSchema_K2>()->ConvertPropertyToPinType(Make->GetReturnProperty(), Output)
+		|| Output.IsContainer() || Output.PinCategory != Type.PinCategory
+		|| Output.PinSubCategory != Type.PinSubCategory || Output.PinSubCategoryObject.IsValid()) return nullptr;
+	return Make;
+}
+
+bool NeedsBlueprintConnection(const UEdGraphPin& Pin)
+{
+	return RequiresReferenceInput(Pin) && !ReferenceLiteralFunction(Pin);
+}
+
+static FMulticastDelegateProperty* ResolveBoundEvent(const FBlueprintActionEntry& Entry,FObjectProperty*& Component)
+{
+	const FString Owner=Entry.Candidate.AuthoringSelectors.FindRef(TEXT("component_name"));
+	const FString Name=Entry.Candidate.AuthoringSelectors.FindRef(TEXT("delegate_property_name"));
+	UClass* Skeleton=Entry.Blueprint ? Entry.Blueprint->SkeletonGeneratedClass.Get() : nullptr;
+	Component=Skeleton ? FindFProperty<FObjectProperty>(Skeleton,FName(*Owner)) : nullptr;
+	return Component && Component->PropertyClass
+		? FindFProperty<FMulticastDelegateProperty>(Component->PropertyClass,FName(*Name)) : nullptr;
+}
+
 bool TryResolveBlueprintActionCandidate(
 	const FSearchParams& Params,
 	const FString& Name,
 	const FString& Id,
 	FCandidate& OutCandidate,
-	FDiagnostic& OutError)
+	FDiagnostic& OutError,
+	const TFunction<void(const UEdGraphNode&)>& InspectPins,
+	const TFunction<TArray<FName>()>& DeclaredInputs)
 {
 	FBlueprintActionEntry Entry;
 	if (!TryResolveBlueprintActionEntry(
-			Params, Name, Id, Entry, OutError))
+			Params, Name, Id, Entry, OutError, true, DeclaredInputs))
 	{
 		OutCandidate = {};
 		return false;
+	}
+	if (InspectPins && Entry.bComponentBoundEvent && Entry.Candidate.bSupportedInContext && Entry.Graph)
+	{
+		FObjectProperty* Component=nullptr;
+		auto* Delegate=ResolveBoundEvent(Entry,Component);
+		if (Delegate && Delegate->SignatureFunction)
+		{
+			// Initialize an unplaced transient template. Use the same reflected
+			// signature as spawning without changing Graph.Nodes or the asset.
+			auto* Template=NewObject<UK2Node_ComponentBoundEvent>(Entry.Graph,NAME_None,RF_Transient);
+			Template->InitializeComponentBoundEventParams(Component,Delegate);
+			Template->AllocateDefaultPins();
+			InspectPins(*Template);
+		}
+	}
+	else if (InspectPins && Entry.Candidate.bSupportedInContext && Entry.Action &&
+		Entry.Action->GetTypeId()==FBlueprintActionMenuItem::StaticGetTypeId())
+	{
+		const auto* Spawner=StaticCastSharedPtr<FBlueprintActionMenuItem>(Entry.Action)->GetRawAction();
+		if (auto* Node=Spawner ? Spawner->GetTemplateNode(Entry.Graph) : nullptr)
+		{
+			// Same lazy allocation as UBlueprintNodeSpawner::Prime. No placed
+			// node, transaction, transient graph edit or invocation side effects.
+			if (Node->Pins.IsEmpty()) Node->AllocateDefaultPins();
+			InspectPins(*Node);
+		}
 	}
 	OutCandidate = MoveTemp(Entry.Candidate);
 	return true;
@@ -2204,10 +2628,8 @@ bool TryPerformBlueprintActionCandidate(
 		// class regeneration and its property pointers cannot be retained.
 		const FString ComponentName = Entry.Candidate.AuthoringSelectors.FindRef(TEXT("component_name"));
 		const FString DelegateName = Entry.Candidate.AuthoringSelectors.FindRef(TEXT("delegate_property_name"));
-		UClass* Skeleton = Entry.Blueprint ? Entry.Blueprint->SkeletonGeneratedClass.Get() : nullptr;
-		FObjectProperty* Component = Skeleton ? FindFProperty<FObjectProperty>(Skeleton, FName(*ComponentName)) : nullptr;
-		FMulticastDelegateProperty* Delegate = Component && Component->PropertyClass
-			? FindFProperty<FMulticastDelegateProperty>(Component->PropertyClass, FName(*DelegateName)) : nullptr;
+		FObjectProperty* Component=nullptr;
+		auto* Delegate=ResolveBoundEvent(Entry,Component);
 		if (!Delegate)
 		{
 			OutError = FDiagnostic::Failure(Component ? TEXT("blueprint_component_event_delegate_not_found")

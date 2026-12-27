@@ -107,18 +107,30 @@ namespace UeAgentStateTreeAuthoring
 		{
 			TArray<FStateCapture> States;
 			if (!CaptureHierarchy(*SourceData, States, Error)) return false;
-			// Native PostDuplicate changes state IDs, but preserves UObject paths and
-			// parameter bags. Match those objects before exact replay can replace them.
+			// DuplicateIDs changes the state identities. Follow the duplicate's owned
+			// slots, not a compound relative UObject path through a renamed owner.
+			auto* PreviewData = Cast<UStateTreeEditorData>(Preview.EditorData);
+			TMap<const UStateTreeState*, UStateTreeState*> Copies;
+			Copies.Reserve(States.Num());
 			for (const auto& Entry : States)
 			{
-				auto* State = FindObject<UStateTreeState>(&Preview, *Entry.State->GetPathName(&Source));
-				if (!State || State->GetClass() != Entry.State->GetClass())
+				UStateTreeState* State = nullptr;
+				if (Entry.Parent)
+				{
+					auto* Parent = Copies.FindRef(Entry.Parent);
+					if (Parent && Parent->Children.IsValidIndex(Entry.Order)) State = Parent->Children[Entry.Order];
+				}
+				else if (PreviewData && PreviewData->SubTrees.IsValidIndex(Entry.Order))
+					State = PreviewData->SubTrees[Entry.Order];
+				if (!State || !State->IsIn(&Preview) || State->GetClass() != Entry.State->GetClass()
+					|| State->Name != Entry.State->Name || State->Children.Num() != Entry.State->Children.Num())
 					return NativeFailure(Error, Source, TEXT("state_tree_preview_state_missing"),
-						!State ? TEXT("The duplicated preview is missing a source state.") : TEXT("The duplicated preview state has a different class."),
-						Entry.State->GetPathName(&Source), MakeShared<FJsonValueString>(State ? State->GetClass()->GetPathName() : TEXT("missing state")),
-						MakeShared<FJsonValueString>(Entry.State->GetClass()->GetPathName()));
-				State->ID = Entry.State->ID;
+						TEXT("The preview did not preserve the native state hierarchy at this position."),
+						Entry.State->GetPathName(&Source), MakeShared<FJsonValueString>(State ? State->GetPathName() : TEXT("missing state")),
+						MakeShared<FJsonValueString>(Entry.State->Name.ToString()));
+				Copies.Add(Entry.State, State);
 			}
+			for (const auto& Pair : Copies) Pair.Value->ID = Pair.Key->ID;
 		}
 		return ApplyTreeDocument(Preview, Before, Error);
 	}

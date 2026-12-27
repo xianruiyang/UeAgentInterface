@@ -28,6 +28,16 @@
 
 namespace UeAgentSmartObjectAuthoring
 {
+	void InitializeFactoryDefaults(UObject& Asset)
+	{
+		if (auto* Definition = Cast<USmartObjectDefinition>(&Asset))
+		{
+			auto& Query = Definition->GetMutablePreconditions();
+			if (!Query.GetSchemaClass() && Definition->GetWorldConditionSchemaClass())
+				Query.SetSchemaClass(Definition->GetWorldConditionSchemaClass());
+		}
+	}
+
 	bool InitializeConditionQuery(FWorldConditionQueryDefinition& Query, const UObject& Owner,
 		const FString& PropertyPath, UE::UAI::Contract::FDiagnostic& OutError)
 	{
@@ -741,14 +751,9 @@ namespace UeAgentSmartObjectAuthoring
 		if (!Schema) return NativeFailure(OutError, Definition, TEXT("smart_object_world_condition_schema_required"),
 			TEXT("The SmartObject definition has no world-condition schema class."), TEXT("WorldConditionSchemaClass"),
 			MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueString>(UWorldConditionSchema::StaticClass()->GetPathName()));
-		auto* PreconditionsProperty = FindFProperty<FStructProperty>(Definition.GetClass(), TEXT("Preconditions"));
-		if (!PreconditionsProperty || PreconditionsProperty->Struct != FWorldConditionQueryDefinition::StaticStruct())
-			return NativeFailure(OutError, Definition, TEXT("smart_object_native_layout_invalid"),
-				TEXT("The native Preconditions field must be a WorldConditionQueryDefinition structure."),
-				TEXT("Preconditions"), MakeShared<FJsonValueString>(PreconditionsProperty ? PreconditionsProperty->GetCPPType(nullptr, 0) : TEXT("missing structure property")),
-				MakeShared<FJsonValueString>(FWorldConditionQueryDefinition::StaticStruct()->GetPathName()));
-		auto& Preconditions = *PreconditionsProperty->ContainerPtrToValuePtr<FWorldConditionQueryDefinition>(&Definition);
-		if (!Preconditions.GetSchemaClass()) Preconditions.SetSchemaClass(Schema);
+		auto& Preconditions = Definition.GetMutablePreconditions();
+		if (!Preconditions.GetSchemaClass() || (Schema != PreviousSchema && Preconditions.GetSchemaClass().Get() == PreviousSchema.Get()))
+			Preconditions.SetSchemaClass(Schema);
 		if (!InitializeConditionQuery(Preconditions, Definition, TEXT("object.Preconditions"), OutError)) {
 			LocateConditionInput(OutError, *Items->GetObjectField(TEXT("root"))); return false;
 		}

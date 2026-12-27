@@ -77,7 +77,7 @@ namespace UE::UAI::QueryOwners::AudioGraph
 	UEAGENTINTERFACE_API bool TryResolveAudioGraphNativeCandidate(
 		UObject& Target, const FString& NativeClassName, int32 MajorVersion, int32 MinorVersion,
 		FAudioGraphCandidate& OutCandidate, FAudioGraphCandidateQueryError& OutError,
-		ContentDiscovery::FReadOnlyCandidateBatch* Batch = nullptr);
+		ContentDiscovery::FReadOnlyCandidateBatch* Batch = nullptr, TSharedPtr<FJsonObject>* OutSelector = nullptr);
 
 	/** Resolve the native MetaSound catalog and materialize only the selected class. */
 	UEAGENTINTERFACE_API bool TryResolveAudioGraphCandidate(

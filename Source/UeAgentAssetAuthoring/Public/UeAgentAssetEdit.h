@@ -159,6 +159,8 @@ namespace UE::UAI::AssetEdit
 		virtual TArray<FString> OptionalProfiles() const { return {}; }
 		virtual bool IsFallback() const { return false; }
 		virtual const TCHAR* ShardedEntry() const { return nullptr; }
+		/** Increment when old shard projections must be re-observed despite an unchanged native package. */
+		virtual int32 DocumentRevision() const { return 0; }
 		/** Static collection routes share lookup and dispatch to the existing native addable query. */
 		virtual TArray<FDocumentCollection> Collections() const { return {}; }
 		/** A field lookup may also need routes owned by asset-specific child documents. */
@@ -193,6 +195,8 @@ namespace UE::UAI::AssetEdit
 		/** A provider may opt in to root searches over its document bindings.
 		 * For draft queries the document argument contains changed files by name. */
 		virtual bool QueryAcrossDocuments(const FJsonObject&) const { return false; }
+		/** Opt in only when the provider resolves all requested names inside one native context. */
+		virtual bool SharesCandidateMenu(const FString&,const TArray<FString>&) const { return false; }
 		virtual bool Query(const FTarget& Target, const FJsonObject& Request, const TArray<FString>& Key,
 			const FJsonObject* Draft, TSharedPtr<FJsonObject>& Result, FIssue& Issue) const = 0;
 		virtual bool Prepare(const FTarget& Target, const TSharedRef<FJsonObject>& Changes,

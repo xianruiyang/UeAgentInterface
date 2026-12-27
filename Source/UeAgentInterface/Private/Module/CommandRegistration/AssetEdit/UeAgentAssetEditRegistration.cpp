@@ -55,6 +55,7 @@ namespace UE::UAI::Module::CommandRegistration::AssetEditCommands
 				Error.ExpectedValue = Fact(TEXT("expected"), TEXT("expected_type"));
 				Error.ActualValue = Fact(TEXT("actual"), TEXT("actual_type"));
 				Error.CandidateChoices = First->TryGetField(TEXT("choices"));
+				if (!Error.ExpectedValue) Error.ExpectedValue = First->TryGetField(TEXT("options"));
 				First->TryGetBoolField(TEXT("retry_safe"), Error.bRetrySafe);
 				// SDK callers often use raise_for_error() without inspecting the
 				// full receipt. Carry the same first business address on both paths.
@@ -106,11 +107,13 @@ namespace UE::UAI::Module::CommandRegistration::AssetEditCommands
 			const bool bFind = Method == TEXT("find");
 			const bool bOpen = Method == TEXT("open");
 			if (bFind || bOpen)
-				Out.InputFields.Add({TEXT("at"), TEXT("any"), bOpen, false, TEXT("An asset path, draft directory, or a location with root, file and key.")});
+				Out.InputFields.Add({TEXT("at"), TEXT("any"), bOpen, false, bOpen
+					? TEXT("An asset path, draft directory, or a location with root, file and key.")
+					: TEXT("Asset, draft, {folder}, or {root,key}. Omit file for the entry document. Specify file for a child.")});
 			if (bFind)
 			{
 				Out.Purpose.Summary = TEXT("Find editable asset locations, creation candidates or field rules.");
-				Out.Purpose.ParameterGuidance = TEXT("Use at.folder with want addable to discover a factory, or select an asset field for its rule or insertion template.");
+				Out.Purpose.ParameterGuidance = TEXT("Use at.folder for factories or select an insertion collection. For several candidates in one location use want=addable and where.names=[name,{name,select},...]. Rows follow request order. Use each entry as supplied. Blueprint templates also describe input/output pins and connect-only inputs.");
 				Out.Purpose.ResultGuidance = TEXT("Reuse create, at, or into and entry directly.");
 				Out.Purpose.SideEffectGuidance = TEXT("Reads the selected source.");
 				Out.Purpose.MinimumExample = TEXT("client.asset.find(at={'folder': '/Game'}, want='addable', text='Input Action')");
@@ -118,7 +121,7 @@ namespace UE::UAI::Module::CommandRegistration::AssetEditCommands
 				Out.InputFields.Append({
 					{TEXT("want"), TEXT("string"), false, false, TEXT("existing, addable, relations or rules.")},
 					{TEXT("text"), TEXT("string"), false, false, TEXT("Name or keyword to find.")},
-					{TEXT("where"), TEXT("object"), false, false, TEXT("Kind, category or directional relationship filters.")},
+					{TEXT("where"), TEXT("object"), false, false, TEXT("Filter by kind, category or links. For folder creation, kind matches a class name, class path or create.type. Use names for a batch.")},
 					{TEXT("source"), TEXT("string"), false, false, TEXT("ue or draft.")},
 					{TEXT("template"), TEXT("boolean"), false, false, TEXT("Return a writable candidate fragment.")},
 					{TEXT("select"), TEXT("object"), false, false, TEXT("Readable selection returned by a prior query.")},

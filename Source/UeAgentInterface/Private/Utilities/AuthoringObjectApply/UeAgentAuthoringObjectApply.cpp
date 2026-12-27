@@ -21,6 +21,7 @@
 #include "Utilities/AuthoringCore/UeAgentAuthoringSemanticCompare.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringState.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTargetLocator.h"
+#include "Utilities/AuthoringCore/UeAgentAuthoringMemberStorage.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringTypeDescriptors.h"
 #include "Utilities/UeAgentPropertyValueCodec.h"
 #include "Utilities/UeAgentEnvTraceDataValue.h"
@@ -38,6 +39,7 @@
 #include "Internationalization/TextPackageNamespaceUtil.h"
 #include "Misc/ScopeLock.h"
 #include "Misc/ScopeExit.h"
+#include "BehaviorTree/ValueOrBBKey.h"
 #include "StructUtils/InstancedStruct.h"
 #include "StructUtils/PropertyBag.h"
 #include "UObject/Class.h"
@@ -1098,6 +1100,23 @@ bool BuildCompletedValue(FProperty *Property,
     const FString StructKind =
         UeAgentAuthoringTypeDescriptors::GetStructKind(StructProperty->Struct);
     if (StructKind == TEXT("struct")) {
+      // The editor exposes a literal-or-key property as a value until a key
+      // is selected. Never silently remove a binding or hide a new literal.
+      if (Options.bCompactValues && InputValue->Type != EJson::Object &&
+          InputValue->Type != EJson::Null && StructProperty->Struct &&
+          StructProperty->Struct->IsChildOf(FValueOrBlackboardKeyBase::StaticStruct()) &&
+          FindFProperty<FProperty>(StructProperty->Struct, TEXT("DefaultValue"))) {
+        if (BaseValuePtr &&
+            !static_cast<const FValueOrBlackboardKeyBase*>(BaseValuePtr)->GetKey().IsNone()) {
+          SetFailure(OutFailure, PropertyFailure(TEXT("struct_value_invalid"),
+              TEXT("This property is bound to a blackboard key. Edit DefaultValue explicitly to retain the key, or also set Key to None to use the literal."),
+              PropertyPath, InputValue, MakeShared<FJsonValueString>(TEXT("{DefaultValue, Key}"))), FString());
+          return false;
+        }
+        auto Literal = MakeShared<FJsonObject>();
+        Literal->SetField(TEXT("DefaultValue"), InputValue);
+        InputValue = MakeShared<FJsonValueObject>(Literal);
+      }
       TSharedPtr<FJsonObject> InputObject;
       if (!GetStrictObject(InputValue, InputObject,
                            TEXT("struct_value_invalid"), OutFailure,
@@ -2938,7 +2957,8 @@ bool ApplyPreparedInternal(FPreparedApply::FImpl &Prepared,
       Prepared.Options.NativePropertyTransition(*Owner, *Entry.Property, Entry.Node, false);
     if (const auto* Trace = UeAgentEnvTraceDataValue::LinkedMemberContainer(Entry.Property, Entry.CurrentValuePtr))
       Entry.LinkedTraceBefore = MakeUnique<FEnvTraceData>(*Trace);
-    if (!CopyExplicitPropertyValue(Entry.Property, Entry.DesiredValue->GetValuePtr(),
+    if (!UeAgentAuthoringMemberStorage::WriteMappedValue(Owner, Entry.Property, Entry.CurrentValuePtr, WriteValue)
+        && !CopyExplicitPropertyValue(Entry.Property, Entry.DesiredValue->GetValuePtr(),
         Entry.CurrentValuePtr, Entry.Node, OutResult.Diagnostic)) {
       OutResult.Diagnostic.PropertyPath = Entry.PropertyPath; return false;
     }
@@ -3223,8 +3243,9 @@ bool RollbackPreparedInternal(FPreparedApply::FImpl &Prepared,
       if (Owner && !Prepared.bBatchNotifications) NotifyPropertyChains(*Owner, Notifications, true);
       if (Owner && Prepared.Options.NativePropertyTransition)
         Prepared.Options.NativePropertyTransition(*Owner, *Entry.Property, Entry.Node, true);
-      Entry.Property->CopyCompleteValue(Entry.CurrentValuePtr,
-                                        Entry.OriginalValue->GetValuePtr());
+      if (!UeAgentAuthoringMemberStorage::WriteMappedValue(Owner, Entry.Property, Entry.CurrentValuePtr,
+              Entry.OriginalValue->GetValuePtr()))
+        Entry.Property->CopyCompleteValue(Entry.CurrentValuePtr, Entry.OriginalValue->GetValuePtr());
       if (Entry.LinkedTraceBefore)
         if (auto* Trace = UeAgentEnvTraceDataValue::LinkedMemberContainer(Entry.Property, Entry.CurrentValuePtr))
           UeAgentEnvTraceDataValue::CopyChannels(*Entry.LinkedTraceBefore, *Trace);
@@ -3568,6 +3589,29 @@ bool FPropertyIntent::IsEmpty() const {
 
 bool FPropertyIntent::VerifyObject(UObject* RootObject, FApplyResult& OutResult) const {
   return VerifyStruct(RootObject ? RootObject->GetClass() : nullptr, RootObject, RootObject, OutResult);
+}
+
+void FPropertyIntent::CollectPublicationResets(UObject& Prepared, UObject& Published, TSet<FString>& OutPaths) const {
+  if (!Impl || &Prepared == &Published || Prepared.GetClass() != Published.GetClass()) return;
+  // A duplicate may legitimately rebind object references. Compare just the
+  // authored leaves with the same native codec and owner remapping as readback.
+  TSharedPtr<FImpl> Selection;
+  FPropertyIntent Field;
+  FApplyResult Result;
+  for (const auto& Value : Impl->Values) {
+    if (const FProperty* Property = FindFProperty<FProperty>(Prepared.GetClass(), *Value.Path);
+        Property && Property->ArrayDim == 1 && Property->Identical_InContainer(&Prepared, &Published)) continue;
+    if (!Selection) {
+      Selection = MakeShared<FImpl>();
+      Selection->CapturedOwnerPath = Impl->CapturedOwnerPath;
+      Selection->bAllowReadOnly = Impl->bAllowReadOnly;
+      Selection->Values.SetNum(1);
+      Field.Impl = Selection;
+    }
+    Selection->Values[0] = Value;
+    if (!Field.VerifyObject(&Published, Result) && Result.Diagnostic.Code == TEXT("readback_mismatch")
+        && Field.VerifyObject(&Prepared, Result)) OutPaths.Add(Value.Path);
+  }
 }
 
 bool FPropertyIntent::VerifyStruct(UStruct* RootStruct, void* RootData, UObject* Owner,

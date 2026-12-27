@@ -723,11 +723,17 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 			TSharedPtr<FJsonObject> Camera;
 			TSharedPtr<FJsonObject> Interaction;
 			TSharedPtr<FJsonObject> Revision;
+			Out.RealtimeConfigured.Reset();
+			if (Object->HasField(TEXT("realtime_configured")))
+			{
+				bool bConfigured = false;
+				if (!RequiredBool(Object, TEXT("realtime_configured"), bConfigured, Error)) return false;
+				Out.RealtimeConfigured = bConfigured;
+			}
 			return RequiredString(Object, TEXT("viewport_ref"), Out.ViewportRef, Error)
 				&& RequiredObject(Object, TEXT("camera"), Camera, Error)
 				&& ParseAt(Camera, Out.Camera, ParseViewportCameraState, Error, TEXT("/camera"))
-				&& RequiredBool(Object, Object->HasField(TEXT("realtime_configured"))
-					? TEXT("realtime_configured") : TEXT("realtime"), Out.bRealtime, Error)
+				&& RequiredBool(Object, TEXT("realtime"), Out.bRealtime, Error)
 				&& RequiredBool(Object, TEXT("game_view"), Out.bGameView, Error)
 				&& StringArray(Object, TEXT("show_flags"), Out.ShowFlags, Error)
 				&& RequiredObject(Object, TEXT("interaction"), Interaction, Error)
@@ -1963,6 +1969,7 @@ namespace UE::UAI::DomainAdapters::WorldSpatial
 				&& Builder.AddString(Fields, TEXT("viewport_ref"), Value.ViewportRef)
 				&& Builder.Add(Fields, TEXT("camera"), Camera)
 				&& Builder.AddBoolean(Fields, TEXT("realtime"), Value.bRealtime)
+				&& (!Value.RealtimeConfigured.IsSet() || Builder.AddBoolean(Fields, TEXT("realtime_configured"), Value.RealtimeConfigured.GetValue()))
 				&& Builder.AddBoolean(Fields, TEXT("game_view"), Value.bGameView)
 				&& Builder.Add(Fields, TEXT("show_flags"), ShowFlags)
 				&& Builder.Add(Fields, TEXT("interaction"), Interaction)

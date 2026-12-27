@@ -8,6 +8,7 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringOps.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringDescriptors.h"
+#include "Domains/Blueprint/Authoring/UeAgentBlueprintProposedGraphProvider.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringState.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -1051,6 +1052,52 @@ namespace UeAgentBlueprintAuthoring
 			return Document;
 		}
 
+		bool ProjectApply(FAssetApplyResult& OutResult, const FApplyWorkspaceResult& ApplyResult,
+			const UeAgentAuthoringAssetWorkspaceApply::FFailure& ApplyFailure, const FAssetApplyRequest& Request,
+			const FString& AssetKind, const FString& CanonicalUnitKey, bool bApplied, bool bPreflightOnly, bool bExisted)
+		{
+			OutResult.Status = TEXT("failed");
+			OutResult.UnitsChecked = ApplyResult.Preflight.UnitsChecked;
+			OutResult.MutationsApplied = ApplyResult.Execution.MutationsApplied;
+			OutResult.bRollbackAttempted = ApplyResult.Execution.bRollbackAttempted;
+			OutResult.bRollbackSucceeded = ApplyResult.Execution.bRollbackSucceeded;
+			if (!bApplied)
+			{
+				OutResult.Phase = ApplyFailure.Phase;
+				OutResult.Diagnostic = ApplyFailure.Diagnostic;
+				return false;
+			}
+
+			if (bPreflightOnly)
+			{
+				OutResult.Status = TEXT("checked");
+				OutResult.Phase = TEXT("preflight");
+				return true;
+			}
+			OutResult.Status = TEXT("applied");
+			OutResult.Phase = TEXT("complete");
+			const EOperation ResolvedOperation = Request.Operation == EOperation::Upsert
+				? (bExisted ? EOperation::Update : EOperation::Create)
+				: Request.Operation;
+			OutResult.ResolvedOperation = OperationToString(ResolvedOperation);
+			OutResult.AssetPath = Request.AssetPath;
+			OutResult.Asset = ResolvedOperation == EOperation::Remove
+				? nullptr
+				: LoadBlueprint(Request.AssetPath);
+			OutResult.ObjectPath = OutResult.Asset
+				? OutResult.Asset->GetPathName()
+				: UeAgentAuthoringAssetIdentity::ToObjectPath(Request.AssetPath);
+			OutResult.AssetKind = OutResult.Asset
+				? GetAssetKind(OutResult.Asset)
+				: AssetKind;
+			const TSharedPtr<FJsonObject>* ResultMetadata =
+				ApplyResult.UnitResultMetadata.Find(CanonicalUnitKey);
+			ReadMutationResultMetadata(
+				ResultMetadata ? *ResultMetadata : nullptr,
+				OutResult.Domain);
+			return true;
+		}
+
 		bool ExecuteAssetWorkspaceSource(
 			const UeAgentAuthoringWorkspaceLoader::FSourceRequest& Source,
 			const FString& ExpectedAssetPath,
@@ -1058,7 +1105,8 @@ namespace UeAgentBlueprintAuthoring
 			const FString& RequestId, bool bCompactValues = false,
 			TFunction<bool(FOperationFailure&)> FinalReadback = {},
 			const TSharedPtr<IDurablePackageStager>& PackageStager = nullptr, bool bPreflightOnly = false,
-			TFunction<void(UBlueprint&,const TMap<const UEdGraphNode*,FString>&)> Inspect = {})
+			TFunction<void(UBlueprint&,const TMap<const UEdGraphNode*,FString>&)> Inspect = {},
+			FPreparedCreate* Deferred = nullptr)
 		{
 			OutResult = FAssetApplyResult();
 			OutResult.Status = TEXT("failed");
@@ -1123,20 +1171,14 @@ namespace UeAgentBlueprintAuthoring
 			{
 				UeAgentAuthoringOperationApply::ERegistrationResult Registered;
 				UE::UAI::Contract::FDiagnostic RegistrationError;
-				auto LocalProvider=MakeApplyProvider(true);
-				if (bPreflightOnly && Inspect)
-				{
-					auto Lifecycle=MakeShared<FAssetLifecycle>();
-					Lifecycle->Inspect=MoveTemp(Inspect);
-					UeAgentAuthoringObjectApply::FOptions Options;
-					Options.bAllowDomainAuthorizedOwners=true;
-					Options.bCompactValues=true;
-					LocalProvider=MakeShared<FReflectionApplyProvider>(ApplyProviderId, Lifecycle, Options);
-				}
+				const auto LocalProvider = bPreflightOnly && Inspect
+					? MakeGraphInspectionProvider<FAssetLifecycle>(ApplyProviderId, true, MoveTemp(Inspect))
+					: MakeApplyProvider(true);
 				if (!LocalProviders.RegisterProvider(LocalProvider, Registered, RegistrationError))
 				{ OutResult.Phase = TEXT("preflight"); OutResult.Diagnostic = RegistrationError; return false; }
 				Providers = &LocalProviders;
 			}
+			UeAgentAuthoringAssetWorkspaceApply::FPreparedCommit Commit;
 			const bool bApplied = UeAgentAuthoringAssetWorkspaceApply::Execute(
 				WorkspaceContract,
 				LoadResult.Workspace,
@@ -1145,46 +1187,21 @@ namespace UeAgentBlueprintAuthoring
 				ReadBool(Input.ProviderExtension, TEXT("save"), false),
 				BackendOptions,
 				ApplyResult,
-				ApplyFailure);
-			OutResult.UnitsChecked = ApplyResult.Preflight.UnitsChecked;
-			OutResult.MutationsApplied = ApplyResult.Execution.MutationsApplied;
-			OutResult.bRollbackAttempted = ApplyResult.Execution.bRollbackAttempted;
-			OutResult.bRollbackSucceeded = ApplyResult.Execution.bRollbackSucceeded;
-			if (!bApplied)
+				ApplyFailure, Deferred ? &Commit : nullptr);
+			if (bApplied && Commit)
 			{
-				OutResult.Phase = ApplyFailure.Phase;
-				OutResult.Diagnostic = ApplyFailure.Diagnostic;
-				return false;
+				*Deferred = [Request, AssetKind, CanonicalUnitKey = Resolved.CanonicalUnitKey,
+					Publish = MoveTemp(Commit)](FAssetApplyResult& Result) mutable
+				{
+					FApplyWorkspaceResult Published;
+					UeAgentAuthoringAssetWorkspaceApply::FFailure Failure;
+					const bool bSaved = Publish(Published, Failure);
+					return ProjectApply(Result, Published, Failure, Request, AssetKind, CanonicalUnitKey,
+						bSaved, false, false);
+				};
 			}
-
-			if (bPreflightOnly)
-			{
-				OutResult.Status = TEXT("checked");
-				OutResult.Phase = TEXT("preflight");
-				return true;
-			}
-			OutResult.Status = TEXT("applied");
-			OutResult.Phase = TEXT("complete");
-			const EOperation ResolvedOperation = Request.Operation == EOperation::Upsert
-				? (bExisted ? EOperation::Update : EOperation::Create)
-				: Request.Operation;
-			OutResult.ResolvedOperation = OperationToString(ResolvedOperation);
-			OutResult.AssetPath = Request.AssetPath;
-			OutResult.Asset = ResolvedOperation == EOperation::Remove
-				? nullptr
-				: LoadBlueprint(Request.AssetPath);
-			OutResult.ObjectPath = OutResult.Asset
-				? OutResult.Asset->GetPathName()
-				: UeAgentAuthoringAssetIdentity::ToObjectPath(Request.AssetPath);
-			OutResult.AssetKind = OutResult.Asset
-				? GetAssetKind(OutResult.Asset)
-				: AssetKind;
-			const TSharedPtr<FJsonObject>* ResultMetadata =
-				ApplyResult.UnitResultMetadata.Find(Resolved.CanonicalUnitKey);
-			ReadMutationResultMetadata(
-				ResultMetadata ? *ResultMetadata : nullptr,
-				OutResult.Domain);
-			return true;
+			return ProjectApply(OutResult, ApplyResult, ApplyFailure, Request, AssetKind, Resolved.CanonicalUnitKey,
+				bApplied, bPreflightOnly, bExisted);
 		}
 	}
 
@@ -1208,6 +1225,23 @@ namespace UeAgentBlueprintAuthoring
 		Options.bAllowDomainAuthorizedOwners = true;
 		Options.bCompactValues = bCompactValues;
 		return MakeShared<FReflectionApplyProvider>(ApplyProviderId, Lifecycle, Options);
+	}
+
+	bool PrepareCreate(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult, FPreparedCreate& OutCommit)
+	{
+		OutCommit = nullptr;
+		FString Parent;
+		if (!Request.bPreflightOnly || Request.Operation != UeAgentApplyInputContract::EOperation::Create
+			|| Request.InspectProposed || !Request.ProviderExtension
+			|| !Request.ProviderExtension->TryGetStringField(TEXT("parent_class"), Parent)
+			|| !Parent.StartsWith(TEXT("/Script/")))
+			return ApplyAsset(Request, OutResult);
+
+		return ExecuteAssetWorkspaceSource(
+			UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
+				MakeApplyDocument(Request), TEXT("inline://blueprint-asset-apply")),
+			Request.AssetPath, OutResult, {}, Request.bCompactValues, Request.FinalReadback,
+			Request.PackageStager, true, {}, &OutCommit);
 	}
 
 	bool ApplyAsset(const FAssetApplyRequest& Request, FAssetApplyResult& OutResult, const FString& RequestId)

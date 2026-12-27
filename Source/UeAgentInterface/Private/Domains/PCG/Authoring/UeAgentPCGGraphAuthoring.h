@@ -10,6 +10,7 @@
 class FJsonObject;
 class UPCGGraph;
 class UPCGNode;
+class UPCGPin;
 
 namespace UE::UAI::HjsonWorkspace { class FResolvedSemanticWorkspace; struct FGraphAuthoringConnectionContext; }
 
@@ -31,6 +32,8 @@ namespace UeAgentPCGAuthoring
 		const FString& FromPin,
 		const FString& ToNode,
 		const FString& ToPin);
+	UPCGNode* PreviewCandidateNode(UPCGGraph& ScratchGraph, const TSharedPtr<FJsonObject>& Candidate, UE::UAI::Contract::FDiagnostic& Error, const FString& NodeKey);
+	TSharedRef<FJsonObject> BuildPinState(const UPCGPin& Pin);
 	TSharedRef<FJsonObject> BuildNodeState(UPCGGraph& Graph, UPCGNode& Node);
 	UEAGENTINTERFACE_API bool BuildGraphDocument(
 		UPCGGraph& Graph,

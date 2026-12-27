@@ -396,16 +396,37 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					// A preceding root edit can change the inline class. Only rebind
 					// aliases proven by the captured schema; leave new native rows for
 					// ObjectApply to validate against that actual class.
+					TSharedPtr<FJsonObject> WithTypes;
 					for (const auto& Category : Value->AsObject()->Values)
 					{
 						const FString& CategoryName = UaiJson::Name(Category.Key);
 						if (!Category.Value || Category.Value->Type != EJson::Object) return FailProjection(TEXT("A reflected property category must be an object."));
+						TSharedPtr<FJsonObject> TypedCategory;
 						for (const auto& Field : Category.Value->AsObject()->Values)
 						{
 							const FString& FieldName = UaiJson::Name(Field.Key);
-							FString Type;
-							if (!Field.Value || Field.Value->Type != EJson::Object || !Field.Value->AsObject()->TryGetStringField(TEXT("type"), Type)) return FailProjection(TEXT("A reflected property row must declare its type."));
 							const int32 Index = Schema.IndexOfByPredicate([&](const FReadablePropertySchema& Row) { return Row.Category == CategoryName && Row.Name == FieldName; });
+							if (!Field.Value || Field.Value->Type != EJson::Object)
+								return FailProjection(FString::Printf(TEXT("%s.%s must be a property row."), *CategoryName, *FieldName));
+							// Value-only edits use the captured type, just like ordinary
+							// property edits. Keep authored rows and templates immutable.
+							const auto& Row = Field.Value->AsObject();
+							if (!Row->HasField(TEXT("type")) && Index != INDEX_NONE)
+							{
+								if (!WithTypes) WithTypes = MakeShared<FJsonObject>(*Value->AsObject());
+								if (!TypedCategory)
+								{
+									TypedCategory = MakeShared<FJsonObject>(*Category.Value->AsObject());
+									WithTypes->SetObjectField(CategoryName, TypedCategory);
+								}
+								auto Typed = MakeShared<FJsonObject>(*Row);
+								Typed->SetStringField(TEXT("type"), Schema[Index].Type);
+								TypedCategory->SetObjectField(FieldName, Typed);
+								continue;
+							}
+							FString Type;
+							if (!Row->TryGetStringField(TEXT("type"), Type))
+								return FailProjection(FString::Printf(TEXT("Supply the declared type for %s.%s from the selected class."), *CategoryName, *FieldName));
 							if (Index == INDEX_NONE)
 							{
 								Schema.Add({FieldName, CategoryName, Type}); Units.Add(nullptr); Definitions.Add(nullptr);
@@ -421,7 +442,8 @@ bool IsCompositionDependencyPathField(const FString& Key)
 					
 					TArray<FResolvedReadableProperty> Rows;
 					FUeAgentStateSemanticError RowError;
-					if (!CanonicalJson::TryFromJsonValue(Value, Resources, Canonical, OutError)) return nullptr;
+					const TSharedPtr<FJsonValue> Input = WithTypes ? MakeShared<FJsonValueObject>(WithTypes) : Value;
+					if (!CanonicalJson::TryFromJsonValue(Input, Resources, Canonical, OutError)) return nullptr;
                     if (!TryReadReadablePropertyRows(*Canonical, Schema, Rows, RowError))
                     { OutError = MoveTemp(RowError); return nullptr; }
 					const auto Categories = MakeShared<FJsonObject>();

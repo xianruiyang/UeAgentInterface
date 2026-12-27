@@ -31,16 +31,22 @@ namespace UE::UAI::HjsonWorkspace
 				auto& Assets=FAssetToolsModule::GetModule().Get();
 				if (!Assets.AllPassWritableFolderFilter({Folder}))
 				{ Issue={TEXT("folder_read_only"),TEXT("The native content browser does not allow creation in this folder.")}; return false; }
-				TMap<FString,TArray<UFactory*>> Names;
+				TMap<FString,TArray<TPair<UFactory*,FText>>> Names;
 				for (UFactory* Factory : FScopedDraftFactories::Enumerate(Assets))
 					if (Factory && Factory->CanCreateNew() && Factory->ShouldShowInNewMenu() && Factory->GetSupportedClass())
-						Names.FindOrAdd(Factory->GetDisplayName().ToString()).AddUnique(Factory);
+					{
+						const FText Display=Factory->GetDisplayName();
+						auto& Group=Names.FindOrAdd(Display.ToString());
+						if (!Group.ContainsByPredicate([Factory](const auto& Item){ return Item.Key==Factory; }))
+							Group.Emplace(Factory,Display);
+					}
 				TArray<FString> Labels; Names.GetKeys(Labels); Labels.Sort();
 				for (const auto& Label : Labels)
 				{
 					const auto& Factories=Names.FindChecked(Label);
-					for (const auto* Factory : Factories)
+					for (const auto& Entry : Factories)
 					{
+						const auto* Factory=Entry.Key;
 						auto Item=MakeShared<FJsonObject>(),Create=MakeShared<FJsonObject>();
 						Create->SetStringField(TEXT("type"),Label);
 						if (Factories.Num()>1)
@@ -51,6 +57,10 @@ namespace UE::UAI::HjsonWorkspace
 						}
 						Item->SetObjectField(TEXT("create"),Create);
 						Item->SetStringField(TEXT("_kind"),Factory->GetSupportedClass()->GetName());
+						Item->SetStringField(TEXT("_class_path"),Factory->GetSupportedClass()->GetPathName());
+						const FString SourceLabel=Entry.Value.BuildSourceString();
+						if (!SourceLabel.IsEmpty() && SourceLabel!=Label)
+							Item->SetStringField(TEXT("_source_label"),SourceLabel);
 						Item->SetStringField(TEXT("_factory"),Factory->GetClass()->GetPathName());
 						Choices.Add(Item);
 					}

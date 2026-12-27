@@ -9,6 +9,7 @@
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDocumentDraft.h"
 #include "TextureGraph.h"
+#include "Misc/PackageName.h"
 #include "UObject/Package.h"
 
 namespace UE::UAI::DomainAdapters::TextureGraph
@@ -261,19 +262,31 @@ bool FTextureDraft::Plan(UObject& Asset,const FTarget& Target,const TSharedRef<F
 			if (!Node->TryGetStringField(TEXT("type"),ExpressionType)) return Fail(Issue,TEXT("Choose a native expression type."));
 			TArray<FString> Matches;
 			for (const auto& Candidate : Candidates)
-				if (ExpressionType==Candidate.Key || ExpressionType==Candidate.Value) Matches.Add(Candidate.Value);
+				if (ExpressionType==Candidate.Key || ExpressionType==Candidate.Value) Matches.AddUnique(Candidate.Value);
+			// Native readback uses the short object name. Match it only within the
+			// graph's available expressions, and never pick an ambiguous class.
+			if (Matches.IsEmpty())
+				for (const auto& Candidate : Candidates)
+					if (ExpressionType==FPackageName::ObjectPathToObjectName(Candidate.Value)) Matches.AddUnique(Candidate.Value);
 			if (Matches.Num()!=1) return Fail(Issue,TEXT("The expression type must resolve to one available native class."));
 			ClassPath=Matches[0];
 		}
 		Mutation->SetStringField(TEXT("expression_class_ref"),ClassPath);
 		Nodes.Add(Mutation);
 		if (Removed) continue;
+		// A copied row can carry immutable pin declarations. Use an existing
+		// expression of exactly this class only to check metadata, never its values.
+		FObject Interface = Old;
+		if (!Interface && (Node->HasField(TEXT("outputs")) || Node->HasField(TEXT("inputs"))))
+			if (const FString* Source = Before.Classes.FindKey(ClassPath)) Interface = Child(Current,*Source);
 		for (const auto& Field : Node->Values)
 		{
 			if (Field.Key==TEXT("inputs") || Field.Key==TEXT("settings") || (!Old && Field.Key==TEXT("type"))) continue;
+			if (Interface && Field.Key==TEXT("outputs") && Same(Interface->TryGetField(Field.Key),Field.Value)) continue;
 			if (!Old || !Same(Old->TryGetField(Field.Key),Field.Value)) return Fail(Issue,TEXT("The expression type and output pin declarations are read-only on an existing node."));
 		}
 		auto Settings=Child(Node,TEXT("settings")), PriorSettings=Child(Old,TEXT("settings"));
+		if (!Settings && Node->HasField(TEXT("settings"))) return Fail(Issue,TEXT("Group texture settings by name and supply each value."));
 		TArray<FValue> Properties;
 		if (Settings) for (const auto& Field : Settings->Values)
 		{
@@ -288,15 +301,17 @@ bool FTextureDraft::Plan(UObject& Asset,const FTarget& Target,const TSharedRef<F
 		}
 		if (!Properties.IsEmpty()) Mutation->SetArrayField(TEXT("properties"),Properties);
 		auto Inputs=Child(Node,TEXT("inputs")), PriorInputs=Child(Old,TEXT("inputs"));
+		if (!Inputs && Node->HasField(TEXT("inputs"))) return Fail(Issue,TEXT("Group texture inputs by their pin names."));
 		if (!Inputs) continue;
 		for (const auto& Field : Inputs->Values)
 		{
 			const FString& FieldName = UaiJson::Name(Field.Key);
 			auto Pin=Child(Inputs,FieldName), Prior=Child(PriorInputs,FieldName);
 			if (!Pin) return Fail(Issue,TEXT("Each input must be an object."));
+			const auto Declaration = Old ? Prior : Child(Child(Interface,TEXT("inputs")),FieldName);
 			for (const auto& Attr : Pin->Values)
 				if (Attr.Key!=TEXT("value") && Attr.Key!=TEXT("alias") && Attr.Key!=TEXT("from") &&
-					(!Prior || !Same(Prior->TryGetField(Attr.Key),Attr.Value))) return Fail(Issue,TEXT("Edit the input value, alias, or source connection."));
+					(!Declaration || !Same(Declaration->TryGetField(Attr.Key),Attr.Value))) return Fail(Issue,TEXT("Edit the input value, alias, or source connection."));
 			auto OldFrom=Child(Prior,TEXT("from")), From=Child(Pin,TEXT("from"));
 			if (!Same(Prior ? Prior->TryGetField(TEXT("from")) : nullptr, Pin->TryGetField(TEXT("from"))))
 			{

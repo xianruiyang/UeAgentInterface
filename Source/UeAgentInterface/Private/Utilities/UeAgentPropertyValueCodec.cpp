@@ -3413,8 +3413,16 @@ bool DecodeEnumValue(const UEnum* Enum, const TSharedPtr<FJsonValue>& Value, int
       if (!OnlyFields(Object, {TEXT("selected")}, TEXT("unexpected_enum_fields"), OutError)) return false;
     }
     if (!UeAgentAuthoringTypeDescriptors::TryResolveEnumValueName(Enum, Selected, OutRaw))
-      return ValueFailure(OutError, TEXT("unknown_enum_value"), TEXT("The selected value is not a member of the enum."),
+    {
+      FString Reason = TEXT("The selected value is not a member of the enum.");
+      const auto Names = UeAgentAuthoringTypeDescriptors::ReadEnumCandidateNames(Enum, nullptr);
+      if (!Names.IsEmpty() && Names.Num() <= 12)
+        Reason += TEXT(" Choices: ") + FString::Join(Names, TEXT(", "));
+      else if (!Names.IsEmpty())
+        Reason += TEXT(" Query rules for this field to list its choices.");
+      return ValueFailure(OutError, TEXT("unknown_enum_value"), Reason,
           MakeShared<FJsonValueString>(Selected), Enum->GetPathName(), Value->Type == EJson::Object ? TEXT("/selected") : FString());
+    }
   return true;
 }
 

@@ -11,6 +11,8 @@
 class FJsonValue;
 class FJsonObject;
 class UObject;
+class UPackage;
+class UNiagaraNodeFunctionCall;
 
 namespace UeAgentAuthoringOperationApply
 {
@@ -92,6 +94,10 @@ namespace UeAgentNiagaraAuthoring
 		}
 	};
 
+	/** Project one draft module on a private graph using the same stack parser and native mutation as apply. */
+	bool PreviewNewModule(UObject& Source, UPackage& Package, const FString& AssetPath,
+		const TSharedPtr<FJsonObject>& Stages, UObject*& Preview,
+		UNiagaraNodeFunctionCall*& Node, UE::UAI::Contract::FDiagnostic& OutError);
 	UEAGENTINTERFACE_API bool RegisterAssetApplyContracts(UE::UAI::Contract::FDiagnostic& OutError);
 	UEAGENTINTERFACE_API FString GetApplyFailureMessage(const FAssetApplyResult& Result);
 	UEAGENTINTERFACE_API TSharedRef<UeAgentAuthoringOperationApply::IApplyProvider> MakeAssetApplyProvider(bool bCompactValues = false);

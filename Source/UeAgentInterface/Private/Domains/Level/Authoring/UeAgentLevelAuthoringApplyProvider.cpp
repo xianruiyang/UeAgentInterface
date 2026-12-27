@@ -432,7 +432,11 @@ bool ParseAttachmentExtension(const TSharedPtr<const FJsonObject> &Extension,
     }
     OutPatch.SocketName = Value;
   }
-  if (!OutPatch.ParentComponent.IsSet() || !OutPatch.SocketName.IsSet()) {
+  // A transform-only edit keeps the attachment established by the actor's
+  // constructor or by an earlier edit. Reparenting still needs a complete pair.
+  const bool bTransformOnly = Attachment->HasField(TEXT("transform")) &&
+      !OutPatch.ParentComponent.IsSet() && !OutPatch.SocketName.IsSet();
+  if (!bTransformOnly && (!OutPatch.ParentComponent.IsSet() || !OutPatch.SocketName.IsSet())) {
     const TCHAR* Missing = !OutPatch.ParentComponent.IsSet() ? TEXT("parent_component") : TEXT("socket_name");
     OutError = LevelFailure(TEXT("level_component_attachment_patch_incomplete"),
         FString::Printf(TEXT("Component attachment requires '%s'; specify an empty string to detach or use no socket."), Missing),
@@ -651,7 +655,7 @@ bool ApplyComponentAttachment(UActorComponent &Component, AActor &Owner,
   const FName Socket = Patch.SocketName.IsSet()
                            ? FName(*Patch.SocketName.GetValue())
                            : Scene->GetAttachSocketName();
-  if (Parent) {
+  if (Parent && (Patch.ParentComponent.IsSet() || Patch.SocketName.IsSet())) {
     if (!Scene->AttachToComponent(
             Parent, FAttachmentTransformRules::KeepRelativeTransform, Socket)) {
       OutError = LevelFailure(TEXT("level_component_attach_failed"),
@@ -2350,10 +2354,16 @@ private:
       // A later component edit may reuse this actor's native root. The root's
       // starting transform must include the actor placement, even if that edit
       // only sets a property and supplies no component attachment transform.
-      if (Operation == EOperation::Create || Operation == EOperation::Clone)
-        ApplyActorExtension(*Proposed, {}, {}, Transform);
+      const bool bPlaceOwner = Operation == EOperation::Create || Operation == EOperation::Clone;
+      const FTransformPatch* PendingPlacement = nullptr;
+      if (bPlaceOwner && Transform.IsSet()) {
+        if (Proposed->GetRootComponent())
+          ApplyActorExtension(*Proposed, {}, {}, Transform);
+        else
+          PendingPlacement = &Transform.GetValue();
+      }
       ApplyActorTags(*Proposed, Tags);
-      ScratchWorld->RegisterPreparedActor(Identity.CanonicalKey, *Proposed);
+      ScratchWorld->RegisterPreparedActor(Identity.CanonicalKey, *Proposed, PendingPlacement);
     }
     if (!ParseActorAttachmentExtension(Request.Input->ProviderExtension,
                                        Attachment, Error)) {
@@ -3121,24 +3131,8 @@ bool BuildDependenciesAndValidate(
           OperationInputs.FindChecked((*OwnerUnit)->CanonicalUnitKey);
       const FString OwnerClassPath =
           ReadString(OwnerInput.Target, TEXT("actor_class"));
-      UClass *OwnerClass = OwnerClassPath.IsEmpty()
-                               ? nullptr
-                               : StaticLoadClass(AActor::StaticClass(), nullptr,
-                                                 *OwnerClassPath);
-      AActor *OwnerDefault =
-          OwnerClass ? OwnerClass->GetDefaultObject<AActor>() : nullptr;
-      if (OwnerDefault) {
-        TArray<UObject *> DefaultSubobjects;
-        OwnerDefault->GetDefaultSubobjects(DefaultSubobjects);
-        bNativeDefaultParent = DefaultSubobjects.ContainsByPredicate(
-            [&ParentName](const UObject *Candidate) {
-              const UActorComponent *Component =
-                  Cast<UActorComponent>(Candidate);
-              return Component && Component->GetName().Equals(
-                                      ParentName,
-                                      ESearchCase::CaseSensitive);
-            });
-      }
+      bNativeDefaultParent = UeAgentLevelAuthoring::FindActorDefaultComponent(
+          OwnerClassPath, ParentName) != nullptr;
     }
     if (!ParentUnit && !ExistingParent && !bNativeDefaultParent) {
       FAuthorabilityResult Authorability;

@@ -1338,6 +1338,9 @@ bool FOperationTransactionBackend::BuildDurableArtifactInventory(
   // are deliberately outside this scope.
   for (int32 Index = 0; Index < DurablePackagePlans.Num(); ++Index) {
     const auto Parent = DurablePackagePlans[Index];
+    // A create/clone can have only a scratch proposal at capture time. The
+    // durable destination is the live owner and is not its own owned package.
+    CapturePackageDirtyState(Parent.Package.Get());
     TArray<UPackage*> Owned;
     if (Parent.CollectOwnedPackages) {
       // Flags have an actual after-mutation consumer below. This metadata
@@ -1728,6 +1731,16 @@ bool ApplyWorkspace(
   }
 
   if (BackendOptions.bPreflightOnly) return true;
+  return ExecutePreparedWorkspace(WorkspaceContract, Workspace, Graph,
+                                  ExecutionOptions, BackendOptions, OutResult);
+}
+
+bool ExecutePreparedWorkspace(
+    const UeAgentApplyWorkspaceContract::FContract &WorkspaceContract,
+    const UeAgentAuthoringWorkspaceRouter::FWorkspace &Workspace,
+    const UeAgentAuthoringWorkspaceDependencyGraph::FDependencyGraph &Graph,
+    const UeAgentAuthoringWorkspaceTransaction::FExecutionOptions &ExecutionOptions,
+    const FBackendOptions &BackendOptions, FApplyWorkspaceResult &OutResult) {
   FOperationTransactionBackend Backend(BackendOptions);
   const bool bApplied = UeAgentAuthoringWorkspaceTransaction::ExecuteAtomic(
       WorkspaceContract, Workspace, Graph, OutResult.Preflight, Backend,

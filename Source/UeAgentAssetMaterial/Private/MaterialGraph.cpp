@@ -21,13 +21,35 @@ FString PinAlias(const FString& Node,const FString& Name,int32 Occurrence,bool b
 		HjsonWorkspace::TryParseGraphAuthoringEndpoint(End,NodeAlias,Pin,Error);
 	return Pin;
 }
-FString NameFor(UMaterialExpression& Expression)
+}
+FObject SourceEndpoint(const FValue& From)
+{
+	// A material input has exactly one source. Accept the shared graph
+	// writer's one-link list without changing the native readback shape.
+	if (!From) return {};
+	if (From->Type==EJson::Object) return From->AsObject();
+	if (From->Type!=EJson::Array) return {};
+	const auto& Links=From->AsArray();
+	return Links.Num()==1 && Links[0] && Links[0]->Type==EJson::Object ? Links[0]->AsObject() : FObject{};
+}
+FString ExpressionName(UMaterialExpression& Expression)
 {
 	if (auto* Call=Cast<UMaterialExpressionMaterialFunctionCall>(&Expression);Call && Call->MaterialFunction)
 		return Call->MaterialFunction->GetName();
 	FString Name=Expression.GetClass()->GetName();
 	Name.RemoveFromStart(TEXT("MaterialExpression"));return Name;
 }
+void CapturePins(UMaterialExpression& Expression,const FString& Alias,FJsonObject& Node)
+{
+	auto Interface=BuildExpressionPinInterface(Expression);
+	auto Inputs=MakeShared<FJsonObject>();TArray<FValue> Outputs;
+	for (const auto& Port:Interface->GetArrayField(TEXT("pins")))
+	{
+		auto P=Port->AsObject();const bool In=Field(*P,TEXT("direction"))==TEXT("input");
+		const FString Pin=PinAlias(Alias,Field(*P,TEXT("name")),P->GetIntegerField(TEXT("occurrence")),In);
+		if (In) Inputs->SetObjectField(Pin,MakeShared<FJsonObject>()); else Outputs.Add(MakeShared<FJsonValueString>(Pin));
+	}
+	Node.SetObjectField(TEXT("inputs"),Inputs);Node.SetArrayField(TEXT("outputs"),MoveTemp(Outputs));
 }
 bool FGraph::Capture(UObject& Owner,const FTarget& Target,bool bProperties,FIssue& Issue)
 {
@@ -51,26 +73,18 @@ bool FGraph::Capture(UObject& Owner,const FTarget& Target,bool bProperties,FIssu
 		FString Alias;
 		if (Previous) for (const auto& Pair:Previous->Values)
 			if (Pair.Value->Type==EJson::String && Pair.Value->AsString()==Id) {Alias=UaiJson::Name(Pair.Key);break;}
-		const FString Base=NameFor(*E);
+		const FString Base=ExpressionName(*E);
 		if (Alias.IsEmpty()) {Alias=Base;for (int32 N=2;Nodes->HasField(Alias) || (Previous && Previous->HasField(Alias)) || Alias==TEXT("Material");++N) Alias=Base+TEXT("#")+FString::FromInt(N);}
 		Ids->SetStringField(Alias,Id); Aliases.Add(Id,Alias); Expressions.Add(Alias,E);
 		auto& Binding=Context.ExpressionsByAlias.Add(Alias);
 		Binding.Guid=Guid;Binding.ClassPath=E->GetClass()->GetPathName();Binding.FunctionPath=Field(*Row,TEXT("material_function_path"));
-		auto Node=MakeShared<FJsonObject>(),Inputs=MakeShared<FJsonObject>();
+		auto Node=MakeShared<FJsonObject>();
 		Node->SetStringField(TEXT("class"),Binding.ClassPath);
 		if (!Binding.FunctionPath.IsEmpty()) Node->SetStringField(TEXT("function"),Binding.FunctionPath);
 		Node->SetNumberField(TEXT("x"),E->MaterialExpressionEditorX); Node->SetNumberField(TEXT("y"),E->MaterialExpressionEditorY);
 		for (const TCHAR* Extra:{TEXT("custom_inputs"),TEXT("layer_stack")})
 			if (auto Item=Row->TryGetField(Extra)) Node->SetField(Extra,Item);
-		auto Interface=BuildExpressionPinInterface(*E);
-		TArray<FValue> Outputs;
-		for (const auto& Port:Interface->GetArrayField(TEXT("pins")))
-		{
-			auto P=Port->AsObject();const bool In=Field(*P,TEXT("direction"))==TEXT("input");
-			const FString Pin=PinAlias(Alias,Field(*P,TEXT("name")),P->GetIntegerField(TEXT("occurrence")),In);
-			if (In) Inputs->SetObjectField(Pin,MakeShared<FJsonObject>()); else Outputs.Add(MakeShared<FJsonValueString>(Pin));
-		}
-		Node->SetObjectField(TEXT("inputs"),Inputs);Node->SetArrayField(TEXT("outputs"),MoveTemp(Outputs));
+		CapturePins(*E,Alias,*Node);
 		if (bProperties) {FObject Properties;if (!CaptureFields(*E,Properties,Issue)) return false;Node->SetObjectField(TEXT("properties"),Properties);}
 		Nodes->SetObjectField(Alias,Node);
 	}
@@ -103,7 +117,7 @@ bool FGraph::Capture(UObject& Owner,const FTarget& Target,bool bProperties,FIssu
 	return true;
 }
 
-bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Issue)
+bool FGraph::Prepare(UObject& Owner,const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Issue)
 {
 	auto Source=Doc->GetObjectField(TEXT("nodes"));
 	auto Specs=MakeShared<FJsonObject>();
@@ -132,18 +146,12 @@ bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Iss
 			bool Remove=false;
 			if (Found && Row->TryGetBoolField(TEXT("$delete"),Remove) && Remove && K[1]!=TEXT("Material"))
 			{Specs->RemoveField(K[1]);Source->RemoveField(K[1]);continue;}
-			if (Found || !Row->HasField(TEXT("candidate"))) return Fail(Issue,TEXT("candidate_required"),TEXT("Choose a native expression or function from the action menu."));
-			if (!AssetEdit::NormalizeCandidateChoice(Row,Issue)) return false;
-			auto Spec=MakeShared<FJsonObject>();auto Model=MakeShared<FJsonObject>();
+			if (Found) return Fail(Issue,TEXT("candidate_required"),TEXT("Edit the existing node in place or use a new key to add a node."));
+			FObject Spec=MakeShared<FJsonObject>(),Model=MakeShared<FJsonObject>();
+			if (!PrepareNewNode(Owner,*this,Edit,Spec,Model,Issue)) return false;
 			const FString Id=FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
 			Spec->SetStringField(TEXT("id"),Id);
 			Ids->SetStringField(K[1],Id);
-			for (const auto& F:Row->Values)
-			{
-				if (F.Key==TEXT("inputs")) Model->SetField(F.Key,F.Value);
-				else if (F.Key==TEXT("candidate") || F.Key==TEXT("x") || F.Key==TEXT("y") || F.Key==TEXT("custom_inputs") || F.Key==TEXT("layer_stack")) Spec->SetField(F.Key,F.Value);
-				else return Fail(Issue,TEXT("invalid_expression_field"),TEXT("Use the native expression template and its input connections."));
-			}
 			Specs->SetObjectField(K[1],Spec);Source->SetObjectField(K[1],Model);
 			continue;
 		}
@@ -154,6 +162,10 @@ bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Iss
 			FValue Stack=Spec->TryGetField(K[2]);
 			if (!ProjectLayerEdit(Edit,3,Stack,Issue)) return false;
 			Spec->SetField(K[2],Stack);
+		}
+		else if (K.Num()==3 && K[2]==TEXT("position"))
+		{
+			if (!ProjectNodePosition(Edit.Desired,*Spec,Issue)) return false;
 		}
 		else if (K.Num()==3 && (K[2]==TEXT("x") || K[2]==TEXT("y") || K[2]==TEXT("custom_inputs")))
 			Spec->SetField(K[2],Edit.Desired);
@@ -197,16 +209,28 @@ bool FGraph::Prepare(const TArray<FDocumentEdit>& Edits,FObject& Out,FIssue& Iss
 		for (const auto& Input:(*Inputs)->Values)
 		{
 			const FString& InputName = UaiJson::Name(Input.Key);
-			const FObject* End=nullptr;
-			if (Input.Value->Type!=EJson::Object) return Fail(Issue,TEXT("invalid_input"),TEXT("Describe an input with a from endpoint."));
+			auto InputError=[&](const TCHAR* Code,const TCHAR* Message,const TCHAR* FieldName=nullptr)
+			{
+				Issue.File=Graph;
+				Issue.Key={TEXT("nodes"),ItemName,TEXT("inputs"),InputName,TEXT("from")};
+				if (FieldName) Issue.Key.Add(FieldName);
+				return Fail(Issue,Code,Message);
+			};
+			if (Input.Value->Type!=EJson::Object) return InputError(TEXT("invalid_input"),TEXT("Use {from: {node: source, pin: output}}."));
 			auto Value=Input.Value->AsObject()->TryGetField(TEXT("from"));if (!Value || Value->IsNull()) continue;
-			if (!Input.Value->AsObject()->TryGetObjectField(TEXT("from"),End)) return Fail(Issue,TEXT("invalid_endpoint"),TEXT("Use a source node and its output pin."));
-			const auto From=Field(**End,TEXT("node")),Pin=Field(**End,TEXT("pin"));
-			if (!Specs->HasField(From)) return Fail(Issue,TEXT("source_node_missing"),TEXT("A connection still references a removed or unknown expression."));
+			auto End=SourceEndpoint(Value);
+			if (!End) return InputError(TEXT("invalid_endpoint"),TEXT("Connect exactly one {node, pin} or set from to null to disconnect."));
+			const auto From=Field(*End,TEXT("node")),Pin=Field(*End,TEXT("pin"));
+			if (From.IsEmpty()) return InputError(TEXT("invalid_endpoint"),TEXT("Set node to the source key in {node, pin}."),TEXT("node"));
+			if (Pin.IsEmpty()) return InputError(TEXT("invalid_endpoint"),TEXT("Set pin to the source output name in {node, pin}."),TEXT("pin"));
+			if (!Specs->HasField(From)) return InputError(TEXT("source_node_missing"),TEXT("A connection still references a removed or unknown expression."),TEXT("node"));
 			auto Edge=MakeShared<FJsonObject>();
 			Edge->SetStringField(TEXT("from"),From+TEXT(".")+Pin);Edge->SetStringField(TEXT("to"),ItemName+TEXT(".")+InputName);
 			Edges.Add(MakeShared<FJsonValueObject>(Edge));
-			if (Context.ExpressionsByAlias.Contains(From) && !ChangedInputs.FindRef(ItemName).Contains(InputName))
+			// A new expression may be fed by an existing expression. That wire
+			// never existed and must still be applied and verified.
+			if (Expressions.Contains(From) && (ItemName==TEXT("Material") || Expressions.Contains(ItemName)) &&
+				!ChangedInputs.FindRef(ItemName).Contains(InputName))
 				Connections->RecordUnchanged(From,Pin,ItemName,InputName);
 		}
 	}

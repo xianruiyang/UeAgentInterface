@@ -1,4 +1,5 @@
 #include "AssetEditSearch.h"
+#include "UeAgentEditDiscovery.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 
@@ -146,6 +147,18 @@ void ShortenRow(const FObject& Row)
 	}
 }
 
+bool MatchesSearchKind(const FJsonObject& Row, const FString& Kind)
+{
+	if (Kind.IsEmpty() || Kind.Equals(String(Row,TEXT("_kind")),ESearchCase::IgnoreCase)) return true;
+	const FObject* Create=nullptr;
+	// Only content-browser factories have these additional identities. A
+	// document's member kind must not accidentally match a property label.
+	return Row.TryGetObjectField(TEXT("create"),Create) &&
+		(Kind.Equals(String(**Create,TEXT("type")),ESearchCase::IgnoreCase) ||
+		 Kind.Equals(String(Row,TEXT("_source_label")),ESearchCase::IgnoreCase) ||
+		 Kind.Equals(String(Row,TEXT("_class_path")),ESearchCase::IgnoreCase));
+}
+
 // A zero-length page is not a verdict on the asset. Use only evidence already
 // collected by this query. Do not retry it, walk extra edges or loosen a filter.
 static void DescribeEmpty(FJsonObject& Result, const FJsonObject& Request, const FItems& Raw,
@@ -154,7 +167,8 @@ static void DescribeEmpty(FJsonObject& Result, const FJsonObject& Request, const
 	auto Miss=MakeShared<FJsonObject>();
 	const FItems* Missing=nullptr;
 	const FObject* At=nullptr;
-	const bool bSelected=Request.TryGetObjectField(TEXT("at"),At) && (*At)->HasField(TEXT("file"));
+	const bool bSelected=Request.TryGetObjectField(TEXT("at"),At) &&
+		((*At)->HasField(TEXT("file")) || (*At)->HasField(TEXT("key")));
 	if (Result.TryGetArrayField(TEXT("unexamined"),Missing) && !Missing->IsEmpty())
 		Miss->SetStringField(TEXT("reason"),TEXT("unexamined"));
 	else if (Result.HasField(TEXT("pending")))
@@ -175,7 +189,7 @@ static void DescribeEmpty(FJsonObject& Result, const FJsonObject& Request, const
 			const auto Row=V->AsObject();
 			const auto Label=String(*Row,TEXT("_kind"));
 			if (!Label.IsEmpty() && Kinds.Num()<6) Kinds.AddUnique(Label);
-			if (!Kind.IsEmpty() && !Label.Equals(Kind,ESearchCase::IgnoreCase)) continue;
+			if (!MatchesSearchKind(*Row,Kind)) continue;
 			bKindMatches=true;
 			const FString Group=String(*Row,TEXT("_category"));
 			bHasCategory |= !Group.IsEmpty();
@@ -202,6 +216,102 @@ static void DescribeEmpty(FJsonObject& Result, const FJsonObject& Request, const
 	Result.SetObjectField(TEXT("miss"),MoveTemp(Miss));
 }
 
+// A template's map key identifies the future instance. Only the public
+// candidate label identifies the action, including when that key got a suffix.
+static FString CandidateLabel(const FJsonObject& Item)
+{
+	FString Label=String(Item,TEXT("name"));
+	const FObject* Entry=nullptr;
+	if (!Label.IsEmpty() || !Item.TryGetObjectField(TEXT("entry"),Entry) || (*Entry)->Values.Num()!=1)
+		return Label;
+	for (const auto& Pair:(*Entry)->Values)
+	{
+		const FObject* Body=nullptr;
+		if (!Pair.Value || !Pair.Value->TryGetObject(Body)) break;
+		const FObject* Candidate=nullptr;
+		if ((*Body)->TryGetObjectField(TEXT("candidate"),Candidate))
+			return String(**Candidate,TEXT("name"));
+		return String(**Body,TEXT("candidate_name"));
+	}
+	return {};
+}
+
+TSharedPtr<FJsonObject> ResolveCandidateNames(const FJsonObject& Request,
+	TFunctionRef<TSharedPtr<FJsonObject>(const FJsonObject&)> Lookup)
+{
+	const auto& Names=Request.GetArrayField(TEXT("_candidate_names"));
+	FJsonObject Single(Request);
+	Single.RemoveField(TEXT("_candidate_names"));
+	FItems Rows;
+	for (const FValue& Spec:Names)
+	{
+		const FObject Choice=Spec->Type==EJson::Object ? Spec->AsObject() : FObject{};
+		const FString Name=Choice ? String(*Choice,TEXT("name")) : Spec->AsString();
+		Single.SetStringField(TEXT("text"),Name);
+		Single.RemoveField(TEXT("select"));
+		if (Choice && Choice->HasField(TEXT("select"))) Single.SetField(TEXT("select"),Choice->TryGetField(TEXT("select")));
+		const FObject Response=Lookup(Single);
+		const FItems* Hits=nullptr;
+		// Context/source errors are still command errors. An unresolved name
+		// belongs to its own row and must not hide other usable choices.
+		if (!Response || !Response->TryGetArrayField(TEXT("items"),Hits)) return Response;
+		FObject Row=MakeShared<FJsonObject>();
+		// Only a complete result can establish that a name is unique. Retain
+		// every exact homonym, never choose the first ranked fuzzy match.
+		FItems Exact;
+		const bool Complete = !Response->HasField(TEXT("next_page")) && !Response->HasField(TEXT("unexamined"))
+			&& !Response->HasField(TEXT("pending"));
+		if (Complete && Hits->Num()>1)
+		{
+			FString Query=Name;
+			Query.RemoveSpacesInline();
+			FItems Compact;
+			for (const auto& Hit : *Hits)
+			{
+				FString Label=CandidateLabel(*Hit->AsObject());
+				if (Label.Equals(Name,ESearchCase::IgnoreCase)) Exact.Add(Hit);
+				else if (!Label.IsEmpty() && !Query.IsEmpty())
+				{
+					Label.RemoveSpacesInline();
+					if (Label.Equals(Query,ESearchCase::IgnoreCase)) Compact.Add(Hit);
+				}
+			}
+			if (Exact.IsEmpty()) Exact=MoveTemp(Compact);
+			if (!Exact.IsEmpty()) Hits = &Exact;
+		}
+		if (Hits->Num()==1 && !Response->HasField(TEXT("next_page")))
+		{
+			Row=MakeShared<FJsonObject>(*(*Hits)[0]->AsObject());
+			Row->RemoveField(TEXT("_kind"));
+			Row->RemoveField(TEXT("_category"));
+			ShortenRow(Row);
+		}
+		else if (!Hits->IsEmpty())
+		{
+			FItems Options;
+			for (const auto& Hit:*Hits)
+			{
+				if (Options.Num()>=6) break;
+				const auto Item=Hit->AsObject();
+				if (Item->HasField(TEXT("name"))) Options.Add(Item->TryGetField(TEXT("name")));
+				else if (Item->HasField(TEXT("create"))) Options.Add(Item->TryGetField(TEXT("create")));
+				else Options.Add(Hit);
+			}
+			Row->SetArrayField(TEXT("options"),MoveTemp(Options));
+			if (Hits->Num()>6 || Response->HasField(TEXT("next_page"))) Row->SetBoolField(TEXT("more"),true);
+		}
+		else if (!Response->HasField(TEXT("miss")) && !Response->HasField(TEXT("pending")))
+			Row->SetStringField(TEXT("miss"),TEXT("no_match"));
+		for (const auto* Field:{TEXT("miss"),TEXT("pending"),TEXT("unexamined"),TEXT("warnings")})
+			if (const auto Value=Response->TryGetField(Field)) Row->SetField(Field,Value);
+		Row->SetStringField(TEXT("query"),Name);
+		Rows.Add(MakeShared<FJsonValueObject>(Row));
+	}
+	auto Out=MakeShared<FJsonObject>();
+	Out->SetArrayField(TEXT("items"),MoveTemp(Rows));
+	return Out;
+}
+
 TSharedRef<FJsonObject> Search(const FJsonObject& Request,FDirectSearch Direct)
 {
 	const FString Source=String(Request,TEXT("source")),Want=String(Request,TEXT("want"));
@@ -213,6 +323,34 @@ TSharedRef<FJsonObject> Search(const FJsonObject& Request,FDirectSearch Direct)
 		return RejectQuery(TEXT("Select a positive whole-number page."));
 	const FObject* Where=nullptr;
 	Request.TryGetObjectField(TEXT("where"),Where);
+	if (Where && (*Where)->HasField(TEXT("names")))
+	{
+		const FItems* Names=nullptr;
+		if (Want!=TEXT("addable") || (*Where)->Values.Num()!=1 || Request.HasField(TEXT("text")) ||
+			Request.HasField(TEXT("select")) || !(*Where)->TryGetArrayField(TEXT("names"),Names) || Names->IsEmpty())
+			return RejectQuery(TEXT("Use want=addable with where.names alone instead of text or select. Supply names or {name,select} choices."));
+		for (const auto& Spec:*Names)
+		{
+			if (Spec->Type==EJson::String && !Spec->AsString().TrimStartAndEnd().IsEmpty()) continue;
+			const FObject* Pick=nullptr;
+			if (Spec->Type!=EJson::Object || Spec->AsObject()->Values.Num()!=2 ||
+				String(*Spec->AsObject(),TEXT("name")).TrimStartAndEnd().IsEmpty() || !Spec->AsObject()->TryGetObjectField(TEXT("select"),Pick))
+				return RejectQuery(TEXT("Each where.names item must be a nonempty name or {name,select}."));
+			for (const auto& Pair:(*Pick)->Values)
+				if (Pair.Value->Type!=EJson::String) return RejectQuery(TEXT("Use readable selection strings in select."));
+		}
+		const int64 First=(int64(Page)-1)*32;
+		FItems Batch;
+		for (int64 I=First;I<FMath::Min<int64>(Names->Num(),First+32);++I) Batch.Add((*Names)[int32(I)]);
+		FJsonObject Input(Request);
+		Input.RemoveField(TEXT("where"));
+		Input.RemoveField(TEXT("page"));
+		if (!Input.HasField(TEXT("template"))) Input.SetBoolField(TEXT("template"),true);
+		Input.SetArrayField(TEXT("_candidate_names"),MoveTemp(Batch));
+		auto Result=Direct(Input);
+		if (First+32<Names->Num() && Result->HasField(TEXT("items"))) Result->SetNumberField(TEXT("next_page"),Page+1);
+		return Result;
+	}
 	const FItems* Links=nullptr;
 	FString Kind,Category,Binding;
 	if (Where)
@@ -289,6 +427,7 @@ TSharedRef<FJsonObject> Search(const FJsonObject& Request,FDirectSearch Direct)
 		}
 	}
 	FJsonObject Input(Request); Input.RemoveField(TEXT("where"));
+	Input.RemoveField(TEXT("_candidate_names"));
 	Input.RemoveField(TEXT("_bone_binding"));
 	if (!Binding.IsEmpty()) Input.SetStringField(TEXT("_bone_binding"),Binding);
 	Input.RemoveField(TEXT("_sample_frame"));
@@ -345,7 +484,7 @@ if (Links && !Links->IsEmpty()) Input.SetBoolField(TEXT("_include_relations"),tr
 	else for (const auto& Entry : *Raw)
 	{
 		const auto Row=Entry->AsObject();
-		if (!Row || (!Kind.IsEmpty() && !Kind.Equals(String(*Row,TEXT("_kind")),ESearchCase::IgnoreCase)) ||
+		if (!Row || !MatchesSearchKind(*Row,Kind) ||
 			(!Category.IsEmpty() && !Category.Equals(String(*Row,TEXT("_category")),ESearchCase::IgnoreCase))) continue;
 		const FObject* At=nullptr;
 		bool bMatches=true;
@@ -388,6 +527,11 @@ if (Want==TEXT("relations"))
 	for (auto& Entry : Output)
 	{
 		Entry->AsObject()->RemoveField(TEXT("_kind"));
+		if (Entry->AsObject()->HasField(TEXT("create")))
+		{
+			Entry->AsObject()->RemoveField(TEXT("_class_path"));
+			Entry->AsObject()->RemoveField(TEXT("_source_label"));
+		}
 		Entry->AsObject()->RemoveField(TEXT("_category"));
 		Entry->AsObject()->RemoveField(TEXT("_pin_label"));
 	Entry->AsObject()->RemoveField(TEXT("_relations"));

@@ -8,6 +8,7 @@
 #include "Core/EditorViewport/UeAgentViewportRenderSize.h"
 #include "Core/EditorViewport/UeAgentViewportRealtimeState.h"
 #include "Core/AssetPreview/UeAgentAssetPreviewState.h"
+#include "Core/AssetPreview/UeAgentMaterialPreviewWarmup.h"
 #include "Core/AssetPreview/UeAgentAssetPreviewTimeline.h"
 #include "Core/AssetPreview/UeAgentAssetPreviewScheduling.h"
 #include "Core/EditorCapture/UeAgentSlateWidgetCapture.h"
@@ -240,6 +241,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 					if (bResetBeforeCapture && !ApplyPlaybackAction(TEXT("reset"))) return false;
 					if (bTimelineSampling && !ApplyPlaybackAction(TEXT("pause"))) return false;
 				}
+				MaterialWarmup.Bind(PreviewContext);
 				StartSeconds = FPlatformTime::Seconds();
 				bPreviewStarted = true;
 			}
@@ -289,12 +291,27 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			ViewportActivity.KeepActive();
 
 			++EngineFramesObserved;
+			if (bAssetPreview && RawFrames.IsEmpty() && ViewportClient && ViewportClient->Viewport)
+			{
+				if (!MaterialWarmup.Advance(*ViewportClient->Viewport))
+				{
+					bMaterialPrimed = false;
+					return true;
+				}
+				// Overlap requested warmup with preparation. If shaders took longer,
+				// schedule from readiness so we never rush samples to catch up.
+				if (MaterialWarmup.GetDrawCount() && !bMaterialPrimed)
+				{
+					MaterialReadyDelay = FMath::Max(0.0, FPlatformTime::Seconds() - StartSeconds - WarmupSeconds);
+					bMaterialPrimed = true;
+				}
+			}
 			if (FramesUntilSample > 0)
 			{
 				--FramesUntilSample;
 				return true;
 			}
-			if (bAssetPreview && FPlatformTime::Seconds() - StartSeconds < WarmupSeconds + (bTimelineSampling ? 0 : RawFrames.Num() * IntervalSeconds))
+			if (bAssetPreview && FPlatformTime::Seconds() - StartSeconds < WarmupSeconds + MaterialReadyDelay + (bTimelineSampling ? 0 : RawFrames.Num() * IntervalSeconds))
 				return true;
 			if (bTimelineSampling && !bTimelineFramePrepared)
 			{
@@ -400,7 +417,7 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 			const TSharedRef<FJsonObject> Frame = MakeShared<FJsonObject>();
 			Frame->SetNumberField(TEXT("frame_index"), FrameIndex);
 			Frame->SetNumberField(TEXT("sample_time_seconds"), SampleSeconds);
-			if (bAssetPreview && !bTimelineSampling) Frame->SetNumberField(TEXT("requested_time_seconds"), WarmupSeconds + FrameIndex * IntervalSeconds);
+			if (bAssetPreview && !bTimelineSampling) Frame->SetNumberField(TEXT("requested_time_seconds"), WarmupSeconds + MaterialReadyDelay + FrameIndex * IntervalSeconds);
 			if (bTimelineSampling)
 			{
 				Frame->SetNumberField(TEXT("requested_asset_time_seconds"), TimelineStartSeconds + FrameIndex * TimelineStepSeconds);
@@ -528,6 +545,11 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 				else Metadata->SetObjectField(TEXT("end_preview_state_error"), PlaybackError.ToPublicJson());
 				Metadata->SetBoolField(TEXT("playback_changed_by_capture"), bEverChangedPlayback);
 				Metadata->SetNumberField(TEXT("warmup_seconds"), WarmupSeconds);
+				if (MaterialWarmup.GetDrawCount())
+				{
+					Metadata->SetNumberField(TEXT("material_preroll_draws"), MaterialWarmup.GetDrawCount());
+					Metadata->SetNumberField(TEXT("material_ready_delay_seconds"), MaterialReadyDelay);
+				}
 				Metadata->SetBoolField(TEXT("reset_before_capture"), bResetBeforeCapture || bContinuousSampling);
 				if (!PlaybackRestoreError.IsEmpty()) Metadata->SetObjectField(TEXT("playback_restore_error"), PlaybackRestoreError.ToPublicJson());
 			}
@@ -572,6 +594,9 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		FString PreviewAssetPath;
 		int64 PreviewTicket = 0;
 		bool bPreviewStarted = false;
+		AssetPreview::FMaterialPreviewWarmup MaterialWarmup;
+		double MaterialReadyDelay = 0.0;
+		bool bMaterialPrimed = false;
 		bool bPreviewWindowPrepared = false;
 		bool bTimelineSampling = false;
 		bool bContinuousSampling = false;

@@ -2571,22 +2571,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				NativeResourceId = TEXT("editor-native:")
 					+ OperationRequest.GetOperationId();
 				OutNativeResourceId = NativeResourceId;
-				const TSharedRef<FEditorNativeSession, ESPMode::ThreadSafe> Self =
-					StaticCastSharedRef<FEditorNativeSession>(AsShared());
-				if (Request.GetFamily() == EditorSessionOperation::EUeAgentEditorSessionOperationFamily::AssetEditor)
-				{
-					// A graph task on the game thread may execute inside UWorld::Tick.
-					// Construct preview worlds between world ticks, like their teardown.
-					FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Self](float)
-					{
-						Self->StartOnGameThread();
-						return false;
-					}));
-				}
-				else
-				{
-					AsyncTask(ENamedThreads::GameThread, [Self]() { Self->StartOnGameThread(); });
-				}
+				QueueSessionCallback([Self = AsShared()] { Self->StartOnGameThread(); });
 				return true;
 			}
 
@@ -2640,9 +2625,7 @@ namespace UE::UAI::Composition::LongRunningSession
 					}
 					bStopRequested = true;
 				}
-				const TSharedRef<FEditorNativeSession, ESPMode::ThreadSafe> Self =
-					StaticCastSharedRef<FEditorNativeSession>(AsShared());
-				AsyncTask(ENamedThreads::GameThread, [Self]() { Self->StopOnGameThread(); });
+				QueueSessionCallback([Self = AsShared()] { Self->StopOnGameThread(); });
 				return true;
 			}
 
@@ -2680,6 +2663,27 @@ namespace UE::UAI::Composition::LongRunningSession
 			}
 
 		private:
+			template <typename TCallback>
+			void QueueSessionCallback(TCallback Callback) const
+			{
+				using EFamily = EditorSessionOperation::EUeAgentEditorSessionOperationFamily;
+				const EFamily Family = Request.GetFamily();
+				if (Family == EFamily::WorldContext || Family == EFamily::AssetEditor)
+				{
+					// The task graph also drains between tick groups. Loading or unloading
+					// a level there can free a TickTaskLevel still in the active frame.
+					// Run both ends of the session in order, outside world ticks.
+					FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+						[Callback = MoveTemp(Callback)](float)
+						{
+							Callback();
+							return false;
+						}));
+					return;
+				}
+				AsyncTask(ENamedThreads::GameThread, MoveTemp(Callback));
+			}
+
 			UWorld* CurrentEditorWorld() const
 			{
 				return ResolveCurrentEditorWorld(World);
@@ -3169,7 +3173,9 @@ namespace UE::UAI::Composition::LongRunningSession
 				bool bKeepRunning = false;
 				bool bSuccess = false;
 				const auto Family = Request.GetFamily();
-				if (Family == EditorSessionOperation::EUeAgentEditorSessionOperationFamily::RuntimePreview)
+				if (Family == EditorSessionOperation::EUeAgentEditorSessionOperationFamily::RuntimePreview
+					|| Family == EditorSessionOperation::EUeAgentEditorSessionOperationFamily::WorldContext
+					|| Family == EditorSessionOperation::EUeAgentEditorSessionOperationFamily::AssetEditor)
 				{
 					FScopeLock Lock(&Mutex);
 					if (bStopRequested) { State = EEditorNativeState::ExitedSuccess; return; }
@@ -3488,8 +3494,7 @@ namespace UE::UAI::Composition::LongRunningSession
 					bAssetEditorCleanupPending = true;
 					if (!StopPollTicker.IsValid())
 					{
-						// Do not destroy a toolkit from an AsyncTask: the task graph
-						// also drains between tick groups with tick functions queued.
+						// Keep the lease until Slate confirms closure on the cleanup ticker.
 						const TWeakPtr<FEditorNativeSession, ESPMode::ThreadSafe> WeakSelf = AsShared();
 						StopPollTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
 							[WeakSelf](float)

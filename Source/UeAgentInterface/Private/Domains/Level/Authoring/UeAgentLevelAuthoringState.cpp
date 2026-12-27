@@ -43,6 +43,21 @@
 #include "WorldPartition/HLOD/HLODActor.h"
 
 namespace UeAgentLevelAuthoring {
+TSet<FName> ActorStructuralProperties() {
+  return {TEXT("ActorGuid"), TEXT("RootComponent"), TEXT("Tags")};
+}
+
+bool IncludeLevelProperty(const FProperty* Property, const void* Value, const UObject* Owner,
+                          bool bComponent, bool bSceneEditing) {
+  if (bSceneEditing && !IsSceneEditingProperty(Property->GetName(), bComponent, Owner ? Owner->GetClass() : nullptr)) return false;
+  const auto* Actor = Cast<AActor>(Owner);
+  const auto* ObjectProperty = CastField<FObjectPropertyBase>(Property);
+  const auto* Component = Actor && ObjectProperty
+      ? Cast<UActorComponent>(ObjectProperty->GetObjectPropertyValue(Value)) : nullptr;
+  // Owned components already have their own state and properties in the hierarchy.
+  return !Component || Component->GetOwner() != Actor;
+}
+
 struct FLevelSemanticFacts {
   FString SemanticId;
   UeAgentAuthoringIdentity::FCanonicalIdentity Identity;
@@ -311,13 +326,7 @@ bool AppendEditableProperties(
   Options.ExcludedProperties = Excluded;
   Options.IncludeProperty = [bSceneEditing, PropertyNames, bComponent = TargetKind == TEXT("level_component_property")](const FProperty* Property, const void* Value, const UObject* Owner) {
     if (PropertyNames && !PropertyNames->Contains(Property->GetName())) return false;
-    if (bSceneEditing && !IsSceneEditingProperty(Property->GetName(), bComponent, Owner ? Owner->GetClass() : nullptr)) return false;
-    const auto* Actor = Cast<AActor>(Owner);
-    const auto* ObjectProperty = CastField<FObjectPropertyBase>(Property);
-    const auto* Component = Actor && ObjectProperty
-        ? Cast<UActorComponent>(ObjectProperty->GetObjectPropertyValue(Value)) : nullptr;
-    // Owned components already have their own state and properties in the hierarchy.
-    return !Component || Component->GetOwner() != Actor;
+    return IncludeLevelProperty(Property, Value, Owner, bComponent, bSceneEditing);
   };
   // Selection and consumption are synchronous. Only the identity returned by
   // the registry owns the selectors; the producer borrows its constant inputs.
@@ -628,6 +637,21 @@ ProbeNativeDefault(const UeAgentAuthoringNativeDefaults::FRequest &Request,
   return UeAgentAuthoringNativeDefaults::EProbeOutcome::Resolved;
 }
 } // namespace
+
+TSharedRef<FJsonObject> BuildPlacementStateExample(const UObject& Prototype, const FString& Key, bool bSceneEditing) {
+  FLevelSemanticFacts Facts;
+  const auto* Component = Cast<UActorComponent>(&Prototype);
+  Facts.SemanticId = Component ? ComponentStateSemanticId : ActorStateSemanticId;
+  Facts.Label = Key;
+  Facts.bScene = Prototype.IsA<USceneComponent>();
+  const auto State = BuildSemanticFactsValue(Facts);
+  // The file, not an arbitrary actor CDO, determines the owning level.
+  State->RemoveField(TEXT("level"));
+  if (Component && !bSceneEditing) {
+    if (const auto Pcg = UeAgentPcgComponentAuthoring::Read(*Component)) State->SetObjectField(TEXT("pcg"), Pcg);
+  }
+  return State;
+}
 
 FScopedLevelSemanticFacts::FScopedLevelSemanticFacts()
     : Facts(MakeShared<FLevelSemanticFactsSet>()), Previous(ActiveSemanticFacts) {
@@ -1148,6 +1172,9 @@ UActorComponent *FindComponentExact(AActor &Owner, const FString &ComponentName,
         EvaluateComponentAuthorability(*World, *Match);
     if (!Authorability.bAuthorable) {
       OutError = Authorability.Diagnostic;
+      OutError.CandidateName = ComponentName;
+      OutError.PublicMessage = FString::Printf(TEXT("%s.%s (%s): %s"),
+          *Owner.GetActorLabel(false), *ComponentName, *Match->GetClass()->GetName(), *OutError.PublicMessage);
       return nullptr;
     }
   }
@@ -1258,7 +1285,7 @@ bool BuildWorldExportReadRequests(
   return AppendEditableProperties(
       Settings, WorldPropertySemanticId, WorldPropertyIdentityModelId,
       TEXT("level_world_property"), {{TEXT("world_path"), GetWorldPath(World)}},
-      {TEXT("ActorGuid"), TEXT("RootComponent"), TEXT("Tags")}, OutRequests,
+      ActorStructuralProperties(), OutRequests,
       OutError, false, PropertyNames);
 }
 

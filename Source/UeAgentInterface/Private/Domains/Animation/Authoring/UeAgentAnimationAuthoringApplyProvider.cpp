@@ -11,6 +11,7 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringState.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintMutationModel.h"
+#include "Domains/Blueprint/Authoring/UeAgentBlueprintProposedGraphProvider.h"
 #include "Engine/Blueprint.h"
 #include "Animation/AnimSequence.h"
 #include "Editor.h"
@@ -694,6 +695,7 @@ private:
 
 class FAssetLifecycle final : public IReflectionOperationLifecycle {
 public:
+  UeAgentBlueprintAuthoring::FProposedGraphInspector Inspect;
   virtual bool
   PrepareLifecycle(const FPrepareRequest &Request,
                    TUniquePtr<IReflectionOperationLifecycleState> &OutState,
@@ -918,7 +920,13 @@ public:
         }
       }
 
-      UE::UAI::Contract::FDiagnostic ComparisonError;
+    if (Inspect) {
+      if (UBlueprint* Blueprint = Cast<UBlueprint>(Proposed)) {
+        const TMap<const UEdGraphNode*, FString> Empty;
+        Inspect(*Blueprint, BlueprintMutation ? BlueprintMutation->GetProposedKeys() : Empty);
+      }
+    }
+    UE::UAI::Contract::FDiagnostic ComparisonError;
       const bool bDocumentNoOp =
           Operation == EOperation::Update && Existing &&
           !UE::UAI::BoneAuthoring::Output::ChangedProduct(PackagePath) &&
@@ -1155,7 +1163,8 @@ bool BuildDependencyGraph(
 bool InspectWorkspaceSource(
     const FProfile &Profile,
     const UeAgentAuthoringWorkspaceLoader::FSourceRequest &Source,
-    const FString &ExpectedAssetPath, FWorkspaceInspectResult &OutResult) {
+    const FString &ExpectedAssetPath, FWorkspaceInspectResult &OutResult,
+    UeAgentBlueprintAuthoring::FProposedGraphInspector Inspect = {}) {
   OutResult = FWorkspaceInspectResult();
   OutResult.Status = TEXT("failed");
   UeAgentApplyWorkspaceContract::FContract Contract;
@@ -1187,8 +1196,17 @@ bool InspectWorkspaceSource(
   if (!BuildDependencyGraph(Contract, Load.Workspace, Graph,
                             OutResult.Diagnostic))
     return false;
+  FProviderRegistry LocalProviders;
+  const FProviderRegistry* Providers = &FProviderRegistry::Get();
+  if (Inspect) {
+    UeAgentAuthoringOperationApply::ERegistrationResult Registered;
+    const auto Local = UeAgentBlueprintAuthoring::MakeGraphInspectionProvider<FAssetLifecycle>(
+        ApplyProviderId, true, MoveTemp(Inspect));
+    if (!LocalProviders.RegisterProvider(Local, Registered, OutResult.Diagnostic)) return false;
+    Providers = &LocalProviders;
+  }
   FWorkspaceOperationPreflightProvider Provider(
-      UeAgentApplyInputContract::FRegistry::Get(), FProviderRegistry::Get());
+      UeAgentApplyInputContract::FRegistry::Get(), *Providers);
   UeAgentAuthoringWorkspaceTransaction::FPreflightResult Preflight;
   if (!UeAgentAuthoringWorkspaceTransaction::PreflightWorkspace(
           Contract, Load.Workspace, Graph, Provider, Preflight)) {
@@ -1379,7 +1397,7 @@ bool InspectAssetDraft(const FAssetApplyRequest& Request, FWorkspaceInspectResul
   return Profile && InspectWorkspaceSource(*Profile,
       UeAgentAuthoringWorkspaceLoader::FSourceRequest::MakeInlineObject(
           MakeApplyDocument(Request), TEXT("inline://animation-draft")),
-      Request.AssetPath, OutResult);
+      Request.AssetPath, OutResult, Request.InspectProposed);
 }
 
 bool ApplyAssetWorkspace(const FProfile &Profile, const FString &WorkspaceRoot,

@@ -217,7 +217,7 @@ namespace
 }
 
 	void InspectModuleInputs(UNiagaraNodeFunctionCall& Module, TMap<FString, FInputState>& Out,
-		const FString& ChoiceName, FInputChoices* Choices)
+		const FString& ChoiceName, FInputChoices* Choices, bool bReadAll)
 	{
 		Out.Reset();
 		VisitModuleInputs(Module, [&](UNiagaraStackFunctionInput* Input, bool bParent)
@@ -228,7 +228,7 @@ namespace
 			State.bParent = bParent;
 			State.bDiffers = bParent && Input->CanResetToBase();
 			State.bLocal = Input->CanReset();
-			if (!ChoiceName.IsEmpty() && Key.Contains(ChoiceName))
+			if (ChoiceName.IsEmpty() ? bReadAll : Key.Contains(ChoiceName))
 				State.Observed = UeAgentNiagaraStageModuleAuthoring::ReadStackValue(*Input);
 			State.bStatic = Input->IsStaticParameter();
 			State.bVisible = !Input->GetIsHidden() && (!Input->GetHasVisibleCondition() || Input->GetVisibleConditionEnabled());

@@ -46,16 +46,19 @@ namespace UE::UAI::DomainAdapters::AssetProjectRead
             return false;
         }
 
+		FString AssetReadObjectPath(const FString& PublicRef)
+		{
+			const FString Path = PublicRef.TrimStartAndEnd();
+			return Path.Contains(TEXT(".")) ? Path : UeAgentAuthoringAssetIdentity::ToObjectPath(Path);
+		}
+
 		UObject* ResolveObject(const FString& PublicRef)
 		{
-			FString ObjectPath = PublicRef;
-			ObjectPath.TrimStartAndEndInline();
+			const FString ObjectPath = AssetReadObjectPath(PublicRef);
 			if (ObjectPath.IsEmpty())
 			{
 				return nullptr;
 			}
-			if (!ObjectPath.Contains(TEXT(".")))
-				ObjectPath = UeAgentAuthoringAssetIdentity::ToObjectPath(ObjectPath);
 			if (UObject* Existing = StaticFindObject(
 				UObject::StaticClass(),
 				nullptr,
@@ -217,8 +220,10 @@ namespace UE::UAI::DomainAdapters::AssetProjectRead
 		FAssetRegistryModule& Module =
 			FModuleManager::LoadModuleChecked<
 				FAssetRegistryModule>(TEXT("AssetRegistry"));
+		// A bare package can resolve to the loaded UPackage itself, or miss if cold.
+		// Resolve the same asset identity as object reads without loading the asset.
 		OutRecord = Module.Get().GetAssetByObjectPath(
-			FSoftObjectPath(Target.GetPublicRef()));
+			FSoftObjectPath(AssetReadObjectPath(Target.GetPublicRef())));
 		return OutRecord.IsValid()
 			? true
 			: Fail(OutError, LookupFailure(TEXT("asset_project_read_registry_unresolved"),

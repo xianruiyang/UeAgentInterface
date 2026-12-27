@@ -15,7 +15,7 @@ namespace UeAgentBlueprintAssetLifecycle
     using UE::UAI::Contract::FDiagnostic;
 	// Native node actions may open nested transactions. Keep scratch-only records
 	// out of the user's undo history, without ever cancelling an existing transaction.
-	class FScratchBlueprintPreflightTransaction
+	class UEAGENTINTERFACE_API FScratchBlueprintPreflightTransaction
 	{
 	public:
 		FScratchBlueprintPreflightTransaction();
@@ -29,7 +29,7 @@ namespace UeAgentBlueprintAssetLifecycle
 	// Own only packages created for this authoring operation. Retire every object
 	// in those packages on every exit, including preflight failures before a state exists.
 	// Only Blueprint roots are marked garbage; native GC owns class/function/frame order.
-	class FScratchBlueprintPackages
+	class UEAGENTINTERFACE_API FScratchBlueprintPackages
 	{
 	public:
 		FScratchBlueprintPackages();

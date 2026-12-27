@@ -2,6 +2,25 @@
 
 Find the folder factory and open the creation draft; Material Instances take `create.inputs.parent`. Ordinary expressions, parameters and connections are edited in the draft and saved with `asset.apply`.
 
+## New expression drafts
+
+Use `asset.find` at `graph.hjson` → `["nodes"]` with `want="addable"`.
+Template lookup accepts an unambiguous joined display name. Keep the returned
+`entry` and its native `candidate`. Save the draft and query `want="rules"`
+at `["nodes", alias]` for the new expression's default property rows, inputs
+and outputs. Query the individual property for enum choices. UAI places the
+prototype on a temporary graph using the editor's creation path. The user's
+graph stays unchanged until `asset.apply`.
+
+Supply `properties.<group>.<field>.value` and `inputs.<name>.from` on the
+new row. An omitted value inherits the destination's initialization. Explicit
+values, including false and zero, go through normal property validation.
+Declare Custom input names in `custom_inputs` together with code and connections.
+An intact row copied to a new key within the same graph can also be used.
+UAI verifies its class, optional function and output list against an existing
+peer and resolves the action again. Class paths alone cannot create nodes.
+The copy receives a fresh identity. Review its input links before applying.
+
 ## Existing workspace carrier and domain mechanics
 
 ## Missing-root initialization
@@ -204,7 +223,7 @@ ordinary graph. Material Instances publish the effective stack with an explicit
 `authored_override` flag. Both consume the same native layer-stack adapter, shared
 ordered-item binding and reflected reference codec; `DefaultLayers` and native
 parameter arrays are excluded from competing ordinary property writes. The
-[SDK tutorial](../../../../UeAgentInterfaceCMD/docs/active/t17_material_domain.md)
+[SDK tutorial](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.28/docs/active/t17_material_domain.md)
 describes row bindings, tree parents, insertion, removal and inheritance.
 
 Function Instance, Material Layer Instance and Material Layer Blend Instance expose

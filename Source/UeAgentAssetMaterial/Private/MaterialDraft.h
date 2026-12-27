@@ -15,6 +15,7 @@ inline constexpr TCHAR Graph[]=TEXT("graph.hjson");
 
 bool Fail(FIssue&,const FString& Code,const FString& Message);
 FString Field(const FJsonObject&,const TCHAR* Key);
+FObject SourceEndpoint(const FValue& From);
 UObject* Native(const FTarget&,const FString& Kind,UeAgentAuthoringNativeDefaults::FScratchScope&,FIssue&);
 struct FGraph
 {
@@ -23,8 +24,14 @@ struct FGraph
 	TMap<FString,UMaterialExpression*> Expressions;
 	UeAgentMaterialAuthoring::FGraphApplyContext Context;
 	bool Capture(UObject&,const FTarget&,bool bProperties,FIssue&);
-	bool Prepare(const TArray<FDocumentEdit>&,FObject& Graph,FIssue&);
+	bool Prepare(UObject& Owner,const TArray<FDocumentEdit>&,FObject& Graph,FIssue&);
 };
+FString ExpressionName(UMaterialExpression&);
+void CapturePins(UMaterialExpression&,const FString& Alias,FJsonObject& Node);
+bool NodeDefaults(UObject& Owner,const FObject& Row,UeAgentAuthoringNativeDefaults::FScratchScope& Scratch,
+	UMaterialExpression*& Expression,FObject& Defaults,FObject& Identity,FIssue& Issue);
+bool ProjectNodePosition(const FValue& Value,FJsonObject& Spec,FIssue& Issue);
+bool PrepareNewNode(UObject& Owner,const FGraph& GraphState,const FDocumentEdit& Edit,FObject& Spec,FObject& Model,FIssue& Issue);
 bool ProjectLayerEdit(const FDocumentEdit&,int32 PathLength,FValue& Stack,FIssue&);
 bool CaptureEntry(UObject&,FObject&,FIssue&);
 bool CaptureFields(UObject&,FObject&,FIssue&);

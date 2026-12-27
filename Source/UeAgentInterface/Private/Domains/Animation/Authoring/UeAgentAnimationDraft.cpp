@@ -120,6 +120,7 @@ public:
 			Candidate->SetStringField(TEXT("type"),TEXT("Animation Sequence"));
 			Candidate->SetStringField(TEXT("_factory"),UAnimSequenceFactory::StaticClass()->GetPathName());
 			Candidate->SetStringField(TEXT("_context_class"),UAnimSequence::StaticClass()->GetName());
+			Candidate->SetStringField(TEXT("_class_path"),UAnimSequence::StaticClass()->GetPathName());
 			return Candidate;
 		}
 		// New skeletons are normally derived from an imported skeletal mesh.

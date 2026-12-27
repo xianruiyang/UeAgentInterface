@@ -11,6 +11,8 @@
 class FJsonObject;
 class FJsonValue;
 class UObject;
+class UBlueprint;
+class UEdGraphNode;
 
 namespace UeAgentAuthoringOperationApply {
 class IApplyProvider;
@@ -34,6 +36,7 @@ struct UEAGENTINTERFACE_API FAssetApplyRequest {
   TFunction<bool(UeAgentAuthoringWorkspaceTransaction::FOperationFailure &)>
       FinalReadback;
   UeAgentAuthoringAssetWorkspaceApply::FGroup* Group = nullptr;
+  TFunction<void(UBlueprint&, const TMap<const UEdGraphNode*, FString>&)> InspectProposed;
 };
 
 struct UEAGENTINTERFACE_API FAssetApplyResult {

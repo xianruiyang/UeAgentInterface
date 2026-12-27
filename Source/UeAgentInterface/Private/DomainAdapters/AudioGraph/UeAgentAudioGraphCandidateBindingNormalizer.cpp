@@ -108,6 +108,15 @@ namespace UE::UAI::DomainAdapters::AudioGraph
 		const TSharedPtr<FJsonObject>& NativeParams,
 		FWorkspaceError& OutError)
 	{
+		return TryNormalizeAudioGraphCandidateBindings(TargetIdentity,NativeParams,OutError,nullptr);
+	}
+
+	bool TryNormalizeAudioGraphCandidateBindings(
+		const FString& TargetIdentity,
+		const TSharedPtr<FJsonObject>& NativeParams,
+		FWorkspaceError& OutError,
+		UObject* NativeOwner)
+	{
 		if (!NativeParams.IsValid())
 		{
 			return Fail(
@@ -130,7 +139,7 @@ namespace UE::UAI::DomainAdapters::AudioGraph
 				TEXT("/root/operation/params/nodes"), NativeParams->TryGetField(TEXT("nodes")), MakeShared<FJsonValueString>(TEXT("array")));
 		}
 
-		UObject* const TargetObject = StaticLoadObject(
+		UObject* const TargetObject = NativeOwner ? NativeOwner : StaticLoadObject(
 			UObject::StaticClass(),
 			nullptr,
 			*ObjectPathFromPackageIdentity(TargetIdentity));

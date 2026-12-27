@@ -102,10 +102,17 @@ namespace UeAgentNiagaraRendererBindings
             Error.ExpectedValue = MakeShared<FJsonValueString>(TEXT("a property binding descriptor"));
             return Fail(Error);
         }
-        if (!UeAgentPropertyValueCodec::Decode(&Property,
-            Descriptor->TryGetField(TEXT("value")), &Expected, &Renderer, Codec, Error)) return Fail(Error);
+        const auto Value = Descriptor->TryGetField(TEXT("value"));
         auto* Root = FindFProperty<FStructProperty>(Property.Struct, TEXT("RootVariable"));
-        OutName = Root->ContainerPtrToValuePtr<FNiagaraVariable>(&Expected)->GetName();
+        if (Value && Value->Type == EJson::String)
+        {
+            OutName = FName(*Value->AsString());
+        }
+        else
+        {
+            if (!UeAgentPropertyValueCodec::Decode(&Property, Value, &Expected, &Renderer, Codec, Error)) return Fail(Error);
+            OutName = Root->ContainerPtrToValuePtr<FNiagaraVariable>(&Expected)->GetName();
+        }
         Expected.SetValue(OutName, Emitter, Renderer.GetCurrentSourceMode());
 
         // Freeze only authoritative normalized fields on an isolated value.

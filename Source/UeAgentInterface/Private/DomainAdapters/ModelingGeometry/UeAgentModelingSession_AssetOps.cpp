@@ -89,11 +89,13 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry
 		if (!Package)
 			return Fail(TEXT("modeling_asset_package_unavailable"), TEXT("Could not create the output package."), TEXT("/destination_ref"), PackageName, TEXT("writable package"));
 		UStaticMesh* Mesh = NewObject<UStaticMesh>(Package, *AssetName, RF_Public | RF_Standalone | RF_Transactional);
+		bool bRegistered = false;
 		bool bPublished = false;
 		ON_SCOPE_EXIT
 		{
 			if (!bPublished && !FPackageName::DoesPackageExist(PackageName))
 			{
+				if (bRegistered) FAssetRegistryModule::AssetDeleted(Mesh);
 				Mesh->ClearFlags(RF_Public | RF_Standalone);
 				Mesh->MarkAsGarbage();
 				Package->SetDirtyFlag(false);
@@ -130,9 +132,12 @@ namespace UE::UAI::DomainAdapters::ModelingGeometry
 		const FString Filename = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
 		FSavePackageArgs SaveArgs;
 		SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+		// AssetCreated sets PKG_NewlyCreated. The first real save must follow it
+		// so UE can reload the mesh during the next edit in this session.
+		FAssetRegistryModule::AssetCreated(Mesh);
+		bRegistered = true;
 		if (!AssetDurable::TrySaveLoadedPackage(*Package, Mesh, Filename, SaveArgs, OutError)) return false;
 		bPublished = true;
-		FAssetRegistryModule::AssetCreated(Mesh);
 		OutData = MakeShared<FJsonObject>();
 		OutData->SetStringField(TEXT("created_asset_path"), Mesh->GetPathName());
 		OutData->SetStringField(TEXT("saved_package_path"), PackageName);

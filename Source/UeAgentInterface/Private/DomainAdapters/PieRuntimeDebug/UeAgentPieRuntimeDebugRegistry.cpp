@@ -352,6 +352,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					Components.Add(MakeShared<FJsonValueObject>(ComponentJson));
 				}
 				ActorJson->SetArrayField(TEXT("components"), MoveTemp(Components));
+				ActorJson->SetStringField(TEXT("root_component"), AliasOrEmpty(Actor->GetRootComponent(), ObjectsByAlias, AliasesByObject));
 				Actors.Add(MakeShared<FJsonValueObject>(ActorJson));
 				if (ACameraActor* CameraActor = Cast<ACameraActor>(Actor))
 				{

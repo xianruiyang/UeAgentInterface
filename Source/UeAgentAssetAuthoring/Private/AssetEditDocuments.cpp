@@ -329,6 +329,8 @@ namespace UE::UAI::AssetEdit
 			Provider.RefreshSourcePackages(Draft.Target);
 			if (!ObserveSourcePackages(Draft.Target,Services,ChangedPackages,Issue)) return false;
 		}
+		if (Plan.PendingRevision>0 && Conflicts.IsEmpty())
+			Draft.Baseline->SetNumberField(TEXT("projection"),Plan.PendingRevision);
 		const double MergedAt=FPlatformTime::Seconds();
 		if (!RefreshEditedDocuments(Draft,Plan.Documents,Services,Issue,Plan.SelectedFiles,Conflicts.IsEmpty())) return false;
 		const double Written=FPlatformTime::Seconds();
@@ -365,6 +367,18 @@ namespace UE::UAI::AssetEdit
 		if (!ObserveSourcePackages(Draft.Target,Services,Packages,Issue)) return false;
 		Draft.Target.ChangedSourcePackages=Packages;
 		FDocumentPlan Plan;
+		// Use the provider's existing package-level observation and three-way merge.
+		// A projection change is local to the draft, not a mutation of any UE package.
+		if (const int32 Revision=Provider.DocumentRevision(); bPublish && Revision>0)
+		{
+			int32 Previous=0;
+			Draft.Baseline->TryGetNumberField(TEXT("projection"),Previous);
+			if (Previous<Revision)
+			{
+				Packages.Add(Draft.Target.Package);
+				Plan.PendingRevision=Revision;
+			}
+		}
 		if (!Provider.ChangesSince(Draft.Target,Draft.Directory,Packages,Plan.Edits,Issue)) return false;
 		if (Draft.SavedIntent)
 			for (const auto& Doc : Draft.SavedIntent->Values)

@@ -439,11 +439,12 @@ namespace UE::UAI::BindingGateway::Query
 				{
 					{TEXT("viewport_ref"), TEXT("viewport_ref"), true},
 					{TEXT("viewport_type"), TEXT("viewport_type"), true},
+					{TEXT("capture_active"), TEXT("capture_active"), false},
 				},
 				{
-					{TEXT("instances"), TEXT("array"), true, TEXT("Viewport instances with readable reference and type only.")},
+					{TEXT("instances"), TEXT("array"), true, TEXT("Viewport instances with readable reference and type and active capture selection.")},
 				},
-				TEXT("Use viewport_ref and viewport_type; camera, snapshot and owner identities are internal and are not public."),
+				TEXT("Use viewport_ref, viewport_type and capture_active; camera, snapshot and owner identities are internal and are not public."),
 				false,
 				{},
 				FString(),

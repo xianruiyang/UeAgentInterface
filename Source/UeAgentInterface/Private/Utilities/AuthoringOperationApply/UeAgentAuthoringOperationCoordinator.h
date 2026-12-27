@@ -425,6 +425,14 @@ UEAGENTINTERFACE_API FApplyFailureProjection ProjectApplyFailure(
 UEAGENTINTERFACE_API bool TryProjectApplyFailure(
     const FApplyWorkspaceResult &Result, FApplyFailureProjection &OutFailure);
 
+// Same transaction path for immediate execution and a same-request continuation.
+bool ExecutePreparedWorkspace(
+    const UeAgentApplyWorkspaceContract::FContract &WorkspaceContract,
+    const UeAgentAuthoringWorkspaceRouter::FWorkspace &Workspace,
+    const UeAgentAuthoringWorkspaceDependencyGraph::FDependencyGraph &Graph,
+    const UeAgentAuthoringWorkspaceTransaction::FExecutionOptions &ExecutionOptions,
+    const FBackendOptions &BackendOptions, FApplyWorkspaceResult &OutResult);
+
 UEAGENTINTERFACE_API bool ApplyWorkspace(
     const UeAgentApplyWorkspaceContract::FContract &WorkspaceContract,
     const UeAgentAuthoringWorkspaceRouter::FWorkspace &Workspace,

@@ -1,4 +1,5 @@
 #include "Core/AssetPreview/UeAgentAssetPreviewState.h"
+#include "Core/AssetPreview/UeAgentMaterialPreviewWarmup.h"
 #include "Core/AssetPreview/UeAgentAssetPreviewTimeline.h"
 
 #include "AdvancedPreviewScene.h"
@@ -18,6 +19,9 @@
 #include "Engine/Texture.h"
 #include "Framework/Docking/TabManager.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialFunctionInterface.h"
+#include "MaterialShared.h"
+#include "SceneInterface.h"
 #include "Materials/MaterialInterface.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "JsonObjectConverter.h"
@@ -415,6 +419,50 @@ namespace UE::UAI::AssetPreview
 			Entry.PreviewWidget = Context.PreviewWidget;
 		}
 		return true;
+	}
+
+	void FMaterialPreviewWarmup::Bind(const FContext& Context)
+	{
+		const UObject* Asset = Context.Asset.Get();
+		if (Asset && (Asset->IsA<UMaterialInterface>() || Asset->IsA<UMaterialFunctionInterface>()))
+			Subject = FindMaterialSubject(Context);
+	}
+
+	bool FMaterialPreviewWarmup::Advance(FViewport& Viewport)
+	{
+		auto* Mesh = Subject.Get();
+		if (!Mesh || !Mesh->IsRegistered() || !Mesh->GetStaticMesh()) return true;
+		if (LastDrawFrame == GFrameCounter || (Draws && !DrawFence.IsFenceComplete())) return false;
+
+		// A replacement preview can still be compiling when the published asset is
+		// up to date. With on-demand shaders IsComplete() can stay false indefinitely.
+		const auto* World = Mesh->GetWorld();
+		const auto Platform = World && World->Scene ? World->Scene->GetShaderPlatform() : GMaxRHIShaderPlatform;
+		bool Busy = Mesh->GetStaticMesh()->IsCompiling() || Mesh->IsPSOPrecaching();
+		decltype(DrawState) State;
+		State.Add(Mesh->GetSceneProxy());
+		const int32 Slots = Mesh->GetNumMaterials();
+		for (int32 Index = 0; Index < Slots; ++Index)
+		{
+			auto* Material = Mesh->GetMaterial(Index);
+			auto* Resource = Material ? Material->GetMaterialResource(Platform) : nullptr;
+			State.Add(Material);
+			State.Add(Resource ? Resource->GetGameThreadShaderMap() : nullptr);
+			Busy |= Resource ? !Resource->IsCompilationFinished() : Material && Material->IsCompiling();
+		}
+		if (Busy || DrawState != State) QuietDraws = 0;
+		// The first draw requests missing permutations. A second completed draw on
+		// the same resources verifies that the first did not launch another batch.
+		if (QuietDraws >= 2) return true;
+		if (Busy && Draws && DrawState == State) return false;
+		DrawState = MoveTemp(State);
+		Viewport.Invalidate();
+		Viewport.Draw(false);
+		DrawFence.BeginFence();
+		LastDrawFrame = GFrameCounter;
+		++Draws;
+		if (!Busy) ++QuietDraws;
+		return false;
 	}
 
 	TSharedPtr<FLocalState> FindLocalState(const FString& AssetPath, const FString& Target)

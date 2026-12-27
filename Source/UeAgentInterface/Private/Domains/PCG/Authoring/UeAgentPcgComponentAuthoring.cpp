@@ -5,10 +5,17 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Editor.h"
+#include "Engine/AssetManager.h"
+#include "Engine/StreamableManager.h"
+#include "AssetRegistry/AssetData.h"
 #include "UObject/Class.h"
+#include "UObject/UObjectHash.h"
 #include "Domains/PCG/UeAgentPCGDomainBackend.h"
 #include "PCGComponent.h"
 #include "PCGGraph.h"
+#include "PCGNode.h"
+#include "PCGSettings.h"
+#include "PCGSubgraph.h"
 #include "PCGSubsystem.h"
 #include "GameFramework/Actor.h"
 #include "HAL/PlatformProcess.h"
@@ -63,6 +70,65 @@ void BindTarget(FDiagnostic& Error, const UActorComponent& Component, const FStr
     };
     Bind(Error);
 }
+
+// A synchronous workspace apply advances PCG only. A streamable callback queued
+// for a future editor frame cannot resume a paused node inside that loop.
+TSharedPtr<FStreamableHandle> PrepareGraphInputs(const UPCGGraphInterface* Root, int32& LoadCount)
+{
+    const UAssetManager& Manager = UAssetManager::Get();
+    TSet<FSoftObjectPath> References;
+    const TArray<FName> SkipDebug{GET_MEMBER_NAME_CHECKED(UPCGSettingsInterface, DebugSettings)};
+    auto Collect = [&](const UStruct* Type, const void* Data, bool bSkipDebug = false)
+    {
+        TArray<FSoftObjectPath> Paths;
+        if (bSkipDebug) Manager.ExtractSoftObjectPaths(Type, Data, Paths, SkipDebug);
+        else Manager.ExtractSoftObjectPaths(Type, Data, Paths);
+        for (const FSoftObjectPath& Path : Paths)
+            if (Path.IsAsset()) References.Add(Path);
+    };
+
+    TSet<const UPCGGraphInterface*> Visited;
+    TSet<const UPCGSettings*> Scanned;
+    TArray<const UPCGGraphInterface*> Pending{Root};
+    while (!Pending.IsEmpty())
+    {
+        const UPCGGraphInterface* Interface = Pending.Pop(EAllowShrinking::No);
+        if (!Interface || Visited.Contains(Interface)) continue;
+        Visited.Add(Interface);
+        const UPCGGraph* Graph = Interface->GetGraph();
+        if (!Graph) continue;
+        const FInstancedPropertyBag* Bag = Interface->GetUserParametersStruct();
+        if (Bag && Bag->GetPropertyBagStruct())
+            Collect(Bag->GetPropertyBagStruct(), Bag->GetValue().GetMemory());
+
+        for (const UPCGNode* Node : Graph->GetNodes())
+        {
+            const UPCGSettingsInterface* Instance = Node ? Node->GetSettingsInterface() : nullptr;
+            const UPCGSettings* Settings = Instance && Instance->bEnabled ? Instance->GetSettings() : nullptr;
+            if (!Settings || Scanned.Contains(Settings)) continue;
+            Scanned.Add(Settings);
+            Collect(Settings->GetClass(), Settings, !Instance->bDebug);
+            // Selectors and other instanced settings own separate property trees.
+            TArray<UObject*> Children;
+            GetObjectsWithOuter(Settings, Children, EGetObjectsFlags::IncludeNestedObjects, RF_Transient);
+            for (const UObject* Child : Children) Collect(Child->GetClass(), Child);
+            if (const auto* Subgraph = Cast<UPCGBaseSubgraphSettings>(Settings))
+                Pending.Add(Subgraph->GetSubgraphInterface());
+        }
+    }
+
+    TArray<FSoftObjectPath> Missing;
+    for (const FSoftObjectPath& Path : References)
+    {
+        if (Path.ResolveObject() || Path.GetLongPackageName().StartsWith(TEXT("/Script/"))) continue;
+        FAssetData Asset;
+        if (Manager.GetAssetDataForPath(Path, Asset) && !Asset.HasAnyPackageFlags(PKG_ContainsMap))
+            Missing.Add(Path);
+    }
+    LoadCount = Missing.Num();
+    if (Missing.IsEmpty()) return nullptr;
+    return UAssetManager::GetStreamableManager().RequestSyncLoad(MoveTemp(Missing));
+}
 }
 
 bool SettleOwnedInputs(AActor& Actor, UE::UAI::Contract::FDiagnostic& Error)
@@ -77,14 +143,19 @@ bool SettleOwnedInputs(AActor& Actor, UE::UAI::Contract::FDiagnostic& Error)
                 && !Component->ShouldGenerateBPPCGAddedToWorld())) continue;
         UPCGSubsystem* Subsystem = Component->GetSubsystem();
         if (!Subsystem) continue;
+        int32 LoadCount = 0;
+        const double LoadStart = FPlatformTime::Seconds();
+        const TSharedPtr<FStreamableHandle> KeepInputs = PrepareGraphInputs(Component->GetGraphInstance(), LoadCount);
+        const double LoadSeconds = FPlatformTime::Seconds() - LoadStart;
         Component->DirtyGenerated(EPCGComponentDirtyFlag::Input);
         Component->Refresh(EPCGChangeType::Input);
         const double Started = FPlatformTime::Seconds();
         const bool bInTransaction = GEditor && GEditor->IsTransactionActive();
         ON_SCOPE_EXIT
         {
-            UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=pcg_refresh component=%s transaction=%d elapsed_s=%.6f generated=%d"),
-                *Component->GetName(), int32(bInTransaction), FPlatformTime::Seconds() - Started, int32(Component->bGenerated));
+            UE_LOG(LogTemp, Display, TEXT("UAI import timing phase=pcg_refresh component=%s transaction=%d elapsed_s=%.6f generated=%d preload_count=%d preload_s=%.6f"),
+                *Component->GetName(), int32(bInTransaction), FPlatformTime::Seconds() - Started, int32(Component->bGenerated),
+                LoadCount, LoadSeconds);
         };
         while (Component->IsRefreshInProgress() || Component->IsGenerating() || Component->IsCleaningUp())
         {

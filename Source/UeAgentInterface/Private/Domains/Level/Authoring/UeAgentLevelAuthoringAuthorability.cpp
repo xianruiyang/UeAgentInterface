@@ -70,6 +70,22 @@ namespace UeAgentLevelAuthoring
 		return Authorable();
 	}
 
+	UActorComponent* FindActorDefaultComponent(const FString& ActorClassPath, const FString& Name)
+	{
+		if (ActorClassPath.IsEmpty() || Name.IsEmpty()) return nullptr;
+		UClass* Class = StaticLoadClass(AActor::StaticClass(), nullptr, *ActorClassPath);
+		AActor* Defaults = Class ? Class->GetDefaultObject<AActor>() : nullptr;
+		if (!Defaults) return nullptr;
+		TArray<UObject*> Subobjects;
+		Defaults->GetDefaultSubobjects(Subobjects);
+		for (UObject* Subobject : Subobjects)
+		{
+			if (UActorComponent* Component = Cast<UActorComponent>(Subobject))
+				if (Component->GetName().Equals(Name, ESearchCase::CaseSensitive)) return Component;
+		}
+		return nullptr;
+	}
+
 	FAuthorabilityResult EvaluateComponentClassAuthorability(const UClass& ComponentClass)
 	{
 		if (ComponentClass.HasAnyClassFlags(CLASS_Transient))

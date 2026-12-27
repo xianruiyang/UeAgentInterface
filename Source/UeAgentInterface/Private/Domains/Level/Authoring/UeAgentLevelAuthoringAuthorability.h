@@ -24,6 +24,9 @@ namespace UeAgentLevelAuthoring
 		Component,
 	};
 
+	// Direct class defaults only. Construction-script additions need an explicit declaration.
+	UActorComponent* FindActorDefaultComponent(const FString& ActorClassPath, const FString& Name);
+
 	FAuthorabilityResult EvaluateActorClassAuthorability(const UClass& ActorClass);
 	FAuthorabilityResult EvaluateComponentClassAuthorability(const UClass& ComponentClass);
 	FAuthorabilityResult EvaluateActorAuthorability(
