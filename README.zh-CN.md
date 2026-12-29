@@ -1,12 +1,20 @@
 [English](README.md) · **简体中文**
 
-# UeAgentInterface · Unreal 编辑器插件 0.8.0
+# UeAgentInterface · 在 Unreal Editor 中用 HJSON 编辑资产
 
-UAI 让 Python 脚本或 AI 助手操作正在运行的编辑器。插件从 UE 查询对象，导出可编辑的 HJSON 草稿，校验后通过 UE 应用更改。也支持关卡建模、骨骼动画制作和预览采集。
+UAI 把蓝图、材质、Niagara 特效和关卡中可编辑的内容分成多份本地 HJSON 文件。模型能用同一套操作定位和编辑不同类型的资产。插件负责查询 UE 当前允许的操作、检查填写的值，并通过 UE 原生接口保存和读回结果。
+
+> 在 UE 5.9 八题实测中，与官方 MCP 相比，**UAI 独立完成八题合计少用 32.24% Token，连续完成八题少用 35.64%**，含全部缓存输入。[逐题结果与测试方法](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.zh-CN.md#costs)
 
 **[安装到 UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/INSTALL.zh-CN.md)** · [完整源码包](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/main/README.zh-CN.md)
 
-可用 UE 菜单名或省略空格的写法查询候选，在同一份 HJSON 草稿里编辑，再读回保存结果。[八题测试方法与用量](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.zh-CN.md)
+## 一份草稿如何回到 UE
+
+- 用 `asset.open` 打开资产。草稿留在本地，模型可以只读需要改的文件。
+- 用 `asset.find` 定位已有条目，或查询当前位置能添加的节点和组件。编辑时沿用查询返回的标识，遇到陌生字段再查填写规则。
+- 多处改动可以一起交给 `asset.apply`。传入 `mode="check"` 可以先校验草稿。正式应用后按回执核对保存值，再查看实际效果。
+
+本仓库提供编辑器插件 **0.8.0**，还支持关卡建模、骨骼动画制作和预览采集。
 
 ## 编译前
 

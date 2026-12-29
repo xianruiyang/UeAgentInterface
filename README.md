@@ -1,12 +1,20 @@
 **English** · [简体中文](README.zh-CN.md)
 
-# UeAgentInterface · Unreal Editor plugin 0.8.0
+# UeAgentInterface · HJSON editing for Unreal Engine assets
 
-UAI lets a Python script or AI assistant work with a running editor. The plugin queries Unreal objects, exports editable HJSON drafts and applies validated changes through Unreal. You can also build level geometry, author skeletal animation and capture previews.
+UAI organizes editable parts of Blueprints, materials, Niagara effects and levels into local HJSON files. An AI agent uses the same operations across asset types. The plugin queries Unreal for available actions, validates the edits and uses native editor APIs to save and read back the result.
+
+> Compared with the official UE 5.9 MCP, **UAI used 32.24% fewer tokens on eight independent tasks and 35.64% fewer in a continuous session**, including all cached input. [Results and method](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#costs)
 
 **[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/main/README.md)
 
-Search by a UE label or a compact spelling. Make changes in one HJSON draft and inspect the saved result. [Eight benchmark tasks and token use](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md)
+## From draft to saved asset
+
+- Open the asset with `asset.open`. The draft stays on disk, so the agent can read just the files it needs.
+- Use `asset.find` to locate entries or discover nodes and components available in context. Reuse the returned identifiers and look up field rules as needed.
+- Submit related edits together with `asset.apply`. Set `mode="check"` for a validation pass. After applying, check the saved values and inspect the result in the editor.
+
+This repository contains **editor plugin 0.8.0**. It also supports level modeling, skeletal animation authoring and preview capture.
 
 ## Before you build
 
