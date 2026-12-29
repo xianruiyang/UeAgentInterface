@@ -1,12 +1,14 @@
 [English](README.md) · **简体中文**
 
-# UeAgentInterface · 在 Unreal Editor 中用 HJSON 编辑资产
+# <img src="https://raw.githubusercontent.com/xianruiyang/UeAgentInterfacePak/main/docs/images/uai-mark.svg" alt="" width="42" height="42" align="middle"> UAI · Unreal Engine 的 HJSON 编辑插件
 
 UAI 把蓝图、材质、Niagara 特效和关卡中可编辑的内容分成多份本地 HJSON 文件。模型能用同一套操作定位和编辑不同类型的资产。插件负责查询 UE 当前允许的操作、检查填写的值，并通过 UE 原生接口保存和读回结果。
 
-> 在 UE 5.9 八题实测中，与官方 MCP 相比，**UAI 独立完成八题合计少用 32.24% Token，连续完成八题少用 35.64%**，含全部缓存输入。[逐题结果与测试方法](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.zh-CN.md#costs)
-
 **[安装到 UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/INSTALL.zh-CN.md)** · [完整源码包](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/main/README.zh-CN.md)
+
+[![与 UE 5.9 官方 MCP 相比，UAI 独立八题合计少用 32.24% Token，连续八题少用 35.64%，均含全部缓存输入](https://raw.githubusercontent.com/xianruiyang/UeAgentInterfacePak/main/docs/benchmarks/token-savings.zh-CN.svg)](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.zh-CN.md#costs)
+
+[作品展示](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/README.zh-CN.md#showcase) · [八题实测与统计口径](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.zh-CN.md#costs)
 
 ## 一份草稿如何回到 UE
 

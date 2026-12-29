@@ -1,12 +1,14 @@
 **English** · [简体中文](README.zh-CN.md)
 
-# UeAgentInterface · HJSON editing for Unreal Engine assets
+# <img src="https://raw.githubusercontent.com/xianruiyang/UeAgentInterfacePak/main/docs/images/uai-mark.svg" alt="" width="42" height="42" align="middle"> UAI · HJSON editing for Unreal Engine
 
 UAI organizes editable parts of Blueprints, materials, Niagara effects and levels into local HJSON files. An AI agent uses the same operations across asset types. The plugin queries Unreal for available actions, validates the edits and uses native editor APIs to save and read back the result.
 
-> Compared with the official UE 5.9 MCP, **UAI used 32.24% fewer tokens on eight independent tasks and 35.64% fewer in a continuous session**, including all cached input. [Results and method](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#costs)
-
 **[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/main/README.md)
+
+[![UAI used 32.24% fewer tokens across eight independent tasks and 35.64% fewer in sequence than the official UE 5.9 MCP, including all cached input](https://raw.githubusercontent.com/xianruiyang/UeAgentInterfacePak/main/docs/benchmarks/token-savings.svg)](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#costs)
+
+[Showcase](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/README.md#showcase) · [Eight tasks and test method](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#costs)
 
 ## From draft to saved asset
 
