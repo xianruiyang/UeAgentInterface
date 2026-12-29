@@ -4,9 +4,9 @@
 
 UAI lets a Python script or AI assistant work with a running editor. The plugin queries Unreal objects, exports editable HJSON drafts and applies validated changes through Unreal. You can also build level geometry, author skeletal animation and capture previews.
 
-**[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.29/README.md)
+**[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/main/README.md)
 
-Search by a UE label or a compact spelling. Make changes in one HJSON draft and inspect the saved result. [Eight worked examples and measured token use](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/benchmarks/README.md)
+Search by a UE label or a compact spelling. Make changes in one HJSON draft and inspect the saved result. [Eight benchmark tasks and token use](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md)
 
 ## Before you build
 
