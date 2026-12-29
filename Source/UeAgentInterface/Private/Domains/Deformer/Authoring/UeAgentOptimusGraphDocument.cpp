@@ -1,4 +1,5 @@
 #include "Domains/Deformer/Authoring/UeAgentOptimusGraphDocument.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 #include "Composition/GraphCompound/UeAgentGraphCompoundDeformerProduction.h"
 #include "Composition/GraphCompound/UeAgentGraphCompoundPcgAnimationRoutes.h"
@@ -289,6 +290,7 @@ TSharedRef<FJsonObject> Candidates(const FJsonObject& Request,const FJsonObject*
 	FString Search;
 	bool Template=false;
 	Request.TryGetStringField(TEXT("text"),Search);
+	const UE::UAI::FAssetSearchText SearchText(Search);
 	Request.TryGetBoolField(TEXT("template"),Template);
 	const FObject* Graph=nullptr;
 	FObject Existing=Draft && Draft->TryGetObjectField(TEXT("graph"),Graph) ? Child(*Graph,TEXT("nodes")) : nullptr;
@@ -299,7 +301,7 @@ TSharedRef<FJsonObject> Candidates(const FJsonObject& Request,const FJsonObject*
 		const auto* Node=Type->GetDefaultObject<UOptimusNode>();
 		FString Label=Node->GetDisplayName().ToString();
 		if (Label.IsEmpty()) Label=Type->GetName();
-		if (!Label.Contains(Search) && !Type->GetName().Contains(Search)) continue;
+		if (!SearchText.MatchesAny({Label,Type->GetName(),Node->GetDisplayName().BuildSourceString()})) continue;
 		auto Row=MakeShared<FJsonObject>();
 		Row->SetStringField(TEXT("name"),Label);
 		if (Template)

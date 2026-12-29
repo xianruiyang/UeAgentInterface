@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentSkeletonDefinitionDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneSelectedSource.h"
 #include "Domains/Animation/BoneAuthoring/Output/UeAgentBoneSelectedOutput.h"
@@ -323,10 +324,11 @@ public:
 				return Result;
 			};
 			TArray<FValue> Items;
+			const UE::UAI::FAssetSearchText SearchText(Text);
 			auto Add = [&](int32 Bone, const TCHAR* Via)
 			{
 				const FString Name = Infos[Bone].Name.ToString();
-				if (!Name.Contains(Text)) return;
+				if (!SearchText.Matches(Name)) return;
 				auto Row = MakeShared<FJsonObject>();
 				Row->SetObjectField(TEXT("at"), Address(Name));
 				if (Want == TEXT("relations"))

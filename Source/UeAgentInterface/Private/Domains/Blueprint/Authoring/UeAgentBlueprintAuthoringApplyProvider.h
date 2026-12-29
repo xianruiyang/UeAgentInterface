@@ -55,6 +55,8 @@ namespace UeAgentBlueprintAuthoring
 		bool bRollbackAttempted = false;
 		bool bRollbackSucceeded = false;
 		FMutationCounters Domain;
+		/** Temporary, native-only graph GUID -> submitted key -> created node GUID. */
+		TSharedPtr<FJsonObject> CreatedNodeIds;
 
 		bool IsApplied() const { return Status == TEXT("applied"); }
 	};

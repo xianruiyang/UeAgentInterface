@@ -5988,7 +5988,7 @@ bool ExecuteAssetWorkspaceSource(
 }
 } // namespace
 
-bool PreviewNewModule(UObject& Source, UPackage& Package, const FString& AssetPath,
+bool PreviewModulePatch(UObject& Source, UPackage& Package, const FString& AssetPath,
                       const TSharedPtr<FJsonObject>& Stages, UObject*& Preview,
                       UNiagaraNodeFunctionCall*& Node, UE::UAI::Contract::FDiagnostic& OutError) {
   using namespace UeAgentNiagaraStageModuleAuthoring;

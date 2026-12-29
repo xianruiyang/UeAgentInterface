@@ -1298,7 +1298,7 @@ static FName SceneEditingRootProperty(const FString& PropertyPath) {
 }
 
 static UClass* SceneEditingPropertyClass(const FName Name, bool bComponent) {
-  if (bComponent && Name == TEXT("Intensity")) return ULightComponentBase::StaticClass();
+  if (bComponent && (Name == TEXT("Intensity") || Name == TEXT("LightColor"))) return ULightComponentBase::StaticClass();
   if (bComponent && Name == TEXT("AttenuationRadius")) return ULocalLightComponent::StaticClass();
   if (!bComponent && Name == TEXT("Settings")) return APostProcessVolume::StaticClass();
   return nullptr;

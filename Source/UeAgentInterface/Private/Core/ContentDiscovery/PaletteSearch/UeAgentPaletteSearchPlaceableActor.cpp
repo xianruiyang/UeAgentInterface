@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
+#include "UeAgentAssetSearchText.h"
 #include "UObject/StrongObjectPtr.h"
 
 #include "ActorFactories/ActorFactory.h"
@@ -110,15 +111,19 @@ namespace
 
 	void GetNativeSearchStrings(const FPlaceableItem& Item, TArray<FString>& OutStrings)
 	{
-		OutStrings.Add(Item.DisplayName.ToString());
-		if (!Item.NativeName.IsEmpty())
+		// Keep the engine text filter (including its operators). Offer a
+		// whitespace-free spelling of each field without merging fields.
+		auto AddName = [&OutStrings](const FString& Name)
 		{
-			OutStrings.Add(Item.NativeName);
-		}
+			if (Name.IsEmpty()) return;
+			OutStrings.AddUnique(Name);
+			FString Key = UE::UAI::FAssetSearchText::NameKey(Name);
+			if (Key.Len() != Name.Len()) OutStrings.AddUnique(MoveTemp(Key));
+		};
+		AddName(Item.DisplayName.ToString());
+		AddName(Item.NativeName);
 		if (const FString* SourceString = FTextInspector::GetSourceString(Item.DisplayName))
-		{
-			OutStrings.Add(*SourceString);
-		}
+			AddName(*SourceString);
 	}
 
 	bool CategoryMatches(const FPlacementCategoryInfo& Category, const FString& Selector)

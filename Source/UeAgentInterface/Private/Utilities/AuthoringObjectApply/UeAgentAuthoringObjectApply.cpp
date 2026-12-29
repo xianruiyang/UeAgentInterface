@@ -237,6 +237,16 @@ void SetFailure(FFailure& OutFailure, FDiagnostic Diagnostic,
   OutFailure.Diagnostic = MoveTemp(Diagnostic);
 }
 
+// Decode reports a path relative to the property being decoded. Preserve
+// the descriptor root even when the failure names a nested numeric component.
+void SetDecodeFailure(FFailure& OutFailure, FDiagnostic Diagnostic, const FString& PropertyPath) {
+  FString& Leaf = Diagnostic.PropertyPath;
+  if (!Leaf.IsEmpty() && !PropertyPath.IsEmpty() && Leaf != PropertyPath &&
+      !Leaf.StartsWith(PropertyPath + TEXT(".")) && !Leaf.StartsWith(PropertyPath + TEXT("[")))
+    Leaf = PropertyPath + (Leaf.StartsWith(TEXT("[")) ? TEXT("") : TEXT(".")) + Leaf;
+  SetFailure(OutFailure, MoveTemp(Diagnostic), FString(), PropertyPath);
+}
+
 // The resolved tree records authored members, before completion adds preserved
 // native values. Reuse that boundary for writes and verification. Containers,
 // specialized structs and references retain their existing whole-value contract.
@@ -1016,7 +1026,8 @@ bool BuildCompletedValue(FProperty *Property,
     }
     const auto Object = InputValue->Type == EJson::Object ? InputValue->AsObject() : nullptr;
     if (UeAgentAuthoringTypeDescriptors::IsDirectPropertyValueWrapper(Wrapper)
-        && (!Object.IsValid() || !Object->HasField(Wrapper))) {
+        && (!Object.IsValid() || (!Object->HasField(Wrapper)
+            && !(Wrapper == TEXT("components") && Object->HasField(TEXT("fields")))))) {
       auto Restored = MakeShared<FJsonObject>();
       Restored->SetField(Wrapper, InputValue);
       InputValue = MakeShared<FJsonValueObject>(Restored);
@@ -1820,7 +1831,7 @@ bool BuildCompletedValue(FProperty *Property,
     auto Scratch = FPropertyValueStorage::CreateInitialized(Property, Error);
     if (!Scratch.IsValid() || !UeAgentPropertyValueCodec::Decode(Property, InputValue,
         Scratch->GetMutableValuePtr(), Owner, MakeCodecOptions(Options), Error, 0, bIgnoreFixedArray)) {
-      SetFailure(OutFailure, Error, FString(), PropertyPath);
+      SetDecodeFailure(OutFailure, MoveTemp(Error), PropertyPath);
       if (!OutFailure.Diagnostic.ExpectedValue.IsValid())
         OutFailure.Diagnostic.ExpectedValue = MakeShared<FJsonValueObject>(
             UeAgentPropertyValueCodec::BuildTypeDescriptor(Property, bIgnoreFixedArray));
@@ -2333,7 +2344,7 @@ bool PrepareRootOnce(
             Target.Property, CompletedValue,
             Entry.DesiredValue->GetMutableValuePtr(), Target.NotificationOwner,
             CodecOptions, CodecReason)) {
-      SetFailure(OutFailure, CodecReason, FString(), PropertyPath);
+      SetDecodeFailure(OutFailure, MoveTemp(CodecReason), PropertyPath);
       CollectValueFailure(Descriptor);
       continue;
     }

@@ -1,4 +1,5 @@
 #include "Core/ContentDiscovery/UeAgentContentDiscovery.h"
+#include "UeAgentAssetSearchText.h"
 
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
 
@@ -185,44 +186,24 @@ namespace UE::UAI::ContentDiscovery
 			}
 		}
 
-		int32 ScoreKeywordAgainstTokens(
-			const FString& Keyword,
-			const TArray<FString>& Tokens)
+		int32 ScoreKeywordAgainstTokens(const FString& Keyword, const TArray<FString>& Tokens,
+			FStringView CompactTerm)
 		{
 			int32 BestScore = INDEX_NONE;
 			for (int32 TokenIndex = 0; TokenIndex < Tokens.Num(); ++TokenIndex)
 			{
 				const FString& Token = Tokens[TokenIndex];
-				if (Token == Keyword)
+				// Only a token start is a valid prefix. Reuse the joined text once
+				// per term rather than allocating a new suffix at every boundary.
+				if (CompactTerm.StartsWith(Keyword, ESearchCase::CaseSensitive))
 				{
-					BestScore = FMath::Max(BestScore, 1000);
-					continue;
+					if (Token.Len() == Keyword.Len()) return 1000;
+					const int32 Score = Token.Len() > Keyword.Len()
+						? 800 - FMath::Min(300, Token.Len() - Keyword.Len())
+						: 600 - FMath::Min(300, TokenIndex);
+					BestScore = FMath::Max(BestScore, Score);
 				}
-				if (Token.StartsWith(Keyword, ESearchCase::CaseSensitive))
-				{
-					BestScore = FMath::Max(
-						BestScore,
-						800 - FMath::Min(300, Token.Len() - Keyword.Len()));
-					continue;
-				}
-
-				FString TokenSuffix;
-				for (int32 SuffixIndex = TokenIndex;
-					 SuffixIndex < Tokens.Num();
-					 ++SuffixIndex)
-				{
-					TokenSuffix += Tokens[SuffixIndex];
-					if (TokenSuffix.Len() >= Keyword.Len())
-					{
-						break;
-					}
-				}
-				if (TokenSuffix.StartsWith(Keyword, ESearchCase::CaseSensitive))
-				{
-					BestScore = FMath::Max(
-						BestScore,
-						600 - FMath::Min(300, TokenIndex));
-				}
+				CompactTerm.RightChopInline(Token.Len());
 			}
 			return BestScore;
 		}
@@ -584,17 +565,27 @@ namespace UE::UAI::ContentDiscovery
 		{
 			TArray<FString> Keywords;
 			SplitNormalizedTokens(Query, Keywords);
+			// Symbols are meaningful in an action menu. Never drop '+' or '-'
+			// just because the ranking tokenizer has no alphanumeric words.
 			if (Keywords.IsEmpty())
 			{
-				return false;
+				if (!FAssetSearchText(Query).MatchesAny(Terms)) return false;
+				OutReason = TEXT("text");
+				OutScore = 1;
+				return true;
 			}
 			const FString CompactQuery = FString::Join(Keywords, TEXT(""));
 			int32 PhraseScore = 0;
+			TArray<int32, TInlineAllocator<8>> Scores;
+			Scores.Init(INDEX_NONE, Keywords.Num());
+			TArray<FString> TermTokens;
 			for (const FString& Term : Terms)
 			{
-				TArray<FString> TermTokens;
 				SplitNormalizedTokens(Term, TermTokens);
 				const FString CompactTerm = FString::Join(TermTokens, TEXT(""));
+				for (int32 Index = 0; Index < Keywords.Num(); ++Index)
+					if (Scores[Index] < 1000)
+						Scores[Index] = FMath::Max(Scores[Index], ScoreKeywordAgainstTokens(Keywords[Index], TermTokens, CompactTerm));
 				if (CompactTerm == CompactQuery)
 				{
 					PhraseScore = FMath::Max(PhraseScore, 4000);
@@ -608,20 +599,17 @@ namespace UE::UAI::ContentDiscovery
 					PhraseScore = FMath::Max(PhraseScore, 2000);
 				}
 			}
-			for (const FString& Keyword : Keywords)
+			for (int32 BestKeywordScore : Scores)
 			{
-				int32 BestKeywordScore = INDEX_NONE;
-				for (const FString& Term : Terms)
-				{
-					TArray<FString> TermTokens;
-					SplitNormalizedTokens(Term, TermTokens);
-					BestKeywordScore = FMath::Max(
-						BestKeywordScore,
-						ScoreKeywordAgainstTokens(Keyword, TermTokens));
-				}
 				if (BestKeywordScore == INDEX_NONE)
 				{
-					return false;
+					// A different word split may still be the complete name.
+					// Preserve the discovery boundary (actor is not Factory).
+					const FAssetSearchText Search(Query);
+					if (!Terms.ContainsByPredicate([&](const FString& Term) { return Search.Equals(Term); })) return false;
+					OutScore = FMath::Max(1, PhraseScore);
+					OutReason = TEXT("text");
+					return true;
 				}
 				OutScore += BestKeywordScore;
 			}

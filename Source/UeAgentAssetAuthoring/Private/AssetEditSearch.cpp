@@ -1,4 +1,5 @@
 #include "AssetEditSearch.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentEditDiscovery.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
@@ -216,6 +217,20 @@ static void DescribeEmpty(FJsonObject& Result, const FJsonObject& Request, const
 	Result.SetObjectField(TEXT("miss"),MoveTemp(Miss));
 }
 
+void SuggestCandidateNames(FJsonObject& Result, const TArray<FString>& Names)
+{
+	if (Names.IsEmpty() || Result.HasField(TEXT("pending")) || Result.HasField(TEXT("miss"))
+		|| Result.HasField(TEXT("unexamined")) || Result.HasField(TEXT("next_page"))) return;
+	const FItems* Hits=nullptr;
+	if (!Result.TryGetArrayField(TEXT("items"),Hits) || !Hits->IsEmpty()) return;
+	auto Miss=MakeShared<FJsonObject>();
+	Miss->SetStringField(TEXT("reason"),TEXT("no_match_in_scope"));
+	FItems Options;
+	for (const auto& Name : Names) Options.Add(MakeShared<FJsonValueString>(Name));
+	Miss->SetArrayField(TEXT("options"),MoveTemp(Options));
+	Result.SetObjectField(TEXT("miss"),MoveTemp(Miss));
+}
+
 // A template's map key identifies the future instance. Only the public
 // candidate label identifies the action, including when that key got a suffix.
 static FString CandidateLabel(const FJsonObject& Item)
@@ -263,20 +278,14 @@ TSharedPtr<FJsonObject> ResolveCandidateNames(const FJsonObject& Request,
 			&& !Response->HasField(TEXT("pending"));
 		if (Complete && Hits->Num()>1)
 		{
-			FString Query=Name;
-			Query.RemoveSpacesInline();
-			FItems Compact;
+			const FAssetSearchText Filter(Name);
 			for (const auto& Hit : *Hits)
 			{
-				FString Label=CandidateLabel(*Hit->AsObject());
-				if (Label.Equals(Name,ESearchCase::IgnoreCase)) Exact.Add(Hit);
-				else if (!Label.IsEmpty() && !Query.IsEmpty())
-				{
-					Label.RemoveSpacesInline();
-					if (Label.Equals(Query,ESearchCase::IgnoreCase)) Compact.Add(Hit);
-				}
+				const auto Item=Hit->AsObject();
+				const FString Label=CandidateLabel(*Item);
+				if ((!Label.IsEmpty() && Filter.Equals(Label)) || Filter.Equals(String(*Item,TEXT("matched_name"))))
+					Exact.Add(Hit);
 			}
-			if (Exact.IsEmpty()) Exact=MoveTemp(Compact);
 			if (!Exact.IsEmpty()) Hits = &Exact;
 		}
 		if (Hits->Num()==1 && !Response->HasField(TEXT("next_page")))
@@ -293,7 +302,14 @@ TSharedPtr<FJsonObject> ResolveCandidateNames(const FJsonObject& Request,
 			{
 				if (Options.Num()>=6) break;
 				const auto Item=Hit->AsObject();
-				if (Item->HasField(TEXT("name"))) Options.Add(Item->TryGetField(TEXT("name")));
+				if (Item->HasField(TEXT("name")) && Item->HasField(TEXT("select")))
+				{
+					auto Option=MakeShared<FJsonObject>();
+					Option->SetField(TEXT("name"),Item->TryGetField(TEXT("name")));
+					Option->SetField(TEXT("select"),Item->TryGetField(TEXT("select")));
+					Options.Add(MakeShared<FJsonValueObject>(Option));
+				}
+				else if (Item->HasField(TEXT("name")) && !Item->HasField(TEXT("entry"))) Options.Add(Item->TryGetField(TEXT("name")));
 				else if (Item->HasField(TEXT("create"))) Options.Add(Item->TryGetField(TEXT("create")));
 				else Options.Add(Hit);
 			}
@@ -301,7 +317,7 @@ TSharedPtr<FJsonObject> ResolveCandidateNames(const FJsonObject& Request,
 			if (Hits->Num()>6 || Response->HasField(TEXT("next_page"))) Row->SetBoolField(TEXT("more"),true);
 		}
 		else if (!Response->HasField(TEXT("miss")) && !Response->HasField(TEXT("pending")))
-			Row->SetStringField(TEXT("miss"),TEXT("no_match"));
+			DescribeEmpty(*Row,Single,*Hits,0,1,false,{},{});
 		for (const auto* Field:{TEXT("miss"),TEXT("pending"),TEXT("unexamined"),TEXT("warnings")})
 			if (const auto Value=Response->TryGetField(Field)) Row->SetField(Field,Value);
 		Row->SetStringField(TEXT("query"),Name);

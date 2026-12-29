@@ -1,4 +1,5 @@
 #include "Domains/Fab/UeAgentFabImport.h"
+#include "UeAgentAssetSearchText.h"
 
 #include "Domains/Fab/UeAgentFabDownload.h"
 #include "Domains/Fab/UeAgentFabArchive.h"
@@ -557,7 +558,8 @@ CommandEdge::FUeAgentCommandResult ListFiles(const CommandEdge::FUeAgentCommandR
     if (!LoadDownload(Text(Request.GetParams(), TEXT("download")), Record, Error) || !ReadSourceFiles(Record, Files, Error))
         return FUeAgentCommandResult::Failure(Request, TEXT("{}"), Error);
     const FString Query = Text(Request.GetParams(), TEXT("query"));
-    if (!Query.IsEmpty()) Files.RemoveAll([&](const FString& File) { return !File.Contains(Query, ESearchCase::IgnoreCase); });
+    const UE::UAI::FAssetSearchText SearchText(Query);
+    if (!SearchText.IsEmpty()) Files.RemoveAll([&](const FString& File) { return !SearchText.Matches(File); });
     int64 Page = 1; Request.GetParams()->TryGetNumberField(TEXT("page"), Page);
     if (Page < 1)
     {

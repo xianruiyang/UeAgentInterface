@@ -2,6 +2,7 @@
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAssetLifecycle.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Core/ContentDiscovery/UeAgentReadOnlyCandidateBatch.h"
+#include "Core/ContentDiscovery/UeAgentDraftCandidateSelector.h"
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
 
 #include "Algo/Sort.h"
@@ -293,29 +294,8 @@ namespace UE::UAI::QueryOwners::UmgWidget
 		if (!Prepared) return false;
 		int32 ResolvedIndex = INDEX_NONE;
 		UE::UAI::Contract::FDiagnostic ResolveError;
-		bool bFound = ContentDiscovery::TryResolveNameSelection(Prepared->Entries, CleanName, Select, ResolvedIndex, ResolveError);
-		if (!bFound && ResolveError.Code == TEXT("candidate_name_not_found"))
-		{
-			// The palette also publishes the native class. Preserve label priority,
-			// support checks and all homonyms. Never instantiate a class by guess.
-			TArray<ContentDiscovery::FNameSelectionEntry> Classes;
-			TArray<int32> Indices;
-			for (int32 Index = 0; Index < Prepared->Catalog.Num(); ++Index)
-			{
-				const auto& Entry = Prepared->Entries[Index];
-				const FString* Class = Entry.Select.Find(TEXT("class"));
-				if (Class && Class->Equals(CleanName, ESearchCase::CaseSensitive))
-				{
-					Indices.Add(Index);
-					Classes.Add({*Class, Entry.Identity, Entry.Select});
-				}
-			}
-			if (!Classes.IsEmpty())
-			{
-				bFound = ContentDiscovery::TryResolveNameSelection(Classes, CleanName, Select, ResolvedIndex, ResolveError);
-				if (bFound) ResolvedIndex = Indices[ResolvedIndex];
-			}
-		}
+		const bool bFound = ContentDiscovery::ResolveDraftName(Prepared->Entries, CleanName, Select, ResolvedIndex,
+			ResolveError, ContentDiscovery::ENameComparison::CaseSensitive, TEXT("class"));
 		if (!bFound)
 		{
 			return ForwardDiagnostic(OutError, UeAgentAuthoringDiagnostics::CandidateFailure(ResolveError.Code, CleanName, UeAgentBlueprintAssetLifecycle::GetAuthoringTargetPath(Target), TEXT("widget palette"), TEXT("umg.widget.candidates"), ResolveError), CleanName);

@@ -1,4 +1,5 @@
 #include "DomainAdapters/AssetSimple/UeAgentReflectionDraftProvider.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "DomainAdapters/AssetSimple/UeAgentRenderTargetEdit.h"
 #include "UeAgentJsonFields.h"
@@ -428,6 +429,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 				FString Want = TEXT("existing"), Text;
 				Request.TryGetStringField(TEXT("want"), Want);
 				Request.TryGetStringField(TEXT("text"), Text);
+				const UE::UAI::FAssetSearchText SearchText(Text);
 				Result = MakeShared<FJsonObject>();
 				TArray<TSharedPtr<FJsonValue>> Items;
 				if (Want == TEXT("existing"))
@@ -447,7 +449,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 						for (const auto& Field : Group.Value->AsObject()->Values)
 						{
 							const FString& FieldName = UaiJson::Name(Field.Key);
-							if (!FieldName.Contains(Text) || (Key.Num() > 1 && FieldName != Key[1])) continue;
+							if (!SearchText.Matches(FieldName) || (Key.Num() > 1 && FieldName != Key[1])) continue;
 							auto Item = MakeShared<FJsonObject>();
 							Item->SetStringField(TEXT("_category"),GroupName);
 							Item->SetStringField(TEXT("_kind"),TEXT("field"));
@@ -472,12 +474,12 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 						{
 							FString Name;
 							if (!(*Owned)->TryGetStringField(TEXT("instance"),Name)) (*Owned)->TryGetStringField(TEXT("name"),Name);
-							if (!Text.IsEmpty() && !Name.Contains(Text)) return;
+							if (!SearchText.Matches(Name)) return;
 							At=FieldAt(Request,Target.Package,{Key[0],Key[1],TEXT("value")});
 							if (Index!=INDEX_NONE) {auto Path=At->GetArrayField(TEXT("key")); Path.Add(MakeShared<FJsonValueNumber>(Index)); At->SetArrayField(TEXT("key"),Path);}
 							Item->SetStringField(TEXT("via"),TEXT("owns"));
 						}
-						else if (V->Type==EJson::String && FPackageName::IsValidObjectPath(V->AsString()) && V->AsString().Contains(Text))
+						else if (V->Type==EJson::String && FPackageName::IsValidObjectPath(V->AsString()) && SearchText.Matches(V->AsString()))
 						{ At->SetStringField(TEXT("root"),V->AsString()); Item->SetStringField(TEXT("via"),TEXT("uses")); }
 						else return;
 						Item->SetObjectField(TEXT("at"),At); Items.Add(MakeShared<FJsonValueObject>(Item));
@@ -504,7 +506,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 						UObject* Member = Reference->GetObjectPropertyValue(Storage);
 						if (!Member) return;
 						const bool bOwned = Member->GetOuter() == Object;
-						if (!Text.IsEmpty() && !Member->GetName().Contains(Text) && !Member->GetClass()->GetName().Contains(Text)) return;
+						if (!SearchText.MatchesAny({Member->GetName(),Member->GetClass()->GetName()})) return;
 						auto Item = MakeShared<FJsonObject>();
 						Item->SetStringField(TEXT("via"), bOwned ? TEXT("owns") : TEXT("uses"));
 						if (bOwned)
@@ -565,7 +567,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 				if (Struct)
 				{
 					const FString Name = Struct->Struct->GetName();
-					if (Name.Contains(Text) || Struct->Struct->GetDisplayNameText().ToString().Contains(Text))
+					if (SearchText.MatchesAny({Name,Struct->Struct->GetDisplayNameText().ToString()}))
 					{
 						auto Item = MakeShared<FJsonObject>();
 						bool bTemplate = false;
@@ -605,7 +607,7 @@ namespace UE::UAI::DomainAdapters::AssetSimple
 				TSet<FString> Visited;
 				for (const auto& Candidate : Entries)
 				{
-					if (Visited.Contains(Candidate.Name) || !Candidate.Name.Contains(Text)) continue;
+					if (Visited.Contains(Candidate.Name) || !SearchText.MatchesAny({Candidate.Name,Candidate.Select.FindRef(TEXT("class"))})) continue;
 					Visited.Add(Candidate.Name);
 					int32 SelectedIndex = INDEX_NONE;
 					const auto AddCandidate = [&](const TSharedPtr<FJsonObject>& Distinction)

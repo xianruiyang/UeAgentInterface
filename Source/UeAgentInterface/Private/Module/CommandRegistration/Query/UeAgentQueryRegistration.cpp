@@ -218,6 +218,14 @@ namespace UE::UAI::Module::CommandRegistration::Query
 				Route.CommandId,
 			};
 			Result.Purpose.Synonyms = {Route.PythonFunction};
+			if (Route.CommandId == TEXT("world.summary"))
+			{
+				Result.Purpose.Synonyms.Append({
+					TEXT("current level"), TEXT("current map"), TEXT("current world"),
+					TEXT("active level"), TEXT("active map"), TEXT("active world"),
+					TEXT("当前关卡"), TEXT("当前地图"), TEXT("当前世界"),
+				});
+			}
 			OutDeclaration = MoveTemp(Result);
 			return true;
 		}

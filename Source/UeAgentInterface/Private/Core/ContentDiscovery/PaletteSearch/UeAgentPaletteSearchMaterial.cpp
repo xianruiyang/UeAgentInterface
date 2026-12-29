@@ -459,6 +459,7 @@ namespace
 		Candidate.DisplayName = MenuNameFromText(Action->GetMenuDescription(), Candidate.Name);
 		Candidate.Tooltip = Action->GetTooltipDescription().ToString();
 		Candidate.Keywords = Action->GetKeywords().ToString();
+		Candidate.NativeMenuText = Action->GetFullSearchText();
 		Candidate.CategoryPath = BuildActionCategoryPath(
 			Candidate.Kind == TEXT("material_expression")
 				? FString(TEXT("Expressions"))

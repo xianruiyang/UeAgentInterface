@@ -51,6 +51,14 @@ namespace UE::UAI::AssetEdit
 		TSharedPtr<FJsonObject> FieldContracts = nullptr;
 	};
 
+	/** Only verified changes to keys in a named collection, not a title or search spelling. */
+	struct FPublishedKeys
+	{
+		FString File;
+		TArray<FString> Collection;
+		TMap<FString,FString> Changes;
+	};
+
 	struct FWriteResult
 	{
 		bool bSaved = false;
@@ -61,6 +69,7 @@ namespace UE::UAI::AssetEdit
 	TSharedPtr<FJsonObject> Restoration;
 		// Optional result from the observed native product. Resolve after the selected commits settle.
 		TFunction<TSharedPtr<FJsonObject>()> Readback;
+		TArray<FPublishedKeys> PublishedKeys;
 	};
 
 	/** Immutable, fully checked native changes. No UObject write occurs before Commit. */
@@ -98,6 +107,8 @@ namespace UE::UAI::AssetEdit
 	};
 
 	UEAGENTASSETAUTHORING_API TSharedPtr<FJsonValue> ReadDraftValue(const TSharedPtr<FJsonObject>& Root,const TArray<FString>& Key);
+	/** Only an explicit boolean marker denotes removal. Absence and null are separate intents. */
+	UEAGENTASSETAUTHORING_API bool IsDraftRemoval(const TSharedPtr<FJsonValue>& Value);
 	UEAGENTASSETAUTHORING_API void WriteDraftValue(const TSharedPtr<FJsonObject>& Root,const TArray<FString>& Key,const TSharedPtr<FJsonValue>& Value);
 
 	/** A durable field location and the three observations used to prepare a native edit. */
@@ -127,6 +138,8 @@ namespace UE::UAI::AssetEdit
 		FString CategoryField;
 		/** Optional owning record's source asset, used as a lookup alias, never as a writable key. */
 		FString SourceAssetField;
+		/** Add search spellings for a loaded class. Put its preferred menu title first. Never load for a query. */
+		void (*AppendClassNames)(UClass&, TArray<FString>&) = nullptr;
 
 		static FDocumentCollection Sourced(const FString& FileName, TArray<FString> Prefix, const TCHAR* KindName, const TCHAR* AssetField)
 		{
@@ -163,6 +176,10 @@ namespace UE::UAI::AssetEdit
 		virtual int32 DocumentRevision() const { return 0; }
 		/** Static collection routes share lookup and dispatch to the existing native addable query. */
 		virtual TArray<FDocumentCollection> Collections() const { return {}; }
+		/** Resolve unqualified insertions only. ReadIndex is lazy and returns no document for a live UE query.
+		 * Report one insertion address per logical owner, never one per storage shard. */
+		virtual bool AppendInsertionOwners(const FTarget&,const TArray<FString>&,
+			TFunctionRef<bool(TSharedPtr<FJsonObject>&)> ReadIndex,TArray<FDocumentCollection>&,FIssue&) const { return true; }
 		/** A field lookup may also need routes owned by asset-specific child documents. */
 		virtual bool AppendFieldCollections(const FTarget&,TArray<FDocumentCollection>&,FIssue&) const {return true;}
 		/** Preserve native bulk relationship queries when the provider can collect a whole set at once. */

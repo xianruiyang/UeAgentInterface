@@ -1,4 +1,5 @@
 #include "Domains/Rigging/Authoring/UeAgentRiggingDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentEditDiscovery.h"
 #include "Domains/Rigging/UeAgentControlRigAssetAccess.h"
@@ -12,6 +13,7 @@
 #include "Rig/IKRigDefinition.h"
 #include "RigVMModel/RigVMGraph.h"
 #include "QueryOwners/AnimationRigGraph/UeAgentAnimationRigGraphCandidateQuery.h"
+#include "Core/ContentDiscovery/UeAgentDraftCandidateSelector.h"
 #include "UObject/Package.h"
 #include "Utilities/AuthoringCore/UeAgentDetailsAuthoringService.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDocumentDraft.h"
@@ -168,6 +170,12 @@ class FRigDraft final : public FNativeDocumentDraft
 public:
 	FRigDraft(const TCHAR* Type, const TCHAR* Label, UClass* Class, EAssetKind InKind)
 		: FNativeDocumentDraft(Type, Label, TEXT("rig.hjson"), Class), Kind(InKind) {}
+	bool UsesCompleteMap(const TArray<FString>& Key) const override
+	{
+		return (Kind == EAssetKind::ControlRig && Key.Num() == 3 && Key[0] == TEXT("hierarchy") && Key[1] == TEXT("elements"))
+			|| (Kind == EAssetKind::IKRig && Key.Num() == 2 &&
+				(Key[0] == TEXT("chains") || Key[0] == TEXT("goals") || Key[0] == TEXT("solvers")));
+	}
 	TArray<FDocumentCollection> Collections() const override
 	{
 		if (Kind!=EAssetKind::ControlRig) return {FDocumentCollection::Properties(ShardedEntry())};
@@ -220,26 +228,41 @@ bool Query(const FTarget& Target, const FJsonObject& Request, const TArray<FStri
 	Contract::FDiagnostic Error;
 	FString Search;
 	Request.TryGetStringField(TEXT("text"),Search);
-	if (!TryQueryAnimationRigGraphCandidates(*Rig,Search,Menu,Error)) return Fail(Issue,Error);
+	if (!TryQueryAnimationRigGraphCandidates(*Rig,Request.HasField(TEXT("select")) ? FString() : Search,Menu,Error)) return Fail(Issue,Error);
+	TArray<ContentDiscovery::FNameSelectionEntry> Choices;
 	TMap<FString,int32> Counts;
-	for (const auto& Candidate : Menu.Candidates) ++Counts.FindOrAdd(Candidate.Name);
-	bool bTemplate=false;
-	Request.TryGetBoolField(TEXT("template"),bTemplate);
 	for (const auto& Candidate : Menu.Candidates)
 	{
+		Choices.Add({Candidate.Name, Candidate.Id, Candidate.SelectionFields});
+		++Counts.FindOrAdd(Candidate.Name.ToLower());
+	}
+	constexpr auto Comparison = ContentDiscovery::ENameComparison::IgnoreCase;
+	const auto Filter = ContentDiscovery::ResolveDraftCandidateFilter(Request, Choices, Comparison);
+	if (Filter.Miss) { Out = Filter.Miss; return true; }
+	bool bTemplate=false;
+	Request.TryGetBoolField(TEXT("template"),bTemplate);
+	const auto Indices = FAssetSearchText(Search).Representatives(Choices.Num(),
+		[&](int32 I) -> const FString& { return Choices[I].Identity; },
+		[&](int32 I) -> const FString& { return Choices[I].Name; },
+		[&](int32 I) { return Filter.Index == INDEX_NONE || Filter.Index == I; });
+	for (int32 I : Indices)
+	{
+		const auto& Candidate = Menu.Candidates[I];
 		auto Row=MakeShared<FJsonObject>();
 		Row->SetStringField(TEXT("name"),Candidate.Name);
+		FObject Choice;
 		if (!Candidate.bSupported) Row->SetStringField(TEXT("pending"),Candidate.SupportReason);
-		else if (bTemplate)
+		else if (Counts.FindRef(Candidate.Name.ToLower())>1)
 		{
-			auto Choice=MakeShared<FJsonObject>();
-			Choice->SetStringField(TEXT("name"),Candidate.Name);
-			if (Counts.FindRef(Candidate.Name)>1)
-			{
-				auto Select=MakeShared<FJsonObject>();
-				for (const auto& Field : Candidate.SelectionFields) Select->SetStringField(Field.Key,Field.Value);
-				Choice->SetObjectField(TEXT("select"),Select);
-			}
+			Contract::FDiagnostic SelectionError;
+			if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Choice,SelectionError,Comparison))
+				Row->SetStringField(TEXT("pending"), SelectionError.Code);
+			else if (!bTemplate && Choice->HasField(TEXT("select")))
+				Row->SetField(TEXT("select"), Choice->TryGetField(TEXT("select")));
+		}
+		else Choice=MakeShared<FJsonObject>(*Row);
+		if (bTemplate && Choice)
+		{
 			auto Node=MakeShared<FJsonObject>(); Node->SetObjectField(TEXT("candidate"),Choice);
 			const FJsonObject* Existing=Draft;
 			for (const FString& Part : Key)

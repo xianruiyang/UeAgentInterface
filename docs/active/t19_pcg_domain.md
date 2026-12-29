@@ -2,6 +2,8 @@
 
 Create a PCG Graph by passing its folder candidate to `asset.open`. Edit its default graph as needed and submit the draft with `asset.apply`. Use the graph location with `asset.find(want="addable", template=True)` for ordinary nodes. The native `pcg.node.candidates` prototype description is available for selected settings and action forms.
 
+Search accepts native node names and menu labels. For example, `GetSplineData` and `Get Spline Data` find the same action. Reuse the returned candidate and its exact `select` fields when multiple actions share a label. A batch shares the graph menu within that request. A search for an existing instance returns its local key even when the match came from the settings class.
+
 ## Existing content-graph workspaces
 
 T13 remains the sole common recursive initialization authority. T19 registers

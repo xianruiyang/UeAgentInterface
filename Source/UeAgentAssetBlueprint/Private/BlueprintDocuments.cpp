@@ -91,6 +91,14 @@ namespace UE::UAI::BlueprintDraft
 			End->SetStringField(TEXT("node"),Layout.NodeKeys.FindRef(Pin.GetOwningNode()));
 			End->SetStringField(TEXT("pin"),PinKey(Pin)); return End;
 		}
+		void DescribeNodeSource(const UEdGraphNode& Node,FJsonObject& Row)
+		{
+			Row.SetStringField(TEXT("class"),Node.GetClass()->GetPathName());
+			if (const auto* Variable=Cast<UK2Node_Variable>(&Node))
+				Row.SetStringField(TEXT("variable"),Variable->GetVarName().ToString());
+			if (const auto* Call=Cast<UK2Node_CallFunction>(&Node))
+				Row.SetStringField(TEXT("function"),Call->FunctionReference.GetMemberName().ToString());
+		}
 		FObject GraphDocument(const FLayout& Layout,UEdGraph& Graph,FIssue& Issue)
 		{
 			auto Doc=MakeShared<FJsonObject>(),Nodes=MakeShared<FJsonObject>();
@@ -112,10 +120,8 @@ namespace UE::UAI::BlueprintDraft
 						if (!Fields->Values.IsEmpty()) Row->SetObjectField(TEXT("properties"),Fields);
 					}
 				}
-				Row->SetStringField(TEXT("class"),Node->GetClass()->GetPathName());
+				DescribeNodeSource(*Node,*Row);
 				Row->SetNumberField(TEXT("x"),Node->NodePosX); Row->SetNumberField(TEXT("y"),Node->NodePosY);
-				if (const auto* Variable=Cast<UK2Node_Variable>(Node)) Row->SetStringField(TEXT("variable"),Variable->GetVarName().ToString());
-				if (const auto* Call=Cast<UK2Node_CallFunction>(Node)) Row->SetStringField(TEXT("function"),Call->FunctionReference.GetMemberName().ToString());
 				auto Inputs=MakeShared<FJsonObject>(),Outputs=MakeShared<FJsonObject>();
 				for (const auto* Pin : Node->Pins) if (Pin && !Pin->bOrphanedPin)
 				{
@@ -194,7 +200,7 @@ UEdGraphNode* FLayout::FindNode(const UEdGraph* Graph,const FString& Key) const
 	return nullptr;
 }
 
-FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
+FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target,bool bIndexNames,const TSet<FString>* SelectedFiles)
 	: bFactorySeed(Target.Create.IsValid())
 	{
 		auto RootIds=MakeShared<FJsonObject>(); Bindings.Add(Entry,RootIds);
@@ -202,6 +208,12 @@ FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
 		FObject GraphIds=Group(RootIds,TEXT("graphs")),ComponentIds=MakeShared<FJsonObject>();
 		Bindings.Add(Components,ComponentIds); Bindings.Add(Defaults,MakeShared<FJsonObject>());
 		auto PreviousRoot=Object(Target.Bindings,Entry),PreviousComponents=Object(Target.Bindings,Components);
+		auto SearchIndex=[&](const FString& File,const FObject& Ids) -> FObject
+		{
+			if (!bIndexNames || (SelectedFiles && !SelectedFiles->Contains(File))) return nullptr;
+			return Group(Ids,SearchMembers);
+		};
+		const auto ComponentIndex=SearchIndex(Components,ComponentIds);
 		auto MemberIds=Group(RootIds,TEXT("members"));
 		for (const auto& Var:Blueprint.NewVariables)
 			VariableKeys.Add(Var.VarName,ReadableKey(Var.VarName.ToString(),Var.VarGuid.ToString(),Object(PreviousRoot,TEXT("members")),MemberIds));
@@ -213,9 +225,30 @@ FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
 			GraphFiles.Add(File,Graph);
 			if (AnimFiles && AnimationEditorUtils::IsAnimGraph(Graph)) AnimFiles->SetBoolField(File,true);
 		FObject Ids=MakeShared<FJsonObject>(),Prev=Object(Target.Bindings,File); Bindings.Add(File,Ids);
+		const auto Lookup=SearchIndex(File,Ids);
 		for (UEdGraphNode* Node : Graph->Nodes) if (Node)
 		{
-			NodeKeys.Add(Node,ReadableKey(NodeName(*Node),Node->NodeGuid.ToString(),Prev,Ids));
+			const FString NativeName=NodeName(*Node);
+			const FString Key=ReadableKey(NativeName,Node->NodeGuid.ToString(),Prev,Ids);
+			NodeKeys.Add(Node,Key);
+			if (Lookup)
+			{
+				auto Info=MakeShared<FJsonObject>();
+				DescribeNodeSource(*Node,*Info);
+				// Keep the editor's labels in the private index. The instance key and
+				// the function used by the importer must survive changes of UI language.
+				if (Key!=NativeName) Info->SetStringField(TEXT("$native_name"),NativeName);
+				const auto* Call=Cast<UK2Node_CallFunction>(Node);
+				const UFunction* Function=Call ? Call->GetTargetFunction() : nullptr;
+				const FText Title=Function ? Function->GetDisplayNameText() : Node->GetNodeTitle(ENodeTitleType::ListView);
+				const FString Display=Title.ToString().TrimStartAndEnd();
+				if (!Display.IsEmpty() && Display!=NativeName && Display!=Key)
+					Info->SetStringField(TEXT("$menu_title"),Display);
+				if (const FString* Source=FTextInspector::GetSourceString(Title); Source && !Source->IsEmpty()
+					&& *Source!=Display && *Source!=NativeName && *Source!=Key)
+					Info->SetStringField(TEXT("$source_title"),*Source);
+				Lookup->SetObjectField(Key,MoveTemp(Info));
+			}
 			// Both Enhanced Input event and getter nodes derive their pins from
 			// this object. ReconstructNode need not dirty the blueprint package.
 			const UInputAction* Action=nullptr;
@@ -230,6 +263,13 @@ FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
 			{
 				const FString Key=ReadableKey(Node->GetVariableName().ToString(),Node->VariableGuid.ToString(),PreviousComponents,ComponentIds);
 				if (Key!=Node->GetVariableName().ToString()) Group(ComponentIds,TEXT("$names"))->SetStringField(Node->GetVariableName().ToString(),Key);
+				if (ComponentIndex)
+				{
+					auto Info=MakeShared<FJsonObject>();
+					if (Node->ComponentTemplate) Info->SetStringField(TEXT("class"),Node->ComponentTemplate->GetClass()->GetPathName());
+					if (Key!=Node->GetVariableName().ToString()) Info->SetStringField(TEXT("name"),Node->GetVariableName().ToString());
+					ComponentIndex->SetObjectField(Key,MoveTemp(Info));
+				}
 				NodesByKey.Add(Key,Node); ComponentKeys.Add(Node,Key);
 			}
 	}
@@ -265,7 +305,7 @@ FLayout::FLayout(UBlueprint& Blueprint,const FTarget& Target)
 		UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
 		auto* Blueprint=OpenBlueprint(Target,Scratch,Issue);
 		if (!Blueprint) return false;
-		FLayout Layout(*Blueprint,Target);
+		FLayout Layout(*Blueprint,Target,!Target.Create,Selection);
 		if (!Target.Create && !Selection)
 			for (const auto& File : Layout.Bindings)
 				if (const auto Inputs=Object(File.Value,InputSources))

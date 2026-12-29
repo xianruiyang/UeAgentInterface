@@ -1,4 +1,5 @@
 #include "QueryOwners/AssetSimple/UeAgentAssetSimpleQueryBoundary.h"
+#include "UeAgentAssetSearchText.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 
@@ -60,12 +61,8 @@ namespace UE::UAI::QueryOwners::AssetSimple
 				return true;
 			}
 			const FUeAgentCandidateSummary& Summary = Binding.GetSummary();
-			if (Summary.GetDisplayName().Contains(
-					Search, ESearchCase::IgnoreCase)
-				|| Summary.GetSummary().Contains(
-					Search, ESearchCase::IgnoreCase)
-				|| Binding.GetPublicRef().Contains(
-					Search, ESearchCase::IgnoreCase)) return true;
+			if (UE::UAI::FAssetSearchText(Search).MatchesAny({Summary.GetDisplayName(),
+				Summary.GetSummary(),Binding.GetPublicRef()})) return true;
 			// This query historically accepted a saved native factory selector.
 			// Its digits already exist in the frozen machine binding.
 			return Search.Len() == 24 && Search.StartsWith(TEXT("factory_"))

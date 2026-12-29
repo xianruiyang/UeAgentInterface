@@ -17,6 +17,21 @@ namespace UE::UAI::MaterialDraft
 {
 using namespace UeAgentMaterialAuthoring;
 
+// Menu hints, draft rules and property defaults must all see the expression
+// initialized by the editor. Never put a probe into the user's live graph.
+bool CreateNodePrototype(UObject& Owner,UClass* Class,UeAgentAuthoringNativeDefaults::FScratchScope& Scratch,
+	UMaterialExpression*& Expression,FIssue& Issue)
+{
+	Contract::FDiagnostic Error;
+	auto* Package=Scratch.CreateScratchPackage(Error);
+	auto* Seed=Package ? CreateFactorySeed(GetAssetKind(&Owner),Package,NAME_None,RF_Transactional,Error) : nullptr;
+	if (!Seed || !Scratch.AdoptObjectFromScratchPackage(Seed,Error)) return NativeDraftError(Issue,Error);
+	Expression=CreateExpression(*Seed,Class,0,0);
+	if (!Expression)
+		return Fail(Issue,TEXT("material_expression_create_failed"),TEXT("UE could not initialize this expression in the preview graph."));
+	return Scratch.AdoptObjectFromScratchPackage(Expression,Error) || NativeDraftError(Issue,Error);
+}
+
 bool NodeDefaults(UObject& Owner,const FObject& Row,UeAgentAuthoringNativeDefaults::FScratchScope& Scratch,
 	UMaterialExpression*& Expression,FObject& Defaults,FObject& Identity,FIssue& Issue)
 {
@@ -42,15 +57,7 @@ bool NodeDefaults(UObject& Owner,const FObject& Row,UeAgentAuthoringNativeDefaul
 	// a class path from a draft, or add a probe node to the user's graph.
 	Identity=MakeShared<FJsonObject>();
 	Identity->SetStringField(TEXT("expression_class"),Resolved.ExpressionClassPath);
-	// The editor initializes values after construction. Probe the same creation
-	// path used by graph application without putting a node on the user's graph.
-	auto* Package=Scratch.CreateScratchPackage(Error);
-	auto* Seed=Package ? CreateFactorySeed(GetAssetKind(&Owner),Package,NAME_None,RF_Transactional,Error) : nullptr;
-	if (!Seed || !Scratch.AdoptObjectFromScratchPackage(Seed,Error)) return NativeDraftError(Issue,Error);
-	Expression=CreateExpression(*Seed,Resolved.ExpressionClass,0,0);
-	if (!Expression)
-		return Fail(Issue,TEXT("material_expression_create_failed"),TEXT("UE could not initialize this expression in the preview graph."));
-	if (!Scratch.AdoptObjectFromScratchPackage(Expression,Error)) return NativeDraftError(Issue,Error);
+	if (!CreateNodePrototype(Owner,Resolved.ExpressionClass,Scratch,Expression,Issue)) return false;
 	if (Resolved.MaterialFunction)
 	{
 		auto* Call=Cast<UMaterialExpressionMaterialFunctionCall>(Expression);

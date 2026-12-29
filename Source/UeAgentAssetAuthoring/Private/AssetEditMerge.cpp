@@ -131,7 +131,7 @@ namespace UE::UAI::AssetEdit
 		}
 
 		FValue Reconcile(const FDraft& Draft, const FJsonObject* Request, const FValue& Opened, const FValue& Current,
-			const FValue& Desired, TArray<FString>& Key, TArray<FIssue>& Issues)
+			const FValue& Desired, TArray<FString>& Key, TArray<FIssue>& Issues, bool bReflected)
 		{
 			if (!Desired || SameDocumentValue(Desired, Opened) || SameDocumentValue(Desired,Current)) return Current;
 			if (Resolved(Request,Draft,Key,Current)) return Desired;
@@ -161,7 +161,7 @@ namespace UE::UAI::AssetEdit
 					else
 					{
 						const int32 Previous = Issues.Num();
-						auto New = Reconcile(Draft,Request,Old,Native,Entry,Key,Issues);
+						auto New = Reconcile(Draft,Request,Old,Native,Entry,Key,Issues,bReflected);
 						for (int32 J=Previous; J<Issues.Num(); ++J) Issues[J].ArrayKeyParts.Add(Key.Num()-1);
 						if (New && At != INDEX_NONE) Merged[At] = New;
 						if (Native) DesiredOrder.Add(Id);
@@ -190,14 +190,30 @@ namespace UE::UAI::AssetEdit
 			const auto* C = Object(Desired);
 			if (A && B && C && !C->HasField(TEXT("$delete")) && !C->HasField(TEXT("$inherit")))
 			{
+				// A compact reflected struct patch addresses the same members as
+				// its captured "fields" envelope. Compare each edit with the matching
+				// opened and live member, preserving conflict paths as authored.
+				const bool bDirectStruct = bReflected && A->Values.Num() == 1 && B->Values.Num() == 1
+					&& !C->HasField(TEXT("fields")) && Object(Get(A,TEXT("fields"))) && Object(Get(B,TEXT("fields")));
+				if (bDirectStruct)
+				{
+					A = Object(Get(A,TEXT("fields")));
+					B = Object(Get(B,TEXT("fields")));
+				}
 				auto Merged = MakeShared<FJsonObject>(*B);
 				for (const auto& P : C->Values)
 				{
 					const FString& PFieldName = UaiJson::Name(P.Key);
 					Key.Add(PFieldName);
-					auto Value = Reconcile(Draft,Request,Get(A,PFieldName),Get(B,PFieldName),P.Value,Key,Issues);
+					auto Value = Reconcile(Draft,Request,Get(A,PFieldName),Get(B,PFieldName),P.Value,Key,Issues,bReflected);
 					if (Value) Merged->SetField(P.Key,Value); else Merged->RemoveField(P.Key);
 					Key.Pop(EAllowShrinking::No);
+				}
+				if (bDirectStruct)
+				{
+					auto Wrapped = MakeShared<FJsonObject>();
+					Wrapped->SetObjectField(TEXT("fields"),Merged);
+					return MakeShared<FJsonValueObject>(Wrapped);
 				}
 				return MakeShared<FJsonValueObject>(Merged);
 			}
@@ -215,7 +231,8 @@ namespace UE::UAI::AssetEdit
 	{
 		auto Key = Edit.Key;
 		const int32 From = Issues.Num();
-		auto Value = Reconcile(Draft,Request,Edit.Opened,Edit.Current,Edit.Desired,Key,Issues);
+		const bool bReflected = Key.Num() >= 4 && Key[Key.Num()-4] == TEXT("properties") && Key.Last() == TEXT("value");
+		auto Value = Reconcile(Draft,Request,Edit.Opened,Edit.Current,Edit.Desired,Key,Issues,bReflected);
 		for (int32 I=From; I<Issues.Num(); ++I) Issues[I].File = Edit.File;
 		return Value;
 	}
@@ -482,7 +499,7 @@ namespace UE::UAI::AssetEdit
 				TArray<FString> Key{Group,Name};
 				const int32 Before = Result.Issues.Num();
 				// Once UE has saved a request the factory may have assigned names or normalized input.
-				const auto Merged = Saved && SameDocumentValue(Saved,Desired) ? Native : Reconcile(Draft,Request,Opened,Native,Desired,Key,Result.Issues);
+				const auto Merged = Saved && SameDocumentValue(Saved,Desired) ? Native : Reconcile(Draft,Request,Opened,Native,Desired,Key,Result.Issues,true);
 				if (Before != Result.Issues.Num()) Put(*Result.Baseline,Group,Name,Opened);
 				if (Desired || !SameDocumentValue(Opened,Native)) Put(*Result.Authored,Group,Name,Merged);
 				if (!SameDocumentValue(Merged,Native)) Put(*Result.Changes,Group,Name,Merged);

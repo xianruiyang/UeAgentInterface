@@ -1,4 +1,5 @@
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimation.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationSource.h"
 #include "DomainAdapters/Sequence/UeAgentSequenceAnimationData.h"
@@ -313,6 +314,7 @@ bool Query(ULevelSequence& Sequence, const FJsonObject& Request, const TArray<FS
 	if (Request.TryGetObjectField(TEXT("at"), At)) (*At)->TryGetStringField(TEXT("root"), Root);
 	else Request.TryGetStringField(TEXT("at"), Root);
 	Request.TryGetStringField(TEXT("text"), Text);
+	const UE::UAI::FAssetSearchText SearchText(Text);
 	Request.TryGetStringField(TEXT("want"), Want);
 	Result = MakeShared<FJsonObject>();
 	if (Want == TEXT("rules") && Key.Num()==2 && Key[0]==TEXT("contacts"))
@@ -340,7 +342,7 @@ bool Query(ULevelSequence& Sequence, const FJsonObject& Request, const TArray<FS
 		{
 			const FString Name = Control->GetName();
 			if (Key.Num() >= 4 && Key[3] != Name) continue;
-			if (!Text.IsEmpty() && !Name.Contains(Text) && !Hierarchy->GetDisplayNameForUI(Control).ToString().Contains(Text)) continue;
+			if (!SearchText.MatchesAny({Name,Hierarchy->GetDisplayNameForUI(Control).ToString()})) continue;
 			const auto Channels = Available(Target, *Control);
 			if (Channels.IsEmpty()) continue;
 			const TArray<FString> ControlKey{TEXT("targets"), Target.Alias, TEXT("controls"), Name};

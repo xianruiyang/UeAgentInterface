@@ -1,4 +1,5 @@
 #include "DomainAdapters/AssetSimple/UeAgentProfileItemLayout.h"
+#include "UeAgentAssetSearchText.h"
 #include "QueryOwners/AiBehavior/UeAgentAiBehaviorCandidateQuery.h"
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
@@ -104,31 +105,48 @@ bool FindBlackboardKeys(UObject& Asset,const FJsonObject& Request,const TArray<F
 	// The display label is localized. Keep the native class suffix searchable
 	// and use the exact class that ApplyDocument accepts on an existing key.
 	const FString Prefix=UBlackboardKeyType::StaticClass()->GetName()+TEXT("_");
-	TMap<FString,TArray<const FAiBehaviorCandidate*>> Groups;
+	TArray<TPair<FString,const FAiBehaviorCandidate*>> Candidates;
 	for (const auto& Item:Menu.Candidates)
 	{
 		if (!Item.bSupported || Item.PayloadType.IsEmpty()) continue;
 		FString Name=Item.SelectionFields.FindRef(TEXT("class"));
 		if (!Item.PayloadType.StartsWith(TEXT("/Script/")) || !Name.RemoveFromStart(Prefix))
 			Name=Item.Label.IsEmpty() ? Item.Name : Item.Label;
-		Groups.FindOrAdd(Name).Add(&Item);
+		Candidates.Emplace(MoveTemp(Name),&Item);
 	}
 	auto Lookup=[&](const FJsonObject& Single)
 	{
 		FString Text;Single.TryGetStringField(TEXT("text"),Text);
+		const UE::UAI::FAssetSearchText SearchText(Text);
 		bool Include=false;Single.TryGetBoolField(TEXT("template"),Include);
 		const FObject* Select=nullptr;
 		Single.TryGetObjectField(TEXT("select"),Select);
 		TArray<FValue> Rows;
+		const auto Indices=SearchText.Representatives(Candidates.Num(),
+			[&](int32 I) -> const FString& { return Candidates[I].Value->PayloadType; },
+			[&](int32 I) -> const FString& { return Candidates[I].Key; },
+			[&](int32 I)
+			{
+				const auto& Pair=Candidates[I];
+				const auto* Item=Pair.Value;
+				return MatchesSelection(Select,*Item)
+					&& SearchText.MatchesAny({Pair.Key,Item->Name,Item->Label,Item->PayloadType});
+			});
+		TMap<FString,TArray<const FAiBehaviorCandidate*>> Groups;
+		for (int32 I : Indices)
+		{
+			const auto& Pair=Candidates[I];
+			FString Title=Pair.Key;
+			SearchText.PreferTitle(Title,Pair.Value->Label);
+			SearchText.PreferTitle(Title,Pair.Value->Name);
+			Groups.FindOrAdd(Title).Add(Pair.Value);
+		}
 		for (const auto& Group:Groups)
 		{
 			const FAiBehaviorCandidate* Match=nullptr;
 			TArray<FValue> Choices;
 			for (const auto* Item:Group.Value)
 			{
-				if (!Text.IsEmpty() && !Group.Key.Contains(Text) && !Item->Name.Contains(Text)
-					&& !Item->Label.Contains(Text) && !Item->PayloadType.Contains(Text)) continue;
-				if (!MatchesSelection(Select,*Item)) continue;
 				auto Choice=MakeShared<FJsonObject>();
 				Choice->SetStringField(TEXT("class_source"),Item->SelectionFields.FindRef(TEXT("class_source")));
 				Choices.Add(MakeShared<FJsonValueObject>(Choice));
@@ -149,7 +167,14 @@ bool FindBlackboardKeys(UObject& Asset,const FJsonObject& Request,const TArray<F
 			Rows.Add(MakeShared<FJsonValueObject>(Row));
 		}
 		auto Result=MakeShared<FJsonObject>();
+		const bool Suggest=Rows.IsEmpty() && !Select && !Text.IsEmpty();
 		Result->SetArrayField(TEXT("items"),MoveTemp(Rows));
+		if (Suggest)
+		{
+			FAssetNameSuggestions Suggestions(Text);
+			for (const auto& Pair : Candidates) Suggestions.Offer(Pair.Key,Pair.Value->PayloadType);
+			AssetEdit::SuggestCandidateNames(*Result,Suggestions.Names());
+		}
 		return Result;
 	};
 	Out=Request.HasField(TEXT("_candidate_names")) ? AssetEdit::ResolveCandidateNames(Request,Lookup) : Lookup(Request);
@@ -305,7 +330,14 @@ bool FProfileItemLayout::Find(const FJsonObject& Request,const TArray<FString>& 
 			Rows.Add(MakeShared<FJsonValueObject>(Row));
 		}
 		auto Result=MakeShared<FJsonObject>();
+		const bool Suggest=Rows.IsEmpty() && !Select && !Search.IsEmpty();
 		Result->SetArrayField(TEXT("items"),MoveTemp(Rows));
+		if (Suggest)
+		{
+			FAssetNameSuggestions Suggestions(Search);
+			for (const auto& Item : Menu.Candidates) if (Item.bSupported) Suggestions.Offer(Item.Name);
+			AssetEdit::SuggestCandidateNames(*Result,Suggestions.Names());
+		}
 		return Result;
 	};
 	Out=Request.HasField(TEXT("_candidate_names")) ? AssetEdit::ResolveCandidateNames(Request,Lookup) : Lookup(Request);

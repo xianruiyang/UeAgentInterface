@@ -1,4 +1,5 @@
 #include "AssetEditCollections.h"
+#include "UeAgentAssetSearchText.h"
 #include "AssetEditSearch.h"
 #include "AssetEditMerge.h"
 #include "UeAgentDocumentProvider.h"
@@ -7,6 +8,8 @@
 #include "Containers/StringConv.h"
 #include "Misc/PackageName.h"
 #include "Serialization/CompactBinary.h"
+#include "UObject/Class.h"
+#include "UObject/UObjectGlobals.h"
 
 namespace UE::UAI::AssetEdit
 {
@@ -50,8 +53,7 @@ namespace Discovery
 		bool Deleted() const
 		{
 			// Deletion markers are author edits. The binary baseline stores the observed product.
-			bool bRemoved=false;
-			return Value && IsMap() && Value->AsObject()->TryGetBoolField(TEXT("$delete"),bRemoved) && bRemoved;
+			return IsDraftRemoval(Value);
 		}
 		void Each(TFunctionRef<void(const FString&, FNode)> Visit) const
 		{
@@ -140,7 +142,7 @@ namespace Discovery
 	struct FMatches
 	{
 		const FString& Root;
-		const FString& Text;
+		const FAssetSearchText Text;
 		const TArray<FString>& Selected;
 		FItems& Rows;
 		FObject Opened;
@@ -151,6 +153,63 @@ namespace Discovery
 		int64 Count = 0;
 		bool bPaged = false;
 		TMap<FString,TArray<FPinHit>> PinsInFile;
+		TMap<FString,TArray<FString>> ClassNames;
+
+		bool MatchesSource(const FDocumentCollection& Spec, const FNode& Item, FString& SourceName)
+		{
+			const bool bNode=Spec.Kind==TEXT("node");
+			const bool bTyped=bNode || Spec.Kind==TEXT("component") || Spec.Kind==TEXT("widget");
+			if (bTyped || Spec.bAddable)
+			{
+				const FNode Candidate=Item.Child(TEXT("candidate"));
+				const FString Label=Candidate.IsMap() ? Candidate.Label(TEXT("name")) : Candidate.StringValue();
+				if (!Label.IsEmpty() && Text.Matches(Label)) { SourceName=Label; return true; }
+			}
+			if (bNode)
+			{
+				for (const TCHAR* Field : {TEXT("function"),TEXT("variable"),TEXT("type"),TEXT("node_type"),
+					TEXT("$menu_title"),TEXT("$source_title"),TEXT("$native_name")})
+				{
+					const FString Value=Item.Label(Field);
+					if (!Value.IsEmpty() && Text.Matches(Value)) Text.PreferTitle(SourceName,Value);
+				}
+				if (!SourceName.IsEmpty()) return true;
+			}
+			if (!bTyped && Spec.SourceAssetField.IsEmpty()) return false;
+			const FString Source=Spec.SourceAssetField.IsEmpty() ? Item.Label(TEXT("class")) : Item.Label(Spec.SourceAssetField);
+			if (Source.IsEmpty()) return false;
+			const bool bObject=Source.StartsWith(TEXT("/"));
+			if (!bObject && !bTyped) return false;
+			SourceName=!bObject ? Source : Source.Contains(TEXT(".")) ?
+				FPackageName::ObjectPathToObjectName(Source) : FPackageName::GetShortName(Source);
+			const bool bSourceHit=Text.Matches(SourceName) || Text.Equals(Source);
+			if (Text.Equals(SourceName) || Text.Equals(Source)) return true;
+
+			// A source spelling may differ from a custom node title or a factory label.
+			// Resolve metadata once per type for this query, never across reinstancing.
+			if (!bTyped || !Source.StartsWith(TEXT("/Script/")) || !Source.Contains(TEXT("."))) return bSourceHit;
+			auto* Names=ClassNames.Find(Source);
+			if (!Names)
+			{
+				Names=&ClassNames.Add(Source);
+				if (UClass* Type=FindObject<UClass>(nullptr,*Source))
+				{
+					const FText Display=Type->GetDisplayNameText();
+					Names->Add(Display.ToString());
+					if (const FString* Original=FTextInspector::GetSourceString(Display)) Names->AddUnique(*Original);
+					if (Spec.AppendClassNames) Spec.AppendClassNames(*Type,*Names);
+				}
+			}
+			if (!bSourceHit && !Text.MatchesAny(*Names)) return false;
+			if (!Names->IsEmpty())
+			{
+				const FString ClassName = SourceName;
+				SourceName = (*Names)[0];
+				for (const auto& Title : *Names) Text.PreferTitle(SourceName,Title);
+				Text.PreferTitle(SourceName,ClassName);
+			}
+			return true;
+		}
 
 		void FinishFile()
 		{
@@ -163,24 +222,26 @@ namespace Discovery
 			const FNode* Owner=nullptr)
 		{
 			const bool bPinArray=bArray && Spec.Kind==TEXT("pin");
-			const bool bKeyMatches=Text.IsEmpty() || (!bPinArray && Name.Contains(Text));
+			const bool bKeyMatches=Text.IsEmpty() || (!bPinArray && Text.Matches(Name));
 			auto ReadName=[&](){ return bPinArray ? Item.StringValue() : Item.Label(Spec.NameField); };
 			FString Label,SourceName;
 			if (!bKeyMatches)
 			{
 				Label=ReadName();
-				if (!Label.Contains(Text))
-				{
-					if (Spec.SourceAssetField.IsEmpty()) return;
-					const FString Asset=Item.Label(Spec.SourceAssetField);
-					if (!Asset.StartsWith(TEXT("/"))) return;
-					SourceName=Asset.Contains(TEXT(".")) ? FPackageName::ObjectPathToObjectName(Asset) : FPackageName::GetShortName(Asset);
-					if (!SourceName.Contains(Text) && !Asset.Equals(Text,ESearchCase::IgnoreCase)) return;
-				}
+				if (!Text.Matches(Label) && !MatchesSource(Spec,Item,SourceName)) return;
 			}
 			++Count;
 			if (bPaged && (Count <= First || Count > First + 32)) return;
-			if (bKeyMatches) Label=ReadName();
+			if (bKeyMatches)
+			{
+				Label=ReadName();
+				if (!Text.IsEmpty() && Spec.Kind==TEXT("node"))
+				{
+					FString Alias;
+					if (MatchesSource(Spec,Item,Alias) && Text.TitleRank(Alias)>Text.TitleRank(Name))
+						SourceName=MoveTemp(Alias);
+				}
+			}
 			Path.Add(Name);
 			IsIndex.Add(bArray);
 			auto At=MakeShared<FJsonObject>();
@@ -265,6 +326,129 @@ FString AvailableKey(const FString& Base, const FString& Separator, TFunctionRef
 	return Candidate;
 }
 
+void ProjectPropertyDirectory(const FJsonObject& Fields, const FJsonObject& Request,
+	const TCHAR* Collection, const FString* Group, FJsonObject& Out)
+{
+	using FJson = TSharedPtr<FJsonObject>;
+	// Discovery lists names only. Explicit group/field queries opt in to the values.
+	auto Rule = MakeShared<FJsonObject>();
+	Rule->SetStringField(TEXT("write"), FString::Printf(TEXT("Keep the member selector. Set %s.<group>.<field>.value. Query the group or field for values."), Collection));
+	FString Text;
+	Request.TryGetStringField(TEXT("text"), Text);
+	const UE::UAI::FAssetSearchText SearchText(Text);
+	auto Selected = MakeShared<FJsonObject>();
+	for (const auto& Category : Fields.Values)
+	{
+		const FString& Name = UaiJson::Name(Category.Key);
+		if (Group && Name != *Group) continue;
+		const FJson* Entries = nullptr;
+		if (!Category.Value->TryGetObject(Entries)) continue;
+		auto Values = MakeShared<FJsonObject>();
+		TArray<TSharedPtr<FJsonValue>> Names;
+		for (const auto& Pair : (*Entries)->Values)
+		{
+			const FJson* Row = nullptr;
+			const FString& Field = UaiJson::Name(Pair.Key);
+			if (!Pair.Value->TryGetObject(Row) || !(*Row)->HasField(TEXT("value"))) continue;
+			bool bEditable = true;
+			(*Row)->TryGetBoolField(TEXT("editable"), bEditable);
+			if (!bEditable || !SearchText.MatchesAny({Name,Field})) continue;
+			if (Group)
+			{
+				auto Entry = MakeShared<FJsonObject>();
+				Entry->SetField(TEXT("value"), (*Row)->TryGetField(TEXT("value")));
+				Values->SetObjectField(Field, Entry);
+			}
+			else Names.Add(MakeShared<FJsonValueString>(Field));
+		}
+		if (!Names.IsEmpty()) Selected->SetArrayField(Name, MoveTemp(Names));
+		if (!Values->Values.IsEmpty()) Selected->SetObjectField(Name, Values);
+	}
+	Rule->SetObjectField(Group ? Collection : TEXT("fields"), Selected);
+	Out.SetObjectField(TEXT("rule"), Rule);
+}
+
+bool TryDescribePropertyDirectory(const TSharedPtr<FJsonObject>& Doc,
+	const TArray<FString>& Key, const FJsonObject& Request, FJsonObject& Out)
+{
+	// An instance can itself be named "properties". Check only the last
+	// two path components and verify the reflected record shape.
+	for (int32 Depth = FMath::Max(0, Key.Num()-2); Depth < Key.Num(); ++Depth)
+	{
+		if (Key[Depth] != TEXT("properties")) continue;
+		auto Path = Key;
+		Path.SetNum(Depth + 1);
+		const auto Value = ReadDraftValue(Doc, Path);
+		const TSharedPtr<FJsonObject>* Fields = nullptr;
+		if (!Value || !Value->TryGetObject(Fields)) continue;
+		const FString* Group = Key.Num() == Depth + 2 ? &Key.Last() : nullptr;
+		if (Group && !(*Fields)->HasTypedField<EJson::Object>(*Group)) continue;
+		const auto IsCategory = [](const auto& Category)
+		{
+			const TSharedPtr<FJsonObject>* Entries = nullptr;
+			if (!Category.Value->TryGetObject(Entries)) return false;
+			for (const auto& Pair : (*Entries)->Values)
+				if (Pair.Value->Type != EJson::Object || !Pair.Value->AsObject()->HasField(TEXT("value"))) return false;
+			return true;
+		};
+		bool bValid = true;
+		for (const auto& Category : (*Fields)->Values)
+			if (!IsCategory(Category)) { bValid = false; break; }
+		if (!bValid) continue;
+		ProjectPropertyDirectory(**Fields, Request, TEXT("properties"), Group, Out);
+		return true;
+	}
+	return false;
+}
+
+bool TryDescribeNodeLayout(const TSharedPtr<FJsonObject>& Doc, const TArray<FString>& Key,
+	FJsonObject& Out, bool bAcceptsPair)
+{
+	if (Key.Num()!=3 || Key[0]!=TEXT("nodes")) return false;
+	const bool bPair=bAcceptsPair && Key[2]==TEXT("position");
+	if (!bPair && Key[2]!=TEXT("x") && Key[2]!=TEXT("y")) return false;
+	const auto Row=ReadDraftValue(Doc,{Key[0],Key[1]});
+	if (!Row || Row->Type!=EJson::Object || !Row->AsObject()) return false;
+	const auto Node=Row->AsObject();
+	if (Node->HasField(TEXT("$delete"))) return false;
+	auto Rule=MakeShared<FJsonObject>();
+	Rule->SetBoolField(TEXT("editable"),true);
+	Rule->SetBoolField(TEXT("optional"),true);
+	Rule->SetStringField(TEXT("type"),bPair ? TEXT("array") : TEXT("int32"));
+	Rule->SetStringField(TEXT("write"),bPair ? TEXT("Use position: [x,y] instead of x and y, or omit layout.") :
+		TEXT("Optional editor coordinate. Set x and y directly on the node, or omit layout."));
+	const TArray<TSharedPtr<FJsonValue>>* Pair=nullptr;
+	if (bAcceptsPair && Node->TryGetArrayField(TEXT("position"),Pair) && Pair->Num()==2)
+		Rule->SetField(TEXT("value"),bPair ? Node->TryGetField(TEXT("position")) : (*Pair)[Key[2]==TEXT("x") ? 0 : 1]);
+	else if (bPair)
+	{
+		auto X=Node->TryGetField(TEXT("x")), Y=Node->TryGetField(TEXT("y"));
+		if (X && Y) Rule->SetArrayField(TEXT("value"),TArray<TSharedPtr<FJsonValue>>{X,Y});
+	}
+	else if (auto Value=Node->TryGetField(Key[2])) Rule->SetField(TEXT("value"),Value);
+	Out.SetObjectField(TEXT("rule"),Rule);
+	return true;
+}
+
+// An alias shared by different actions cannot identify one preset or class.
+// Fall back to each action's own title (or full path) in that case.
+void DisambiguateCandidateTitles(TConstArrayView<TSharedPtr<FJsonValue>> Items)
+{
+	if (Items.Num()<2) return;
+	TMap<FString,int32> TitleCounts;
+	for (const auto& Item : Items)
+	{
+		FString Title;
+		if (Item->AsObject()->TryGetStringField(TEXT("matched_name"),Title)) ++TitleCounts.FindOrAdd(Title);
+	}
+	for (const auto& Item : Items)
+	{
+		FString Title;
+		if (Item->AsObject()->TryGetStringField(TEXT("matched_name"),Title) && TitleCounts.FindRef(Title)>1)
+			Item->AsObject()->RemoveField(TEXT("matched_name"));
+	}
+}
+
 void SetCandidateEntry(FJsonObject& Candidate, const TSharedPtr<FJsonObject>& Into,
 	const FString& Key, const TSharedPtr<FJsonObject>& Declaration)
 {
@@ -322,7 +506,7 @@ bool NormalizeCandidateChoice(TSharedPtr<FJsonObject>& Declaration, FIssue& Issu
 void AppendNamedMatches(const FJsonObject& Members, const FString& Root, const FDocumentCollection& Collection,
 	const FString& Text, TArray<TSharedPtr<FJsonValue>>& Out, TConstArrayView<FString> Reserved)
 {
-	Discovery::FMatches Matches{Root, Text, Collection.Path, Out};
+	Discovery::FMatches Matches{Root, FAssetSearchText(Text), Collection.Path, Out};
 	Matches.Path=Collection.Path;
 	Matches.IsIndex.Init(false,Collection.Path.Num());
 	TArray<FString> Names;
@@ -453,9 +637,10 @@ bool FindCollections(const FDraft& Draft,const IRootProvider& Provider,const IDr
 	}
 
 	FItems Items;
-	FMatches Match{Root,Text,Key,Items};
+	const FAssetSearchText Filter(Text);
+	FMatches Match{Root,Filter,Key,Items};
 	FItems Fallback;
-	FMatches Pins{Root,Text,Key,Fallback};
+	FMatches Pins{Root,Filter,Key,Fallback};
 	int32 Page=1;
 	const bool bIndexPage=Request.TryGetNumberField(TEXT("_index_page"),Page);
 	Match.bPaged=bIndexPage || !Request.HasField(TEXT("_collect"));

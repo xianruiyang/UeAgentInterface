@@ -11231,6 +11231,7 @@ bool TryGetObservedWorkspaceFileBytes(const FString& Root, const FString& Path,
 		else if (!bTextType && TemplateFields.Num() == 1
 			&& UeAgentAuthoringTypeDescriptors::IsDirectPropertyValueWrapper(TemplateFields[0])
 			&& !Value->Get(TemplateFields[0])
+			&& !(TemplateFields[0] == TEXT("components") && Value->Get(TEXT("fields")))
 			&& !(TemplateFields[0] == TEXT("path") && Value->Get(TEXT("owned_object"))))
 		{
 			// This is the captured PropertySet's outer values envelope, never a

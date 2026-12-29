@@ -1,4 +1,5 @@
 #include "DomainAdapters/AiBehavior/UeAgentAiGraphDraftLayout.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 #include "UeAgentEditDiscovery.h"
 #include "Core/HjsonWorkspace/DomainAuthoring/UeAgentDomainHjsonAuthoringKit.h"
@@ -399,6 +400,7 @@ bool FAiGraphDraftLayout::Find(UObject& Asset,const FJsonObject& Request,const T
 		if (!ProspectiveParent.Bind(Asset,Parent,Context,Issue)) return false;
 	}
 	FString Search;Request.TryGetStringField(TEXT("text"),Search);
+	const UE::UAI::FAssetSearchText SearchText(Search);
 	FAiBehaviorCandidateQueryResult Result;
 	if (!TryQueryAiBehaviorCandidates(Asset,Search,Result,Error,{},Context))
 	{Issue={Error.Code,Error.PublicMessage};return false;}
@@ -430,14 +432,14 @@ bool FAiGraphDraftLayout::Find(UObject& Asset,const FJsonObject& Request,const T
 			const FString Asset = FPackageName::GetLongPackageAssetName(FPackageName::ObjectPathToPackageName(Path));
 			// A generated class can be addressed by the creating asset. Do not
 			// infer identity from a match in a tooltip, category or class source.
-			if (Name.Equals(Search, ESearchCase::IgnoreCase) || Path.Equals(Search, ESearchCase::IgnoreCase)
-				|| Class.Equals(Search, ESearchCase::IgnoreCase)
-				|| (Class == Asset + TEXT("_C") && Asset.Equals(Search, ESearchCase::IgnoreCase)))
+			if (SearchText.Equals(Name) || SearchText.Equals(Path)
+				|| SearchText.Equals(Class)
+				|| (Class == Asset + TEXT("_C") && SearchText.Equals(Asset)))
 				Exact.Add(Rows.Last());
 		}
 	};
 	auto Position=MakeShared<FJsonObject>();Position->SetNumberField(TEXT("x"),0);Position->SetNumberField(TEXT("y"),0);
-	if (Key.Num()==2 && !Child(Native,TEXT("nodes"))->HasField(TEXT("node:root")) && FString(TEXT("Root")).Contains(Search))
+	if (Key.Num()==2 && !Child(Native,TEXT("nodes"))->HasField(TEXT("node:root")) && SearchText.Matches(TEXT("Root")))
 	{
 		auto Entry=MakeShared<FJsonObject>();
 		Entry->SetStringField(TEXT("node_class"),(bTree ? UBehaviorTreeGraphNode_Root::StaticClass() : UEnvironmentQueryGraphNode_Root::StaticClass())->GetPathName());

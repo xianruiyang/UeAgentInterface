@@ -995,6 +995,11 @@ const bool bNameInvalid = Pin && !Pin->TryGetStringField(TEXT("name"), PinName);
             }
 			return false;
 		}
+		// Subobject names, unlike display titles, survive publication of a
+		// duplicated graph. Keep only direct, live node bindings for this write.
+		for (const auto& Pair : AppliedNodeBindings)
+			if (IsValid(Pair.Value) && Pair.Value->GetOuter()==&Graph)
+				OutResult.AuthoredKeys.Add(Pair.Value->GetFName(),Pair.Key);
 		return VerifyGraphPropertyIntent(Graph, OutResult, OutError);
 	}
 

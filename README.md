@@ -1,12 +1,12 @@
 **English** · [简体中文](README.zh-CN.md)
 
-# UeAgentInterface · Unreal Editor plugin 0.7.0
+# UeAgentInterface · Unreal Editor plugin 0.8.0
 
 UAI lets a Python script or AI assistant work with a running editor. The plugin queries Unreal objects, exports editable HJSON drafts and applies validated changes through Unreal. You can also build level geometry, author skeletal animation and capture previews.
 
-**[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.28/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.28/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.8.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.28/README.md) · [Other versions](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.28/docs/UPGRADING.md)
+**[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.29/README.md)
 
-This update groups candidate lookups and improves Blueprint submissions, explicit property writes and capture. [See the eight-task token benchmark](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.28/docs/benchmarks/2026-12-28.md)
+Search by a UE label or a compact spelling. Make changes in one HJSON draft and inspect the saved result. [Eight worked examples and measured token use](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/benchmarks/README.md)
 
 ## Before you build
 
@@ -22,7 +22,7 @@ The main branch targets **Windows UE 5.9.0**. A stock engine can build and load 
 Port=17777
 ```
 
-3. Build the project's **Development Editor** target for Win64. The [installation guide](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.28/docs/INSTALL.md) includes commands for C++ and content-only projects.
+3. Build the project's **Development Editor** target for Win64. The [installation guide](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/INSTALL.md) includes commands for C++ and content-only projects.
 4. Open the project and choose **Window → UeAgentInterface → Start UeAgentInterface Server**. With the matching SDK installed, run `ueagentinterfacecmd exec project.summary` in the project directory.
 
 The editor accepts local connections only. It creates the authentication token on startup. Keep generated settings private.

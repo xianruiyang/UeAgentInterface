@@ -1,4 +1,5 @@
 #include "Utilities/AuthoringCore/UeAgentDraftFieldRule.h"
+#include "UeAgentEditDiscovery.h"
 #include "Composition/HjsonImport/UeAgentReflectedObjectRecord.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 
@@ -426,41 +427,7 @@ bool DescribeMemberProperties(const UObject& Owner, const UeAgentDetailsAuthorin
 		return true;
 	}
 
-	// Discovery lists names only. Explicit group/field queries opt in to the values.
-	auto Rule = MakeShared<FJsonObject>();
-	Rule->SetStringField(TEXT("write"), FString::Printf(TEXT("Keep the member selector. Set %s.<group>.<field>.value. Query the group or field for values."), Collection));
-	FString Text;
-	Request.TryGetStringField(TEXT("text"), Text);
-	auto Selected = MakeShared<FJsonObject>();
-	for (const auto& Category : Fields->Values)
-	{
-		const FString& Name = UaiJson::Name(Category.Key);
-		if (bGroup && Name != Key[Depth+1]) continue;
-		const FJson* Entries = nullptr;
-		if (!Category.Value->TryGetObject(Entries)) continue;
-		auto Values = MakeShared<FJsonObject>();
-		TArray<TSharedPtr<FJsonValue>> Names;
-		for (const auto& Pair : (*Entries)->Values)
-		{
-			const FJson* Row = nullptr;
-			const FString& Field = UaiJson::Name(Pair.Key);
-			if (!Pair.Value->TryGetObject(Row) || !(*Row)->HasField(TEXT("value"))) continue;
-			bool bEditable = true;
-			(*Row)->TryGetBoolField(TEXT("editable"), bEditable);
-			if (!bEditable || (!Text.IsEmpty() && !Name.Contains(Text) && !Field.Contains(Text))) continue;
-			if (bGroup)
-			{
-				auto Entry = MakeShared<FJsonObject>();
-				Entry->SetField(TEXT("value"), (*Row)->TryGetField(TEXT("value")));
-				Values->SetObjectField(Field, Entry);
-			}
-			else Names.Add(MakeShared<FJsonValueString>(Field));
-		}
-		if (!Names.IsEmpty()) Selected->SetArrayField(Name, MoveTemp(Names));
-		if (!Values->Values.IsEmpty()) Selected->SetObjectField(Name, Values);
-	}
-	Rule->SetObjectField(bGroup ? Collection : TEXT("fields"), Selected);
-	Out->SetObjectField(TEXT("rule"), Rule);
+	ProjectPropertyDirectory(*Fields, Request, Collection, bGroup ? &Key[Depth+1] : nullptr, *Out);
 	return true;
 }
 

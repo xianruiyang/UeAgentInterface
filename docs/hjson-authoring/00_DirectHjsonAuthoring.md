@@ -1,7 +1,7 @@
 # Direct HJSON Authoring And Structured Apply Chain
 
 本页描述普通 `llm_authoring` workspace 的编辑流程。实际字段以本次公开导出和所属领域合同为准；
-SDK 用法见 [PYTHON_SDK_AND_CLI.md](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md)，
+SDK 用法见 [PYTHON_SDK_AND_CLI.md](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.29/docs/PYTHON_SDK_AND_CLI.md)，
 公共字段与生命周期见 [HjsonAuthoring_Guide.md](../HjsonAuthoring_Guide.md)。
 
 ## 主链路
@@ -117,10 +117,10 @@ Pin 默认值在本次导出的节点 `items/<节点>/properties.hjson` 中编�
 节点没有此字段时，从公开接口核对所需 Pin 和已有连接。`properties_ref` 仅供导航，导入不会据此改动节点。
 从只读 `interface_ref` companion 确认接口方向与同名消歧；它不能代替属性行的值编码。
 不要在图节点声明内添加旧 `pin_defaults/default_value` 或 Pin GUID 包装。
-Blueprint 的 wildcard/promotable Pin 可能在连线确定类型后才出现可编辑默认值属性行。
-若该行尚未导出，先提交确定类型的连接，再从刷新目录读取属性行并填写默认值；
-不要猜类型标签或使用内部 `pin_defaults` 补写。已经公开的接口与属性可在同次编辑中一起提交，
-不因节点类别机械拆分请求。
+普通反射结构体的 value 可直接写要改的成员，也可保留原有的 `fields` 包装。未填写的成员沿用当前值。特殊结构和集合按其类型规则填写。
+
+K2 节点新增或修改时，`inputs.<引脚>.value` 支持向量、旋转、四元数、颜色等数值结构的数组或完整具名对象，例如 `[x,y,z]`、`{R:1,G:0.08,B:0.02,A:1}`，保留原有 UE 文本写法。若另一输入的连接可确定 wildcard/promotable Pin 的类型，连接和值可一次提交。按 UE 实际解析的非容器输入类型校验维数和分量，重开读回 UE 的文本格式。不要用搜索名或数组长度推定重载。
+如需编辑的属性行尚未导出且接口也未提供该输入，先提交确定类型的连接，从刷新目录读取实际属性行。不要猜类型标签或使用内部 `pin_defaults` 补写。
 可变 Pin 组与受影响默认值/连接由同一 prepared mutation 协调；不得保留指向最终已删除 Pin 的关系。
 
 原生 action 可创建主节点、伴生节点与默认连接。模型只声明一次候选操作，不把伴生节点拆成第二套

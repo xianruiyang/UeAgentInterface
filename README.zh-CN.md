@@ -1,12 +1,12 @@
 [English](README.md) · **简体中文**
 
-# UeAgentInterface · Unreal 编辑器插件 0.7.0
+# UeAgentInterface · Unreal 编辑器插件 0.8.0
 
 UAI 让 Python 脚本或 AI 助手操作正在运行的编辑器。插件从 UE 查询对象，导出可编辑的 HJSON 草稿，校验后通过 UE 应用更改。也支持关卡建模、骨骼动画制作和预览采集。
 
-**[安装到 UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.28/docs/INSTALL.zh-CN.md)** · [完整源码包](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.28/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.8.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.28/README.zh-CN.md) · [其他版本](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.28/docs/UPGRADING.zh-CN.md)
+**[安装到 UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/INSTALL.zh-CN.md)** · [完整源码包](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.29/README.zh-CN.md)
 
-本版支持一次查询多个新增候选，改进蓝图提交、显式属性写入和录制。[查看八题 Token 对照与方法](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.28/docs/benchmarks/2026-12-28.zh-CN.md)
+可用 UE 菜单名或省略空格的写法查询候选，在同一份 HJSON 草稿里编辑，再读回保存结果。 [八题实测与成品](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/benchmarks/README.zh-CN.md)
 
 ## 编译前
 
@@ -22,7 +22,7 @@ UAI 让 Python 脚本或 AI 助手操作正在运行的编辑器。插件从 UE 
 Port=17777
 ```
 
-3. 在 Win64 下编译项目的 **Development Editor** 目标。纯内容项目和 C++ 项目的命令见[安装说明](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.28/docs/INSTALL.zh-CN.md)。
+3. 在 Win64 下编译项目的 **Development Editor** 目标。纯内容项目和 C++ 项目的命令见[安装说明](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/INSTALL.zh-CN.md)。
 4. 打开项目，选择 **窗口 → UeAgentInterface → Start UeAgentInterface Server**。安装配套 SDK 后，在项目目录运行 `ueagentinterfacecmd exec project.summary`。
 
 服务只接受本机连接。启动时会生成认证凭据，请勿公开生成的本地配置。

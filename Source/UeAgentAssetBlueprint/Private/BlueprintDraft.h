@@ -36,6 +36,7 @@ namespace UE::UAI::BlueprintDraft
 
 	// Per-graph pin type dependencies stay in the binary identity sidecar.
 	inline constexpr auto InputSources=TEXT("$input_actions");
+	inline constexpr auto SearchMembers=TEXT("$search_members");
 	inline constexpr auto AnimFieldFiles=TEXT("$anim_fields");
 	struct FLayout
 	{
@@ -46,7 +47,8 @@ namespace UE::UAI::BlueprintDraft
 		TMap<const USCS_Node*,FString> ComponentKeys;
 		TMap<FName,FString> VariableKeys;
 		TMap<FString,FObject> Bindings;
-		FLayout(UBlueprint& Blueprint,const FTarget& Target);
+		FLayout(UBlueprint& Blueprint,const FTarget& Target,bool bIndexNames=false,
+			const TSet<FString>* SelectedFiles=nullptr);
 		UEdGraphNode* FindNode(const UEdGraph* Graph,const FString& Key) const;
 	};
 	FObject DescribeGraph(const FLayout& Layout,UEdGraph& Graph,FIssue& Issue);

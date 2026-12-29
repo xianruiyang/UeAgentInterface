@@ -299,9 +299,10 @@ namespace UE::UAI::QueryOwners::Pcg
 			UeAgentPaletteSearch::FCandidate IdentityCandidate;
 			IdentityCandidate.Kind = CandidateKind;
 			FString PublicName;
-			FString SettingsSemanticName;
+			FString SettingsSemanticName, NodeName, SettingsClassName, SettingsClassPath;
 			FString SettingsSource;
 			FString Configuration;
+			FText DefaultTitle;
 			bool bHasPreconfiguredLabel = false;
 			UScriptStruct* const ActionStruct = ResolveActionScriptStruct(
 				Action.GetTypeId());
@@ -315,7 +316,16 @@ namespace UE::UAI::QueryOwners::Pcg
 						SettingsClassProperty->GetObjectPropertyValue_InContainer(
 							&Action)))
 				{
-					SettingsSemanticName = SettingsClass->GetName();
+					// The menu already holds this settings class. Do not load an asset to search.
+					if (const auto* Defaults = Cast<UPCGSettings>(SettingsClass->GetDefaultObject(false)))
+					{
+						DefaultTitle = Defaults->GetDefaultNodeTitle();
+						const FName NativeName = Defaults->GetDefaultNodeName();
+						if (!NativeName.IsNone()) NodeName = NativeName.ToString();
+					}
+					SettingsClassPath = SettingsClass->GetPathName();
+					SettingsClassName = SettingsClass->GetName();
+					SettingsSemanticName = SettingsClassName;
 					SettingsSource = ContentDiscovery::MakeReadableDiscoveryPath(SettingsClass->GetPathName());
 					SettingsSemanticName.RemoveFromStart(
 						TEXT("PCG"), ESearchCase::IgnoreCase);
@@ -380,9 +390,15 @@ namespace UE::UAI::QueryOwners::Pcg
 			{
 				PublicName = FName::NameToDisplayString(Action.GetTypeId().ToString(), false);
 			}
-			IdentityCandidate.Name = PublicName;
-			IdentityCandidate.DisplayName =
-				Action.GetMenuDescription().ToString();
+			// PCG emits an action for each localized alias of a native settings
+			// class. Identity includes the creation signature (including preset),
+			// not a second spelling of that same action. Keep aliases for lookup.
+			const FText Title = !bHasPreconfiguredLabel && !DefaultTitle.IsEmpty()
+				? DefaultTitle : Action.GetMenuDescription();
+			const FString* SourceTitle = FTextInspector::GetSourceString(Title);
+			IdentityCandidate.Name = !bHasPreconfiguredLabel && !DefaultTitle.IsEmpty()
+				? (SourceTitle && !SourceTitle->IsEmpty() ? *SourceTitle : Title.ToString()) : PublicName;
+			IdentityCandidate.DisplayName = Title.ToString();
 			IdentityCandidate.CategoryPath = Action.GetCategory().ToString();
 			IdentityCandidate.Tooltip =
 				Action.GetTooltipDescription().ToString();
@@ -404,14 +420,18 @@ namespace UE::UAI::QueryOwners::Pcg
 
 			OutCandidate = {};
 			OutCandidate.Id = IdentityCandidate.GetPublicId();
-			OutCandidate.Name = IdentityCandidate.Name;
-			OutCandidate.Label = IdentityCandidate.DisplayName.IsEmpty()
-				? IdentityCandidate.Name : IdentityCandidate.DisplayName;
+			OutCandidate.Name = PublicName;
+			OutCandidate.Label = Action.GetMenuDescription().ToString();
+			if (OutCandidate.Label.IsEmpty()) OutCandidate.Label = PublicName;
 			OutCandidate.Kind = CandidateKind;
 			OutCandidate.ActionKind = IdentityCandidate.Type;
 			OutCandidate.SelectionFields.Add(TEXT("action_kind"), OutCandidate.ActionKind);
 			OutCandidate.Category = IdentityCandidate.CategoryPath;
 			OutCandidate.Summary = IdentityCandidate.Tooltip;
+			OutCandidate.NodeName = MoveTemp(NodeName);
+			OutCandidate.SettingsClassPath = MoveTemp(SettingsClassPath);
+			OutCandidate.SettingsClassName = MoveTemp(SettingsClassName);
+			OutCandidate.MenuSearchText = Action.GetFullSearchText();
 			if (!SettingsSemanticName.IsEmpty())
 			{
 				OutCandidate.SelectionFields.Add(TEXT("settings"), SettingsSemanticName);
@@ -580,6 +600,10 @@ namespace UE::UAI::QueryOwners::Pcg
 				Candidate.Name,
 				{
 					Candidate.Label,
+					Candidate.NodeName,
+					Candidate.SettingsClassName,
+					Candidate.SettingsClassPath,
+					Candidate.MenuSearchText,
 					Candidate.Category,
 					Candidate.ActionKind,
 					Candidate.Summary,

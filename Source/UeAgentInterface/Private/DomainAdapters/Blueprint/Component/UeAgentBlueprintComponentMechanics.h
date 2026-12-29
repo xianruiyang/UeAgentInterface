@@ -15,10 +15,11 @@ namespace UE::UAI::DomainAdapters::Blueprint::Component
 		FString Parent;
 		FString Query;
 		UBlueprint* Proposed = nullptr;
+		bool bClassTemplate = false;
 	};
 
 	UEAGENTINTERFACE_API bool TryQueryBlueprintComponentCandidates(
 		const FUeAgentBlueprintComponentCandidateQuery& Query,
 		FString& OutPayloadJson,
-		FUeAgentBlueprintComponentMechanicsError& OutError);
+		FUeAgentBlueprintComponentMechanicsError& OutError, TArray<FString>* Suggestions = nullptr);
 }

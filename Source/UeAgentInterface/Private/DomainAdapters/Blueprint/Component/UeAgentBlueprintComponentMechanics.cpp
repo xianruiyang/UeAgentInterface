@@ -1,4 +1,5 @@
 #include "DomainAdapters/Blueprint/Component/UeAgentBlueprintComponentMechanics.h"
+#include "UeAgentAssetSearchText.h"
 #include "DomainAdapters/ContentDiscovery/UeAgentEditorContentDiscovery.h"
 
 #include "Components/PointLightComponent.h"
@@ -8,6 +9,7 @@
 #include "Core/Contract/UeAgentCommandJson.h"
 #include "DomainAdapters/BlueprintUmgGraph/UeAgentBlueprintUmgGraphNativeHook.h"
 #include "Dom/JsonObject.h"
+#include "Misc/PackageName.h"
 #include "Misc/ScopeExit.h"
 #include "Dom/JsonValue.h"
 #include "Domains/Blueprint/Authoring/UeAgentBlueprintAuthoringOps.h"
@@ -168,8 +170,9 @@ namespace UE::UAI::DomainAdapters::Blueprint::Component
 	bool TryQueryBlueprintComponentCandidates(
 		const FUeAgentBlueprintComponentCandidateQuery& Query,
 		FString& OutPayloadJson,
-		FUeAgentBlueprintComponentMechanicsError& OutError)
+		FUeAgentBlueprintComponentMechanicsError& OutError, TArray<FString>* Suggestions)
 	{
+		if (Suggestions) Suggestions->Reset();
 		OutPayloadJson.Reset();
 		OutError = {};
 		ON_SCOPE_EXIT
@@ -199,6 +202,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Component
 		UeAgentPaletteSearch::FSearchParams SearchParams;
 		SearchParams.CatalogType = TEXT("actor_component");
 		SearchParams.SearchText = Query.Query.TrimStartAndEnd();
+		SearchParams.bSuggestOnMiss = Suggestions != nullptr;
 		SearchParams.AssetPath = Blueprint->GetPathName();
 		SearchParams.bContextSensitive = true;
 		UeAgentPaletteSearch::FSearchResult SearchResult;
@@ -207,6 +211,7 @@ namespace UE::UAI::DomainAdapters::Blueprint::Component
 		{
 			return ForwardDiagnostic(OutError, MoveTemp(SearchError), Target);
 		}
+		if (Suggestions) *Suggestions=MoveTemp(SearchResult.SuggestedNames);
 		TArray<UE::UAI::ContentDiscovery::FNameSelectionEntry> Entries;
 		UE::UAI::Contract::FDiagnostic ProjectionError;
 		Entries.Reserve(SearchResult.MatchingCandidates.Num());
@@ -221,6 +226,40 @@ namespace UE::UAI::DomainAdapters::Blueprint::Component
 				Completeness, ProjectionError))
 		{
 			return ForwardDiagnostic(OutError, MoveTemp(ProjectionError), FString());
+		}
+		// A palette may offer both an unconfigured component and asset presets
+		// of the very same UClass. For a creation template an exact class query
+		// can select the former, but must never select an arbitrary preset.
+		if (Query.bClassTemplate && Entries.Num() > 1)
+		{
+			const UE::UAI::FAssetSearchText Search(SearchParams.SearchText);
+			int32 Plain = INDEX_NONE;
+			for (int32 Index = 0; Index < Entries.Num(); ++Index)
+			{
+				const auto& Candidate = SearchResult.MatchingCandidates[Index];
+				const FString& Display = Candidate.Name.IsEmpty() ? Candidate.DisplayName : Candidate.Name;
+				if (Search.Equals(Display))
+				{
+					// Let the normal name resolver handle explicit names and ties.
+					Plain = INDEX_NONE;
+					break;
+				}
+				const FString ClassPath = Candidate.AuthoringSelectors.FindRef(TEXT("component_class"));
+				if (ClassPath.IsEmpty() || Candidate.AuthoringSelectors.Contains(TEXT("asset_override"))) continue;
+				if (!Search.Equals(ClassPath) && !Search.Equals(FPackageName::ObjectPathToObjectName(ClassPath))) continue;
+				if (Plain != INDEX_NONE)
+				{
+					Plain = INDEX_NONE;
+					break;
+				}
+				Plain = Index;
+			}
+			if (Plain != INDEX_NONE)
+			{
+				auto Selected = MoveTemp(Entries[Plain]);
+				Entries.Reset();
+				Entries.Add(MoveTemp(Selected));
+			}
 		}
 		if (!UE::UAI::ContentDiscovery::TryBuildCandidateNamesOnlyPayload(
 			Entries,

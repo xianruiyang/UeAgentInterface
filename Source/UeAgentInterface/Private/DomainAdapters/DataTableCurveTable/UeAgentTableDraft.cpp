@@ -1,4 +1,5 @@
 #include "DomainAdapters/DataTableCurveTable/UeAgentTableDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentEditDiscovery.h"
 #include "UeAgentJsonFields.h"
@@ -178,7 +179,7 @@ public:
 		else Item->SetStringField(TEXT("name"),Name);
 		Out=MakeShared<FJsonObject>();
 		TArray<FValue> Items;
-		if (Name.Contains(Filter)) Items.Add(MakeShared<FJsonValueObject>(Item));
+		if (UE::UAI::FAssetSearchText(Filter).Matches(Name)) Items.Add(MakeShared<FJsonValueObject>(Item));
 		Out->SetArrayField(TEXT("items"),Items);
 		return true;
 	}

@@ -1,4 +1,5 @@
 #include "BlueprintDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentEditDiscovery.h"
 #include "UeAgentJsonFields.h"
@@ -25,7 +26,13 @@ namespace UE::UAI::BlueprintDraft
 		{
 		public:
 			FObject Doc;
-			bool Put(const FString&,const TSharedRef<FJsonObject>& Value,const FObject&,FIssue&) override { Doc=Value; return true; }
+			FObject Index;
+			bool Put(const FString&,const TSharedRef<FJsonObject>& Value,const FObject& Ids,FIssue&) override
+			{
+				Doc=Value;
+				Index=Ids;
+				return true;
+			}
 			void TrackPackage(const FString&) override {}
 		};
 		FObject Address(const FString& Root,const FString& File,const TArray<FString>& Keys)
@@ -34,6 +41,30 @@ namespace UE::UAI::BlueprintDraft
 			TArray<FValue> Path;
 			for (const auto& K : Keys) Path.Add(MakeShared<FJsonValueString>(K));
 			if (!Path.IsEmpty()) At->SetArrayField(TEXT("key"),MoveTemp(Path)); return At;
+		}
+
+		// Only borrow search metadata for rows still describing the same native node.
+		// Don't resurrect an omitted/deleted row or apply a saved title to its replacement.
+		FObject SearchableNodes(const FObject& Nodes,const FObject& Index,const FString& Text)
+		{
+			const FObject* Names=nullptr;
+			if (!Nodes || !Index || Text.IsEmpty() || !Index->TryGetObjectField(SearchMembers,Names)) return Nodes;
+			FObject View;
+			for (const auto& Pair : Nodes->Values)
+			{
+				const FString& Id=UaiJson::Name(Pair.Key);
+				const FObject* Info=nullptr;
+				if (!(*Names)->TryGetObjectField(Id,Info) || Pair.Value->Type!=EJson::Object) continue;
+				const auto Row=Pair.Value->AsObject();
+				if (Row->HasField(TEXT("candidate")) || Row->HasField(TEXT("name")) || Row->HasField(TEXT("$delete"))) continue;
+				bool bSame=true;
+				for (const TCHAR* Field : {TEXT("class"),TEXT("function"),TEXT("variable")})
+					if (String(*Row,Field)!=String(**Info,Field)) { bSame=false; break; }
+				if (!bSame) continue;
+				if (!View) View=MakeShared<FJsonObject>(*Nodes);
+				View->SetField(Id,(*Names)->TryGetField(Id));
+			}
+			return View ? View : Nodes;
 		}
 
 		// Declarations are written in blueprint.hjson. They are not native graph
@@ -68,6 +99,7 @@ namespace UE::UAI::BlueprintDraft
 			}
 
 			const FString Text=String(Request,TEXT("text")).TrimStartAndEnd();
+			const UE::UAI::FAssetSearchText SearchText(Text);
 			bool bTemplate=false;
 			Request.TryGetBoolField(TEXT("template"),bTemplate);
 			TSet<FName> Taken;
@@ -112,17 +144,17 @@ namespace UE::UAI::BlueprintDraft
 			};
 			if (bMembers)
 			{
-				if (Text.IsEmpty() || Text.Equals(TEXT("variable"),ESearchCase::IgnoreCase) || Text.Equals(TEXT("member"),ESearchCase::IgnoreCase) ||
-					Text.Equals(TEXT("boolean"),ESearchCase::IgnoreCase)) Add(true,TEXT("bool"),TEXT("NewVariable"));
+				if (Text.IsEmpty() || SearchText.Equals(TEXT("variable")) || SearchText.Equals(TEXT("member")) ||
+					SearchText.Equals(TEXT("boolean"))) Add(true,TEXT("bool"),TEXT("NewVariable"));
 				else for (const TCHAR* Kind:Scalars)
-					if (Text.Equals(Kind,ESearchCase::IgnoreCase)) { Add(true,Kind,TEXT("NewVariable"));break; }
+					if (SearchText.Equals(Kind)) { Add(true,Kind,TEXT("NewVariable"));break; }
 			}
 			if (bGraphs)
 			{
 				for (const TCHAR* Type:{TEXT("Function"),TEXT("Macro"),TEXT("Event")})
 				{
 					const FString Label(Type);
-					if (Text.IsEmpty() || (Label+TEXT(" Graph")).Contains(Text))
+					if (SearchText.Matches(Label+TEXT(" Graph")))
 						Add(false,Label.ToLower(),Label==TEXT("Event") ? TEXT("NewEventGraph") : TEXT("New")+Label);
 				}
 			}
@@ -147,20 +179,26 @@ namespace UE::UAI::BlueprintDraft
 				UeAgentAuthoringNativeDefaults::FScratchScope Scratch;
 				auto* BP=OpenBlueprint(Target,Scratch,Issue);
 				if (!BP) return false;
-				FLayout Layout(*BP,Target);
+				FLayout Layout(*BP,Target,!Text.IsEmpty() && !Kind.Equals(TEXT("pin"),ESearchCase::IgnoreCase));
 				Declaration=DescribeEntry(Layout,*BP);
 				NativeKeys=MoveTemp(Layout.Bindings);
 			}
 			if (!Declaration) return Error(Issue,TEXT("file_not_found"),TEXT("The Blueprint declaration document was not found."));
 			auto Children=[&](const FString& File,const TCHAR* Collection)
 			{
-				if (auto Doc=Object(Documents,File)) return Object(Doc.Get(),Collection);
-				return Documents ? Object(Target.Bindings.Get(),File) : NativeKeys.FindRef(File);
+				auto Index=Documents ? Object(Target.Bindings.Get(),File) : NativeKeys.FindRef(File);
+				if (auto Doc=Object(Documents,File))
+				{
+					auto Rows=Object(Doc.Get(),Collection);
+					return FCString::Strcmp(Collection,TEXT("nodes"))==0 ? SearchableNodes(Rows,Index,Text) : Rows;
+				}
+				if (const auto Names=Object(Index.Get(),SearchMembers)) return Names;
+				return Index;
 			};
 			TArray<FValue> Items;
 			const bool bPins=Kind.Equals(TEXT("pin"),ESearchCase::IgnoreCase);
 			const bool bLookForPins=bPins || (Kind.IsEmpty() && !Text.IsEmpty());
-			const FString Reserved[] = {InputSources, TEXT("$names")};
+			const FString Reserved[] = {InputSources, TEXT("$names"), SearchMembers};
 			auto Collect=[&](const FObject& Map,const FString& File,const FString& Collection,const TCHAR* ItemKind)
 			{
 				if (!Map || bPins) return;
@@ -230,6 +268,7 @@ namespace UE::UAI::BlueprintDraft
 		else Request.TryGetStringField(TEXT("at"),Root);
 		FString Want=TEXT("existing"); Request.TryGetStringField(TEXT("want"),Want);
 		const FString Text=String(Request,TEXT("text"));
+		const UE::UAI::FAssetSearchText SearchText(Text);
 		bool bGraph=File.StartsWith(TEXT("graphs/"));
 		Out=MakeShared<FJsonObject>(); TArray<FValue> Items;
 		auto At=[&](const TArray<FString>& Path){return Address(Root,File,Path);};
@@ -237,7 +276,9 @@ namespace UE::UAI::BlueprintDraft
 		bool Across=false;
 		if (Request.TryGetBoolField(TEXT("_across_documents"),Across) && Across)
 			return FindInBlueprint(Target,Draft,Root,Text,Filter,*Out,Issue);
-		if (File==Entry && (Key.IsEmpty() || Key[0]==TEXT("members") || Key[0]==TEXT("graphs")) &&
+		const bool bNeedsGraph=Want==TEXT("addable") && Key.Num()==1 && Key[0]==TEXT("nodes") &&
+			(Filter.IsEmpty() || Filter.Equals(TEXT("node"),ESearchCase::IgnoreCase));
+		if (File==Entry && (bNeedsGraph || Key.IsEmpty() || Key[0]==TEXT("members") || Key[0]==TEXT("graphs")) &&
 			((Want==TEXT("addable") && Key.Num()<=1) || (Want==TEXT("rules") && Key.Num()<=3)))
 		{
 			FSelected Native;
@@ -248,19 +289,20 @@ namespace UE::UAI::BlueprintDraft
 				Draft=Native.Doc.Get();
 			}
 			if (!Draft) return Error(Issue,TEXT("file_not_found"),TEXT("The Blueprint declaration document was not found."));
-			Declarations(*Draft,Root,Key,Request,*Out);
+			if (bNeedsGraph) Out->SetArrayField(TEXT("items"),{});
+			else Declarations(*Draft,Root,Key,Request,*Out);
 			// New nodes require a concrete graph, even when only one graph currently exists.
 			const FString RequestedKind=String(Request,TEXT("_kind_filter")).ToLower();
 			const TArray<FValue>* Rows=nullptr;
-			if (Want==TEXT("addable") && (Key.IsEmpty() || Key[0]==TEXT("graphs")) &&
+			if (bNeedsGraph || (Want==TEXT("addable") && (Key.IsEmpty() || Key[0]==TEXT("graphs")) &&
 				(RequestedKind==TEXT("node") || (RequestedKind.IsEmpty() && Key.IsEmpty() &&
-					Out->TryGetArrayField(TEXT("items"),Rows) && Rows->IsEmpty())))
+					Out->TryGetArrayField(TEXT("items"),Rows) && Rows->IsEmpty()))))
 			{
 				auto Owner=MakeShared<FJsonObject>();
 				Owner->SetStringField(TEXT("kind"),TEXT("node"));
 				Owner->SetObjectField(TEXT("find_owner_at"),Address(Root,Entry,{TEXT("graphs")}));
 				TArray<FValue> Choices{MakeShared<FJsonValueObject>(Owner)};
-				if (RequestedKind.IsEmpty() && Draft->HasField(TEXT("components")))
+				if (!bNeedsGraph && RequestedKind.IsEmpty() && Draft->HasField(TEXT("components")))
 				{
 					auto Place=MakeShared<FJsonObject>();
 					Place->SetStringField(TEXT("kind"),TEXT("component"));
@@ -313,6 +355,7 @@ namespace UE::UAI::BlueprintDraft
 			};
 			bool bTemplate=false; Request.TryGetBoolField(TEXT("template"),bTemplate);
 			FObject NativeMembers;
+			TArray<FString> Suggestions;
 			const FObject* Select=nullptr;
 			Request.TryGetObjectField(TEXT("select"),Select);
 			if (Select) for (const auto& Field : (*Select)->Values)
@@ -324,7 +367,7 @@ namespace UE::UAI::BlueprintDraft
 			{
 				using namespace DomainAdapters::Blueprint::Component;
 				if (Key.Num()>=2) Parent=Key[1];
-				if (!TryQueryBlueprintComponentCandidates({Target.Package,Parent,Text,Proposed},Json,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
+				if (!TryQueryBlueprintComponentCandidates({Target.Package,Parent,Text,Proposed,bTemplate && !Select},Json,Cause,Select ? nullptr : &Suggestions)) return AssetEdit::NativeDraftError(Issue, Cause);
 			}
 			else if (bGraph)
 			{
@@ -386,7 +429,8 @@ namespace UE::UAI::BlueprintDraft
 			else if (bChoice) Names.Add(Cause.CandidateName.IsEmpty() ? Text : Cause.CandidateName);
 			else if (!Catalog->TryGetStringArrayField(TEXT("names"),Names)) return Error(Issue,TEXT("catalog_unavailable"),TEXT("The native action menu did not return its candidates."));
 			const double GatheredSearch=FPlatformTime::Seconds();
-			if ((bTemplate || Select) && Names.Contains(Text)) Names={Text};
+			if (Select && Names.Contains(Text)) Names={Text};
+			else if (bTemplate && !Select) SearchText.PreferFullNames(Names);
 			for (const auto& Name : Names)
 			{
 				auto Row=MakeShared<FJsonObject>();
@@ -415,6 +459,12 @@ namespace UE::UAI::BlueprintDraft
 						Candidate->SetObjectField(TEXT("select"), Qualified);
 					}
 					Fragment->SetObjectField(TEXT("candidate"),Candidate);
+					FString Title = Name;
+					SearchText.PreferTitle(Title,Native.Name);
+					SearchText.PreferTitle(Title,Native.DisplayName);
+					for (const TCHAR* Symbol : {TEXT("function_name"),TEXT("event_name"),TEXT("operation_name")})
+						if (const FString* Value = Native.AuthoringSelectors.Find(Symbol)) SearchText.PreferTitle(Title,*Value);
+					if (Title != Name) Row->SetStringField(TEXT("matched_name"),Title);
 					if (bGraph && Key.Num()>=4)
 					{
 						auto Context=MakeShared<FJsonObject>();
@@ -445,20 +495,29 @@ namespace UE::UAI::BlueprintDraft
 				else Row->SetStringField(TEXT("name"),Name);
 				Items.Add(MakeShared<FJsonValueObject>(Row));
 			}
-			Out->SetArrayField(TEXT("items"),MoveTemp(Items)); return true;
+			Out->SetArrayField(TEXT("items"),MoveTemp(Items));
+			AssetEdit::SuggestCandidateNames(*Out,Suggestions);
+			return true;
 		}
 		FSelected Native;
 		FObject Doc;
 		if (Proposed && bGraph)
 		{
-			const FLayout CurrentLayout(*Proposed,Target);
+			const TSet<FString> Selection{File};
+			const FLayout CurrentLayout(*Proposed,Target,Want==TEXT("existing") && !Text.IsEmpty(),&Selection);
+			Native.Index=CurrentLayout.Bindings.FindRef(File);
 			if (auto* G=CurrentLayout.GraphFiles.FindRef(File))
 			{
 				Doc=DescribeGraph(CurrentLayout,*G,Issue);
 				if (!Doc) return false;
 			}
 		}
-		else if (Draft) Doc=MakeShared<FJsonObject>(*Draft);
+		else if (Draft)
+		{
+			Doc=MakeShared<FJsonObject>(*Draft);
+			const FObject* Index=nullptr;
+			if (Target.Bindings && Target.Bindings->TryGetObjectField(File,Index)) Native.Index=*Index;
+		}
 		else
 		{
 			TSet<FString> Files{File};
@@ -468,6 +527,7 @@ namespace UE::UAI::BlueprintDraft
 		if (!Doc) return Error(Issue,TEXT("file_not_found"),TEXT("This native Blueprint does not have the selected document."));
 		TArray<FString> Scope=Key;
 		if (Want==TEXT("existing") && Scope.IsEmpty() && (bGraph || File==Components)) Scope.Add(bGraph?TEXT("nodes"):TEXT("components"));
+		if (bGraph && Want==TEXT("rules") && TryDescribeNodeLayout(Doc,Scope,*Out,false)) return true;
 		FValue Current=ReadDraftValue(Doc,Scope);
 		if (!Current) return Error(Issue,TEXT("location_not_found"),TEXT("The current source does not contain this Blueprint location."));
 		if (Want==TEXT("existing"))
@@ -475,27 +535,31 @@ namespace UE::UAI::BlueprintDraft
 			const bool bNodeScope=bGraph && Scope.Num()>=1 && Scope.Num()<=3 && Scope[0]==TEXT("nodes") &&
 				(Scope.Num()<3 || Scope[2]==TEXT("inputs") || Scope[2]==TEXT("outputs"));
 			const bool bPins=bNodeScope && Filter.Equals(TEXT("pin"),ESearchCase::IgnoreCase);
-			if (!bPins && Current->Type==EJson::Object)
+			if (!bPins && bGraph && Scope==TArray<FString>{TEXT("nodes")} && Current->Type==EJson::Object)
 			{
-				TArray<FString> Names; UaiJson::GetKeys(Current->AsObject()->Values, Names); Names.Sort();
-				for (const FString& Name : Names) if (Name.Contains(Text))
+				const auto Rows=SearchableNodes(Current->AsObject(),Native.Index,Text);
+				AssetEdit::AppendNamedMatches(*Rows,Root,{File,Scope,TEXT("node"),true,TEXT("name")},Text,Items);
+				for (const auto& Value:Items)
 				{
-					auto Row=MakeShared<FJsonObject>(); auto Path=Scope; Path.Add(Name);
-					Row->SetObjectField(TEXT("at"),At(Path));
-				if (bGraph && Scope.Num()==1 && Scope[0]==TEXT("nodes"))
-				{
+					const auto Row=Value->AsObject();
+					const FString Name=Row->GetObjectField(TEXT("at"))->GetArrayField(TEXT("key")).Last()->AsString();
 					FString Base=Name;
 					int32 Suffix;
 					if (Base.FindLastChar('#',Suffix) && Base.Mid(Suffix+1).IsNumeric()) Base.LeftInline(Suffix);
-					if (Current->AsObject()->HasField(Base+TEXT("#2")))
-					{
-						auto From=ReadDraftValue(Doc,{TEXT("nodes"),Name,TEXT("inputs"),TEXT("self"),TEXT("from")});
-						if (From && From->Type==EJson::Array && !From->AsArray().IsEmpty() && From->AsArray()[0]->Type==EJson::Object)
-							Row->SetStringField(TEXT("why"),String(*From->AsArray()[0]->AsObject(),TEXT("node")));
-					}
+					if (!Current->AsObject()->HasField(Base+TEXT("#2"))) continue;
+					const auto From=ReadDraftValue(Doc,{TEXT("nodes"),Name,TEXT("inputs"),TEXT("self"),TEXT("from")});
+					if (From && From->Type==EJson::Array && !From->AsArray().IsEmpty() && From->AsArray()[0]->Type==EJson::Object)
+						Row->SetStringField(TEXT("why"),String(*From->AsArray()[0]->AsObject(),TEXT("node")));
 				}
-					Row->SetStringField(TEXT("_kind"),Scope.Num()==1 && Scope[0]==TEXT("nodes") ? TEXT("node") :
-						Scope.Num()==1 && Scope[0]==TEXT("components") ? TEXT("component") :
+			}
+			else if (!bPins && Current->Type==EJson::Object)
+			{
+				TArray<FString> Names; UaiJson::GetKeys(Current->AsObject()->Values, Names); Names.Sort();
+				for (const FString& Name : Names) if (SearchText.Matches(Name))
+				{
+					auto Row=MakeShared<FJsonObject>(); auto Path=Scope; Path.Add(Name);
+					Row->SetObjectField(TEXT("at"),At(Path));
+					Row->SetStringField(TEXT("_kind"),Scope.Num()==1 && Scope[0]==TEXT("components") ? TEXT("component") :
 						Scope.Num()==1 && Scope[0]==TEXT("graphs") ? TEXT("graph") :
 						Scope.Num()==1 && Scope[0]==TEXT("members") ? TEXT("member") : TEXT("field"));
 					Items.Add(MakeShared<FJsonValueObject>(Row));
@@ -520,6 +584,7 @@ namespace UE::UAI::BlueprintDraft
 				Out->SetObjectField(TEXT("rule"),Rule); return true;
 			}
 		}
+			if (TryDescribePropertyDirectory(Doc,Scope,Request,*Out)) return true;
 			int32 Properties=Scope.Find(TEXT("properties"));
 			auto FieldKey=Scope;
 			if (Properties!=INDEX_NONE && Scope.IsValidIndex(Properties+2))

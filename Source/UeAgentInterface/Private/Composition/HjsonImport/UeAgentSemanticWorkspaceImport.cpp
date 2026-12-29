@@ -971,6 +971,8 @@ namespace UE::UAI::Composition::HjsonImport
 				return FUeAgentCanonicalValue::TryDecimal(
 					Proposed->GetLexeme(), Resources, OutValue, OutError);
 			}
+			const bool bWrappedStruct = !bFieldsContainer && NativeKind
+				&& NativeKind->GetKind() == EUeAgentValueKind::String && NativeKind->GetText() == TEXT("struct");
 			if (Current->GetKind() == EUeAgentValueKind::Object
 				&& Current->GetObjectItems().Num() == 1)
 			{
@@ -980,13 +982,22 @@ namespace UE::UAI::Composition::HjsonImport
 				// compact reference path. ObjectApply owns its eligibility and fields.
 				if (Only.Key == TEXT("path") && NativeKind && NativeKind->GetKind() == EUeAgentValueKind::String
 					&& NativeKind->GetText() == TEXT("object_ref") && FindObjectValue(Proposed, TEXT("owned_object"))) return true;
-				if (IsEnvelopeField(Only.Key)
+				// A complete named tuple replaces the numeric array as a unit. Never
+				// merge its channels with the captured default or wrap it as an array.
+				if (Only.Key == TEXT("components") && IsEnvelopeField(Only.Key)
+					&& FindObjectValue(Proposed, TEXT("fields"))) return true;
+				// A compact native struct edits the captured members. Merging them
+				// beside "fields" would turn valid members into unknown envelope keys.
+				const bool bDirectStruct = bWrappedStruct && Only.Key == TEXT("fields")
+					&& Only.Value->GetKind() == EUeAgentValueKind::Object
+					&& Proposed->GetKind() == EUeAgentValueKind::Object;
+				if ((bDirectStruct || IsEnvelopeField(Only.Key))
 					&& FindObjectValue(Proposed, Only.Key) == nullptr)
 				{
 					FUeAgentCanonicalValuePtr RestoredInner;
 					if (!TryOverlayCompactValue(Only.Value, Proposed, Model, Resources,
-							RestoredInner, OutError, ValueDefinition, false, ValueType, bRequireOwnedBindings,
-							Only.Key == TEXT("value") ? ECompactEnvelopeScope::None : ECompactEnvelopeScope::Contents))
+							RestoredInner, OutError, ValueDefinition, bDirectStruct, ValueType, bRequireOwnedBindings,
+							(bDirectStruct || Only.Key == TEXT("value")) ? ECompactEnvelopeScope::None : ECompactEnvelopeScope::Contents))
 					{
 						return false;
 					}
@@ -1186,8 +1197,6 @@ namespace UE::UAI::Composition::HjsonImport
 				const auto* FieldsComplete = DefinitionField(ValueDefinition, TEXT("fields_complete"));
 				const bool bCompleteFields = !FieldsComplete || FieldsComplete->GetKind() != EUeAgentValueKind::Boolean
 					|| FieldsComplete->GetBoolean();
-				const bool bWrappedStruct = !bFieldsContainer && NativeKind
-					&& NativeKind->GetKind() == EUeAgentValueKind::String && NativeKind->GetText() == TEXT("struct");
 				const bool bDynamicBag = Builtin && Builtin->GetKind() == EUeAgentValueKind::String
 					&& Builtin->GetText() == TEXT("property_bag");
 				// Declared structures are closed by their current formal definition;

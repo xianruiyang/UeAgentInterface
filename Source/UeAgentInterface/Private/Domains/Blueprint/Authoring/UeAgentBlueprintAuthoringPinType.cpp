@@ -1794,12 +1794,40 @@ if (!BuildPinTypePrimaryFromJsonObject(*ValueTypeObj, ValuePinType, OutError, Bl
 			OutError.ExpectedValue = MakeShared<FJsonValueString>(TEXT("a loadable UScriptStruct"));
 			return false;
 		}
-		TUniquePtr<FStructProperty> Property(new FStructProperty(FFieldVariant(), NAME_None, RF_NoFlags));
-		Property->Struct = Struct;
-		Property->SetElementSize(Struct->GetStructureSize());
 		FStructOnScope Storage(Struct);
 		if (!UeAgentPropertyValueCodec::DecodeStructValue(
 				Struct, Value, Storage.GetStructMemory(), OutError)) return false;
+
+		// Native K2 uses special text formats for these math pins. Its fixed
+		// decimal formatting loses small components. Format the decoded storage
+		// once so named components and arrays have the same round-trip precision.
+		if (Struct == TBaseStructure<FVector>::Get())
+		{
+			const FVector& V = *reinterpret_cast<const FVector*>(Storage.GetStructMemory());
+			OutText = FString::Printf(TEXT("%.17g,%.17g,%.17g"), V.X, V.Y, V.Z);
+			return true;
+		}
+		if (Struct == TBaseStructure<FVector2D>::Get())
+		{
+			const FVector2D& V = *reinterpret_cast<const FVector2D*>(Storage.GetStructMemory());
+			OutText = FString::Printf(TEXT("(X=%.17g,Y=%.17g)"), V.X, V.Y);
+			return true;
+		}
+		if (Struct == TBaseStructure<FRotator>::Get())
+		{
+			const FRotator& V = *reinterpret_cast<const FRotator*>(Storage.GetStructMemory());
+			OutText = FString::Printf(TEXT("%.17g,%.17g,%.17g"), V.Pitch, V.Yaw, V.Roll);
+			return true;
+		}
+		if (Struct == TBaseStructure<FLinearColor>::Get())
+		{
+			const FLinearColor& V = *reinterpret_cast<const FLinearColor*>(Storage.GetStructMemory());
+			OutText = FString::Printf(TEXT("(R=%.9g,G=%.9g,B=%.9g,A=%.9g)"), V.R, V.G, V.B, V.A);
+			return true;
+		}
+		TUniquePtr<FStructProperty> Property(new FStructProperty(FFieldVariant(), NAME_None, RF_NoFlags));
+		Property->Struct = Struct;
+		Property->SetElementSize(Struct->GetStructureSize());
 		if (!FBlueprintEditorUtils::PropertyValueToString_Direct(
 				Property.Get(), Storage.GetStructMemory(), OutText))
 		{

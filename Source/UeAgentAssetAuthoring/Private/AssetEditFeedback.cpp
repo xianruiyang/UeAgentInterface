@@ -104,6 +104,16 @@ namespace UE::UAI::AssetEdit
 		}
 		for (auto& Sample : Samples)
 		{
+			// Resolve a key once from the native object that was actually
+			// written. Chaining title changes would mix up swaps and cycles.
+			for (const auto& Published : PublishedKeys)
+			{
+				if (Published.File!=Sample.File || Sample.Key.Num()<=Published.Collection.Num()
+					|| !Feedback::ContainsPath(Published.Collection,Sample.Key)) continue;
+				auto& Key=Sample.Key[Published.Collection.Num()];
+				if (const auto* Actual=Published.Changes.Find(Key)) Key=*Actual;
+				break;
+			}
 			const FDocumentEdit* Best = nullptr;
 			for (const auto& Value : Native)
 				if (Value.File == Sample.File && Value.Current &&
@@ -136,6 +146,23 @@ namespace UE::UAI::AssetEdit
 		if (!Count) return;
 		Row.SetNumberField(TEXT("edits"), Count);
 		if (Graphs && !bPreview) Row.SetObjectField(TEXT("graphs"), Graphs);
+		if (!PublishedKeys.IsEmpty() && !bPreview)
+		{
+			TArray<Feedback::FValue> Changes;
+			for (const auto& Published : PublishedKeys)
+			{
+				auto Item=MakeShared<FJsonObject>();
+				Item->SetStringField(TEXT("file"),Published.File);
+				TArray<Feedback::FValue> Path;
+				for (const auto& Part : Published.Collection) Path.Add(MakeShared<FJsonValueString>(Part));
+				Item->SetArrayField(TEXT("key"),MoveTemp(Path));
+				auto Names=MakeShared<FJsonObject>();
+				for (const auto& Pair : Published.Changes) Names->SetStringField(Pair.Key,Pair.Value);
+				Item->SetObjectField(TEXT("keys"),Names);
+				Changes.Add(MakeShared<FJsonValueObject>(Item));
+			}
+			Row.SetArrayField(TEXT("key_changes"),MoveTemp(Changes));
+		}
 		TArray<Feedback::FValue> Items;
 		for (const auto& Sample : Samples)
 		{

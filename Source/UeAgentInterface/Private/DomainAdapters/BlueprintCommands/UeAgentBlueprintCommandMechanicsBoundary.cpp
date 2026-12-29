@@ -1,4 +1,5 @@
 #include "DomainAdapters/BlueprintCommands/UeAgentBlueprintCommandMechanicsBoundary.h"
+#include "UeAgentAssetSearchText.h"
 
 #include "Dom/JsonValue.h"
 #include "Engine/Blueprint.h"
@@ -97,13 +98,8 @@ namespace UE::UAI::DomainAdapters::BlueprintCommands
 			const FString& EventDisplayName,
 			const FString& Query)
 		{
-			return Query.IsEmpty()
-				|| Property.GetName().Contains(Query, ESearchCase::IgnoreCase)
-				|| EventDisplayName.Contains(Query, ESearchCase::IgnoreCase)
-				|| Property.GetMetaData(TEXT("Category")).Contains(
-					Query, ESearchCase::IgnoreCase)
-				|| Property.GetMetaData(TEXT("ToolTip")).Contains(
-					Query, ESearchCase::IgnoreCase);
+			return UE::UAI::FAssetSearchText(Query).MatchesAny({Property.GetName(), EventDisplayName,
+				Property.GetMetaData(TEXT("Category")), Property.GetMetaData(TEXT("ToolTip"))});
 		}
 
 		UClass* FindScsComponentClass(

@@ -1,11 +1,11 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
+#include "UeAgentAssetSearchText.h"
 
 #include "Algo/Sort.h"
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchAuthoring.h"
 #include "Core/ContentDiscovery/UeAgentContentDiscovery.h"
-#include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringCatalogCandidates.h"
@@ -215,30 +215,16 @@ namespace
 		return EContentDiscoveryMatchMode::Text;
 	}
 
-	static FString CompactReadable(const FString& Value)
-	{
-		FString Result;
-		for (const TCHAR Character : Value.ToLower())
-		{
-			if (FChar::IsAlnum(Character))
-			{
-				Result.AppendChar(Character);
-			}
-		}
-		return Result;
-	}
-
 	struct FPaletteScoreQuery
 	{
 		UE::UAI::ContentDiscovery::FContentDiscoveryRequest Request;
 		bool bBlueprintCandidate;
 		bool bSearchReadableTerms = false;
 		bool bIncludeCast = false;
-		FString CompactText;
-		TArray<FString> CompactWords;
+		UE::UAI::FAssetSearchText Search;
 
 		explicit FPaletteScoreQuery(const FSearchParams& Params)
-			: bBlueprintCandidate(Params.CatalogType.StartsWith(TEXT("blueprint_")))
+			: bBlueprintCandidate(Params.CatalogType.StartsWith(TEXT("blueprint_"))), Search(Params.SearchText)
 		{
 			Request.Query = Params.SearchText;
 			Request.MatchMode = ToCommonMatchMode(Params.SearchMode);
@@ -248,12 +234,6 @@ namespace
 				const FString TrimmedText = Request.Query.TrimStartAndEnd();
 				bIncludeCast = TrimmedText.StartsWith(TEXT("Cast"), ESearchCase::IgnoreCase);
 				bSearchReadableTerms = !TrimmedText.IsEmpty();
-				CompactText = CompactReadable(Request.Query);
-				Request.Query.ParseIntoArrayWS(CompactWords);
-				for (FString& Word : CompactWords)
-				{
-					Word = CompactReadable(Word);
-				}
 			}
 		}
 	};
@@ -294,6 +274,7 @@ namespace
 				Candidate.PackagePath,
 				Candidate.ObjectPath,
 			};
+		if (!Candidate.NativeMenuText.IsEmpty()) SearchTerms.Add(Candidate.NativeMenuText);
 		for (const TPair<FString, FString>& Selector : Candidate.AuthoringSelectors)
 		{
 			const FString Value = Selector.Value.TrimStartAndEnd();
@@ -311,11 +292,17 @@ namespace
 		}
 		if (Query.bSearchReadableTerms)
 		{
-			const FString& CompactQuery = Query.CompactText;
-			bool bPhraseMatch = false;
 			// Discovery accepts native menu text/keywords; creation still resolves the
 			// public selector against its native action identity, not these search terms.
-			TArray<FString> StrictReadableTerms{PrimaryName, Candidate.DisplayName, Candidate.Keywords};
+			TArray<FString> StrictReadableTerms{PrimaryName, Candidate.DisplayName, Candidate.Keywords, Candidate.NativeMenuText};
+			for (const TCHAR* Symbol : {TEXT("function_name"), TEXT("event_name"), TEXT("operation_name")})
+			{
+				if (const auto* Value = Candidate.AuthoringSelectors.Find(Symbol))
+				{
+					StrictReadableTerms.Add(*Value);
+					SearchTerms.Add(*Value);
+				}
+			}
 			if (Candidate.Type == TEXT("blueprint_variable_node"))
 			{
 				StrictReadableTerms.Add(
@@ -329,33 +316,7 @@ namespace
 			{
 				StrictReadableTerms.Add(ComponentName);
 			}
-			TArray<FString> CompactTerms;
-			for (const FString& Term : StrictReadableTerms)
-			{
-				const FString CompactTerm = CompactReadable(Term);
-				if (!CompactTerm.IsEmpty())
-				{
-					CompactTerms.Add(CompactTerm);
-					bPhraseMatch |= !CompactQuery.IsEmpty()
-						&& CompactTerm.Contains(CompactQuery);
-				}
-			}
-			if (!bPhraseMatch)
-			{
-				for (const FString& CompactWord : Query.CompactWords)
-				{
-					const bool bWordMatch = !CompactWord.IsEmpty()
-						&& CompactTerms.ContainsByPredicate(
-							[&CompactWord](const FString& Term)
-							{
-								return Term.Contains(CompactWord);
-							});
-					if (!bWordMatch)
-					{
-						return false;
-					}
-				}
-			}
+			if (!Query.Search.MatchesAny(StrictReadableTerms)) return false;
 		}
 		int32 CommonScore = 0;
 		FString MatchReason;
@@ -367,7 +328,12 @@ namespace
 				CommonScore,
 				MatchReason))
 		{
-			return false;
+			// Native graph menus also index localized aliases and keywords
+			// without delimiters, where discovery token boundaries are lost.
+			if (Query.Request.MatchMode != UE::UAI::ContentDiscovery::EContentDiscoveryMatchMode::Text
+				|| Candidate.NativeMenuText.IsEmpty() || !Query.Search.Matches(Candidate.NativeMenuText))
+				return false;
+			CommonScore = 1;
 		}
 		OutScore = static_cast<double>(CommonScore)
 			+ (Candidate.bSuggested ? 3.0 : 0.0);
@@ -576,30 +542,39 @@ bool ExecuteSearch(const FSearchParams& Params, FSearchResult& OutResult, FDiagn
 		Candidate.Score = CandidateScore;
 		FilteredCandidates.Add(MoveTemp(Candidate));
 	}
+	// Use the same in-context menu, only on a miss. Never build the palette
+	// again or materialize rejected templates to offer a search spelling.
+	if (FilteredCandidates.IsEmpty() && !ScoreQuery.Search.IsEmpty() && !Params.bIncludeNameContext
+		&& Params.CandidateSelect.IsEmpty() && Params.CandidateId.IsEmpty()
+		&& Params.bSuggestOnMiss)
+	{
+		UE::UAI::FAssetNameSuggestions Suggestions(Params.SearchText);
+		for (const auto& Item : Candidates)
+			if (Item.bSupportedInContext && ContainsAnyNormalized(Params.TypeFilters, Item.Kind.IsEmpty()? Item.Type : Item.Kind)
+				&& ContainsAnyNormalized(Params.CategoryFilters, Item.CategoryPath)) Suggestions.Offer(Item.Name.IsEmpty()? Item.DisplayName : Item.Name,Item.Identity.CanonicalKey);
+		OutResult.SuggestedNames=Suggestions.Names();
+	}
 	if (!Params.CatalogType.Equals(TEXT("placeable_actor")))
 	{
 		SortCandidates(Params, FilteredCandidates);
 	}
-	// Discovery keeps every matched representation until the shared public
-	// projection. Exact legacy lookups need one representative per native action.
-	if (!Params.CandidateId.IsEmpty() || Params.SearchMode.Equals(TEXT("exact")))
+	// Keep the full source catalog for selection. Only collapse the filtered
+	// result, before pagination, by actual native creation identity.
+	if (FilteredCandidates.Num() > 1)
 	{
-		TArray<UE::UAI::ContentDiscovery::FNameSelectionEntry> IdentityEntries;
-		TArray<int32> IdentityIndices;
-		for (int32 Index = 0; Index < FilteredCandidates.Num(); ++Index)
+		const auto Indices = ScoreQuery.Search.Representatives(FilteredCandidates.Num(),
+			[&](int32 I) -> const FString& { return FilteredCandidates[I].Identity.CanonicalKey; },
+			[&](int32 I) { const auto& C = FilteredCandidates[I];
+				return ScoreQuery.bBlueprintCandidate ? GetBlueprintActionPublicName(C)
+					: (C.Name.IsEmpty() ? C.DisplayName : C.Name); },
+			[](int32){ return true; });
+		if (Indices.Num() != FilteredCandidates.Num())
 		{
-			const auto& Candidate = FilteredCandidates[Index];
-			IdentityEntries.Add({Candidate.Name, Candidate.Identity.CanonicalKey, {}});
-			IdentityIndices.Add(Index);
+			TArray<FCandidate> Distinct;
+			Distinct.Reserve(Indices.Num());
+			for (int32 I : Indices) Distinct.Add(MoveTemp(FilteredCandidates[I]));
+			FilteredCandidates = MoveTemp(Distinct);
 		}
-		TArray<UE::UAI::ContentDiscovery::FNameSelectionGroup> IdentityGroups;
-		if (!UE::UAI::ContentDiscovery::TryGroupNameSelectionEntries(
-			IdentityEntries, IdentityIndices, IdentityGroups, OutError)) return false;
-		TArray<FCandidate> DistinctCandidates;
-		DistinctCandidates.Reserve(IdentityGroups.Num());
-		for (const auto& Group : IdentityGroups)
-			DistinctCandidates.Add(MoveTemp(FilteredCandidates[Group.EntryIndices[0]]));
-		FilteredCandidates = MoveTemp(DistinctCandidates);
 	}
 
 	if (!Params.CandidateId.IsEmpty())

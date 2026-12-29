@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationSource.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Preview/UeAgentBoneNativePreview.h"
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneRelations.h"
@@ -403,6 +404,7 @@ bool SceneQuery(ULevelSequence& Sequence,const FJsonObject& Request,const FJsonO
 		const auto V=Merge(Saved->TryGetField(SceneKey),Draft?Draft->TryGetField(SceneKey):nullptr);
 		return V && V->Type==EJson::Object ? V->AsObject() : FObject{};
 	};
+	const FAssetSearchText SearchText(Text);
 	const auto Scene=Effective(Key[0]);
 	const FString Group=Key.Num()>1?Key[1]:FString{};
 	const FString Alias=Key.Num()>2?Key[2]:FString{};
@@ -431,7 +433,7 @@ bool SceneQuery(ULevelSequence& Sequence,const FJsonObject& Request,const FJsonO
 			const auto Map=ObjectAt(Scene.Get(),Group);
 			auto Emit=[&](const FString& Name,bool Add)
 			{
-				if ((!Alias.IsEmpty() && Alias!=Name) || (!Text.IsEmpty() && !Name.Contains(Text))) return;
+				if ((!Alias.IsEmpty() && Alias!=Name) || (!SearchText.Matches(Name))) return;
 				auto R=New();
 				R->SetStringField(TEXT("_kind"),TEXT("participant"));
 				R->SetStringField(TEXT("name"),Name);
@@ -459,7 +461,7 @@ bool SceneQuery(ULevelSequence& Sequence,const FJsonObject& Request,const FJsonO
 			const auto V=Value();
 			auto Emit=[&](const FString& Name,const FPath& At)
 			{
-				if (!Text.IsEmpty() && !Name.Contains(Text)) return;
+				if (!SearchText.Matches(Name)) return;
 				auto R=New();
 				R->SetStringField(TEXT("name"),Name);
 				R->SetObjectField(TEXT("at"),Address(Root,At));
@@ -622,6 +624,7 @@ bool Query(ULevelSequence& Sequence, const FJsonObject& Request, const FPath& Ke
 	else
 		Request.TryGetStringField(TEXT("at"), Root);
 	Request.TryGetStringField(TEXT("text"), Text);
+	const FAssetSearchText SearchText(Text);
 	Request.TryGetStringField(TEXT("want"), Want);
 	Request.TryGetStringField(TEXT("_bone_binding"), Filter);
 	if (!Key.IsEmpty() && Key[0] == TEXT("physics_scene"))
@@ -933,7 +936,7 @@ bool Query(ULevelSequence& Sequence, const FJsonObject& Request, const FPath& Ke
 		}
 		if (Want == TEXT("addable") && Key.Num() < 3)
 		{
-			if (!Text.IsEmpty() && !B.Alias.Contains(Text))
+			if (!SearchText.Matches(B.Alias))
 				continue;
 			if (!Stored && !ReadShared(Sequence, Stored, Issue))
 				return false;
@@ -1098,7 +1101,7 @@ bool Query(ULevelSequence& Sequence, const FJsonObject& Request, const FPath& Ke
 		for (int32 I = Start; I < Stop; ++I)
 		{
 			const FString Name = Ref.GetRawRefBoneInfo()[I].Name.ToString();
-			if (!Exact && !Text.IsEmpty() && !Name.Contains(Text))
+			if (!Exact && !SearchText.Matches(Name))
 				continue;
 			const FPath BoneAt{Prefix[0], Prefix[1], TEXT("bones"), Name};
 			const int32 Parent = Ref.GetRawParentIndex(I);

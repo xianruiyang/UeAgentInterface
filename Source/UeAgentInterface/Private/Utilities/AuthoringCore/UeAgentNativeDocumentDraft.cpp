@@ -208,7 +208,9 @@ bool FNativeDocumentDraft::PrepareEdits(const FTarget& Target, const TArray<FDoc
 			Issue.Message = TEXT("Select a field in the native authoring document.");
 			return false;
 		}
-		WriteDraftValue(Document, Edit.Key, Edit.Desired);
+		// Document starts from current native state, so omitted siblings survive.
+		const bool bRemove = IsDraftRemoval(Edit.Desired) && UsesCompleteMap(Edit.Key);
+		WriteDraftValue(Document, Edit.Key, bRemove ? nullptr : Edit.Desired);
 	}
 	// Preparation concerns the whole document. Only the provider can attribute
 	// an aggregated failure to a specific edit when there are multiple changes.

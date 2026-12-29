@@ -1,4 +1,5 @@
 #include "QueryOwners/AudioGraph/UeAgentAudioGraphCandidateQuery.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 #include "Core/ContentDiscovery/UeAgentReadOnlyCandidateBatch.h"
 #include "Core/ContentDiscovery/UeAgentDraftCandidateSelector.h"
@@ -184,74 +185,17 @@ namespace UE::UAI::QueryOwners::AudioGraph
 			return TEXT("sha256:") + Hex;
 		}
 
-		bool MatchesKeywordSearch(
-			const FString& Query,
-			const FString& Identity,
-			const FString& DisplayName,
-			const TArray<FString>& ExtraTerms)
+		bool ScoreSearch(const ContentDiscovery::FContentDiscoveryRequest& Request,
+			const FAudioGraphCandidate& Candidate, int32& Score)
 		{
-			// Keep the technical class name searchable for compatibility, but do not
-			// use it as the public selector.  Ranking below prefers the display label.
-			ContentDiscovery::FContentDiscoveryRequest Request;
-			Request.Query = Query;
-			Request.MatchMode =
-				ContentDiscovery::EContentDiscoveryMatchMode::Text;
-			int32 Score = 0;
-			FString MatchReason;
-			return ContentDiscovery::TryScoreContentDiscoveryMatch(
-				Request,
-				Identity,
-				DisplayName,
-				ExtraTerms,
-				Score,
-				MatchReason);
-		}
-
-		bool MatchesKeywordSearch(
-			const FString& Query,
-			const FAudioGraphCandidate& Candidate)
-		{
-			return MatchesKeywordSearch(
-				Query,
+			FString Reason;
+			return ContentDiscovery::TryScoreContentDiscoveryMatch(Request,
 				Candidate.NativeClassName.IsEmpty() ? Candidate.Id : Candidate.NativeClassName,
 				Candidate.Label.IsEmpty() ? Candidate.Name : Candidate.Label,
-				{
-					Candidate.Name,
-					Candidate.Kind,
-					Candidate.ActionKind,
-					Candidate.Category,
-					Candidate.Summary,
-					Candidate.WriteSupport,
-					Candidate.SupportReason,
-					Candidate.InputContract,
-					Candidate.PlacementContract,
-					Candidate.RequiredContext,
-				});
-		}
-
-		int32 DisplayMatchRank(const FString& Query, const FAudioGraphCandidate& Candidate)
-		{
-			const FString Needle = Query.TrimStartAndEnd();
-			if (Needle.IsEmpty()) return 100;
-			const FString Label = Candidate.Label.IsEmpty() ? Candidate.Name : Candidate.Label;
-			const FString Native = Candidate.NativeClassName;
-			if (Label.Equals(Needle, ESearchCase::IgnoreCase)) return 0;
-			if (Label.StartsWith(Needle, ESearchCase::IgnoreCase)) return 1;
-			FString SegmentedNative = Native;
-			for (const TCHAR* Separator : {TEXT("."), TEXT(":"), TEXT("/")})
-			{
-				SegmentedNative.ReplaceInline(Separator, TEXT("|"));
-			}
-			TArray<FString> NativeSegments;
-			SegmentedNative.ParseIntoArray(NativeSegments, TEXT("|"), true);
-			for (const FString& Segment : NativeSegments)
-			{
-				if (Segment.Equals(Needle, ESearchCase::IgnoreCase)) return 2;
-			}
-			if (Label.Contains(Needle, ESearchCase::IgnoreCase)) return 3;
-			if (Native.Equals(Needle, ESearchCase::IgnoreCase)) return 4;
-			if (Native.StartsWith(Needle, ESearchCase::IgnoreCase)) return 5;
-			return 6;
+				{Candidate.Name, Candidate.Kind, Candidate.ActionKind, Candidate.Category,
+				 Candidate.Summary, Candidate.WriteSupport, Candidate.SupportReason,
+				 Candidate.InputContract, Candidate.PlacementContract, Candidate.RequiredContext},
+				Score, Reason);
 		}
 
 		// Metadata display names are localized. Build the public selector from the
@@ -684,20 +628,26 @@ namespace UE::UAI::QueryOwners::AudioGraph
 		if (!Prepared) return false;
 		OutResult = Prepared->Metadata;
 		const auto& Matches = Prepared->Matches;
+		ContentDiscovery::FContentDiscoveryRequest SearchRequest;
+		SearchRequest.Query = Query;
+		const FAssetSearchText Search(Query);
 		TArray<int32> MatchedIndices;
-		for (int32 CandidateIndex = 0; CandidateIndex < Matches.Num(); ++CandidateIndex)
+		TArray<int32> Scores;
+		Scores.SetNumUninitialized(Matches.Num());
+		for (int32 I = 0; I < Matches.Num(); ++I)
 		{
-			if (MatchesNativeContext(Matches[CandidateIndex])
-				&& MatchesKeywordSearch(Query, Matches[CandidateIndex]))
-			{
-				MatchedIndices.Add(CandidateIndex);
-			}
+			const auto& Candidate = Matches[I];
+			if (!MatchesNativeContext(Candidate)) continue;
+			if (Search.IsEmpty()) Scores[I] = 0;
+			else if (Search.Equals(Candidate.Label) || Search.Equals(Candidate.Name)) Scores[I] = MAX_int32;
+			else if (!ScoreSearch(SearchRequest, Candidate, Scores[I])) continue;
+			MatchedIndices.Add(I);
 		}
-		Algo::Sort(MatchedIndices, [&Matches, &Query](const int32 A, const int32 B)
+		// Match once. Sorting must not reinterpret the original spelling or build
+		// native class-name arrays again for every comparison.
+		Algo::Sort(MatchedIndices, [&Matches, &Scores](const int32 A, const int32 B)
 		{
-			const int32 RankA = DisplayMatchRank(Query, Matches[A]);
-			const int32 RankB = DisplayMatchRank(Query, Matches[B]);
-			if (RankA != RankB) return RankA < RankB;
+			if (Scores[A] != Scores[B]) return Scores[A] > Scores[B];
 			const FString ScopeA = Matches[A].Scopes.IsEmpty() ? FString() : Matches[A].Scopes[0];
 			const FString ScopeB = Matches[B].Scopes.IsEmpty() ? FString() : Matches[B].Scopes[0];
 			const int32 ScopeOrder = ScopeA.Compare(ScopeB, ESearchCase::IgnoreCase);

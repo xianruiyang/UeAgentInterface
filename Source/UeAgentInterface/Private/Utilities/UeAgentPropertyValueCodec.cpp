@@ -445,26 +445,78 @@ bool GetReferencePath(const TSharedPtr<FJsonValue> &Value,
   return OnlyFields(Object, {TEXT("path")}, TEXT("unexpected_reference_fields"), OutError);
 }
 
-bool GetComponents(const TSharedPtr<FJsonValue> &Value, int32 ExpectedCount,
-                   const TArray<TSharedPtr<FJsonValue>> *&OutComponents,
-                   FDiagnostic& OutError) {
-  if (Value.IsValid() && Value->Type == EJson::Array) {
-    OutComponents = &Value->AsArray();
-  } else {
-    TSharedPtr<FJsonObject> Object;
-    if (!GetObject(Value, Object, OutError)) return false;
-    // One required member in a one-member object also proves there are no
-    // extras. Avoid allocating an allowed-name list for each math sample.
-    if (Object->Values.Num() != 1 || !Object->TryGetArrayField(TEXT("components"), OutComponents) || !OutComponents) {
-      if (!RequiredArray(Object, TEXT("components"), OutComponents, TEXT("missing_components"), OutError) ||
-          !OnlyFields(Object, {TEXT("components")}, TEXT("unexpected_component_fields"), OutError)) return false;
+// Fixed-size numeric structs accept the same fields envelope as other
+// structs. Native order is explicit (not reflected order, e.g. FColor).
+// Array inputs retain the allocation-free path used by dense bone tracks.
+constexpr const TCHAR* TupleXYZW[] = {TEXT("X"), TEXT("Y"), TEXT("Z"), TEXT("W")};
+constexpr const TCHAR* TupleRGBA[] = {TEXT("R"), TEXT("G"), TEXT("B"), TEXT("A")};
+constexpr const TCHAR* TupleAngles[] = {TEXT("Pitch"), TEXT("Yaw"), TEXT("Roll")};
+
+struct FComponentValues {
+  const TArray<TSharedPtr<FJsonValue>>* Items = nullptr;
+  TArray<TSharedPtr<FJsonValue>> Named;
+  uint8 Wrapped = 0;
+
+  bool Read(const TSharedPtr<FJsonValue>& Value, TConstArrayView<const TCHAR*> Names, FDiagnostic& Error) {
+    if (Value.IsValid() && Value->Type == EJson::Array) {
+      Items = &Value->AsArray();
+    } else {
+      TSharedPtr<FJsonObject> Object;
+      if (!GetObject(Value, Object, Error)) return false;
+      // One required member in a one-member object also proves there are no
+      // extras. Avoid allocating an allowed-name list for each math sample.
+      if (Object->Values.Num() != 1 || !Object->TryGetArrayField(TEXT("components"), Items) || !Items) {
+        if (Object->Values.Num() == 1 && Object->HasField(TEXT("fields")))
+          return ReadNamed(Object, Names, Error);
+        if (!RequiredArray(Object, TEXT("components"), Items, TEXT("missing_components"), Error) ||
+            !OnlyFields(Object, {TEXT("components")}, TEXT("unexpected_component_fields"), Error)) return false;
+      }
     }
+    return Items->Num() == Names.Num() ||
+           ValueFailure(Error, FString::Printf(TEXT("component_count_mismatch_expected_%d"), Names.Num()), TEXT("The component array has the wrong number of elements."),
+                MakeShared<FJsonValueNumber>(Items->Num()), FString::FromInt(Names.Num()),
+                Value->Type == EJson::Array ? FString() : TEXT("/components"));
   }
-  return OutComponents->Num() == ExpectedCount ||
-         ValueFailure(OutError, FString::Printf(TEXT("component_count_mismatch_expected_%d"), ExpectedCount), TEXT("The component array has the wrong number of elements."),
-              MakeShared<FJsonValueNumber>(OutComponents->Num()), FString::FromInt(ExpectedCount),
-              Value->Type == EJson::Array ? FString() : TEXT("/components"));
-}
+
+  bool ReadNamed(const TSharedPtr<FJsonObject>& Object, TConstArrayView<const TCHAR*> Names, FDiagnostic& Error) {
+    const TSharedPtr<FJsonObject>* Fields = nullptr;
+    if (!Object->TryGetObjectField(TEXT("fields"), Fields) || !Fields || !Fields->IsValid())
+      return ValueFailure(Error, TEXT("invalid_component_fields"), TEXT("Expected a complete set of named numeric fields."),
+                          Object->TryGetField(TEXT("fields")), TEXT("object"), TEXT("/fields"));
+    for (int32 I = 0; I < Names.Num(); ++I) {
+      const auto Field = (*Fields)->TryGetField(Names[I]);
+      if (!Field.IsValid())
+        return ValueFailure(Error, TEXT("missing_component_field"),
+            FString::Printf(TEXT("Missing numeric component %s."), Names[I]), Field, TEXT("number"),
+            TEXT("/fields/") + FString(Names[I]));
+      TSharedPtr<FJsonValue> Number;
+      if (!GetLiteral(Field, Number, Error)) {
+        PrefixValueFailure(Error, TEXT("/fields/") + FString(Names[I]), Names[I]);
+        return false;
+      }
+      if (Field->Type == EJson::Object) Wrapped |= 1u << I;
+      Named.Add(MoveTemp(Number));
+    }
+    if ((*Fields)->Values.Num() != Names.Num()) {
+      TArray<FString> Allowed;
+      for (const auto* Name : Names) Allowed.Add(Name);
+      if (!OnlyFields(*Fields, Allowed, TEXT("unexpected_component_fields"), Error)) {
+        PrefixValueFailure(Error, TEXT("/fields"), TEXT("fields"));
+        return false;
+      }
+    }
+    Items = &Named;
+    return true;
+  }
+
+  const TSharedPtr<FJsonValue>& operator[](int32 Index) const { return (*Items)[Index]; }
+
+  FString Pointer(const TSharedPtr<FJsonValue>& Value, int32 Index, const TCHAR* Name) const {
+    if (Items == &Named)
+      return FString::Printf(TEXT("/fields/%s%s"), Name, (Wrapped & (1u << Index)) ? TEXT("/literal") : TEXT(""));
+    return FString::Printf(TEXT("%s/%d"), Value->Type == EJson::Array ? TEXT("") : TEXT("/components"), Index);
+  }
+};
 
 // One slot per coordinate of a homogeneous math array. Identical
 // lexemes on either side (or the next element) use the same successful
@@ -706,7 +758,7 @@ bool ObserveBuiltinShapeInternal(const UScriptStruct* Struct, const void* Storag
     ObserveFloatTuple(Storage, Kind == TEXT("quat"), Out);
     return true;
   }
-  const auto Named = [&](std::initializer_list<const TCHAR*> Names) {
+  const auto Named = [&](TConstArrayView<const TCHAR*> Names) {
     for (const auto* Name : Names) {
       double Number = 0; const FNumericProperty* Property = nullptr;
       if (!ReadStructNumber(Struct, Storage, Name, Number, &Property)) return;
@@ -715,11 +767,11 @@ bool ObserveBuiltinShapeInternal(const UScriptStruct* Struct, const void* Storag
     }
     Out.bComplete = true;
   };
-  if (Kind == TEXT("vector2")) Named({TEXT("X"), TEXT("Y")});
-  else if (Kind == TEXT("vector3")) Named({TEXT("X"), TEXT("Y"), TEXT("Z")});
-  else if (Kind == TEXT("vector4") || Kind == TEXT("quat")) Named({TEXT("X"), TEXT("Y"), TEXT("Z"), TEXT("W")});
-  else if (Kind == TEXT("rotator")) Named({TEXT("Pitch"), TEXT("Yaw"), TEXT("Roll")});
-  else if (Kind == TEXT("color8") || Kind == TEXT("linear_color")) Named({TEXT("R"), TEXT("G"), TEXT("B"), TEXT("A")});
+  if (Kind == TEXT("vector2")) Named({TupleXYZW, 2});
+  else if (Kind == TEXT("vector3")) Named({TupleXYZW, 3});
+  else if (Kind == TEXT("vector4") || Kind == TEXT("quat")) Named(TupleXYZW);
+  else if (Kind == TEXT("rotator")) Named(TupleAngles);
+  else if (Kind == TEXT("color8") || Kind == TEXT("linear_color")) Named(TupleRGBA);
   else if (Kind == TEXT("transform")) {
     Out.bTransform = true;
     const bool bFloat32 = Struct->GetName() == TEXT("Transform3f");
@@ -843,17 +895,17 @@ TSharedPtr<FJsonValue> EncodeComponents(const FStructProperty *StructProperty,
 bool DecodeComponents(const UScriptStruct *Struct,
                       const FProperty *ConstraintsProperty,
                       const TSharedPtr<FJsonValue> &Value, void *OutValuePtr,
-                      const TArray<const TCHAR *> &Names, FDiagnostic& OutError) {
-  const TArray<TSharedPtr<FJsonValue>> *Components = nullptr;
-  if (!GetComponents(Value, Names.Num(), Components, OutError))
+                      TConstArrayView<const TCHAR*> Names, FDiagnostic& OutError) {
+  FComponentValues Components;
+  if (!Components.Read(Value, Names, OutError))
     return false;
   for (int32 Index = 0; Index < Names.Num(); ++Index) {
     double Number = 0.0;
-    if (!JsonNumber((*Components)[Index], Number, OutError) ||
+    if (!JsonNumber(Components[Index], Number, OutError) ||
         (ConstraintsProperty &&
          !ValidateNumericConstraints(ConstraintsProperty, Number, OutError)) ||
         !WriteStructNumber(Struct, OutValuePtr, Names[Index], Number, OutError)) {
-      PrefixValueFailure(OutError, FString::Printf(TEXT("%s/%d"), Value->Type == EJson::Array ? TEXT("") : TEXT("/components"), Index), Names[Index]);
+      PrefixValueFailure(OutError, Components.Pointer(Value, Index, Names[Index]), Names[Index]);
       return false;
     }
   }
@@ -862,14 +914,15 @@ bool DecodeComponents(const UScriptStruct *Struct,
 
 bool DecodeOrientation(const TSharedPtr<FJsonValue>& Value, const FProperty* ConstraintsProperty,
                        FQuat& Quat, FDiagnostic& OutError, FParsedComponent* Previous = nullptr) {
-  const TArray<TSharedPtr<FJsonValue>> *Components = nullptr;
-  if (!GetComponents(Value, 4, Components, OutError)) return false;
+  FComponentValues Components;
+  if (!Components.Read(Value, TupleXYZW, OutError)) return false;
   double Values[4];
   for (int32 Index = 0; Index < 4; ++Index) {
-    if (!JsonNumber((*Components)[Index], Values[Index], OutError, Previous ? &Previous[Index] : nullptr) ||
+    if (!JsonNumber(Components[Index], Values[Index], OutError, Previous ? &Previous[Index] : nullptr) ||
         (ConstraintsProperty &&
          !ValidateNumericConstraints(ConstraintsProperty, Values[Index], OutError))) {
-      PrefixValueFailure(OutError, FString::Printf(TEXT("%s/%d"), Value->Type == EJson::Array ? TEXT("") : TEXT("/components"), Index), FString::Printf(TEXT("[%d]"), Index));
+      PrefixValueFailure(OutError, Components.Pointer(Value, Index, TupleXYZW[Index]),
+                         Components.Named.IsEmpty() ? FString::Printf(TEXT("[%d]"), Index) : FString(TupleXYZW[Index]));
       return false;
     }
   }
@@ -900,21 +953,21 @@ bool DecodeKnownStructValue(UScriptStruct *Struct,
     return UeAgentSplineValue::Decode(Value, *static_cast<FSplineCurves*>(OutValuePtr), OutError);
   if (Kind == TEXT("vector2"))
     return DecodeComponents(Struct, ConstraintsProperty, Value, OutValuePtr,
-                            {TEXT("X"), TEXT("Y")}, OutError);
+                            {TupleXYZW, 2}, OutError);
   if (Kind == TEXT("vector3"))
     return DecodeComponents(Struct, ConstraintsProperty, Value, OutValuePtr,
-                            {TEXT("X"), TEXT("Y"), TEXT("Z")}, OutError);
+                            {TupleXYZW, 3}, OutError);
   if (Kind == TEXT("vector4"))
     return DecodeComponents(Struct, ConstraintsProperty, Value, OutValuePtr,
-                            {TEXT("X"), TEXT("Y"), TEXT("Z"), TEXT("W")},
+                            TupleXYZW,
                             OutError);
   if (Kind == TEXT("rotator"))
     return DecodeComponents(Struct, ConstraintsProperty, Value, OutValuePtr,
-                            {TEXT("Pitch"), TEXT("Yaw"), TEXT("Roll")},
+                            TupleAngles,
                             OutError);
   if (Kind == TEXT("linear_color"))
     return DecodeComponents(Struct, ConstraintsProperty, Value, OutValuePtr,
-                            {TEXT("R"), TEXT("G"), TEXT("B"), TEXT("A")},
+                            TupleRGBA,
                             OutError);
   if (Kind == TEXT("quat")) {
     FQuat Quat;
@@ -926,18 +979,16 @@ bool DecodeKnownStructValue(UScriptStruct *Struct,
     return true;
   }
   if (Kind == TEXT("color8")) {
-    const TArray<TSharedPtr<FJsonValue>> *Components = nullptr;
-    if (!GetComponents(Value, 4, Components, OutError))
+    FComponentValues Components;
+    if (!Components.Read(Value, TupleRGBA, OutError))
       return false;
-    const TArray<const TCHAR *> Names = {TEXT("R"), TEXT("G"), TEXT("B"),
-                                         TEXT("A")};
     for (int32 Index = 0; Index < 4; ++Index) {
       uint64 Number = 0;
-      if (!JsonUnsignedInteger((*Components)[Index], MAX_uint8, Number,
+      if (!JsonUnsignedInteger(Components[Index], MAX_uint8, Number,
                                OutError) ||
-          !WriteStructNumber(Struct, OutValuePtr, Names[Index],
+          !WriteStructNumber(Struct, OutValuePtr, TupleRGBA[Index],
                              static_cast<double>(Number), OutError)) {
-        PrefixValueFailure(OutError, FString::Printf(TEXT("%s/%d"), Value->Type == EJson::Array ? TEXT("") : TEXT("/components"), Index), Names[Index]);
+        PrefixValueFailure(OutError, Components.Pointer(Value, Index, TupleRGBA[Index]), TupleRGBA[Index]);
         return false;
       }
     }
@@ -3522,15 +3573,15 @@ int32 EqualMathPrefix(const TSharedPtr<FJsonObject>& ElementType,
     } else {
       // For an ordinary vector or a stored quaternion DecodeComponents writes
       // these float32 numbers verbatim. Only certify identical native values.
-      const TArray<TSharedPtr<FJsonValue>> *A = nullptr, *B = nullptr;
+      FComponentValues A, B;
       const int32 Width = bRotation ? 4 : 3;
-      if (!GetComponents(Left[Index], Width, A, Error)
-          || !GetComponents(Right[Index], Width, B, Error)) return Index;
+      const TConstArrayView<const TCHAR*> Names(TupleXYZW, Width);
+      if (!A.Read(Left[Index], Names, Error) || !B.Read(Right[Index], Names, Error)) return Index;
       for (int32 Axis = 0; Axis < Width; ++Axis) {
         double X, Y;
         float FX, FY;
-        if (!JsonNumber((*A)[Axis], X, Error, &Previous[Axis]) || !TryConvertFloat32(X, FX, Error)
-            || !JsonNumber((*B)[Axis], Y, Error, &Previous[Axis]) || !TryConvertFloat32(Y, FY, Error)
+        if (!JsonNumber(A[Axis], X, Error, &Previous[Axis]) || !TryConvertFloat32(X, FX, Error)
+            || !JsonNumber(B[Axis], Y, Error, &Previous[Axis]) || !TryConvertFloat32(Y, FY, Error)
             || FMemory::Memcmp(&FX, &FY, sizeof(float)) != 0) return Index;
       }
     }
@@ -3712,7 +3763,7 @@ TOptional<FValueComparison> CompareCanonicalValues(const TSharedPtr<FJsonObject>
     // Hash identities and write elision retain the stored quaternion components;
     // orientation normalization is only appropriate for intent verification.
     if (bStoredValues && Kind == TEXT("quat"))
-      return DecodeComponents(Struct, nullptr, Value, Memory, {TEXT("X"), TEXT("Y"), TEXT("Z"), TEXT("W")}, Error);
+      return DecodeComponents(Struct, nullptr, Value, Memory, TupleXYZW, Error);
     return DecodeStructValue(Struct, Value, Memory, Error);
   };
   if (!DecodeForComparison(Left, X.GetStructMemory()) || !DecodeForComparison(Right, Y.GetStructMemory())) return Decide(false);

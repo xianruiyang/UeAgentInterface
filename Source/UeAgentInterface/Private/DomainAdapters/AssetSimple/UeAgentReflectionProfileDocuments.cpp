@@ -179,9 +179,7 @@ public:
 						(!CurrentAnimationBindings->TryGetStringField(Change.Key[1],Now) || Opened!=Now))
 					{Issue.Code=TEXT("animation_target_changed");Issue.Message=TEXT("The selected alias now refers to a different native binding or rig.");return false;}
 				}
-				bool Delete=false;
-				if (Change.Desired && Change.Desired->Type==EJson::Object) Change.Desired->AsObject()->TryGetBoolField(TEXT("$delete"),Delete);
-				WriteDraftValue(AnimationDocument,Change.Key,Delete ? nullptr : Change.Desired);
+				WriteDraftValue(AnimationDocument,Change.Key,IsDraftRemoval(Change.Desired) ? nullptr : Change.Desired);
 				continue;
 			}
 			if (Change.File==PropertiesFile)
@@ -209,9 +207,7 @@ public:
 				(Change.Key[3]==TEXT("outputs") || Change.Key[3]==TEXT("name") || (Change.Key[3]==TEXT("inputs") && Change.Key.Num()>=6 && Change.Key[5]!=TEXT("from"))))
 				return Reject(Issue,TEXT("Edit the native value, position, settings or an incoming Optimus pin connection."));
 			if (!Business && !ReadBusiness(Target,Business,Items,Issue,&NativeSequence,&Graph,&OptimusBindings)) return false;
-			bool Remove=false;
-			if (Change.Desired && Change.Desired->Type==EJson::Object) Change.Desired->AsObject()->TryGetBoolField(TEXT("$delete"),Remove);
-			WriteDraftValue(Business,Change.Key,Remove ? nullptr : Change.Desired);
+			WriteDraftValue(Business,Change.Key,IsDraftRemoval(Change.Desired) ? nullptr : Change.Desired);
 			EditedKeys.Add(Key);
 		}
 		if (Profile.TypeId==TEXT("sequence") && !AnimationDocument && (NativeSequence || Edits.IsEmpty()))

@@ -29,6 +29,11 @@ namespace UE::UAI::QueryOwners::Pcg
 		FString ActionKind;
 		FString Category;
 		FString Summary;
+		// Native search terms are never serialized as part of a draft or an action identity.
+		FString NodeName;
+		FString SettingsClassPath;
+		FString SettingsClassName;
+		FString MenuSearchText;
 		TMap<FString, FString> SelectionFields;
 		FString WriteSupport;
 		FString SupportReason;

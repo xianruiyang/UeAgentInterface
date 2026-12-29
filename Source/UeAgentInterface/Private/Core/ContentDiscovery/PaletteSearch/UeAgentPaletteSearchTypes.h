@@ -69,6 +69,8 @@ namespace UeAgentPaletteSearch
 		bool bContextSensitive;
 		/** Retain naming context from the same collection used to match this query. */
 		bool bIncludeNameContext = false;
+		/** Only requested by readers that can show same-scope miss suggestions. */
+		bool bSuggestOnMiss = false;
 		/** A creation-template lookup may omit spaces in a unique display name. */
 		bool bAllowJoinedDisplayName = false;
 	};
@@ -84,6 +86,8 @@ namespace UeAgentPaletteSearch
 		FString DisplayName;
 		FString Tooltip;
 		FString Keywords;
+		// Already indexed by UE from localized and source menu labels, keywords and categories.
+		FString NativeMenuText;
 		FString CategoryPath;
 		FString Section;
 		FString Type;
@@ -121,6 +125,7 @@ namespace UeAgentPaletteSearch
 		UeAgentAuthoringTargetLocator::FResolveResult TargetResolution;
 		TArray<FCandidate> MatchingCandidates;
 		TArray<FCandidate> NameContextCandidates;
+		TArray<FString> SuggestedNames;
 		TArray<FString> Warnings;
 	};
 

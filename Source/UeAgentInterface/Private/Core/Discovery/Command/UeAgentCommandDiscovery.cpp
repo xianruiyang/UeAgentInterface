@@ -2,6 +2,7 @@
 #include "Core/Contract/UeAgentDiagnostic.h"
 
 #include "Core/ContentDiscovery/UeAgentNameDiscoveryProjection.h"
+#include "UeAgentAssetSearchText.h"
 
 #include "Core/Contract/Command/UeAgentCommandLifecyclePolicy.h"
 #include "Dom/JsonValue.h"
@@ -16,6 +17,7 @@ namespace UE::UAI::Discovery::Command
 		struct FScoredCandidate final
 		{
 			FCommandCandidate Candidate;
+			bool bWholeName = false;
 			int32 Score = 0;
 			TSet<FString> MatchedTokens;
 			TMap<FString, int32> TokenScores;
@@ -131,6 +133,8 @@ namespace UE::UAI::Discovery::Command
 			}
 			return true;
 		}
+		const FAssetSearchText IntentName(ExactIntent);
+		const auto MatchesName = [&IntentName](const FString& Name) { return IntentName.Equals(Name); };
 		TArray<FScoredCandidate> Matches;
 		for (const FUeAgentFrozenCommandContract& Contract : Registry->GetContracts())
 		{
@@ -142,12 +146,18 @@ namespace UE::UAI::Discovery::Command
 			}
 			FScoredCandidate Scored;
 			Scored.Candidate.CommandId = Contract.GetCommandId();
+			// A variant can match every word across unrelated metadata fields.
+			// Keep declared whole names ahead of such matches, without resolving
+			// a synonym to a command ID or dropping competing operations.
+			Scored.bWholeName = MatchesName(Contract.GetCommandId())
+				|| Contract.GetPurpose().Synonyms.ContainsByPredicate(MatchesName);
 			ScoreText(Contract.GetCommandId(), Tokens, 8, Scored);
 			ScoreText(JoinValues(Contract.GetPurpose().Keywords), Tokens, 6, Scored);
 			ScoreText(JoinValues(Contract.GetPurpose().Synonyms), Tokens, 5, Scored);
 			for (const FUeAgentCommandVariantDeclaration& Variant :
 				Contract.GetVariants())
 			{
+				Scored.bWholeName |= Variant.Purpose.Synonyms.ContainsByPredicate(MatchesName);
 				ScoreText(
 					Variant.VariantId,
 					Tokens,
@@ -164,7 +174,14 @@ namespace UE::UAI::Discovery::Command
 					7,
 					Scored);
 			}
-			if (Scored.Score > 0)
+			// "get" expresses read intent. Prefer an already relevant read
+			// contract, but never list all queries just because of that verb.
+			if (Scored.Score > 0 && Tokens.Contains(TEXT("get"))
+				&& Contract.GetPurpose().Keywords.Contains(TEXT("read-only")))
+			{
+				Scored.MatchedTokens.Add(TEXT("get"));
+			}
+			if (Scored.bWholeName || Scored.Score > 0)
 			{
 				Matches.Add(MoveTemp(Scored));
 			}
@@ -173,6 +190,10 @@ namespace UE::UAI::Discovery::Command
 		{
 			const FString& LeftIdentity = Left.Candidate.CommandId;
 			const FString& RightIdentity = Right.Candidate.CommandId;
+			if (Left.bWholeName != Right.bWholeName)
+			{
+				return Left.bWholeName;
+			}
 			if (Left.MatchedTokens.Num() != Right.MatchedTokens.Num())
 			{
 				return Left.MatchedTokens.Num() > Right.MatchedTokens.Num();

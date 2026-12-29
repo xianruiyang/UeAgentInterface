@@ -95,7 +95,7 @@ namespace UeAgentNiagaraAuthoring
 	};
 
 	/** Project one draft module on a private graph using the same stack parser and native mutation as apply. */
-	bool PreviewNewModule(UObject& Source, UPackage& Package, const FString& AssetPath,
+	bool PreviewModulePatch(UObject& Source, UPackage& Package, const FString& AssetPath,
 		const TSharedPtr<FJsonObject>& Stages, UObject*& Preview,
 		UNiagaraNodeFunctionCall*& Node, UE::UAI::Contract::FDiagnostic& OutError);
 	UEAGENTINTERFACE_API bool RegisterAssetApplyContracts(UE::UAI::Contract::FDiagnostic& OutError);

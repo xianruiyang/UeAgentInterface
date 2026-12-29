@@ -344,6 +344,7 @@ namespace UE::UAI::BlueprintDraft
 		bool SharesCandidateMenu(const FString& File,const TArray<FString>& Key) const override
 		{
 			return File.StartsWith(TEXT("graphs/")) || File==Components ||
+				(Family==EFamily::Widget && File==Widgets && Key==TArray<FString>{TEXT("widgets")}) ||
 				(File==Entry && Key.Num()==2 && Key[0]==TEXT("graphs"));
 		}
 		bool Query(const FTarget& Target,const FJsonObject& Request,const TArray<FString>& Key,const FJsonObject* Draft,FObject& Result,FIssue& Issue) const override

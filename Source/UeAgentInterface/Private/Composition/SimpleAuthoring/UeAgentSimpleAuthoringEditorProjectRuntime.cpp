@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/UeAgentSimpleAuthoringRuntimeResolvers.h"
+#include "UeAgentAssetSearchText.h"
 #include "Composition/SimpleAuthoring/UeAgentEditorProjectSettingsTarget.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -1109,6 +1110,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					return false;
 				}
 				const FString Search = Query.GetSearchText().TrimStartAndEnd();
+				const UE::UAI::FAssetSearchText SearchText(Search);
 				TArray<FUeAgentCandidateSummary> Candidates;
 				UE::UAI::Contract::FDiagnostic BuildError;
 				if (Query.GetCatalogKind() == TargetCatalogKind)
@@ -1125,10 +1127,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 							TargetSummary(Record);
 						const bool bExact = Search == Record.Ref
 							|| Search == Summary.GetIdentity().GetCanonicalKey();
-						const bool bBroad = Search.IsEmpty()
-							|| Record.SearchText.Contains(
-								Search,
-								ESearchCase::IgnoreCase);
+						const bool bBroad = SearchText.Matches(Record.SearchText);
 						if ((Query.GetMatchMode()
 								== EUeAgentDiscoveryMatchMode::Exact && bExact)
 							|| (Query.GetMatchMode()
@@ -1161,12 +1160,7 @@ namespace UE::UAI::Composition::SimpleAuthoring
 					const FUeAgentCandidateSummary Summary = FieldSummary(Field);
 					const bool bExact = Search == Field.FieldRef
 						|| Search == Summary.GetIdentity().GetCanonicalKey();
-					const bool bBroad = Search.IsEmpty()
-						|| Field.FieldRef.Contains(Search, ESearchCase::IgnoreCase)
-						|| Field.PropertyName.Contains(
-							Search,
-							ESearchCase::IgnoreCase)
-						|| Field.Summary.Contains(Search, ESearchCase::IgnoreCase);
+					const bool bBroad = SearchText.MatchesAny({Field.FieldRef,Field.PropertyName,Field.Summary});
 					if ((Query.GetMatchMode()
 							== EUeAgentDiscoveryMatchMode::Exact && bExact)
 						|| (Query.GetMatchMode()

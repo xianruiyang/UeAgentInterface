@@ -17,6 +17,7 @@
 #include "PCGSettings.h"
 #include "QueryOwners/Pcg/UeAgentPcgNodeCandidateQuery.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDocumentDraft.h"
+#include "Utilities/AuthoringCore/UeAgentNativeGraphDraftLayout.h"
 
 namespace UeAgentPCGAuthoring
 {
@@ -85,6 +86,8 @@ public:
 		Result.State = Result.bSaved ? TEXT("saved") : Native.bRollbackSucceeded ? TEXT("restored")
 			: Native.Diagnostic.MutationStarted.Get(false) ? TEXT("unknown") : TEXT("not_started");
 		if (!Result.bSaved) { Failed(Native.Diagnostic, Result.Issue); Result.Issue.File = TEXT("graph.hjson"); }
+		else if (!Native.PublishedKeys.IsEmpty())
+			Result.PublishedKeys.Add({TEXT("graph.hjson"),{TEXT("nodes")},MoveTemp(Native.PublishedKeys)});
 		return Result;
 	}
 };
@@ -97,9 +100,33 @@ class FPcgDraft final : public FNativeDocumentDraft
 {
 public:
 	FPcgDraft() : FNativeDocumentDraft(TEXT("pcg_graph"), TEXT("PCG Graph"), TEXT("graph.hjson"), UPCGGraph::StaticClass()) {}
+	bool SharesCandidateMenu(const FString&, const TArray<FString>& Key) const override
+	{
+		return Key == TArray<FString>{TEXT("nodes")};
+	}
 	TArray<FDocumentCollection> Collections() const override
 	{
-		return {{ShardedEntry(),{TEXT("nodes")},TEXT("node"),true,TEXT("authored_title")},
+		FDocumentCollection Nodes{ShardedEntry(),{TEXT("nodes")},TEXT("node"),true,TEXT("authored_title")};
+		Nodes.SourceAssetField=TEXT("settings_class");
+		Nodes.AppendClassNames=[](UClass& SettingsType,TArray<FString>& Names)
+		{
+			if (const auto* Settings=Cast<UPCGSettings>(SettingsType.GetDefaultObject(false)))
+			{
+				const FText Title=Settings->GetDefaultNodeTitle();
+				const FString* Source=FTextInspector::GetSourceString(Title);
+				const FString Public=Source && !Source->IsEmpty() ? *Source : Title.ToString();
+				if (!Public.IsEmpty()) Names.Insert(Public,0);
+				Names.AddUnique(Title.ToString());
+				const FName Name=Settings->GetDefaultNodeName();
+				if (!Name.IsNone()) Names.AddUnique(Name.ToString());
+				for (const auto& Alias : Settings->GetNodeTitleAliases())
+				{
+					Names.AddUnique(Alias.ToString());
+					if (const FString* Original=FTextInspector::GetSourceString(Alias)) Names.AddUnique(*Original);
+				}
+			}
+		};
+		return {MoveTemp(Nodes),
 			FDocumentCollection::Properties(ShardedEntry()),
 			FDocumentCollection::Properties(ShardedEntry(),{TEXT("nodes"),TEXT("*"),TEXT("properties")})};
 	}
@@ -143,7 +170,7 @@ public:
 	}
 	bool Query(const FTarget& Target, const FJsonObject& Request, const TArray<FString>& Key, const FJsonObject* Draft, FObject& Out, FIssue& Issue) const override
 	{
-		FString Want, Search;
+		FString Want;
 		Request.TryGetStringField(TEXT("want"), Want);
         const bool bPins = (Key.Num() == 3 || Key.Num() == 4) && (Key[2] == TEXT("inputs") || Key[2] == TEXT("outputs"));
         if (Want == TEXT("rules") && Key.Num() >= 2 && Key[0] == TEXT("nodes") && (Key.Num()==2 || bPins || Key[2]==TEXT("properties")))
@@ -171,7 +198,6 @@ public:
         }
 		if (Want != TEXT("addable") || Key != TArray<FString>{TEXT("nodes")})
 			return IDocumentProvider::Query(Target, Request, Key, Draft, Out, Issue);
-		Request.TryGetStringField(TEXT("text"), Search);
 		TSharedPtr<IDraftDeclaration> Seed;
 		auto* Graph = Native(Target, Seed, Issue);
 		if (!Graph) return false;
@@ -179,19 +205,24 @@ public:
 		Contract::FDiagnostic Error;
 		if (!QueryOwners::Pcg::TryQueryPcgNodeCandidates(*Graph, {}, Catalog, Error)) return Failed(Error, Issue);
 		TArray<ContentDiscovery::FNameSelectionEntry> Choices;
-		for (const auto& Candidate : Catalog.Candidates) Choices.Add({Candidate.Name, Candidate.Id, Candidate.SelectionFields});
+		for (const auto& Candidate : Catalog.Candidates) Choices.Add({Candidate.Name, Candidate.Id, Candidate.SelectionFields,
+			{Candidate.NodeName,Candidate.Label,Candidate.SettingsClassName,Candidate.SettingsClassPath}});
 		bool bTemplate = false;
 		Request.TryGetBoolField(TEXT("template"), bTemplate);
 		const FObject* At = nullptr;
 		Request.TryGetObjectField(TEXT("at"), At);
-		TArray<FValue> Items;
-		for (int32 I=0; I<Catalog.Candidates.Num(); ++I)
+		auto Matches = [&](int32 I, const FAssetSearchText& Search)
 		{
-			const auto& Candidate=Catalog.Candidates[I];
-			if (!Candidate.bSupported || (!Candidate.Name.Contains(Search) && !Candidate.Label.Contains(Search) && !Candidate.Category.Contains(Search))) continue;
+			const auto& C = Catalog.Candidates[I];
+			return Search.MatchesAny({C.Name,C.NodeName,C.Label,C.SettingsClassName,C.SettingsClassPath,C.Category,C.MenuSearchText});
+		};
+		auto Project = [&](int32 I, FObject& Item)
+		{
+			const auto& Candidate = Catalog.Candidates[I];
+			if (!Candidate.bSupported) return true;
 			FObject Selector;
 			if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Selector,Error)) return Failed(Error,Issue);
-			auto Item = Selector;
+			Item = Selector;
 			if (bTemplate)
 			{
 				FString Alias = Candidate.Name;
@@ -207,10 +238,11 @@ public:
 				Item = MakeShared<FJsonObject>();
 				SetCandidateEntry(*Item,At ? *At : nullptr,Alias,Node);
 			}
-			Items.Add(MakeShared<FJsonValueObject>(Item));
-		}
-		Out = MakeShared<FJsonObject>(); Out->SetArrayField(TEXT("items"), Items);
-		return true;
+			return true;
+		};
+		if (ContentDiscovery::SearchDraftMenu(Request, Choices, Out, Matches, Project,
+			[&](int32 I){return Catalog.Candidates[I].bSupported;},Error)) return true;
+		return Error.Code.IsEmpty() ? false : Failed(Error,Issue);
 	}
 	bool Plan(UObject& Object, const FTarget& Target, const TSharedRef<FJsonObject>& Edited, const TArray<FDocumentEdit>& Edits,
 		TUniquePtr<IPreparedWrite>& Out, FIssue& Issue) const override
@@ -233,6 +265,15 @@ public:
 		if (!BuildGraphDocument(Graph, Current, Error, Target.Package)) return Failed(Error, Issue);
 		const auto OldEdges = Current->GetObjectField(TEXT("edges"));
 		const auto NativeNodes = UeAgentPCG::BuildExportNodeMapById(&Graph);
+		const TSet<FString> Removed = NativeGraph::PruneDeletedNodes(**Nodes);
+		for (const auto& Name : Removed)
+		{
+			if (Name == UeAgentPCG::InputNodeId || Name == UeAgentPCG::OutputNodeId || !NativeNodes.Contains(Name))
+			{
+				Issue.Key = {TEXT("nodes"),Name};
+				return Invalid(Issue, TEXT("Delete an existing graph node. The graph input and output must remain."));
+			}
+		}
 		for (const auto& Edit : Edits)
 		{
 			if (Edit.Key[0] != TEXT("properties")) continue;
@@ -272,7 +313,7 @@ public:
 				const FObject* Data = nullptr;
 				if (!Pin.Value->TryGetObject(Data)) return Invalid(Issue, TEXT("An input requires a pin declaration."));
 				const auto From = (*Data)->TryGetField(TEXT("from"));
-				if (!From) continue;
+				if (!From || From->Type == EJson::Null || IsDraftRemoval(From)) continue;
 				const auto Sources = From->Type == EJson::Array ? From->AsArray() : TArray<FValue>{From};
 				for (const auto& Source : Sources)
 				{
@@ -280,11 +321,17 @@ public:
 					FString StartNode, StartPin;
 					if (!Source->TryGetObject(Endpoint) || !(*Endpoint)->TryGetStringField(TEXT("node"), StartNode) || !(*Endpoint)->TryGetStringField(TEXT("pin"), StartPin))
 						return Invalid(Issue, TEXT("A connection requires a source node and pin."));
+					const FString Address = MakeEdgeKey(StartNode, StartPin, NamedName, PinName);
+					if (Removed.Contains(StartNode))
+					{
+						if (OldEdges->HasField(Address)) continue;
+						Issue.Key = {TEXT("nodes"),NamedName,TEXT("inputs"),PinName,TEXT("from")};
+						return Invalid(Issue, TEXT("The selected source is being deleted. Connect a surviving node or disconnect the input."));
+					}
 					auto End = MakeShared<FJsonObject>();
 					End->SetStringField(TEXT("node"), NamedName); End->SetStringField(TEXT("pin"), PinName);
 					auto Edge = MakeShared<FJsonObject>();
 					Edge->SetField(TEXT("from"), Source); Edge->SetObjectField(TEXT("to"), End);
-					const FString Address = MakeEdgeKey(StartNode, StartPin, NamedName, PinName);
 					if (Edges->HasField(Address)) return Invalid(Issue, TEXT("The same native connection appears twice."));
 					Edges->SetObjectField(Address, Edge);
 					if (OldEdges->HasField(Address)) Context->RecordUnchanged(StartNode, StartPin, NamedName, PinName);

@@ -21,12 +21,20 @@ FObject Member(FJsonObject& Object,const FString& Name)
 	if (Object.TryGetObjectField(Name,Existing)) return *Existing;
 	auto Created=MakeShared<FJsonObject>();Object.SetObjectField(Name,Created);return Created;
 }
-bool Deleted(const FValue& Value)
+}
+
+TSet<FString> PruneDeletedNodes(FJsonObject& Nodes)
 {
-	bool Removed=false;
-	return Value && Value->Type==EJson::Object && Value->AsObject()->TryGetBoolField(TEXT("$delete"),Removed) && Removed;
+	TSet<FString> Removed;
+	for (auto It = Nodes.Values.CreateIterator(); It; ++It)
+	{
+		if (!IsDraftRemoval(It.Value())) continue;
+		Removed.Add(UaiJson::Name(It.Key()));
+		It.RemoveCurrent();
+	}
+	return Removed;
 }
-}
+
 bool Project(const FObject& Native,FObject& Draft,FIssue& Issue)
 {
 	auto Row=MakeShared<FJsonObject>();Row->SetObjectField(TEXT("values"),Native);
@@ -93,10 +101,10 @@ bool ResolvePins(const TSharedRef<FJsonObject>& Edited,const TArray<FDocumentEdi
 			(Key[2]==TEXT("outputs") || (Key[2]==TEXT("inputs") && Key.Num()>4 && Key[4]!=TEXT("from") && Key[4]!=TEXT("default"))))
 		{Issue.Key=Key;return Invalid(Issue,TEXT("Edit a connection or an input default. Native pin declarations are read-only."));}
 	}
+	const TSet<FString> Removed = PruneDeletedNodes(**Nodes);
 	TArray<FValue> Links;
 	for (auto It=(*Nodes)->Values.CreateIterator();It;++It)
 	{
-		if (Deleted(It.Value())) { It.RemoveCurrent();continue; }
 		if (!It.Value() || It.Value()->Type!=EJson::Object) return Invalid(Issue,TEXT("Every named graph node requires an object."));
 		auto Node=It.Value()->AsObject();const FObject* Inputs=nullptr;
 		auto Defaults=MakeShared<FJsonObject>();
@@ -108,13 +116,26 @@ bool ResolvePins(const TSharedRef<FJsonObject>& Edited,const TArray<FDocumentEdi
 			const auto Pin=Pair.Value->AsObject();
 			if (auto Value=Pin->TryGetField(TEXT("default"))) Defaults->SetField(Pair.Key,Value);
 			const auto From=Pin->TryGetField(TEXT("from"));
-			if (!From || From->Type==EJson::Null || Deleted(From)) continue;
+			if (!From || From->Type==EJson::Null || IsDraftRemoval(From)) continue;
 			const auto Sources=From->Type==EJson::Array ? From->AsArray() : TArray<FValue>{From};
 			for (const auto& Source:Sources)
 			{
 				FString Owner,Output;
 				if (Source->Type!=EJson::Object || !Source->AsObject()->TryGetStringField(TEXT("node"),Owner) ||
 					!Source->AsObject()->TryGetStringField(TEXT("pin"),Output)) return Invalid(Issue,TEXT("A source needs a node and an output pin."));
+				if (Removed.Contains(Owner))
+				{
+					const FString Destination = UaiJson::Name(It.Key()), PinName = UaiJson::Name(Pair.Key);
+					// A pre-existing edge disappears with its source. Do not silently
+					// drop a new reference to a node the same edit removes.
+					if (!Edits.ContainsByPredicate([&](const FDocumentEdit& Change)
+					{
+						const auto& Key = Change.Key;
+						return Key.Num() >= 2 && Key[0] == TEXT("nodes") && Key[1] == Destination &&
+							(Key.Num() == 2 || (Key[2] == TEXT("inputs") && (Key.Num() < 4 ||
+							 (Key[3] == PinName && (Key.Num() < 5 || Key[4] == TEXT("from"))))));
+					})) continue;
+				}
 				auto Link=MakeShared<FJsonObject>();Link->SetStringField(TEXT("from"),Owner+TEXT(".")+Output);
 				Link->SetStringField(TEXT("to"),UaiJson::Name(It.Key())+TEXT(".")+UaiJson::Name(Pair.Key));Links.Add(MakeShared<FJsonValueObject>(Link));
 			}

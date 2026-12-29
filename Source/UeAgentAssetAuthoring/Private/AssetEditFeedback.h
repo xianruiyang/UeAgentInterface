@@ -18,6 +18,7 @@ namespace UE::UAI::AssetEdit
 		int32 Count = 0;
 		TArray<FChangeSample> Samples;
 		TSharedPtr<FJsonObject> Graphs;
+		TArray<FPublishedKeys> PublishedKeys;
 		void Select(const FString& File, const TArray<FString>& Key);
 		void Observe(const TArray<FDocumentEdit>& Native, const TMap<FString,FEditedDocument>& Openings);
 		void Observe(const TSharedPtr<FJsonObject>& Native);

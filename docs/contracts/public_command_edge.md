@@ -98,7 +98,13 @@ Command discovery is owned only by:
 
 Search returns the complete deduplicated array of matching canonical command names.
 Generic contracts, synonyms, and variants contribute search tokens to the same
-parent command. Usage accepts any nonempty list of
+parent command. A registered command ID takes precedence. For other queries,
+a complete match against a declared command or variant synonym ranks above
+words scattered across fields. Whitespace and letter case may vary. The word
+`get` favors matching read-only queries without adding unrelated operations. For
+example, `current map` finds `world.summary` first and `open level` finds
+`editor.session` first. Only the command ID is callable.
+Usage accepts any nonempty list of
 names and returns a name-to-minimal-named-Python-call map containing only
 required top-level arguments. Detail is exceptional: it returns full purpose,
 schema, errors, and tutorial references for one command and optional readable
@@ -107,6 +113,18 @@ Machine bindings, hashes, raw wire identities, ranking reasons, and pagination
 state are not part of any model-facing command query. There is no public
 `reference.catalog_search`; target, field, node, component, Actor, and other
 content candidates remain with their applicable domain Query owner.
+
+In `asset.find`, native spellings of one available operation share a result.
+`matched_name` describes the closest spelling for display. The asset address,
+creation template and selection data keep their native identities. Similar labels
+alone cannot merge different actions or different instances. A named batch keeps
+one slot per input so a script can reuse each answer without parsing labels.
+
+An unqualified insertion can use the only owner of the requested collection.
+For example, a level may partition its actors across many files. Each logical
+level contributes one insertion address from its index. If several levels qualify,
+`miss.reason` is `select_owner` and `miss.choices` provides the actual addresses.
+An explicit file still selects that file.
 
 ## Structured workspace commands
 

@@ -46,6 +46,10 @@ class FStringTableDraft final : public FNativeDocumentDraft
 {
 public:
 	FStringTableDraft() : FNativeDocumentDraft(TEXT("string_table"), TEXT("String Table"), TEXT("strings.hjson"), UStringTable::StaticClass()) {}
+	bool UsesCompleteMap(const TArray<FString>& Key) const override
+	{
+		return Key.Num() == 2 && Key[0] == TEXT("entries");
+	}
 	TArray<FDocumentCollection> Collections() const override
 	{
 		return {{ShardedEntry(),{TEXT("entries")},TEXT("entry"),false,TEXT("key")}};

@@ -47,6 +47,7 @@ namespace UeAgentPCGAuthoring
 		int32 NodesApplied = 0;
 		int32 EdgesApplied = 0;
 		int32 NodePropertiesApplied = 0;
+		TMap<FString,FString> PublishedKeys;
 		int32 UnitsChecked = 0;
 		int32 MutationsApplied = 0;
 		bool bRollbackAttempted = false;

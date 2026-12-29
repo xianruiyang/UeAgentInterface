@@ -21,6 +21,9 @@ public:
 	TSharedPtr<IDraftDeclaration> Declare(const FTarget&, FIssue&) const override;
 	bool PrepareEdits(const FTarget&, const TArray<FDocumentEdit>&, TUniquePtr<IPreparedWrite>&, FIssue&) const final;
 protected:
+	// Only named maps that the native writer rebuilds from the desired set opt in.
+	// Operation-based providers must still receive the full removal intent.
+	virtual bool UsesCompleteMap(const TArray<FString>& Member) const { return false; }
 	virtual bool Read(UObject&, const FTarget&, TSharedPtr<FJsonObject>&, FIssue&) const = 0;
 	virtual bool Plan(UObject&, const FTarget&, const TSharedRef<FJsonObject>& Edited,
 		const TArray<FDocumentEdit>&, TUniquePtr<IPreparedWrite>&, FIssue&) const = 0;

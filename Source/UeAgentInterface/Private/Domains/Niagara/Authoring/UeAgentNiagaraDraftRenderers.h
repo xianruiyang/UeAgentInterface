@@ -6,9 +6,9 @@ struct FVersionedNiagaraEmitter;
 namespace UeAgentNiagaraAuthoring
 {
 struct FAssetApplyRequest;
-void ReadDraftRenderers(const FVersionedNiagaraEmitter& Emitter, FJsonObject& Owner);
+bool ReadDraftRenderers(const FVersionedNiagaraEmitter& Emitter, FJsonObject& Owner, UE::UAI::AssetEdit::FIssue& Issue);
 void FindRendererTypes(const FJsonObject& Request,TSharedPtr<FJsonObject>& Out,const FJsonObject* Existing);
-bool DescribeRendererBindings(const FJsonObject&,const TArray<FString>&,int32,TSharedPtr<FJsonObject>&,UE::UAI::AssetEdit::FIssue&);
-bool PlanRendererBinding(UObject& Asset, const UE::UAI::AssetEdit::FDocumentEdit& Edit,
+bool DescribeRenderer(UObject&,const FJsonObject&,const TArray<FString>&,int32,const FJsonObject*,TSharedPtr<FJsonObject>&,UE::UAI::AssetEdit::FIssue&);
+bool PlanRendererEdit(UObject& Asset, const UE::UAI::AssetEdit::FDocumentEdit& Edit,
 	FAssetApplyRequest& Request, UE::UAI::AssetEdit::FIssue& Issue);
 }

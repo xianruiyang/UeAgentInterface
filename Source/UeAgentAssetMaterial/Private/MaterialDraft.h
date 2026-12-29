@@ -28,6 +28,8 @@ struct FGraph
 };
 FString ExpressionName(UMaterialExpression&);
 void CapturePins(UMaterialExpression&,const FString& Alias,FJsonObject& Node);
+bool CreateNodePrototype(UObject& Owner,UClass* Class,UeAgentAuthoringNativeDefaults::FScratchScope& Scratch,
+	UMaterialExpression*& Expression,FIssue& Issue);
 bool NodeDefaults(UObject& Owner,const FObject& Row,UeAgentAuthoringNativeDefaults::FScratchScope& Scratch,
 	UMaterialExpression*& Expression,FObject& Defaults,FObject& Identity,FIssue& Issue);
 bool ProjectNodePosition(const FValue& Value,FJsonObject& Spec,FIssue& Issue);

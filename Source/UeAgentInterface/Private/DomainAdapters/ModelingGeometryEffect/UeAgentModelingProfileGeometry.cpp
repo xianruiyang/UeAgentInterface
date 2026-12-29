@@ -10,6 +10,7 @@
 #include "DynamicMesh/DynamicMeshOverlay.h"
 #include "DynamicMesh/MeshNormals.h"
 #include "HAL/PlatformMemory.h"
+#include "Intersection/ExactIntrTriangle3Triangle3.h"
 #include "Math/Quat.h"
 #include "Math/UnrealMathUtility.h"
 #include "Math/Vector2D.h"
@@ -780,6 +781,22 @@ namespace UE::UAI::ModelingProfileGeometry
 			return true;
 		}
 
+		bool LoftTrianglesIntersect(FIntrTriangle3Triangle3d& Pair)
+		{
+			const FTriangle3d A = Pair.GetTriangle0();
+			const FTriangle3d B = Pair.GetTriangle1();
+			// Keep GeometryCore's fast separation test. On long walls split at an
+			// authored point, almost parallel normals can produce a false overlap.
+			if (!FIntrTriangle3Triangle3d::Intersects(A, B))
+			{
+				return false;
+			}
+			// The exact predicate excludes coplanar pairs by definition. For those
+			// pairs keep the in-plane edge tests that already passed above.
+			bool bCoplanar = false;
+			return TExactIntrTriangle3Triangle3<double>::TestWithoutCoplanar(A, B, bCoplanar) || bCoplanar;
+		}
+
 		bool ValidateLoftMesh(FDynamicMesh3& Mesh, double& SignedVolume, FString& Error)
 		{
 			if (!Mesh.IsClosed() || !Mesh.CheckValidity(FDynamicMesh3::FValidityOptions(), EValidityCheckFailMode::ReturnOnly))
@@ -804,7 +821,9 @@ namespace UE::UAI::ModelingProfileGeometry
 			}
 
 			const FDynamicMeshAABBTree3 Tree(&Mesh, true);
-			if (Tree.TestSelfIntersection())
+			// Same traversal and adjacency policy as TestSelfIntersection. A null
+			// result stops at the first confirmed intersection without collecting hits.
+			if (Tree.find_self_intersections(nullptr, true, LoftTrianglesIntersect, {}))
 			{
 				return Fail(Error, TEXT("Loft walls or caps self-intersect. Check end pose, ridge placement and anchor correspondence."));
 			}

@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneAnimationInput.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentPhysicalDefinition.h"
 #include "Domains/Animation/BoneAuthoring/Input/UeAgentBoneInputSnapshot.h"
@@ -350,7 +351,8 @@ bool FSourceValidator::IntentOptions(const FNode& Row,const FString& Filter,FInt
 	if (!Probe.Profile) return false;
 	if (!Probe.Profile->Physical) return true;
 	const auto& Def=*Probe.Profile->Physical;
-	auto Matches=[&](const FString& Name,const TCHAR* Kind){ return Filter.IsEmpty() || Name.Contains(Filter) || Filter==Kind; };
+	const UE::UAI::FAssetSearchText SearchText(Filter);
+	auto Matches=[&](const FString& Name,const TCHAR* Kind){ return SearchText.Matches(Name) || SearchText.Equals(Kind); };
 	for (const auto& Group:Def.Sets)
 	{
 		const auto& Members=Group.Value.Members;
@@ -358,7 +360,7 @@ bool FSourceValidator::IntentOptions(const FNode& Row,const FString& Filter,FInt
 		for (const auto& Pair:Members[0].Axes)
 		{
 			const auto& Alias=Pair.Key;
-			if (!Matches(Group.Key,TEXT("local_axis")) && !Alias.Contains(Filter)) continue;
+			if (!Matches(Group.Key,TEXT("local_axis")) && !SearchText.Matches(Alias)) continue;
 			const FNode Field{MakeShared<FJsonValueString>(Alias),{}};
 			auto Resolved=MakeShared<FJsonObject>();
 			int Unit=-1;

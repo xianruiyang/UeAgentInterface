@@ -23,6 +23,7 @@ namespace UeAgentPCGAuthoring
 		int32 EdgeCount = 0;
 		int32 NodePropertiesApplied = 0;
 		TSharedPtr<const FGraphPropertyIntent> PropertyIntent;
+		TMap<FName,FString> AuthoredKeys;
 	};
 	UEAGENTINTERFACE_API bool VerifyGraphPropertyIntent(
 		UPCGGraph& Graph, const FGraphApplyResult& Result, UE::UAI::Contract::FDiagnostic& OutError);

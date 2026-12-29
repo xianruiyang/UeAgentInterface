@@ -1119,11 +1119,24 @@ UE::UAI::Contract::FDiagnostic DescribeExpressionPinFailure(UMaterialExpression&
     return ProjectionError.GetDiagnostic();
   }
   TArray<TSharedPtr<FJsonValue>> Choices;
-  for (const auto& Pin : Interface->GetArrayField(TEXT("pins")))
-    if (Pin->AsObject()->GetStringField(TEXT("direction")) == (bInput ? TEXT("input") : TEXT("output")))
-      Choices.Add(Pin);
-  return UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("material_expression_pin_unresolved"),
-      TEXT("/") + Field, MakeShared<FJsonValueArray>(Choices), MakeShared<FJsonValueString>(Name), TEXT("edge_resolve"));
+  TArray<FString> Names;
+  const TCHAR* Direction = bInput ? TEXT("input") : TEXT("output");
+  for (const auto& Pin : Interface->GetArrayField(TEXT("pins"))) {
+    const auto& Row = Pin->AsObject();
+    if (Row->GetStringField(TEXT("direction")) != Direction) continue;
+    const FString Alias = Row->GetStringField(TEXT("alias"));
+    Names.Add(Alias);
+    Choices.Add(MakeShared<FJsonValueString>(Alias));
+  }
+  // ExpectedValue describes the requested field's type. The graph expects
+  // one alias, not an array. Carry alternatives through the choices channel.
+  FString Reason = FString::Printf(TEXT("%s has no %s pin '%s'."),
+      *Expression.GetClass()->GetName(), Direction, *Name);
+  if (Names.Num() == 1) Reason += FString::Printf(TEXT(" Use '%s'."), *Names[0]);
+  auto Failure = UeAgentAuthoringDiagnostics::MakeValueFailure(TEXT("material_expression_pin_unresolved"),
+      TEXT("/") + Field, nullptr, MakeShared<FJsonValueString>(Name), TEXT("edge_resolve"), Reason);
+  Failure.CandidateChoices = MakeShared<FJsonValueArray>(MoveTemp(Choices));
+  return Failure;
 }
 
 bool ConnectExpressionToProperty(UMaterialExpression &Expression,

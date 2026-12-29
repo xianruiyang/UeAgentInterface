@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Source/UeAgentBoneRelations.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentRelationBundle.h"
 #include "Domains/Animation/BoneAuthoring/Pose/UeAgentRelationLayout.h"
@@ -121,9 +122,10 @@ bool Describe(FSourceValidator& V,const FNode& Row,const FPath& Key,const FStrin
 		TArray<FString> Names;
 		if (Tree->Physical) Tree->Physical->Sets.GetKeys(Names);
 		Names.Sort();
+		const UE::UAI::FAssetSearchText SearchText(Text);
 		auto Add=[&](const FString& Pattern,const FString& A,const FString& B,bool Object)
 		{
-			if (!Text.IsEmpty() && !Pattern.Contains(Text) && !A.Contains(Text) && !B.Contains(Text)) return;
+			if (!SearchText.MatchesAny({Pattern,A,B})) return;
 			if (Object)
 			{
 				// As with the source row, resolve the actual binding lazily.

@@ -1,4 +1,5 @@
 #include "Domains/Animation/BoneAuthoring/Definition/UeAgentJointFieldQuery.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 
 #include "Animation/Skeleton.h"
@@ -213,6 +214,7 @@ bool DescribePhysicalFields(USkeleton& Skeleton,USkeletalMesh* Mesh,const FJsonO
 		{
 			const auto& Phys=*T.Physical;
 			const FString Filter=Inventory?Text.Mid(14):Text;
+			const UE::UAI::FAssetSearchText FilterText(Filter);
 			TArray<FValue> Table;
 			TArray<double> Subtree;
 			Subtree.Init(0.,T.Bones.Num());
@@ -233,7 +235,7 @@ bool DescribePhysicalFields(USkeleton& Skeleton,USkeletalMesh* Mesh,const FJsonO
 					if (KeyAxis==EJointComponent::Orientation || (!Open && K<Shift &&
 						(F.Rotation!=EJointRotation::Fixed || KeyAxis<EJointComponent::RotX))) continue;
 					const FString Id=Name+TEXT(".")+ComponentName(KeyAxis).ToString();
-					if ((!Selected.IsEmpty() && Selected!=Id) || (!Filter.IsEmpty() && !Id.Contains(Filter))) continue;
+					if ((!Selected.IsEmpty() && Selected!=Id) || !FilterText.Matches(Id)) continue;
 					const FRuleScalar Q{I,Tangent?EJointComponent::Orientation:KeyAxis};
 					const auto* Index=Phys.Index.Find(Id);
 					const bool Derived=Program.Derived.ContainsByPredicate([&](const auto& D){return D.Target==Q;});
@@ -299,11 +301,12 @@ bool DescribePhysicalFields(USkeleton& Skeleton,USkeletalMesh* Mesh,const FJsonO
 			}
 		}
 	}
+	const UE::UAI::FAssetSearchText SearchText(Text);
 	if (Want==TEXT("addable") || !Block || (Want==TEXT("rules") && Selected.IsEmpty()))
 	{
 		auto Add=[&](const TCHAR* Kind,const TCHAR* Usage,const TCHAR* Field)
 		{
-			if ((!Group.IsEmpty() && Group!=Kind) || (!Text.IsEmpty() && !FString(Kind).Contains(Text))) return;
+			if ((!Group.IsEmpty() && Group!=Kind) || !SearchText.Matches(Kind)) return;
 			auto Item=MakeShared<FJsonObject>();
 			Item->SetStringField(TEXT("kind"),Kind);
 			Item->SetObjectField(TEXT("into"),Address(Kind,TEXT("")));
@@ -354,7 +357,7 @@ bool DescribePhysicalFields(USkeleton& Skeleton,USkeletalMesh* Mesh,const FJsonO
 			Author->TryGetStringField(TEXT("bone"),Bone);
 			const auto* Site=Def.Sites.Find(Id);
 			if (Site && FString(Kind)==TEXT("sites")) Bone=Tree.Bones[Site->Bone].Frame.Name.ToString();
-			if (!Text.IsEmpty() && !Id.Contains(Text) && !Bone.Contains(Text) && !FString(Kind).Contains(Text)) continue;
+			if (!SearchText.MatchesAny({Id,Bone,Kind})) continue;
 			auto Item=MakeShared<FJsonObject>();
 			auto DescribeResponse=[](FJsonObject& Into,const auto& G)
 			{

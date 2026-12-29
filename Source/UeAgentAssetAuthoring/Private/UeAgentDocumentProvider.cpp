@@ -1,4 +1,5 @@
 #include "UeAgentDocumentProvider.h"
+#include "UeAgentAssetSearchText.h"
 #include "AssetEditDocuments.h"
 #include "UeAgentEditDiscovery.h"
 #include "UeAgentJsonFields.h"
@@ -33,6 +34,13 @@ namespace UE::UAI::AssetEdit
 		}
 		return V;
 	}
+	bool IsDraftRemoval(const TSharedPtr<FJsonValue>& Value)
+	{
+		const TSharedPtr<FJsonObject>* Row = nullptr;
+		return Value && Value->TryGetObject(Row) && (*Row)->HasTypedField<EJson::Boolean>(TEXT("$delete"))
+			&& (*Row)->GetBoolField(TEXT("$delete"));
+	}
+
 	void WriteDraftValue(const TSharedPtr<FJsonObject>& Root,const TArray<FString>& Key,const TSharedPtr<FJsonValue>& Value)
 	{
 		if (!Root || Key.IsEmpty()) return;
@@ -141,6 +149,7 @@ bool IDocumentProvider::Query(const FTarget& Target,const FJsonObject& Request,c
 	if (Request.TryGetObjectField(TEXT("at"),At)) {(*At)->TryGetStringField(TEXT("root"),Root);(*At)->TryGetStringField(TEXT("file"),File);}
 	else Request.TryGetStringField(TEXT("at"),Root);
 	Request.TryGetStringField(TEXT("want"),Want);Request.TryGetStringField(TEXT("text"),Text);
+	const UE::UAI::FAssetSearchText SearchText(Text);
 	FObject Document;
 	if (Draft) Document=MakeShared<FJsonObject>(*Draft);
 	else
@@ -167,6 +176,15 @@ bool IDocumentProvider::Query(const FTarget& Target,const FJsonObject& Request,c
 	};
 	if (Want==TEXT("rules"))
 	{
+		// Expose the same directory on saved members as on creation prototypes.
+		// Keep the existing raw observation available to SDK readers.
+		if (TryDescribePropertyDirectory(Document,Key,Request,*Out))
+		{
+			auto Directory = Out->GetObjectField(TEXT("rule"));
+			Directory->SetField(TEXT("value"),V);
+			Directory->SetBoolField(TEXT("editable"),true);
+			return true;
+		}
 		auto Path=Key;
 		if (!Path.IsEmpty() && Path.Last()==TEXT("value")) Path.Pop();
 		auto Row=ReadDraftValue(Document,Path);
@@ -182,7 +200,7 @@ bool IDocumentProvider::Query(const FTarget& Target,const FJsonObject& Request,c
 		if (V->Type==EJson::Object)
 		{
 			TArray<FString> Names;UaiJson::GetKeys(V->AsObject()->Values, Names);Names.Sort();
-			for (const auto& Name:Names) if (Name.Contains(Text))
+			for (const auto& Name:Names) if (SearchText.Matches(Name))
 			{
 				auto Path=Key;Path.Add(Name);auto Row=MakeShared<FJsonObject>();Row->SetObjectField(TEXT("at"),Address(Path));
 				Row->SetStringField(TEXT("_kind"),TEXT("field"));

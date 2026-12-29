@@ -1,4 +1,5 @@
 #include "MaterialDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentDocumentProvider.h"
 #include "UeAgentEditDiscovery.h"
@@ -28,6 +29,7 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 	if (Request.TryGetObjectField(TEXT("at"),At)){(*At)->TryGetStringField(TEXT("root"),Root);(*At)->TryGetStringField(TEXT("file"),File);}
 	else Request.TryGetStringField(TEXT("at"),Root);
 	const auto Text=Field(Request,TEXT("text"));
+	const UE::UAI::FAssetSearchText SearchText(Text);
 	FString Want=TEXT("existing");Request.TryGetStringField(TEXT("want"),Want);
 	Out=MakeShared<FJsonObject>();TArray<FValue> Items;
 	UeAgentAuthoringNativeDefaults::FScratchScope Scratch;FGraph GraphState;
@@ -38,6 +40,7 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 		if (File!=Graph) return Fail(Issue,TEXT("graph_required"),TEXT("Open the material graph or select a graph pin."));
 		if (!Open()) return false;
 		UeAgentPaletteSearch::FSearchParams Params;Params.CatalogType=TEXT("material_node");Params.AssetPath=Owner->GetPathName();Params.SearchText=Text;
+		Params.bSuggestOnMiss=!Request.HasField(TEXT("select"));
 		if (Keys.Num()>=4 && Keys[0]==TEXT("nodes"))
 		{
 			if (!GraphState.Capture(*Owner,Target,false,Issue)) return false;
@@ -54,18 +57,9 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 		TArray<FString> Names;
 		for (const auto& Candidate:Results.MatchingCandidates) Names.AddUnique(Candidate.Name);
 		auto KeyBase=[](FString Name){Name.RemoveSpacesInline();return Name;};
-		if ((Template || Select) && Names.Contains(Text)) Names={Text};
-		else if (Template && !Select && !Text.IsEmpty() && !Text.Contains(TEXT(" "))
-			&& Results.TotalMatching==Results.MatchingCandidates.Num())
-		{
-			// Accept the spelling used by our draft keys only if one menu name
-			// explains it. Native homonyms still go through the selector below.
-			const auto Joined=Names.FilterByPredicate([&](const FString& Name)
-			{
-				return KeyBase(Name).Equals(Text,ESearchCase::IgnoreCase);
-			});
-			if (Joined.Num()==1) Names=Joined;
-		}
+		if (Select && Names.Contains(Text)) Names={Text};
+		else if (Template && !Select && Results.TotalMatching==Results.MatchingCandidates.Num())
+			SearchText.PreferFullNames(Names);
 		for (const auto& Name:Names)
 		{
 			auto Row=MakeShared<FJsonObject>();
@@ -84,16 +78,49 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 					auto C=MakeShared<FJsonObject>(),Node=MakeShared<FJsonObject>();
 					C->SetStringField(TEXT("name"),Name);if (Select) C->SetObjectField(TEXT("select"),*Select);
 					Node->SetObjectField(TEXT("candidate"),C);
+					FString Title = Name;
+					SearchText.PreferTitle(Title,Resolved.DisplayName);
+					if (Title != Name) Row->SetStringField(TEXT("matched_name"),Title);
 					const FString Base=KeyBase(Name);
 					const FObject* Existing=nullptr;
 					if (Draft) Draft->TryGetObjectField(TEXT("nodes"),Existing);
 					const FString Alias=AssetEdit::AvailableKey(Base,TEXT("#"),[&](const FString& Id){return Existing && (*Existing)->HasField(Id);});
 					AssetEdit::SetCandidateEntry(*Row,Location(Root,File,{TEXT("nodes")}),Alias,Node);
+					// Only an explicitly resolved, loaded expression gets initial pins.
+					// Broad menu searches and function assets must not load dependencies.
+					// Keep the hints outside entry so adding a node writes no default wires.
+					if (Resolved.Kind==TEXT("material_expression"))
+					{
+						UClass* Type=FindObject<UClass>(nullptr,*Resolved.FullName);
+						if (Type && Type->IsChildOf<UMaterialExpression>() &&
+							!Type->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+						{
+							UMaterialExpression* Instance=nullptr;
+							FIssue Preview;
+							if (CreateNodePrototype(*Owner,Type,Scratch,Instance,Preview))
+							{
+								// A new Custom expression contains an unnamed UI placeholder.
+								// Declare an empty input list so the draft, preview and applied
+								// expression all start with the same usable ports.
+								if (auto* Custom=Cast<UMaterialExpressionCustom>(Instance);
+									Custom && Custom->Inputs.Num()==1 && Custom->Inputs[0].InputName.IsNone())
+								{
+									Node->SetArrayField(TEXT("custom_inputs"),TArray<FValue>{});
+									Custom->Inputs.Reset();
+								}
+								CapturePins(*Instance,Alias,*Row);
+							}
+							else
+								Row->SetStringField(TEXT("pin_preview_error"),Preview.Code);
+						}
+					}
 				}
 			}
 			Items.Add(MakeShared<FJsonValueObject>(Row));
 		}
-		Out->SetArrayField(TEXT("items"),Items);return true;
+		Out->SetArrayField(TEXT("items"),Items);
+		if (!Select && Items.IsEmpty()) AssetEdit::SuggestCandidateNames(*Out,Results.SuggestedNames);
+		return true;
 	}
 	FObject Doc;
 	if (Draft) Doc=MakeShared<FJsonObject>(*Draft);
@@ -106,6 +133,7 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 	}
 	auto Scope=Keys;
 	if (Scope.IsEmpty() && File==Graph && Want==TEXT("existing")) Scope.Add(TEXT("nodes"));
+	if (File==Graph && Want==TEXT("rules") && AssetEdit::TryDescribeNodeLayout(Doc,Scope,*Out,true)) return true;
 	UMaterialExpression* Prototype=nullptr;
 	if (File==Graph && Want==TEXT("rules") && Scope.Num()>=2 && Scope[0]==TEXT("nodes") &&
 		(Scope.Num()==2 || Scope[2]==TEXT("properties") || Scope[2]==TEXT("inputs") ||
@@ -230,6 +258,7 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 				return true;
 			}
 		}
+		if (AssetEdit::TryDescribePropertyDirectory(Doc,Scope,Request,*Out)) return true;
 		const int32 Index=Scope.Find(TEXT("properties"));
 		if (Index>=0 && Scope.IsValidIndex(Index+2) && Open())
 		{
@@ -295,7 +324,7 @@ bool QueryMaterial(const FString& Kind,const FTarget& Target,const FJsonObject& 
 			(!Text.IsEmpty() || bParameters))
 			AssetEdit::AppendParameterMatches(*Doc,Root,File,Text,Items);
 		TArray<FString> Names;UaiJson::GetKeys(Current->AsObject()->Values, Names);Names.Sort();
-		for (const auto& Name:Names) if (Name.Contains(Text))
+		for (const auto& Name:Names) if (SearchText.Matches(Name))
 		{
 			auto K=Scope;K.Add(Name);auto Row=MakeShared<FJsonObject>();Row->SetObjectField(TEXT("at"),Location(Root,File,K));
 			Row->SetStringField(TEXT("_kind"),Scope.Num()==1 && Scope[0]==TEXT("nodes") ? TEXT("node") : TEXT("field"));Items.Add(MakeShared<FJsonValueObject>(Row));

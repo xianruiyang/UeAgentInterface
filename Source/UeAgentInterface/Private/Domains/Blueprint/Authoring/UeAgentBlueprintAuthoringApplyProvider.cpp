@@ -482,7 +482,10 @@ namespace UeAgentBlueprintAuthoring
 
 			virtual TSharedPtr<FJsonObject> BuildResultMetadata() const override
 			{
-				return BuildMutationResultMetadata(ActualCounters);
+				auto Metadata=BuildMutationResultMetadata(ActualCounters);
+				if (Mutation)
+					if (auto Nodes=Mutation->CreatedNodeIds()) Metadata->SetObjectField(TEXT("created_node_ids"),Nodes);
+				return Metadata;
 			}
 
 			virtual bool Commit(FOperationFailure& OutFailure) override
@@ -1095,6 +1098,9 @@ namespace UeAgentBlueprintAuthoring
 			ReadMutationResultMetadata(
 				ResultMetadata ? *ResultMetadata : nullptr,
 				OutResult.Domain);
+			const TSharedPtr<FJsonObject>* Nodes=nullptr;
+			if (ResultMetadata && *ResultMetadata && (*ResultMetadata)->TryGetObjectField(TEXT("created_node_ids"),Nodes))
+				OutResult.CreatedNodeIds=*Nodes;
 			return true;
 		}
 

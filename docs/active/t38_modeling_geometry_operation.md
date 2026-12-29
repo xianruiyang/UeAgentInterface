@@ -71,7 +71,7 @@ result = client.mesh.modeling_session(
 ueagentinterfacecmd exec mesh.primitive.box.create --params-json '{"anchor":"base_center","placement":{"semantic_frame_id":"uai.world","write_frame_id":"ue.world","read_frame_id":"ue.world","verify_frame_id":"ue.world","unit":"centimeter","translation":[125,-50,30],"rotation_quaternion_xyzw":[0,0,0,1],"scale":[1,1,1],"basis_evidence":"UE left-handed Z-up centimeters","conversion_chain":"identity"},"size_cm":[120,80,60],"subdivisions":[2,2,1],"target_ref":"UAI/StrictV2/T38/Box_Default"}'
 ```
 
-For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.28/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
+For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.29/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
 Search matches only positive tokens from command IDs, registered keywords and
 registered synonyms; call the selected generated method with business fields.
 Existing-carrier commands accept `target_ref`; binary operations also accept

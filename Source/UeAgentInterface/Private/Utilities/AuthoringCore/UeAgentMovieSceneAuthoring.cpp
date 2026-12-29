@@ -1,4 +1,5 @@
 #include "Utilities/AuthoringCore/UeAgentMovieSceneAuthoring.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentMovieSceneBindingName.h"
 #include "Utilities/AuthoringCore/UeAgentPreparedPossessable.h"
 #include "Misc/EngineVersionComparison.h"
@@ -368,11 +369,11 @@ static TArray<UMovieSceneTrack*> RootTracksWithCamera(const UMovieScene& Scene)
 			Result.Reset();
 			UClass* Override = Property ? PropertyTrackOverride(*Property) : nullptr;
 			UClass* Base = bVirtualTransform ? UMovieScene3DTransformTrack::StaticClass() : UMovieSceneTrack::StaticClass();
-			const FString CompactQuery = Query.Replace(TEXT(" "), TEXT(""));
+			const UE::UAI::FAssetSearchText SearchText(Query);
 			auto Add = [&](const ContentDiscovery::FClassMetadata& Type, UClass* Loaded)
 			{
 				const FString Name = Type.Path.GetAssetName().ToString();
-				if (!Query.IsEmpty() && !Type.DisplayName.Contains(Query) && !Name.Contains(CompactQuery)) return;
+				if (!SearchText.MatchesAny({Type.DisplayName,Name})) return;
 				if (Loaded && !AllowsTrack(Scene, Loaded, Property, Override)) return;
 				auto& Entry = Result.AddDefaulted_GetRef();
 				Entry.Name = Type.DisplayName;

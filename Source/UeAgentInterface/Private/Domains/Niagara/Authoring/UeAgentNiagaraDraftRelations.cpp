@@ -1,4 +1,5 @@
 #include "Domains/Niagara/Authoring/UeAgentNiagaraDraftRelations.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentJsonFields.h"
 #include "Domains/Niagara/Authoring/UeAgentNiagaraStageModuleAuthoring.h"
 #include "NiagaraNodeFunctionCall.h"
@@ -61,6 +62,7 @@ void QueryEffectRelations(const FJsonObject& Request,const FKeys& Key,const FStr
 	bool bEdges=bDirect;
 	if (!bDirect) Request.TryGetBoolField(TEXT("_include_relations"),bEdges);
 	const FString Text=String(Request,TEXT("text"));
+	const UE::UAI::FAssetSearchText SearchText(Text);
 	FString Root=Package;
 	if (const auto* At=Child(Request,TEXT("at"))) At->TryGetStringField(TEXT("root"),Root);
 	else Request.TryGetStringField(TEXT("at"),Root);
@@ -96,7 +98,7 @@ void QueryEffectRelations(const FJsonObject& Request,const FKeys& Key,const FStr
 		for (const auto& Pair:Emitters->Values)
 		{
 			const FString& PairName = UaiJson::Name(Pair.Key);
-			if (!PairName.Contains(Text)) continue;
+			if (!SearchText.Matches(PairName)) continue;
 			auto Row=MakeShared<FJsonObject>();
 			Row->SetStringField(TEXT("name"),PairName);
 			Row->SetStringField(TEXT("_kind"),TEXT("emitter"));
@@ -162,7 +164,7 @@ void QueryEffectRelations(const FJsonObject& Request,const FKeys& Key,const FStr
 		{
 			const FString& PairName = UaiJson::Name(Pair.Key);
 			FKeys Path{TEXT("stages"),StageName,TEXT("modules"),PairName};
-			if ((bDirect && Key!=Path) || !PairName.Contains(Text)) continue;
+			if ((bDirect && Key!=Path) || !SearchText.Matches(PairName)) continue;
 			const auto* Item=Child(*Modules,PairName);
 			if (!Item) continue;
 			bool bDeleted=false; Item->TryGetBoolField(TEXT("$delete"),bDeleted);
@@ -201,7 +203,7 @@ void QueryEffectRelations(const FJsonObject& Request,const FKeys& Key,const FStr
 				FKeys Path;
 				if (Emitters) Path={TEXT("emitters"),EmitterName};
 				Path.Append({TEXT("renderers"),PairName,TEXT("bindings"),FieldName});
-				if ((bDirect && Path!=Key) || !FieldName.Contains(Text)) continue;
+				if ((bDirect && Path!=Key) || !SearchText.Matches(FieldName)) continue;
 				const auto* Binding=Child(*Bindings,FieldName);
 				FString From;
 				TSet<FString> Reads;

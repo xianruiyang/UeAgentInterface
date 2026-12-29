@@ -1,4 +1,5 @@
 #include "UeAgentAssetEdit.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentFieldEffects.h"
 #include "UeAgentJsonFields.h"
 #include "UeAgentAssetPreviewDraft.h"
@@ -44,7 +45,7 @@ namespace UE::UAI::AssetEdit
 			TArray<FString> Key;
 			TArray<TSharedPtr<FJsonValue>> SourceKey;
 			bool bFolder = false;
-			bool bUseEntry = false;
+			bool bImplicitFile = false;
 		};
 
 
@@ -61,10 +62,10 @@ namespace UE::UAI::AssetEdit
 			if (Object->HasField(TEXT("key")))
 			{
 				const TArray<TSharedPtr<FJsonValue>>* Key = nullptr;
-				// A bare key selects the provider's entry, including [] for its root.
+				// Bare keys use a unique declared owner. [] explicitly selects the entry.
 				// A plain root without a key continues to search the whole workspace.
-				At.bUseEntry = bForFind && !At.bFolder && !Object->HasField(TEXT("file"));
-				if ((!At.bUseEntry && At.File.IsEmpty()) || !Object->TryGetArrayField(TEXT("key"), Key)) return false;
+				At.bImplicitFile = bForFind && !At.bFolder && !Object->HasField(TEXT("file"));
+				if ((!At.bImplicitFile && At.File.IsEmpty()) || !Object->TryGetArrayField(TEXT("key"), Key)) return false;
 				for (const auto& Part : *Key)
 				{
 					if (Part->Type == EJson::String) At.Key.Add(Part->AsString());
@@ -579,6 +580,7 @@ namespace UE::UAI::AssetEdit
 			Request.TryGetStringField(TEXT("source"),Source);
 			if (At.bFolder || At.Root.IsEmpty())
 			{
+				const UE::UAI::FAssetSearchText SearchText(Text);
 				const FString Folder = At.Root.IsEmpty() ? FString(TEXT("/Game")) : At.Root;
 				if (!FPackageName::IsValidLongPackageName(Folder / TEXT("Asset")))
 					return Reject({TEXT("invalid_folder"), TEXT("Choose a mounted UE content directory.")}, Folder);
@@ -588,7 +590,7 @@ namespace UE::UAI::AssetEdit
 				{
 					if (Want!=TEXT("existing")) return MissingSource({TEXT("draft_location_required"),TEXT("Choose an asset's draft for its native declarations or relationships.")},Folder);
 					for (const auto& Pair : OpenDirectories)
-						if (Pair.Key.StartsWith(Folder+TEXT("/")) && FPackageName::GetLongPackageAssetName(Pair.Key).Contains(Text))
+						if (Pair.Key.StartsWith(Folder+TEXT("/")) && SearchText.Matches(FPackageName::GetLongPackageAssetName(Pair.Key)))
 							for (const auto& Dir : Pair.Value) if (IFileManager::Get().DirectoryExists(*Dir))
 							{
 								auto Row=MakeShared<FJsonObject>(); Row->SetObjectField(TEXT("at"),Location(Dir,{},{}));
@@ -617,7 +619,7 @@ namespace UE::UAI::AssetEdit
 					int64 Matched = 0;
 					for (const FAssetData& Record : Records)
 					{
-						if (!Record.AssetName.ToString().Contains(Text)) continue;
+						if (!SearchText.Matches(Record.AssetName.ToString())) continue;
 						if (Matched++ < First) continue;
 						if (!bCollect && Items.Num() == PageSize) { Out->SetNumberField(TEXT("next_page"), Page + 1); break; }
 						auto Item = MakeShared<FJsonObject>();
@@ -663,8 +665,7 @@ namespace UE::UAI::AssetEdit
 						FString RequestedKind, Name;
 						QueryRequest.TryGetStringField(TEXT("_kind_filter"),RequestedKind);
 						QueryRequest.TryGetStringField(TEXT("text"),Name);
-						FString Compact=Name;
-						Compact.RemoveSpacesInline();
+						const FAssetSearchText FilterText(Name);
 						TArray<TSharedPtr<FJsonValue>> Exact, Related;
 						bool bUnboundMatch=false, bUnboundExact=false;
 						for (const auto& Candidate : Menu)
@@ -672,8 +673,12 @@ namespace UE::UAI::AssetEdit
 							if (!MatchesSearchKind(*Candidate,RequestedKind)) continue;
 							const auto Choice=Candidate->GetObjectField(TEXT("create"));
 							const FString ClassName=Candidate->GetStringField(TEXT("_kind"));
-							const bool bExact=MatchesSearchKind(*Candidate,Name) || ClassName.Equals(Compact,ESearchCase::IgnoreCase);
-							if (!bExact && !Choice->GetStringField(TEXT("type")).Contains(Name) && !ClassName.Contains(Compact)) continue;
+							const FString& Type=Choice->GetStringField(TEXT("type"));
+							FString Label;
+							Candidate->TryGetStringField(TEXT("_source_label"),Label);
+							const bool bExact=MatchesSearchKind(*Candidate,Name) || FilterText.Equals(ClassName)
+								|| FilterText.Equals(Type) || FilterText.Equals(Label);
+							if (!bExact && !FilterText.MatchesAny({Type,Label,ClassName})) continue;
 							if (Selected)
 							{
 								const TSharedPtr<FJsonObject>* Pick=nullptr;
@@ -691,6 +696,10 @@ namespace UE::UAI::AssetEdit
 							// mutate the catalog while another name still needs them.
 							auto Row=MakeShared<FJsonObject>(*Candidate);
 							Row->RemoveField(TEXT("_factory"));
+							FString Title=Type;
+							FilterText.PreferTitle(Title,Label);
+							FilterText.PreferTitle(Title,ClassName);
+							if (Title!=Type) Row->SetStringField(TEXT("matched_name"),Title);
 							if (!Claimed) Row->SetStringField(TEXT("pending"),TEXT("The native menu offers this factory; its draft creation inputs have not been bound."));
 							else if (bTemplate)
 							{
@@ -708,7 +717,17 @@ namespace UE::UAI::AssetEdit
 							Result->SetObjectField(TEXT("scope"),Scope);
 							if (bUnboundMatch) Result->SetStringField(TEXT("pending"),TEXT("Matching native factories have no draft templates. Omit template to browse them."));
 						}
+						const bool Suggest=Exact.IsEmpty() && !Selected && !bUnboundMatch && !FilterText.IsEmpty();
 						Result->SetArrayField(TEXT("items"),MoveTemp(Exact));
+						if (Suggest)
+						{
+							FAssetNameSuggestions Suggestions(Name);
+							for (const auto& Candidate : Menu)
+								if (MatchesSearchKind(*Candidate,RequestedKind) &&
+									(!bTemplate || ActiveFactories.Contains(Candidate->GetStringField(TEXT("_factory")))))
+									Suggestions.Offer(Candidate->GetObjectField(TEXT("create"))->GetStringField(TEXT("type")));
+							SuggestCandidateNames(*Result,Suggestions.Names());
+						}
 						return Result;
 					};
 					if (bBatch)
@@ -752,7 +771,7 @@ namespace UE::UAI::AssetEdit
 				}
 				if (!Choices.IsEmpty()) Dir=Choices[0];
 			}
-			if (bPath || ((Source != TEXT("ue") || !At.File.IsEmpty() || At.bUseEntry) && IFileManager::Get().DirectoryExists(*Dir)))
+			if (bPath || ((Source != TEXT("ue") || !At.File.IsEmpty() || At.bImplicitFile) && IFileManager::Get().DirectoryExists(*Dir)))
 			{
 				if (!ReadDraft(Dir, Draft, Codec, Issue)) return MissingSource(Issue, Dir);
 				RememberOpenedDraft(Draft,false);
@@ -774,19 +793,59 @@ namespace UE::UAI::AssetEdit
 			}
 			else Provider=Resolve(Draft.Target,Issue);
 			if (!Provider) return MissingSource(Issue, At.Root);
-			if (At.bUseEntry)
+			const bool bInferOwner=At.bImplicitFile && !At.Key.IsEmpty() && Provider->ShardedEntry();
+			auto Routes=(!bPreview && (Want==TEXT("addable") || bInferOwner)) ?
+				Provider->Collections() : TArray<FDocumentCollection>{};
+			if (bInferOwner && !bPreview && Want==TEXT("addable"))
 			{
-				// Resolve after profile disambiguation. Reuse the same document as
-				// asset.open, independent of the client cwd or any previous selection.
-				const TCHAR* Entry = Provider->ShardedEntry();
-				At.File = LocalFile = Entry ? Entry : PropertyFile;
+				const auto ReadIndex=[&](TSharedPtr<FJsonObject>& Index)
+				{
+					return Draft.Directory.IsEmpty() || Source==TEXT("ue") ||
+						ReadDocument(Draft,Provider->ShardedEntry(),Codec,Index,Issue);
+				};
+				const int32 StaticCount=Routes.Num();
+				if (!Provider->AppendInsertionOwners(Draft.Target,At.Key,ReadIndex,Routes,Issue))
+					return MissingSource(Issue,Dir,Provider->ShardedEntry());
+				if (Routes.Num()>StaticCount && !CreationScope(Routes,Request,{},At.Key))
+				{
+					// The same choice applies to every slot of a batch. Do not read candidate
+					// documents or silently place in the first of several logical owners.
+					auto Choices=MakeShared<FJsonObject>();
+					Choices->SetArrayField(TEXT("items"),{});
+					Choices->SetStringField(TEXT("pending"),TEXT("Choose the destination collection."));
+					DescribeCreationOwners(Routes,Request,!bPath && !Draft.Target.ProfileId.IsEmpty() ? Dir : At.Root,{},At.Key,*Choices);
+					if (Request.HasField(TEXT("_candidate_names")))
+						return ResolveCandidateNames(Request,[&](const FJsonObject&){ return Choices; }).ToSharedRef();
+					return Choices;
+				}
+			}
+			if (At.bImplicitFile)
+			{
+				// A collection may live in a child document. Resolve before selecting
+				// the native menu or reading a shard. Never guess a graph, instance or
+				// filename from a spelling. Dynamic owners stay with the provider.
+				const TCHAR* Entry=Provider->ShardedEntry();
+				const FString* Owner=nullptr;
+				if (bInferOwner)
+				{
+					for (const auto& Route : Routes)
+					{
+						if (Route.Path.IsEmpty() || Route.Path[0]==TEXT("*") || Route.Path[0]!=At.Key[0]) continue;
+						if (Route.File.IsEmpty() || Route.File.Contains(TEXT("*")) || (Owner && *Owner!=Route.File))
+						{
+							Owner=nullptr;
+							break;
+						}
+						Owner=&Route.File;
+					}
+				}
+				At.File=LocalFile=Owner ? *Owner : FString(Entry ? Entry : PropertyFile);
 			}
 			if (Request.HasField(TEXT("_candidate_names")) && !Provider->SharesCandidateMenu(LocalFile,At.Key))
 				return ResolveCandidateNames(Request,[&](const FJsonObject& Single)->TSharedPtr<FJsonObject>
 				{ return Search(Single,[&](const FJsonObject& Q){return Find(Q,At,Codec);}); }).ToSharedRef();
 			const FString QueryRoot=!bPath && !Draft.Target.ProfileId.IsEmpty() ? Dir : At.Root;
-			const auto Routes=Want==TEXT("addable") && !bPreview ? Provider->Collections() : TArray<FDocumentCollection>{};
-			const auto* Creation=CreationScope(Routes,Request,LocalFile,At.Key);
+			const auto* Creation=Want==TEXT("addable") ? CreationScope(Routes,Request,LocalFile,At.Key) : nullptr;
 			if (Creation && At.Key.Num()<Creation->Path.Num())
 			{
 				At.File=LocalFile=Creation->File;
@@ -895,10 +954,10 @@ namespace UE::UAI::AssetEdit
 			FJsonObject Query(Request);
 			Query.RemoveField(TEXT("_across_documents"));
 			if (bAcross) Query.SetBoolField(TEXT("_across_documents"),true);
-			if (bPreview || Creation || At.bUseEntry || QueryRoot!=At.Root)
+			if (bPreview || Creation || At.bImplicitFile || QueryRoot!=At.Root)
 			{
 				auto Address=Location(QueryRoot,LocalFile,At.Key);
-				if (!At.SourceKey.IsEmpty() || At.bUseEntry) Address->SetArrayField(TEXT("key"),At.SourceKey);
+				if (!At.SourceKey.IsEmpty() || At.bImplicitFile) Address->SetArrayField(TEXT("key"),At.SourceKey);
 				Query.SetObjectField(TEXT("at"),Address);
 			}
 			if (!Result && !Provider->Query(Draft.Target,Query,At.Key,Properties.Get(),Result,Issue))
@@ -938,7 +997,7 @@ namespace UE::UAI::AssetEdit
 				if (!FindCollections(Draft,*Provider,Codec,Pins,QueryRoot,LocalFile,At.Key,Result,Issue,NodeFiles,Loaded))
 					return MissingSource(Issue,QueryRoot,Issue.File.IsEmpty() ? At.File : Issue.File);
 			}
-			if (!Creation && !Routes.IsEmpty()) DescribeCreationOwners(Routes,Request,QueryRoot,LocalFile,At.Key,*Result);
+			if (Want==TEXT("addable") && !Creation && !Routes.IsEmpty()) DescribeCreationOwners(Routes,Request,QueryRoot,LocalFile,At.Key,*Result);
 			if (Creation)
 			{
 				const TArray<TSharedPtr<FJsonValue>>* Candidates=nullptr;
@@ -1519,6 +1578,7 @@ namespace UE::UAI::AssetEdit
 					return Out;
 				}
 				Reports.Add({&Plan, Applied.State, MoveTemp(Applied.Readback)});
+				Plan.Documents.Feedback.PublishedKeys=MoveTemp(Applied.PublishedKeys);
 				FIssue Issue;
 				if (Plan.Draft.Directory.IsEmpty()) continue;
 				if (Plan.Provider->ShardedEntry())

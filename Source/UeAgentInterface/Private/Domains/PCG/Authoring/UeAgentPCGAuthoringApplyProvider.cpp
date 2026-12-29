@@ -421,6 +421,17 @@ public:
     Result->SetNumberField(TEXT("edges_applied"), GraphResult.EdgeCount);
     Result->SetNumberField(TEXT("node_properties_applied"),
                            GraphResult.NodePropertiesApplied);
+    const auto& Keys = (Operation == EOperation::Update ? ActualGraphResult : GraphResult).AuthoredKeys;
+    UPCGGraph* Graph = Actual ? Actual : Existing;
+    if (Graph && !Keys.IsEmpty()) {
+      auto Changes = MakeShared<FJsonObject>();
+      for (const auto& Pair : UeAgentPCG::BuildExportNodeMapById(Graph)) {
+        if (!Pair.Value || Pair.Value->GetOuter() != Graph) continue;
+        const auto* Key = Keys.Find(Pair.Value->GetFName());
+        if (Key && *Key != Pair.Key) Changes->SetStringField(*Key, Pair.Key);
+      }
+      if (!Changes->Values.IsEmpty()) Result->SetObjectField(TEXT("published_node_keys"), Changes);
+    }
     return Result;
   }
 
@@ -995,6 +1006,10 @@ bool ExecuteWorkspaceSource(
         (*Metadata)->GetIntegerField(TEXT("edges_applied"));
     OutResult.NodePropertiesApplied =
         (*Metadata)->GetIntegerField(TEXT("node_properties_applied"));
+    const TSharedPtr<FJsonObject>* Changes = nullptr;
+    if ((*Metadata)->TryGetObjectField(TEXT("published_node_keys"), Changes))
+      for (const auto& Pair : (*Changes)->Values)
+        OutResult.PublishedKeys.Add(UaiJson::Name(Pair.Key), Pair.Value->AsString());
   }
   return true;
 }

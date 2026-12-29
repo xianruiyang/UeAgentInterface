@@ -1,4 +1,5 @@
 #include "DomainAdapters/TextureGraph/UeAgentTextureGraphDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentEditDiscovery.h"
 #include "UeAgentJsonFields.h"
@@ -200,6 +201,7 @@ bool FTextureDraft::Query(const FTarget& Target,const FJsonObject& Request,const
 	if (!Asset) return false;
 	FString Search;
 	Request.TryGetStringField(TEXT("text"),Search);
+	const UE::UAI::FAssetSearchText SearchText(Search);
 	bool bTemplate = false;
 	Request.TryGetBoolField(TEXT("template"),bTemplate);
 	TArray<FValue> Rows;
@@ -207,7 +209,7 @@ bool FTextureDraft::Query(const FTarget& Target,const FJsonObject& Request,const
 	if (Draft) Draft->TryGetObjectField(TEXT("nodes"),Existing);
 	for (const auto& Candidate : ExpressionCandidates(*Asset))
 	{
-		if (!Candidate.Key.Contains(Search)) continue;
+		if (!SearchText.MatchesAny({Candidate.Key,Candidate.Value})) continue;
 		auto Row = MakeShared<FJsonObject>(); Row->SetStringField(TEXT("name"),Candidate.Key);
 		if (bTemplate)
 		{
@@ -251,7 +253,7 @@ bool FTextureDraft::Plan(UObject& Asset,const FTarget& Target,const TSharedRef<F
 	for (const auto& Name : Changed)
 	{
 		auto Old = Child(Current,Name), Node=Child(Final,Name);
-		const bool Removed = !Node || Node->HasField(TEXT("$delete"));
+		const bool Removed = !Node || IsDraftRemoval(Final->TryGetField(Name));
 		FString ClassPath = Before.Classes.FindRef(Name);
 		auto Mutation = MakeShared<FJsonObject>();
 		Mutation->SetStringField(TEXT("element_id"),Name);

@@ -1,4 +1,5 @@
 #include "Domains/Audio/Authoring/UeAgentAudioDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentEditDiscovery.h"
 #include "UeAgentJsonFields.h"
@@ -203,14 +204,21 @@ public:
 		TSharedPtr<IDraftDeclaration> Seed;auto* Owner=Native(Target,Seed,Issue);
 		if (!Owner) return false;
 		QueryOwners::AudioGraph::FAudioGraphCandidateQueryResult Catalog;Contract::FDiagnostic Cause;
-		if (!QueryOwners::AudioGraph::TryQueryAudioGraphCandidates(*Owner,Search,Catalog,Cause)) return Failed(Issue,Cause);
+		if (!QueryOwners::AudioGraph::TryQueryAudioGraphCandidates(*Owner,Request.HasField(TEXT("select")) ? FString() : Search,Catalog,Cause)) return Failed(Issue,Cause);
 		TArray<ContentDiscovery::FNameSelectionEntry> Choices;
 		for (const auto& C:Catalog.Candidates) Choices.Add(QueryOwners::AudioGraph::AudioSelectionEntry(C));
+		constexpr auto Comparison = ContentDiscovery::ENameComparison::IgnoreCase;
+		const auto Filter = ContentDiscovery::ResolveDraftCandidateFilter(Request, Choices, Comparison);
+		if (Filter.Miss) { Out = Filter.Miss; return true; }
 		bool Template=false;Request.TryGetBoolField(TEXT("template"),Template);
 		TArray<FValue> Rows;
-		for (int32 I=0;I<Catalog.Candidates.Num();++I)
+		const auto Indices = UE::UAI::FAssetSearchText(Search).Representatives(Choices.Num(),
+			[&](int32 I) -> const FString& { return Choices[I].Identity; },
+			[&](int32 I) -> const FString& { return Choices[I].Name; },
+			[&](int32 I) { return (Filter.Index==INDEX_NONE || Filter.Index==I) && Catalog.Candidates[I].bSupported; });
+		for (int32 I : Indices)
 		{
-			const auto& Candidate=Catalog.Candidates[I];if (!Candidate.bSupported) continue;
+			const auto& Candidate=Catalog.Candidates[I];
 			// Same rule as USoundCueGraphSchema::GetGraphContextActions. Selection-
 			// dependent actions remain in the live editor, outside this class list.
 			if (bPin && Key[2]==TEXT("outputs"))
@@ -220,7 +228,7 @@ public:
 					NodeType->GetDefaultObject<USoundNode>()->GetMaxChildNodes()<=0) continue;
 			}
 			FObject Selector;
-			if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Selector,Cause)) return Failed(Issue,Cause);
+			if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Selector,Cause,Comparison)) return Failed(Issue,Cause);
 			auto Row=Selector;
 			if (Template)
 			{

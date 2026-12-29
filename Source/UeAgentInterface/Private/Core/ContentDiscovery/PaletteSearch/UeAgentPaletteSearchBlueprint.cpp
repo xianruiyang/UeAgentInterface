@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "Core/ContentDiscovery/PaletteSearch/UeAgentPaletteSearchTypes.h"
+#include "UeAgentAssetSearchText.h"
 #include "Misc/EngineVersionComparison.h"
 #if !UE_VERSION_OLDER_THAN(5, 9, 0)
 #include "BlueprintEditorLibrary/BlueprintReferences.h"
@@ -867,6 +868,7 @@ namespace
 			: AuthoritativeDisplayName.TrimStartAndEnd();
 		Candidate.Tooltip = Action->GetTooltipDescription().ToString();
 		Candidate.Keywords = Action->GetKeywords().ToString();
+		Candidate.NativeMenuText = Action->GetFullSearchText();
 		Candidate.CategoryPath = NormalizeCategoryPath(*Action);
 		Candidate.Section = Params.PinGuid.IsEmpty() && Params.PinName.IsEmpty() ? TEXT("Context") : TEXT("Pin Context");
 		Candidate.Type = Type;
@@ -1152,13 +1154,13 @@ namespace
 			const int32 Suffix = Name.Find(TEXT(" ["));
 			if (Name.Contains(TEXT("[")) && (Suffix == INDEX_NONE || !Name.EndsWith(TEXT("]")))) return false;
 			const FString Base = Suffix == INDEX_NONE ? Name : Name.Left(Suffix);
-			const bool bJoined=Suffix == INDEX_NONE && bAllowJoinedDisplayName && !Name.Contains(TEXT(" "))
+			const UE::UAI::FAssetSearchText NameSearch(Base);
+			const bool bJoined=Suffix == INDEX_NONE && bAllowJoinedDisplayName
 				&& !Name.StartsWith(TEXT("Get")) && !Name.StartsWith(TEXT("Set"));
 			const auto MatchesName=[&](const FString& Candidate)
 			{
 				return Base.Equals(Candidate,ESearchCase::IgnoreCase) ||
-					(bJoined && Candidate.Len()>Name.Len() && Candidate.Contains(TEXT(" ")) &&
-					Name.Equals(Candidate.Replace(TEXT(" "),TEXT("")),ESearchCase::IgnoreCase));
+					(bJoined && NameSearch.Equals(Candidate));
 			};
 			const auto& Registry=FBlueprintActionDatabase::Get().GetAllActions();
 			TArray<FObjectKey> Keys;
@@ -1922,13 +1924,6 @@ namespace
 		return Match;
 	}
 
-	static FString LookupName(FString Text)
-	{
-		Text.TrimStartAndEndInline();
-		Text.ReplaceInline(TEXT(" "),TEXT(""));
-		return Text.ToLower();
-	}
-
 	static void ForEachPromotion(const FBlueprintActionEntry& Entry, TFunctionRef<void(const UFunction&)> Visit)
 	{
 		if (!Entry.Action || Entry.Action->GetTypeId()!=FBlueprintActionMenuItem::StaticGetTypeId()) return;
@@ -1950,7 +1945,7 @@ namespace
 			auto& Entry=Catalog.Entries[I];
 			const auto Add=[&](const FString& Name)
 			{
-				if (!Name.IsEmpty()) Catalog.LookupNames.Add(LookupName(Name),I);
+				if (!Name.IsEmpty()) Catalog.LookupNames.Add(UE::UAI::FAssetSearchText::NameKey(Name),I);
 			};
 			if (Entry.bCandidateAvailable) Add(GetBlueprintActionPublicName(Entry.Candidate));
 			else Add(Entry.KnownNamePrefix);
@@ -1998,7 +1993,7 @@ namespace
 		if (!Name.FindLastChar(TEXT('('),Open) || Open==0) return {};
 		const FString Scope=Name.Mid(Open+1,Name.Len()-Open-2).TrimStartAndEnd();
 		if (Scope.IsEmpty()) return {};
-		const FString Key=LookupName(Name.Left(Open));
+		const FString Key=UE::UAI::FAssetSearchText::NameKey(Name.Left(Open));
 		FString Public,Field,Value;
 		for (auto It=Catalog.LookupNames.CreateConstKeyIterator(Key);It;++It)
 		{
@@ -2028,7 +2023,7 @@ namespace
 		TMap<FString,FString>& Select)
 	{
 		IndexMenuNames(Catalog);
-		const FString Key=LookupName(Name);
+		const FString Key=UE::UAI::FAssetSearchText::NameKey(Name);
 		FString Canonical;
 		bool bConflictingSymbols = false;
 		for (auto It=Catalog.LookupNames.CreateConstKeyIterator(Key);It;++It)
@@ -2070,35 +2065,24 @@ namespace
 	// against this menu and expand only promising entries into real candidates.
 	static void SuggestMenuNames(FBatchCatalog& Catalog,const FSearchParams& Params,const FString& Name,FDiagnostic& Error)
 	{
-		TArray<FString> Words;
-		FName::NameToDisplayString(Name,false).ToLower().ParseIntoArrayWS(Words);
-		if (Words.IsEmpty()) return;
-		const FString Whole=LookupName(Name);
-		struct FHit { int32 Score; FString Name; };
-		TArray<FHit> Best;
-		TSet<int32> Seen;
+		UE::UAI::FAssetNameSuggestions Suggestions(Name);
+		TMap<int32,int32> Seen;
 		for (const auto& Pair:Catalog.LookupNames)
 		{
-			int32 Count=0;
-			for (const auto& Word:Words) Count+=int32(Pair.Key.Contains(Word,ESearchCase::CaseSensitive));
-			if (Count==0 || Count*3<Words.Num()*2) continue;
-			const int32 Score=Count*1000+(Pair.Key.Contains(Whole,ESearchCase::CaseSensitive)?250:0)
-				-FMath::Abs(Pair.Key.Len()-Whole.Len());
-			if ((Best.Num()>=5 && Score<Best.Last().Score) || Seen.Contains(Pair.Value)) continue;
-			Seen.Add(Pair.Value);
+			const int32 Score=Suggestions.ScoreKey(Pair.Key);
+			if (!Score) continue;
+			int32& Previous=Seen.FindOrAdd(Pair.Value);
+			if (Score<=Previous) continue;
+			Previous=Score;
 			auto& Entry=Catalog.Entries[Pair.Value];
 			FDiagnostic Ignored;
 			if (!PrepareCandidate(Params,Entry,Pair.Value,Ignored) || !Entry.Candidate.bSupportedInContext) continue;
 			const FString Public=GetBlueprintActionPublicName(Entry.Candidate);
-			if (!UE::UAI::ContentDiscovery::IsReadableDiscoveryName(Public) ||
-				Best.ContainsByPredicate([&](const FHit& Hit){return Hit.Name==Public;})) continue;
-			Best.Add({Score,Public});
-			Best.Sort([](const FHit& A,const FHit& B){return A.Score!=B.Score ? A.Score>B.Score : A.Name<B.Name;});
-			if (Best.Num()>5) Best.Pop(EAllowShrinking::No);
+			if (UE::UAI::ContentDiscovery::IsReadableDiscoveryName(Public)) Suggestions.Offer(Public,Score,Entry.Candidate.Identity.CanonicalKey);
 		}
-		if (Best.IsEmpty()) return;
 		TArray<TSharedPtr<FJsonValue>> Alternatives;
-		for (const auto& Hit:Best) Alternatives.Add(MakeShared<FJsonValueString>(Hit.Name));
+		for (const auto& Hit:Suggestions.Names()) Alternatives.Add(MakeShared<FJsonValueString>(Hit));
+		if (Alternatives.IsEmpty()) return;
 		Error.ExpectedValue=MakeShared<FJsonValueArray>(MoveTemp(Alternatives));
 		Error.ExpectedValuePresent=true;
 		Error.SuggestedFix=TEXT("Check the suggested names. Resolve these or other names at the same collection with asset.find(want='addable',where={'names':[...]}) before editing.");

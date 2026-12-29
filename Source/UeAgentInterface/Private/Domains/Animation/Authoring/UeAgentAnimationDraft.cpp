@@ -1,4 +1,5 @@
 #include "Domains/Animation/Authoring/UeAgentAnimationDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "Utilities/AuthoringCore/UeAgentNativeDraftDiagnostic.h"
 #include "UeAgentEditDiscovery.h"
 #include "UeAgentJsonFields.h"
@@ -101,6 +102,11 @@ class FAnimationDraft final : public FNativeDocumentDraft
 public:
 	FAnimationDraft(const TCHAR* Id, const TCHAR* Label, UClass* Class, EAssetKind InKind, int32 InDimension = 0)
 		: FNativeDocumentDraft(Id, Label, AnimationDocumentFile, Class), Kind(InKind), Dimension(InDimension) {}
+	bool UsesCompleteMap(const TArray<FString>& Key) const override
+	{
+		return Kind == EAssetKind::AnimSequence && Key.Num() == 2 &&
+			(Key[0] == TEXT("bone_tracks") || Key[0] == TEXT("float_curves") || Key[0] == TEXT("transform_curves"));
+	}
 	TArray<FDocumentCollection> Collections() const override
 	{
 		if (Kind!=EAssetKind::AnimSequence) return {FDocumentCollection::Properties(ShardedEntry())};
@@ -209,12 +215,12 @@ public:
 		{
 			FString Search;
 			Request.TryGetStringField(TEXT("text"), Search);
+			const UE::UAI::FAssetSearchText SearchText(Search);
 			TArray<FValue> Rows;
 			auto Add = [&](const UFactory& Factory, const FString& English)
 			{
 				const FString Label = Factory.GetDisplayName().ToString();
-				if (!Search.IsEmpty() && !Label.Contains(Search) && !English.Contains(Search) &&
-					!Factory.GetClass()->GetName().Contains(Search)) return;
+				if (!SearchText.MatchesAny({Label, English, Factory.GetClass()->GetName()})) return;
 				const auto Create = MakeShared<FJsonObject>();
 				Create->SetStringField(TEXT("type"), Label);
 				const auto Inputs = MakeShared<FJsonObject>();

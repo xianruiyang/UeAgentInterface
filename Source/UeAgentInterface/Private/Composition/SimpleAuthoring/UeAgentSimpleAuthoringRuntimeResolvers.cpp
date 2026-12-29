@@ -1,4 +1,5 @@
 #include "Composition/SimpleAuthoring/UeAgentSimpleAuthoringRuntimeResolvers.h"
+#include "UeAgentAssetSearchText.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
 #include "Composition/SimpleAuthoring/UeAgentSimpleAuthoringRuntimeIdentity.h"
@@ -682,8 +683,8 @@ namespace UE::UAI::Composition::SimpleAuthoring
 				return Search.Contains(Record.PublicRef, ESearchCase::CaseSensitive)
 					&& (!Revision || Search == FactoryIdentity(Record, *Revision).GetCanonicalKey());
 			}
-			return Mode == EUeAgentDiscoveryMatchMode::Broad && (Search.IsEmpty()
-				|| Record.StableName.Contains(Search) || Record.ClassPath.Contains(Search) || Record.Profile.ProfileId.Contains(Search));
+			return Mode == EUeAgentDiscoveryMatchMode::Broad && UE::UAI::FAssetSearchText(Search).MatchesAny(
+				{Record.StableName,Record.ClassPath,Record.Profile.ProfileId});
 		}
 
 		bool TryBuildFactoryRecords(

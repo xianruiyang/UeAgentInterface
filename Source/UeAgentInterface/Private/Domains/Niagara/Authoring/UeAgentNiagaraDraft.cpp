@@ -1,4 +1,5 @@
 #include "Domains/Niagara/Authoring/UeAgentNiagaraDraft.h"
+#include "UeAgentAssetSearchText.h"
 #include "UeAgentEditDiscovery.h"
 #include "QueryOwners/Niagara/UeAgentNiagaraModuleCandidateQuery.h"
 #include "Misc/PackageName.h"
@@ -223,10 +224,10 @@ static bool FindModules(UObject& Object, const FJsonObject& Request, const TArra
 	Request.TryGetObjectField(TEXT("at"), At);
 	// Several native actions can publish the same script. The draft contract
 	// identifies one script, never the ordinal of a particular menu action.
-	TMap<FString, TArray<FString>> ByName;
+	TMap<FString,TArray<FString>> NamesByScript;
 	for (const auto& Item : Menu.Candidates)
 		if (Item.bSupported && !Item.ScriptAssetPath.IsEmpty())
-			ByName.FindOrAdd(Item.Name).AddUnique(Item.ScriptAssetPath);
+			NamesByScript.FindOrAdd(Item.ScriptAssetPath).AddUnique(Item.Name);
 	TSet<FString> Reserved;
 	auto Lookup = [&](const FJsonObject& Single) -> FObject
 	{
@@ -241,17 +242,23 @@ static bool FindModules(UObject& Object, const FJsonObject& Request, const TArra
 			Issue = {TEXT("niagara_module_select_invalid"), TEXT("Use the script returned in choose."), Key};
 			return nullptr;
 		}
-		Text.RemoveSpacesInline();
+		const UE::UAI::FAssetSearchText SearchText(Text);
 		TArray<FValue> Rows;
+		TMap<FString,TArray<FString>> ByName;
+		for (const auto& Pair : NamesByScript)
+		{
+			if (bSelected && Source != Pair.Key) continue;
+			const FString Stem = FPackageName::ObjectPathToObjectName(Pair.Key);
+			if (!SearchText.Matches(Stem) && !Pair.Value.ContainsByPredicate(
+				[&](const FString& Title){return SearchText.MatchesAny({Title,Stem});})) continue;
+			FString Title = Pair.Value[0];
+			for (const auto& Alias : Pair.Value) SearchText.PreferTitle(Title,Alias);
+			SearchText.PreferTitle(Title,Stem);
+			ByName.FindOrAdd(Title).Add(Pair.Key);
+		}
 		for (const auto& Item : ByName)
 		{
-			FString Name = Item.Key;
-			Name.RemoveSpacesInline();
-			TArray<FString> Scripts;
-			for (const auto& Path : Item.Value)
-				if ((!bSelected || Source == Path) && (Text.IsEmpty() || Name.Contains(Text) ||
-					FPackageName::ObjectPathToObjectName(Path).Contains(Text))) Scripts.Add(Path);
-			if (Scripts.IsEmpty()) continue;
+			const TArray<FString>& Scripts = Item.Value;
 			auto Row = MakeShared<FJsonObject>();
 			Row->SetStringField(TEXT("name"), Item.Key);
 			if (Scripts.Num() > 1)
@@ -279,7 +286,15 @@ static bool FindModules(UObject& Object, const FJsonObject& Request, const TArra
 			Rows.Add(MakeShared<FJsonValueObject>(Row));
 		}
 		auto Result = MakeShared<FJsonObject>();
+		const bool Suggest=Rows.IsEmpty() && !bSelected && !SearchText.IsEmpty();
 		Result->SetArrayField(TEXT("items"), MoveTemp(Rows));
+		if (Suggest)
+		{
+			FAssetNameSuggestions Suggestions(Text);
+			for (const auto& Pair : NamesByScript)
+				for (const auto& Alias : Pair.Value) Suggestions.Offer(Alias,Pair.Key);
+			SuggestCandidateNames(*Result,Suggestions.Names());
+		}
 		return Result;
 	};
 	Out = Request.HasField(TEXT("_candidate_names")) ? ResolveCandidateNames(Request, Lookup) : Lookup(Request);
@@ -409,6 +424,65 @@ bool ProjectInputs(const FJsonObject& Fields, FJsonObject& Native, const FJsonOb
 	return true;
 }
 
+// A changed source replaces the previous literal/binding, exactly as in apply.
+// Omission of a whole input, on the other hand, requests no change.
+FObject SelectInputSource(const FObject& Input, const TSet<FString>& Sources)
+{
+	if (Sources.Num() != 1) return Input;
+	auto Choice = MakeShared<FJsonObject>(*Input);
+	for (const auto* Source : {TEXT("from"), TEXT("value"), TEXT("dynamic"), TEXT("$inherit")})
+		if (!Sources.Contains(Source)) Choice->RemoveField(Source);
+	return Choice;
+}
+
+// Only patch the selected module and only its authored differences. Reading
+// a clean stack or another module must not duplicate or mutate the system.
+bool ProjectQueryModule(const FJsonObject& Pending, const FObject& Current, UNiagaraNodeFunctionCall* Node,
+	UObject& Object, FJsonObject& Patch, FIssue& Issue)
+{
+	for (const auto& Part : Pending.Values)
+	{
+		const auto Previous = Current ? Current->TryGetField(Part.Key) : nullptr;
+		if (Previous && *Previous == *Part.Value) continue;
+		const FString Name = UaiJson::Name(Part.Key);
+		if (ProjectModuleDefinition(Name, Part.Value, Patch) || Name != TEXT("inputs")) continue;
+		const auto Inputs = Child(Pending, Name);
+		if (!Inputs)
+		{
+			Issue = {TEXT("niagara_inputs_invalid"), TEXT("Module inputs must be a named object.")};
+			return false;
+		}
+		const auto Before = Current ? Child(*Current, Name) : nullptr;
+		FJsonObject Changed;
+		for (const auto& Field : Inputs->Values)
+		{
+			const FString Key = UaiJson::Name(Field.Key);
+			const auto Old = Before ? Before->TryGetField(Key) : nullptr;
+			if (Old && *Old == *Field.Value) continue;
+			const auto Entry = Child(*Inputs, Key);
+			const auto Original = Before ? Child(*Before, Key) : nullptr;
+			if (!Original || !Entry)
+			{
+				Changed.SetField(Key, Field.Value);
+				continue;
+			}
+			TSet<FString> Sources;
+			for (const auto* Source : {TEXT("from"), TEXT("value"), TEXT("dynamic"), TEXT("$inherit")})
+			{
+				const auto Now = Entry->TryGetField(Source);
+				const auto Was = Original->TryGetField(Source);
+				if (Now && (!Was || *Was != *Now)) Sources.Add(Source);
+			}
+			Changed.SetObjectField(Key, SelectInputSource(Entry, Sources));
+		}
+		if (Changed.Values.IsEmpty()) continue;
+		const FObject Schema = Node ? FObject(BuildModuleInputSchema(*Node, &Object)) : nullptr;
+		if (!ProjectInputs(Changed, Patch, Schema.Get(), Issue)) return false;
+	}
+	if (Node && !Patch.Values.IsEmpty()) Patch.SetStringField(TEXT("module_guid"), Node->NodeGuid.ToString());
+	return true;
+}
+
 class FNiagaraWrite final : public IPreparedWrite
 {
 public:
@@ -469,11 +543,13 @@ public:
 			Result.Add({Source,{TEXT("parameters")},TEXT("parameter"),false,TEXT("name")});
 			Result.Add(FDocumentCollection::Sourced(Source,{TEXT("emitters")},TEXT("emitter"),TEXT("source")));
 			Result.Add({Source,{TEXT("emitters"),TEXT("*"),TEXT("renderers")},TEXT("renderer"),true,TEXT("type")});
+			Result.Add(FDocumentCollection::Properties(Source,{TEXT("emitters"),TEXT("*"),TEXT("renderers"),TEXT("*"),TEXT("properties")}));
 			Result.Add({Source,{TEXT("emitters"),TEXT("*"),TEXT("renderers"),TEXT("*"),TEXT("bindings")},TEXT("renderer_binding"),false,{}});
 		}
 		else if (Class==UNiagaraEmitter::StaticClass())
 		{
 			Result.Add({Source,{TEXT("renderers")},TEXT("renderer"),true,TEXT("type")});
+			Result.Add(FDocumentCollection::Properties(Source,{TEXT("renderers"),TEXT("*"),TEXT("properties")}));
 			Result.Add({Source,{TEXT("renderers"),TEXT("*"),TEXT("bindings")},TEXT("renderer_binding"),false,{}});
 		}
 		return Result;
@@ -525,12 +601,15 @@ bool ReadEffect(UObject& Object,FObject& Document,TMap<FString,FStageView>& Inde
 				const auto* Data = Handle.GetEmitterData();
 				const auto Parent = Data ? Data->GetParent() : FVersionedNiagaraEmitter();
 				if (Parent.Emitter) Entry->SetStringField(TEXT("source"), Parent.Emitter->GetPathName());
-				ReadDraftRenderers(Handle.GetInstance(),*Entry);
+				if (!ReadDraftRenderers(Handle.GetInstance(),*Entry,Issue)) return false;
 				Emitters->SetObjectField(Handle.GetName().ToString(), Entry);
 			}
 			Document->SetObjectField(TEXT("emitters"), Emitters);
 		}
-		else if (auto* Emitter=Cast<UNiagaraEmitter>(&Object)) ReadDraftRenderers({Emitter,Emitter->GetExposedVersion().VersionGuid},*Document);
+		else if (auto* Emitter=Cast<UNiagaraEmitter>(&Object))
+		{
+			if (!ReadDraftRenderers({Emitter,Emitter->GetExposedVersion().VersionGuid},*Document,Issue)) return false;
+		}
 	return CaptureStack(Object,*Document,Index,Issue);
 	}
 
@@ -568,7 +647,7 @@ bool FNiagaraDraft::Plan(UObject& Object, const FTarget& Target, const TSharedRe
 		const auto Item = Collection && Key.Num() >= 2 ? Child(*Collection, Key[1]) : nullptr;
 		if (Key[0]==TEXT("renderers") || (Key.Num()>=3 && Key[0]==TEXT("emitters") && Key[2]==TEXT("renderers")))
 		{
-			if (!PlanRendererBinding(Object,Edit,Request,Issue)) return false;
+			if (!PlanRendererEdit(Object,Edit,Request,Issue)) return false;
 			continue;
 		}
 		if (Key[0] == TEXT("parameters") && Key.Num() >= 2)
@@ -633,7 +712,6 @@ bool FNiagaraDraft::Plan(UObject& Object, const FTarget& Target, const TSharedRe
 					FJsonObject Selected;
 					const auto Input = Child(*Inputs, Key[5]);
 					if (!Input) { Issue = {TEXT("niagara_input_source_required"), TEXT("Select an explicit value source."), Key}; return false; }
-					const auto Choice = MakeShared<FJsonObject>(*Input);
 					TSet<FString> Sources;
 					for (const auto& Changed : Edits)
 					{
@@ -643,10 +721,7 @@ bool FNiagaraDraft::Plan(UObject& Object, const FTarget& Target, const TSharedRe
 						if (Source == TEXT("from") || Source == TEXT("value") || Source == TEXT("dynamic") || Source == TEXT("$inherit"))
 							Sources.Add(Source);
 					}
-					if (Sources.Num() == 1)
-						for (const auto* Source : {TEXT("from"), TEXT("value"), TEXT("dynamic"), TEXT("$inherit")})
-							if (!Sources.Contains(Source)) Choice->RemoveField(Source);
-					Selected.SetObjectField(Key[5], Choice);
+					Selected.SetObjectField(Key[5], SelectInputSource(Input, Sources));
 					if (!ProjectInputs(Selected, *Patch, Schema.Get(), Issue)) return false;
 				}
 			}
@@ -677,11 +752,15 @@ bool FNiagaraDraft::Query(const FTarget& Target, const FJsonObject& Request, con
 		auto* TargetObject = Native(Target, Seed, Issue);
 		return TargetObject && FindModules(*TargetObject, Request, Key, Draft, Out, Issue);
 	}
-	const int32 RendererDepth=Key.Num()>=4 && Key[0]==TEXT("emitters") ? 4 : 2;
-	if (Want==TEXT("rules") && Key.Num()>=RendererDepth && Key[RendererDepth-2]==TEXT("renderers") &&
-		(Key.Num()==RendererDepth || Key[RendererDepth]==TEXT("bindings")))
-		if (auto Row=DraftMember(Draft,Key,RendererDepth))
-			return DescribeRendererBindings(*Row,Key,RendererDepth,Out,Issue);
+	const int32 RendererDepth=Class==UNiagaraSystem::StaticClass() ? 4 : 2;
+	if (Want==TEXT("rules") && Key.Num()>=RendererDepth && (RendererDepth==2 || Key[0]==TEXT("emitters")) &&
+		Key[RendererDepth-2]==TEXT("renderers") && (Key.Num()==RendererDepth ||
+		Key[RendererDepth]==TEXT("bindings") || Key[RendererDepth]==TEXT("properties")))
+	{
+		TSharedPtr<IDraftDeclaration> Seed;
+		auto* Owner=Native(Target,Seed,Issue);
+		return Owner && DescribeRenderer(*Owner,Request,Key,RendererDepth,Draft,Out,Issue);
+	}
 	if (Want==TEXT("addable") && (Key==TArray<FString>{TEXT("renderers")} ||
 		(Key.Num()==3 && Key[0]==TEXT("emitters") && Key[2]==TEXT("renderers"))))
 	{
@@ -731,22 +810,23 @@ bool FNiagaraDraft::Query(const FTarget& Target, const FJsonObject& Request, con
 	if (!Object || !CaptureStack(*Object, Document, Index, Issue)) return false;
 	auto* Stage = Index.Find(Key[1]);
 	auto* Node = Stage ? Stage->Modules.FindRef(Key[3]) : nullptr;
+	FString Observation;
+	Request.TryGetStringField(TEXT("source"), Observation);
 	TUniquePtr<UeAgentAuthoringNativeDefaults::FScratchScope> PreviewScope;
-	if (!Node && Stage && Draft)
+	const auto Pending = Stage && Draft && Observation != TEXT("ue") ? DraftMember(Draft, Key, 4) : nullptr;
+	if (Pending && !Pending->HasField(TEXT("$delete")) &&
+		(Node || Pending->HasField(TEXT("script")) || Pending->HasField(TEXT("writes"))))
 	{
-		const auto Pending = DraftMember(Draft, Key, 4);
-		if (Pending && !Pending->HasField(TEXT("$delete")) && (Pending->HasField(TEXT("script")) || Pending->HasField(TEXT("writes"))))
+		auto Stages = MakeShared<FJsonObject>();
+		auto Patch = StageModulePatch(*Stages, Stage->Stage, Key);
+		if (!ProjectQueryModule(*Pending, DraftMember(&Document, Key, 4), Node, *Object, *Patch, Issue)) return false;
+		if (!Patch->Values.IsEmpty())
 		{
-			auto Stages = MakeShared<FJsonObject>();
-			auto Patch = StageModulePatch(*Stages, Stage->Stage, Key);
-			for (const auto& Part : Pending->Values)
-				ProjectModuleDefinition(UaiJson::Name(Part.Key), Part.Value, *Patch);
-			if (auto Inputs = Child(*Pending, TEXT("inputs")); Inputs && !ProjectInputs(*Inputs,*Patch,nullptr,Issue)) return false;
 			Contract::FDiagnostic Error;
 			PreviewScope = MakeUnique<UeAgentAuthoringNativeDefaults::FScratchScope>();
 			auto* Package = PreviewScope->CreateScratchPackage(Error);
 			UObject* Preview = nullptr;
-			if (!Package || !PreviewNewModule(*Object, *Package, Target.Package, Stages, Preview, Node, Error)
+			if (!Package || !PreviewModulePatch(*Object, *Package, Target.Package, Stages, Preview, Node, Error)
 				|| !PreviewScope->AdoptObjectFromScratchPackage(Preview, Error))
 			{
 				if (Error.IsValid()) return FailApply(Issue, Error);
@@ -771,10 +851,9 @@ bool FNiagaraDraft::Query(const FTarget& Target, const FJsonObject& Request, con
 	auto Schema = BuildModuleInputSchema(*Node, Object);
 	FString Text;
 	Request.TryGetStringField(TEXT("text"), Text);
+	const UE::UAI::FAssetSearchText SearchText(Text);
 	TMap<FString, UeAgentNiagaraStackValidation::FInputState> States;
 	UeAgentNiagaraStackValidation::FInputChoices Available;
-	FString Observation;
-	Request.TryGetStringField(TEXT("source"), Observation);
 	const bool bReadValues = !bDynamicChoices && (bFieldSelected || !Text.IsEmpty() || Observation == TEXT("ue"));
 	UeAgentNiagaraStackValidation::InspectModuleInputs(*Node, States,
 		bFieldSelected ? Key[InputsIndex + 1] : Text, bFieldSelected ? &Available : nullptr, bReadValues);
@@ -788,7 +867,7 @@ bool FNiagaraDraft::Query(const FTarget& Target, const FJsonObject& Request, con
 	for (const auto& Field : Schema->Values)
 	{
 		const FString& FieldName = UaiJson::Name(Field.Key);
-		if ((bFieldSelected && Key[InputsIndex + 1] != FieldName) || (!bFieldSelected && !Text.IsEmpty() && !FieldName.Contains(Text))) continue;
+		if ((bFieldSelected && Key[InputsIndex + 1] != FieldName) || (!bFieldSelected && !SearchText.Matches(FieldName))) continue;
 		auto Row = MakeShared<FJsonObject>();
 		Row->SetStringField(TEXT("name"), FieldName);
 		auto Descriptor = Field.Value->AsObject();
@@ -842,7 +921,7 @@ bool FNiagaraDraft::Query(const FTarget& Target, const FJsonObject& Request, con
 			{
 				for (auto* Script : Available.DynamicInputs)
 				{
-					if (!Script || !Script->GetName().Contains(Text.Replace(TEXT(" "), TEXT("")))) continue;
+					if (!Script || !SearchText.MatchesAny({Script->GetName(),FName::NameToDisplayString(Script->GetName(),false)})) continue;
 					auto Candidate = MakeShared<FJsonObject>();
 					Candidate->SetStringField(TEXT("name"), FName::NameToDisplayString(Script->GetName(), false));
 					bool bTemplate = false;

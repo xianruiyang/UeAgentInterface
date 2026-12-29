@@ -212,6 +212,31 @@ namespace
 	public:
 		FAssetApplyRequest Request;
 		FPreparedCreate Prepared;
+		TMap<FGuid,FString> GraphFiles;
+		FObject Previous;
+		// Merge verified additions into the existing document bindings. A
+		// second instance of the same UE action must keep its own local key.
+		void RetainCreatedKeys(const FAssetApplyResult& Result,FWriteResult& Out) const
+		{
+			auto* BP=Cast<UBlueprint>(Result.Asset);
+			if (!BP || !Result.CreatedNodeIds) return;
+			TArray<UEdGraph*> Graphs;
+			BP->GetAllGraphs(Graphs);
+			for (const auto* Graph:Graphs)
+			{
+				const FObject* Added=nullptr;
+				if (!Graph || !Result.CreatedNodeIds->TryGetObjectField(Graph->GraphGuid.ToString(),Added)) continue;
+				const auto* ExistingFile=GraphFiles.Find(Graph->GraphGuid);
+				const FString File=ExistingFile ? *ExistingFile : TEXT("graphs") / (FPaths::MakeValidFileName(Graph->GetName())+TEXT(".hjson"));
+				const FObject* Was=nullptr;
+				auto Ids=Previous && Previous->TryGetObjectField(File,Was) ? MakeShared<FJsonObject>(**Was) : MakeShared<FJsonObject>();
+				TSet<FString> Present;
+				for (const UEdGraphNode* Node:Graph->Nodes) if (Node && Node->NodeGuid.IsValid()) Present.Add(Node->NodeGuid.ToString());
+				for (const auto& Pair:(*Added)->Values)
+					if (Present.Contains(Pair.Value->AsString())) Ids->SetField(Pair.Key,Pair.Value);
+				Out.DocumentBindings.Add(File,MoveTemp(Ids));
+			}
+		}
 		bool Independent() const
 		{
 			const auto* Bindings = UE::UAI::AssetEdit::FDraftBindings::Current();
@@ -304,6 +329,7 @@ namespace
 			Out.State = TEXT("saved");
 			Out.bSaved = true;
 			if (Result.Asset) Out.PackageIdentity = Result.Asset->GetOutermost()->GetPersistentGuid();
+			RetainCreatedKeys(Result,Out);
 			Out.Readback = UeAgentCompileReadback::AfterBatch(Request.AssetPath);
 			return Out;
 		}
@@ -752,6 +778,9 @@ bool PrepareChanges(const FTarget& Target,const TArray<FDocumentEdit>& Edits,TUn
 	FLayout Layout(*BP,Target);
 	if (!CheckRemovalUsers(Layout,Edits,Issue)) return false;
 	auto Write=MakeUnique<FBlueprintWrite>();
+	Write->Previous=Target.Bindings;
+	for (const auto& Graph : Layout.GraphFiles)
+		if (Graph.Value) Write->GraphFiles.Add(Graph.Value->GraphGuid,Graph.Key);
 	auto* WidgetBlueprint = Cast<UWidgetBlueprint>(BP);
 	Write->bWidget = WidgetBlueprint != nullptr;
 	if (BP->IsA<UAnimBlueprint>())

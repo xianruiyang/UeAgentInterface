@@ -223,7 +223,7 @@ ordinary graph. Material Instances publish the effective stack with an explicit
 `authored_override` flag. Both consume the same native layer-stack adapter, shared
 ordered-item binding and reflected reference codec; `DefaultLayers` and native
 parameter arrays are excluded from competing ordinary property writes. The
-[SDK tutorial](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.28/docs/active/t17_material_domain.md)
+[SDK tutorial](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.29/docs/active/t17_material_domain.md)
 describes row bindings, tree parents, insertion, removal and inheritance.
 
 Function Instance, Material Layer Instance and Material Layer Blend Instance expose

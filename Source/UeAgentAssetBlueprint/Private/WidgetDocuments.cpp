@@ -117,8 +117,8 @@ bool WidgetChoices(UWidgetBlueprint& BP,const FJsonObject& Request,FObject& Out,
 	Contract::FDiagnostic Cause;
 	if (!TryQueryUmgWidgetCandidates(BP,{},Catalog,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
 	TArray<ContentDiscovery::FNameSelectionEntry> Choices;
-	for (const auto& Widget:Catalog.Candidates) Choices.Add({Widget.Name,Widget.Id,Widget.SelectionFields});
-	FString Search=String(Request,TEXT("text"));
+	for (const auto& Widget:Catalog.Candidates) Choices.Add({Widget.Name,Widget.Id,Widget.SelectionFields,
+		{Widget.Label,Widget.ClassPath,FSoftClassPath(Widget.ClassPath).GetAssetName()}});
 	bool Template=false;Request.TryGetBoolField(TEXT("template"),Template);
 	TSet<FName> Proposed;
 	const FObject* Existing=nullptr;
@@ -130,14 +130,18 @@ bool WidgetChoices(UWidgetBlueprint& BP,const FJsonObject& Request,FObject& Out,
 			if (Pair.Value->Type==EJson::Object && Pair.Value->AsObject()->TryGetStringField(TEXT("name"),Label))
 				Proposed.Add(FName(*Label));
 		}
-	TArray<FValue> Result;
-	for (int32 I=0;I<Catalog.Candidates.Num();++I)
+	auto Matches=[&](int32 I,const UE::UAI::FAssetSearchText& Search)
+	{
+		const auto& W=Catalog.Candidates[I];
+		return Search.MatchesAny({W.Name,W.Label,W.ClassPath,W.Category});
+	};
+	auto Project=[&](int32 I,FObject& Item)
 	{
 		const auto& Widget=Catalog.Candidates[I];
-		if (!Widget.bSupported || (!Widget.Name.Contains(Search) && !Widget.Label.Contains(Search) && !Widget.ClassPath.Contains(Search))) continue;
+		if (!Widget.bSupported) return true;
 		FObject Selector;
 		if (!ContentDiscovery::DraftCandidateSelector(Choices,I,Selector,Cause)) return AssetEdit::NativeDraftError(Issue, Cause);
-		FObject Item=Selector;
+		Item=Selector;
 		if (Template)
 		{
 			const FString Name=AssetEdit::AvailableKey(FSoftClassPath(Widget.ClassPath).GetAssetName(),{},[&](const FString& Id)
@@ -155,10 +159,12 @@ bool WidgetChoices(UWidgetBlueprint& BP,const FJsonObject& Request,FObject& Out,
 			Request.TryGetObjectField(TEXT("at"),At);
 			AssetEdit::SetCandidateEntry(*Item,At ? *At : nullptr,Name,Row);
 		}
-		Result.Add(MakeShared<FJsonValueObject>(Item));
-	}
-	Out=MakeShared<FJsonObject>();Out->SetArrayField(TEXT("items"),Result);
-	return true;
+		return true;
+	};
+	if (ContentDiscovery::SearchDraftMenu(Request,Choices,Out,Matches,Project,
+		[&](int32 I){return Catalog.Candidates[I].bSupported;},Cause,
+		ContentDiscovery::ENameComparison::CaseSensitive,TEXT("class"))) return true;
+	return Cause.Code.IsEmpty() ? false : AssetEdit::NativeDraftError(Issue, Cause);
 }
 bool PrepareWidgetEdits(UWidgetBlueprint& BP,const TArray<FDocumentEdit>& Edits,const FObject& Extension,FIssue& Issue)
 {

@@ -61,6 +61,7 @@ namespace UeAgentBlueprintAuthoring
 		FPreparedBlueprintMutation& operator=(const FPreparedBlueprintMutation&) = delete;
 
 		const TMap<const UEdGraphNode*,FString>& GetProposedKeys() const;
+		TSharedPtr<FJsonObject> CreatedNodeIds() const;
 		// Native owners can declare generated members after regular declarations
 		// and removals but before any graph is resolved. Run synchronously on both copies.
 		using FDeclareGenerated = TFunction<bool()>;
