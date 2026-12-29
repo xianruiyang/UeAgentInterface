@@ -6,9 +6,11 @@ UAI organizes editable parts of Blueprints, materials, Niagara effects and level
 
 **[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/main/README.md)
 
-[![UAI used 32.24% fewer tokens across eight independent tasks and 35.64% fewer in sequence than the official UE 5.9 MCP, including all cached input](https://raw.githubusercontent.com/xianruiyang/UeAgentInterfacePak/main/docs/benchmarks/token-savings.svg)](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#costs)
+[![UAI used 32.24% fewer tokens across eight independent tasks and 35.64% fewer in sequence than the official UE 5.9 MCP, including all cached input](https://raw.githubusercontent.com/xianruiyang/UeAgentInterfacePak/main/docs/benchmarks/token-savings.svg)](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#tasks)
 
-[Showcase](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/README.md#showcase) · [Eight tasks and test method](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#costs)
+**[Token savings and demos for all eight tasks →](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#tasks)** · [Token counts and time](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#costs) · [Method](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/README.md#method) · [Showcase](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/README.md#showcase)
+
+[Doors](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/prompts/01-door.md) · [Material](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/prompts/02-material.md) · [UI](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/prompts/03-ui.md) · [Niagara](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/prompts/04-niagara.md) · [PCG](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/prompts/05-pcg.md) · [Combat](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/prompts/06-knight.md) · [Blockout](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/prompts/07-whitebox.md) · [Enemy AI](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/benchmarks/prompts/08-enemy.md)
 
 ## From draft to saved asset
 
