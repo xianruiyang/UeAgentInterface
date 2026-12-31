@@ -4,9 +4,11 @@
 
 T60 contributes `hjson-external-input-domain-provider` to the process-frozen
 HJSON domain-provider registry. It does not register another public command or
-dispatch. SDK and CLI callers continue to use the T13-owned
+dispatch. Ordinary asset edits use `asset.open`, `asset.find` and `asset.apply`.
+Explicit source imports and existing full workspaces retain the T13-owned
 `content_graph.import_workspace` and `content_graph.export_workspace` exact
-bindings. The SDK exports with `client.content_graph.export_workspace(...)`
+bindings. Both are dormant and excluded from ordinary command discovery.
+The SDK exports with `client.content_graph.export_workspace(...)`
 and imports edited ordinary files with the returned `workspace.import_changes()`.
 Standalone HJSON uses `client.content_graph.import_file` or `import_inline`;
 the exact server command `content_graph.import_workspace` is not a directly

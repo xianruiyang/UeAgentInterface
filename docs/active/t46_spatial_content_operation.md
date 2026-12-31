@@ -25,8 +25,8 @@ HJSON owner:
 
 - read a World with the `structure` section of `content_graph.compound` or select exact Actor/Component
   paths with the `items` section of `content_graph.compound`;
-- export the Level through `client.content_graph.export_workspace(...)`, edit the
-  selected transform's declared HJSON fields and apply with `workspace.import_changes()`;
+- open the Level with `client.asset.open`, edit the selected transform's declared
+  HJSON fields and submit the draft with `client.asset.apply`.
 - use the readable StaticMesh or `ADynamicMeshActor` target for specialized
   mesh operations. Their carrier revision remains private to the server owner.
 

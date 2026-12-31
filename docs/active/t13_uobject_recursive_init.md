@@ -2,9 +2,10 @@
 
 ## Public owner and routes
 
-The active public owner is
-`content-graph-workspace-owner`. It owns exactly these
-contracts:
+For ordinary asset creation and edits, query the folder or collection with
+`asset.find`, open the draft with `asset.open` and submit with `asset.apply`.
+For explicit recursive documents and compatibility workspaces,
+`content-graph-workspace-owner` handles these two dormant bindings:
 
 - `content_graph.export_workspace`
 - `content_graph.import_workspace`
@@ -129,8 +130,7 @@ verification remain hidden machine evidence.
 
 ## Public SDK and CLI
 
-The final manifest projects both workspace contracts into the default
-`content_graph` namespace. Callers import only `uai`, use `uai.connect_project()` for the local project,
+The SDK provides explicit workspace helpers backed by the two registered contracts. Callers import only `uai`, use `uai.connect_project()` for the local project,
 and use `client.content_graph.import_inline(...)` or
 `client.content_graph.export_workspace(...)`. Generic
 `client.execute(...)`, exact `client.execute_exact(...)`, and `ueagentinterfacecmd exec`

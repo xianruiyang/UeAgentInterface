@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DomainAdapters/PieRuntimeDebug/UeAgentPieRuntimeDebugRegistry.h"
+#include "DomainAdapters/PieRuntimeDebug/UeAgentPieGameAudio.h"
 #include "UeAgentJsonFields.h"
 
 #include "Core/Contract/UeAgentDiagnostic.h"
@@ -234,6 +235,30 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			return Result;
 		}
 
+		void DescribeCamera(AActor& Owner, UCameraComponent& Camera,
+			TMap<FString, TWeakObjectPtr<UObject>>& ObjectsByAlias,
+			TMap<const UObject*, FString>& AliasesByObject, TArray<TSharedPtr<FJsonValue>>& Out)
+		{
+			// Keep the original CameraActor identity for its primary camera. A pawn,
+			// rig or arbitrary actor can also own multiple independent cameras.
+			const ACameraActor* Actor = Cast<ACameraActor>(&Owner);
+			const FString OwnerAlias = EnsureAlias(Owner, ObjectsByAlias, AliasesByObject);
+			const FString ComponentAlias = EnsureAlias(Camera, ObjectsByAlias, AliasesByObject);
+			const auto Row = MakeShared<FJsonObject>();
+			Row->SetStringField(TEXT("alias"), Actor && Actor->GetCameraComponent() == &Camera ? OwnerAlias : ComponentAlias);
+			Row->SetStringField(TEXT("owner"), OwnerAlias);
+			Row->SetStringField(TEXT("component"), ComponentAlias);
+			Row->SetStringField(TEXT("name"), Camera.GetName());
+			Row->SetBoolField(TEXT("active"), Camera.IsActive());
+			// Inventory must not evaluate gameplay / XR camera logic for unrelated views.
+			Row->SetObjectField(TEXT("location"), VectorJson(Camera.GetComponentLocation()));
+			Row->SetObjectField(TEXT("rotation"), RotatorJson(Camera.GetComponentRotation()));
+			Row->SetNumberField(TEXT("fov"), Camera.FieldOfView);
+			Row->SetStringField(TEXT("projection"), Camera.ProjectionMode == ECameraProjectionMode::Perspective
+				? TEXT("perspective") : TEXT("orthographic"));
+			Out.Add(MakeShared<FJsonValueObject>(Row));
+		}
+
 		TSharedRef<FJsonObject> BuildWorkspaceJson(
 			UWorld& World,
 			ULocalPlayer& LocalPlayer,
@@ -244,6 +269,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			int64 PauseEpoch,
 			int64 WorkspaceRevision,
 			const FString& OutputSurfaceIdentity,
+			const FPieSessionOptions& SessionOptions,
 			TMap<FString, TWeakObjectPtr<UObject>>& ObjectsByAlias,
 			TMap<const UObject*, FString>& AliasesByObject)
 		{
@@ -263,6 +289,84 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			OutputSurface->SetBoolField(TEXT("ready"),
 				CurrentSceneViewport && OutputSize.X > 0 && OutputSize.Y > 0);
 			Root->SetObjectField(TEXT("pie_output_surface"), OutputSurface);
+
+			Root->SetStringField(TEXT("snapshot"), PieSnapshotScopeName(SessionOptions.Scope));
+			Root->SetBoolField(TEXT("audio"), SessionOptions.bAudio);
+			Root->SetNumberField(TEXT("game_seconds"), World.GetTimeSeconds());
+			auto PlayerAliases = [&]()
+			{
+				const TSharedRef<FJsonObject> Player = MakeShared<FJsonObject>();
+				Player->SetStringField(TEXT("local_player"), EnsureAlias(LocalPlayer, ObjectsByAlias, AliasesByObject));
+				Player->SetStringField(TEXT("controller"), EnsureAlias(Controller, ObjectsByAlias, AliasesByObject));
+				Player->SetStringField(TEXT("pawn"), AliasOrEmpty(Controller.GetPawn(), ObjectsByAlias, AliasesByObject));
+				return Player;
+			};
+			auto RegisterWorldObjects = [&]()
+			{
+				// Register identity first, then encode references without recursively
+				// expanding the UObject graph or loading referenced assets.
+				for (TObjectIterator<UObject> It; It; ++It)
+					if (IsValid(*It) && !It->IsTemplate() && It->GetWorld() == &World)
+						EnsureAlias(**It, ObjectsByAlias, AliasesByObject);
+			};
+			if (SessionOptions.Scope != EPieSnapshotScope::World)
+			{
+				// The normal play loop has no dependency on world size, reflection
+				// or actor inventories. An observer only pays for camera discovery.
+				if (SessionOptions.Scope == EPieSnapshotScope::Cameras)
+				{
+					TArray<TSharedPtr<FJsonValue>> Views;
+					for (TActorIterator<AActor> It(&World); It; ++It)
+					{
+						TInlineComponentArray<UCameraComponent*> Components(*It);
+						for (UCameraComponent* Camera : Components)
+							if (IsValid(Camera) && Camera->IsRegistered() && Camera->GetWorld() == &World)
+								DescribeCamera(**It, *Camera, ObjectsByAlias, AliasesByObject, Views);
+					}
+					Root->SetArrayField(TEXT("scene_cameras"), MoveTemp(Views));
+				}
+				else if (SessionOptions.Scope == EPieSnapshotScope::References)
+				{
+					// Publish identity and top-level property names once per class.
+					// A targeted property_get/set still uses the live, typed codec.
+					Root->SetObjectField(TEXT("player"), PlayerAliases());
+					TArray<TSharedPtr<FJsonValue>> Actors;
+					for (TActorIterator<AActor> It(&World); It; ++It)
+					{
+						const auto Row = MakeShared<FJsonObject>();
+						Row->SetStringField(TEXT("alias"), EnsureAlias(**It, ObjectsByAlias, AliasesByObject));
+						Row->SetStringField(TEXT("root_component"), AliasOrEmpty(It->GetRootComponent(), ObjectsByAlias, AliasesByObject));
+						Actors.Add(MakeShared<FJsonValueObject>(Row));
+					}
+					Root->SetArrayField(TEXT("actors"), MoveTemp(Actors));
+					RegisterWorldObjects();
+					TMap<const UClass*, int32> Indices;
+					TArray<TSharedPtr<FJsonValue>> Classes;
+					const auto ByAlias = MakeShared<FJsonObject>();
+					for (const auto& Pair : ObjectsByAlias)
+					{
+						UObject* Object = Pair.Value.Get();
+						if (!IsValid(Object) || Object->GetWorld() != &World) continue;
+						const UClass* Class = Object->GetClass();
+						int32& Index = Indices.FindOrAdd(Class, INDEX_NONE);
+						if (Index == INDEX_NONE)
+						{
+							const auto Row = MakeShared<FJsonObject>();
+							Row->SetStringField(TEXT("class"), Class->GetPathName());
+							TArray<TSharedPtr<FJsonValue>> Names;
+							for (TFieldIterator<FProperty> It(Class); It; ++It)
+								Names.Add(MakeShared<FJsonValueString>(It->GetName()));
+							Row->SetArrayField(TEXT("properties"), MoveTemp(Names));
+							Index = Classes.Add(MakeShared<FJsonValueObject>(Row));
+						}
+						ByAlias->SetNumberField(Pair.Key, Index);
+					}
+					Root->SetObjectField(TEXT("object_classes"), ByAlias);
+					Root->SetArrayField(TEXT("reference_classes"), MoveTemp(Classes));
+				}
+				Document->SetObjectField(TEXT("root"), Root);
+				return Document;
+			}
 
 			TArray<TSharedPtr<FJsonValue>> Levels;
 			for (ULevel* Level : World.GetLevels())
@@ -349,37 +453,19 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 							ComponentJson->SetObjectField(TEXT("animation"), AnimationJson);
 						}
 					}
+					if (UCameraComponent* Camera = Cast<UCameraComponent>(Component))
+						if (Camera->IsRegistered() && Camera->GetWorld() == &World)
+							DescribeCamera(*Actor, *Camera, ObjectsByAlias, AliasesByObject, SceneCameras);
 					Components.Add(MakeShared<FJsonValueObject>(ComponentJson));
 				}
 				ActorJson->SetArrayField(TEXT("components"), MoveTemp(Components));
 				ActorJson->SetStringField(TEXT("root_component"), AliasOrEmpty(Actor->GetRootComponent(), ObjectsByAlias, AliasesByObject));
 				Actors.Add(MakeShared<FJsonValueObject>(ActorJson));
-				if (ACameraActor* CameraActor = Cast<ACameraActor>(Actor))
-				{
-					UCameraComponent* CameraComponent = CameraActor->GetCameraComponent();
-					if (IsValid(CameraComponent))
-					{
-						FMinimalViewInfo View;
-						CameraComponent->GetCameraView(0.0f, View);
-						const TSharedRef<FJsonObject> CameraJson = MakeShared<FJsonObject>();
-						CameraJson->SetStringField(TEXT("alias"), EnsureAlias(*CameraActor, ObjectsByAlias, AliasesByObject));
-						CameraJson->SetObjectField(TEXT("location"), VectorJson(View.Location));
-						CameraJson->SetObjectField(TEXT("rotation"), RotatorJson(View.Rotation));
-						CameraJson->SetNumberField(TEXT("fov"), View.FOV);
-						CameraJson->SetStringField(TEXT("projection"),
-							View.ProjectionMode == ECameraProjectionMode::Perspective
-								? TEXT("perspective") : TEXT("orthographic"));
-						SceneCameras.Add(MakeShared<FJsonValueObject>(CameraJson));
-					}
-				}
 			}
 			Root->SetArrayField(TEXT("actors"), MoveTemp(Actors));
 			Root->SetArrayField(TEXT("scene_cameras"), MoveTemp(SceneCameras));
 
-			const TSharedRef<FJsonObject> Player = MakeShared<FJsonObject>();
-			Player->SetStringField(TEXT("local_player"), EnsureAlias(LocalPlayer, ObjectsByAlias, AliasesByObject));
-			Player->SetStringField(TEXT("controller"), EnsureAlias(Controller, ObjectsByAlias, AliasesByObject));
-			Player->SetStringField(TEXT("pawn"), AliasOrEmpty(Controller.GetPawn(), ObjectsByAlias, AliasesByObject));
+			const TSharedRef<FJsonObject> Player = PlayerAliases();
 			if (const UEnhancedInputLocalPlayerSubsystem* InputSubsystem =
 				ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(&LocalPlayer))
 			{
@@ -443,11 +529,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			}
 			Root->SetArrayField(TEXT("widgets"), MoveTemp(Widgets));
 
-			// Register identity first, then encode references without recursively
-			// expanding the UObject graph or loading referenced assets.
-			for (TObjectIterator<UObject> It; It; ++It)
-				if (IsValid(*It) && !It->IsTemplate() && It->GetWorld() == &World)
-					EnsureAlias(**It, ObjectsByAlias, AliasesByObject);
+			RegisterWorldObjects();
 			UeAgentPropertyValueCodec::FOptions Options;
 			Options.ScopedReferenceEncoder = [&World, &AliasesByObject](UObject* Object, const FString& Path) -> TSharedPtr<FJsonValue>
 			{
@@ -853,6 +935,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				State.Snapshot.PauseEpoch,
 				NewRevision,
 				State.OutputSurfaceIdentity,
+				State.Snapshot.Options,
 				State.ObjectsByAlias,
 				State.AliasesByObject);
 			Root->GetObjectField(TEXT("root"))->SetObjectField(TEXT("input"), State.Input->Describe(State.Snapshot));
@@ -906,6 +989,23 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		}
 	}
 
+	bool TryParsePieSnapshotScope(const FString& Name, EPieSnapshotScope& Scope)
+	{
+		if (Name == TEXT("player")) Scope = EPieSnapshotScope::Player;
+		else if (Name == TEXT("cameras")) Scope = EPieSnapshotScope::Cameras;
+		else if (Name == TEXT("references")) Scope = EPieSnapshotScope::References;
+		else if (Name == TEXT("world")) Scope = EPieSnapshotScope::World;
+		else return false;
+		return true;
+	}
+
+	const TCHAR* PieSnapshotScopeName(EPieSnapshotScope Scope)
+	{
+		return Scope == EPieSnapshotScope::Player ? TEXT("player") :
+			Scope == EPieSnapshotScope::Cameras ? TEXT("cameras") :
+			Scope == EPieSnapshotScope::References ? TEXT("references") : TEXT("world");
+	}
+
 	FUeAgentPieRuntimeDebugRegistry::FUeAgentPieRuntimeDebugRegistry() = default;
 	FUeAgentPieRuntimeDebugRegistry::~FUeAgentPieRuntimeDebugRegistry() = default;
 
@@ -913,7 +1013,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		int32 RequestedPieInstance,
 		int32 RequestedLocalPlayerIndex,
 		FUeAgentPieRuntimeDebugSnapshot& OutSnapshot,
-		UE::UAI::Contract::FDiagnostic& OutError)
+		UE::UAI::Contract::FDiagnostic& OutError, FPieSessionOptions Options)
 	{
 		FScopeLock Lock(&Mutex);
 		if (!IsInGameThread()) return Fail(OutError, GameThreadFailure());
@@ -968,6 +1068,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			TEXT("runtime-session:pie-debug:%d:%s"),
 			RequestedPieInstance,
 			*FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower));
+		Candidate->Snapshot.Options = Options;
 		Candidate->Snapshot.PieInstance = RequestedPieInstance;
 		Candidate->Snapshot.LocalPlayerIndex = RequestedLocalPlayerIndex;
 		Candidate->Snapshot.PauseEpoch = 1;
@@ -979,8 +1080,10 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		Candidate->OutputSurfaceIdentity = TEXT("pie-output-surface:")
 			+ ExactContext->ContextHandle.ToString();
 		Candidate->bWasPausedOnActivation = bWasPaused;
-		if (!PublishWorkspace(*Candidate, 1, OutError))
+		const bool bAudioReady = !Options.bAudio || PreparePieAudio(*World, OutError);
+		if (!bAudioReady || !PublishWorkspace(*Candidate, 1, OutError))
 		{
+			if (Options.bAudio && bAudioReady) ReleasePieAudioClock(*World);
 			const bool bRestoreSucceeded = EditorEngine->SetPIEWorldsPaused(bWasPaused);
 			if (!bRestoreSucceeded || World->IsPaused() != bWasPaused)
 			{
@@ -1420,20 +1523,20 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			{
 				UObject* ResolvedCamera = nullptr;
 				if (!ResolveAlias(*State, Request.CameraRef, ResolvedCamera, OutError)) return false;
-				ACameraActor* Camera = Cast<ACameraActor>(ResolvedCamera);
-				if (!IsValid(Camera) || Camera->GetWorld() != World
-					|| !IsValid(Camera->GetCameraComponent()))
+				ACameraActor* CameraActor = Cast<ACameraActor>(ResolvedCamera);
+				UCameraComponent* Camera = CameraActor ? CameraActor->GetCameraComponent() : Cast<UCameraComponent>(ResolvedCamera);
+				if (!IsValid(Camera) || !Camera->IsRegistered() || Camera->GetWorld() != World)
 				{
-					OutError = Native(TEXT("pie_runtime_scene_camera_identity_mismatch"), TEXT("The camera alias must resolve to a camera actor with a live component in the current PIE world."),
+					OutError = Native(TEXT("pie_runtime_scene_camera_identity_mismatch"), TEXT("The alias must resolve to a live camera actor or camera component in this PIE world."),
 						TEXT("pie_runtime"), TEXT("camera"),
 						Facts({ { TEXT("class"), MakeShared<FJsonValueString>(ResolvedCamera->GetClass()->GetName()) },
-							{ TEXT("world_matches"), MakeShared<FJsonValueBoolean>(IsValid(Camera) && Camera->GetWorld() == World) },
-							{ TEXT("camera_component_available"), MakeShared<FJsonValueBoolean>(IsValid(Camera) && IsValid(Camera->GetCameraComponent())) } }),
-						MakeShared<FJsonValueString>(TEXT("camera actor with a live component in the current PIE world")));
+							{ TEXT("world_matches"), MakeShared<FJsonValueBoolean>(ResolvedCamera->GetWorld() == World) },
+							{ TEXT("camera_component_available"), MakeShared<FJsonValueBoolean>(IsValid(Camera) && Camera->IsRegistered()) } }),
+						MakeShared<FJsonValueString>(TEXT("camera actor or registered camera component in this PIE world")));
 					OutError.TargetPath = Request.CameraRef;
 					return false;
 				}
-				Camera->GetCameraComponent()->GetCameraView(0.0f, View);
+				Camera->GetCameraView(0.0f, View);
 				SourceIdentity = MakePieCameraSourceIdentity(
 					EUeAgentPieCameraReadSource::SceneCamera, Request.CameraRef);
 			}
@@ -1564,12 +1667,13 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		if (!State.IsValid() || State->Snapshot.SessionRef != SessionRef)
 			return Fail(OutError, SessionFailure(State.Get(), SessionRef));
 		if (!IsExactWorld(*State)) return Fail(OutError, WorldFailure(*State));
-		const bool bPauseCommandSucceeded = GEditor->SetPIEWorldsPaused(true);
+		const bool bAlreadyPaused = State->Snapshot.World->IsPaused();
+		const bool bPauseCommandSucceeded = bAlreadyPaused || GEditor->SetPIEWorldsPaused(true);
 		if (!bPauseCommandSucceeded || !State->Snapshot.World->IsPaused())
 			return Fail(OutError, Native(TEXT("pie_runtime_pause_verification_failed"), TEXT("PIE could not enter the requested paused state."),
 				TEXT("pie_runtime"), TEXT("pause"), Facts({ { TEXT("command_succeeded"), MakeShared<FJsonValueBoolean>(bPauseCommandSucceeded) }, { TEXT("paused"), MakeShared<FJsonValueBoolean>(State->Snapshot.World->IsPaused()) } }),
 				Facts({ { TEXT("command_succeeded"), MakeShared<FJsonValueBoolean>(true) }, { TEXT("paused"), MakeShared<FJsonValueBoolean>(true) } })));
-		GEditor->PlaySessionPaused();
+		if (!bAlreadyPaused) GEditor->PlaySessionPaused();
 		OutPauseEpoch = ++State->Snapshot.PauseEpoch;
 		return true;
 	}
@@ -1578,7 +1682,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		const FString& SessionRef,
 		int64 ExpectedWorkspaceRevision,
 		int64& OutWorkspaceRevision,
-		UE::UAI::Contract::FDiagnostic& OutError)
+		UE::UAI::Contract::FDiagnostic& OutError, TOptional<EPieSnapshotScope> Scope)
 	{
 		FScopeLock Lock(&Mutex);
 		if (!IsInGameThread()) return Fail(OutError, GameThreadFailure());
@@ -1594,7 +1698,13 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			return Fail(OutError, Native(TEXT("pie_runtime_refresh_requires_verified_pause"), TEXT("The PIE world must be paused before refreshing its workspace."),
 				TEXT("pie_runtime"), TEXT("paused"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)));
 		const int64 NewRevision = ExpectedWorkspaceRevision + 1;
-		if (!PublishWorkspace(*State, NewRevision, OutError)) return false;
+		const auto PreviousScope = State->Snapshot.Options.Scope;
+		if (Scope.IsSet()) State->Snapshot.Options.Scope = Scope.GetValue();
+		if (!PublishWorkspace(*State, NewRevision, OutError))
+		{
+			State->Snapshot.Options.Scope = PreviousScope;
+			return false;
+		}
 		OutWorkspaceRevision = NewRevision;
 		return true;
 	}
@@ -1697,6 +1807,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			return Fail(OutError, SessionFailure(State.Get(), SessionRef));
 		if (IsExactWorld(*State))
 		{
+			if (State->Snapshot.Options.bAudio) ReleasePieAudioClock(*State->Snapshot.World.Get());
 			const bool bRestoreSucceeded = GEditor->SetPIEWorldsPaused(State->bWasPausedOnActivation);
 			if (!bRestoreSucceeded || State->Snapshot.World->IsPaused() != State->bWasPausedOnActivation)
 			{

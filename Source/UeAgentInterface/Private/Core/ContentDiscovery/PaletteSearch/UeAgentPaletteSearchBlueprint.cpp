@@ -463,9 +463,44 @@ namespace
 		TArray<UE::UAI::ContentDiscovery::FNameSelectionEntry> Names;
 		TArray<int32> ScopedToEntry;
 	};
+	// A concrete self member's object output admits fan-out. UE uses its class
+	// and direction for the menu, not the number of downstream consumers.
+	// No other mutable pin is assumed stable. Never dereference a saved pin:
+	// reconstruction can replace it even if its persistent ID survives.
+	struct FObjectMenuSource
+	{
+		TWeakObjectPtr<UK2Node_VariableGet> Node;
+		const UEdGraphPin* Address = nullptr;
+		FEdGraphPinType Type;
+
+		static FObjectMenuSource Inspect(const FSearchParams& Params)
+		{
+			if (Params.NodeGuid.IsEmpty() || Params.PinGuid.IsEmpty() || Params.GraphName.IsEmpty()) return {};
+			UBlueprint* Blueprint = LoadBlueprint(Params.AssetPath);
+			UEdGraph* Graph = Blueprint ? ResolveGraph(Blueprint, Params.GraphName) : nullptr;
+			auto* Read = Graph ? Cast<UK2Node_VariableGet>(FindNodeByGuid(Graph, Params.NodeGuid)) : nullptr;
+			if (!Read || Read->GetClass() != UK2Node_VariableGet::StaticClass() ||
+				!Read->IsNodePure() || !Read->VariableReference.IsSelfContext()) return {};
+			UEdGraphPin* Pin = Read->GetValuePin();
+			FGuid Id;
+			if (!Pin || !FGuid::Parse(Params.PinGuid, Id) || Id != Pin->PinId ||
+				(!Params.PinName.IsEmpty() && !PinNameMatches(Pin, Params.PinName)) ||
+				Pin->Direction != EGPD_Output || Pin->bOrphanedPin || Pin->bNotConnectable ||
+				Pin->ParentPin || !Pin->SubPins.IsEmpty() || Pin->PinType.IsContainer() ||
+				Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Object ||
+				!Cast<UClass>(Pin->PinType.PinSubCategoryObject.Get())) return {};
+			return { Read, Pin, Pin->PinType };
+		}
+		bool SameOutput(const FObjectMenuSource& Other) const
+		{
+			return Address == Other.Address && Node == Other.Node && (!Address || Type == Other.Type);
+		}
+	};
+
 	struct FBatchCatalog
 	{
 		FSearchParams Params;
+		FObjectMenuSource ObjectOutput;
 		// Empty means the actual full catalog. Never answer a broad search
 		// using the reduced static-library palette.
 		FString NarrowName;
@@ -1648,10 +1683,11 @@ namespace
 		TSharedPtr<FBatchCatalog>& OutCatalog, FDiagnostic& OutError)
 	{
 		// Text only ranks/projects candidates. It does not change the UE menu.
-		// A read-only query may share one exact pin context. During mutations
-		// links can change its type, so a pin lookup must rebuild in that case.
-		const bool Cacheable = ActiveBatch && !Params.AssetPath.IsEmpty()
-			&& (ActiveBatch->bReadOnlyMenu || (Params.NodeGuid.IsEmpty() && Params.PinGuid.IsEmpty() && Params.PinName.IsEmpty()));
+		const bool bBatch = ActiveBatch && !Params.AssetPath.IsEmpty();
+		const bool bMutablePin = bBatch && !ActiveBatch->bReadOnlyMenu &&
+			(!Params.NodeGuid.IsEmpty() || !Params.PinGuid.IsEmpty() || !Params.PinName.IsEmpty());
+		const FObjectMenuSource Source = bMutablePin ? FObjectMenuSource::Inspect(Params) : FObjectMenuSource{};
+		const bool Cacheable = bBatch && (!bMutablePin || Source.Address);
 		if (Cacheable)
 		{
 			ActiveBatch->LastName = ExactName;
@@ -1662,7 +1698,8 @@ namespace
 				if ((Catalog->NarrowName.IsEmpty() || Catalog->NarrowName==ExactName) && P.AssetPath == Params.AssetPath && P.GraphName == Params.GraphName
 					&& P.CatalogType == Params.CatalogType && P.NodeGuid == Params.NodeGuid
 					&& P.PinGuid == Params.PinGuid && P.PinName == Params.PinName
-					&& P.bContextSensitive == Params.bContextSensitive)
+					&& P.bContextSensitive == Params.bContextSensitive
+					&& Catalog->ObjectOutput.SameOutput(Source))
 				{
 					OutCatalog = Catalog;
 					return true;
@@ -1673,7 +1710,24 @@ namespace
 		Catalog->Params = Params;
 		if (!CollectBlueprintActionEntries(Params, Catalog->Entries, Catalog->Warnings,
 			OutError, ExactName, Catalog->NarrowName, Catalog->bRequestedOnly)) return false;
-		if (Cacheable) ActiveBatch->Catalogs.Add(Catalog);
+		if (Cacheable)
+		{
+			if (Source.Address)
+			{
+				// Bound the number of full native menus held by a graph with
+				// many different targets. Leave background/read-only entries alone.
+				constexpr int32 MaxObjectMenus = 4;
+				int32 Count = 0;
+				for (int32 I = ActiveBatch->Catalogs.Num() - 1; I >= 0; --I)
+				{
+					const auto& Old = ActiveBatch->Catalogs[I]->ObjectOutput;
+					if (Old.Address && (Old.Node == Source.Node || ++Count >= MaxObjectMenus))
+						ActiveBatch->Catalogs.RemoveAt(I);
+				}
+				Catalog->ObjectOutput = Source;
+			}
+			ActiveBatch->Catalogs.Add(Catalog);
+		}
 		OutCatalog = MoveTemp(Catalog);
 		return true;
 	}

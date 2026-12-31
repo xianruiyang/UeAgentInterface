@@ -581,14 +581,68 @@ namespace
         return BytesToHex(Bytes,UE_ARRAY_COUNT(Bytes));
     }
 
-    FSharedGeometry CaptureMesh(FShape& Shape, int64& CapturedVertices, const TArray<FBox>* RegionBoxes=nullptr, bool bIncludeHidden=false)
+    // A regional query accepts a pair only when both world triangle AABBs
+    // intersect the query box. Preserve entire faces, including triangles that
+    // cross the box with all three vertices outside. The subset belongs to
+    // this placement and snapshot only, never to the asset cache.
+    bool CopyRegionFaces(const FMeshDescription& Source,FGeometry& Geometry,FShape& Shape,const FBox& Domain,
+        TFunctionRef<bool(int64,int64)> Reserve)
+    {
+        const auto Positions=FStaticMeshConstAttributes(Source).GetVertexPositions();
+        const FMatrix44d ToWorld=Shape.RegionToWorld();
+        for (const FVertexID V:Source.Vertices().GetElementIDs())
+        {
+            const FVector P(Positions[V]);
+            if (P.ContainsNaN()) {Shape.Unsupported=TEXT("non_finite_vertex");return false;}
+            Geometry.CapturedLocalBounds+=P;
+        }
+        TArray<FTriangleID> Faces;
+        TMap<FVertexID,int32> Remap;
+        for (const FTriangleID T:Source.Triangles().GetElementIDs())
+        {
+            const auto V=Source.GetTriangleVertices(T);
+            FBox World(ForceInit);
+            for (int32 I=0;I<3;++I) World+=FVector(ToWorld.TransformPosition(FVector(Positions[V[I]])));
+            if (!Domain.Intersect(World)) continue;
+            Faces.Add(T);
+            for (int32 I=0;I<3;++I) Remap.FindOrAdd(V[I],INDEX_NONE);
+            if (Remap.Num()>MaxCapturedVertices || int64(Faces.Num())*192>MaxGeometryBytes)
+            {
+                Shape.Unsupported=TEXT("geometry_memory_budget_exceeded");
+                return false;
+            }
+        }
+        if (Faces.IsEmpty())
+        {
+            if (Source.Triangles().Num()==0) {Shape.Unsupported=TEXT("empty_or_unavailable_geometry");return false;}
+            Shape.bEmptyRegion=true;
+            return true;
+        }
+        if (!Reserve(Remap.Num(),Faces.Num())) return false;
+        auto& Mesh=Geometry.Mesh;
+        Mesh.Vertices.Reserve(Remap.Num());
+        Mesh.Triangles.Reserve(Faces.Num());
+        Mesh.SourceFaces.Reserve(Faces.Num());
+        for (auto& Entry:Remap) Entry.Value=Mesh.Vertices.Add(FVector(Positions[Entry.Key]));
+        for (const FTriangleID T:Faces)
+        {
+            const auto V=Source.GetTriangleVertices(T);
+            Mesh.Triangles.Add({Remap[V[0]],Remap[V[1]],Remap[V[2]]});
+            Mesh.SourceFaces.Emplace(T.GetValue(),Source.GetTrianglePolygonGroup(T).GetValue());
+        }
+        return true;
+    }
+
+    FSharedGeometry CaptureMesh(FShape& Shape, int64& CapturedVertices, const TArray<FBox>* RegionBoxes=nullptr,
+        bool bIncludeHidden=false, const FBox* StaticDomain=nullptr)
     {
         check(IsInGameThread());
         if (!Shape.bGeometry || (!bIncludeHidden && !Shape.bVisible) || !Shape.Unsupported.IsEmpty()) return nullptr;
         auto& C = Cache();
         const FString Key = Shape.MeshPath.IsEmpty() ? Shape.Id + FString::Printf(TEXT("|%llu"), Shape.ObjectVersion)
             : Shape.MeshPath + FString::Printf(TEXT("|%llu"), C.Version(Shape.StaticMesh.Get())) + Shape.SplineKey;
-        if (FSharedGeometry* Existing = C.Geometry.Find(Key)) return *Existing;
+        if (!StaticDomain)
+            if (FSharedGeometry* Existing = C.Geometry.Find(Key)) return *Existing;
         FSharedGeometry G = MakeShared<FGeometry, ESPMode::ThreadSafe>();
         G->Mesh.Revision=++C.Serial;
         auto ReserveGeometry=[&](int64 Vertices,int64 Triangles)
@@ -609,8 +663,16 @@ namespace
         {
             const FMeshDescription* Description = Static->GetMeshDescription(0);
             if (!Description) { Shape.Unsupported = TEXT("source_lod0_unavailable"); return nullptr; }
-            if (!ReserveGeometry(Description->Vertices().Num(),Description->Triangles().Num())) return nullptr;
-            CopySourceTriangles(*Description,*G);
+            if (StaticDomain)
+            {
+                if (!CopyRegionFaces(*Description,*G,Shape,*StaticDomain,ReserveGeometry)) return nullptr;
+                if (Shape.bEmptyRegion) return G;
+            }
+            else
+            {
+                if (!ReserveGeometry(Description->Vertices().Num(),Description->Triangles().Num())) return nullptr;
+                CopySourceTriangles(*Description,*G);
+            }
             if (Shape.bSplineMesh)
             {
                 const auto* Spline = Cast<USplineMeshComponent>(Shape.Component.Get());
@@ -642,6 +704,7 @@ namespace
         }
         if (G->Mesh.Vertices.IsEmpty()) { Shape.Unsupported = TEXT("empty_or_unavailable_geometry"); return nullptr; }
         CapturedVertices += G->Mesh.Vertices.Num();
+        if (StaticDomain) return G;
         if (C.Geometry.Num() >= MaxGeometryCache) C.Geometry.Empty();
         if (!Shape.MeshPath.IsEmpty()) C.Geometry.Add(Key, G);
         return G;
@@ -958,7 +1021,8 @@ namespace
         }
     }
 
-    bool CaptureRegionSources(FRecord& R,const FCache::FWorldIndex& Index,bool bBindNative,Contract::FDiagnostic& Error)
+    bool CaptureRegionSources(FRecord& R,const FCache::FWorldIndex& Index,bool bBindNative,Contract::FDiagnostic& Error,
+        const FMeshDescription* Proposed=nullptr)
     {
         const bool Draft=!R.WorkspaceRoot.IsEmpty();
         if (!Draft && !R.bReplacement) R.Changed=0;
@@ -1045,10 +1109,44 @@ namespace
         }
         int64 Vertices=0;
         const double Started=FPlatformTime::Seconds();
+        // Reserve the proposed source once for all of its instances, before
+        // neighbours compete for the snapshot. Keep unused replacements free.
+        int64 ExpectedVertices=0,ExpectedBytes=0;
+        if (Proposed)
+        {
+            const auto* Anchor=R.Shapes.FindByPredicate([](const FShape& S)
+                {return S.ReplacementRegion!=INDEX_NONE && S.bHasRegionPartner;});
+            if (Anchor)
+            {
+                ExpectedVertices=Proposed->Vertices().Num();
+                ExpectedBytes=ExpectedVertices*32+int64(Proposed->Triangles().Num())*192;
+                if (!ReserveGeometryMemory(Anchor->Geometry,ExpectedBytes))
+                    return Fail(Error,TEXT("candidate_geometry_memory_budget"),TEXT("Unable to reserve the incoming LOD0 snapshot."));
+            }
+        }
+        // Do not multiply the cost of shared instances. Only switch to
+        // placement-local capture if the requested whole meshes cannot fit.
+        TMap<UStaticMesh*,int32> Uses;
+        for (const auto& S:R.Shapes)
+            if (S.bHasRegionPartner && !S.Geometry && S.Unsupported.IsEmpty() && !S.bSplineMesh && S.StaticMesh.IsValid())
+                ++Uses.FindOrAdd(S.StaticMesh.Get());
+        for (const auto& Use:Uses)
+        {
+            if (const auto* D=Use.Key->GetMeshDescription(0))
+            {
+                ExpectedVertices+=D->Vertices().Num();
+                ExpectedBytes+=int64(D->Vertices().Num())*32+int64(D->Triangles().Num())*192;
+            }
+        }
+        const bool Narrow=ExpectedBytes>MaxGeometryBytes || ExpectedVertices>MaxCapturedVertices;
         for (auto& S:R.Shapes)
         {
             if (!S.bHasRegionPartner || S.Geometry) continue;
-            S.Geometry=CaptureMesh(S,Vertices,&R.Regions);
+            FBox Domain(ForceInit);
+            if (Narrow && !S.bSplineMesh && S.StaticMesh.IsValid() && Uses.FindRef(S.StaticMesh.Get())==1)
+                for (const auto& Box:R.Regions)
+                    if (Box.Intersect(S.Bounds)) Domain+=Box.ExpandBy(Gap);
+            S.Geometry=CaptureMesh(S,Vertices,&R.Regions,false,Domain.IsValid ? &Domain : nullptr);
             if (bBindNative && S.Geometry && !S.ContentFingerprint.IsEmpty()) R.RegionMutableGeometry.Add(S.Id,S.ContentFingerprint);
         }
         R.RegionCaptureMs=(FPlatformTime::Seconds()-Started)*1000;
@@ -2038,11 +2136,9 @@ TSharedPtr<FJsonObject> InspectStaticMeshReplacement(UWorld& World, UStaticMesh&
     for (auto& S:Inventory)
         if (S.ReplacementRegion!=INDEX_NONE || Nearby.Contains(S.Id)) R.Shapes.Add(MoveTemp(S));
     Contract::FDiagnostic Error;
-    if (!CaptureRegionSources(R,*Index,false,Error)) return Incomplete(Error.Code);
+    if (!CaptureRegionSources(R,*Index,false,Error,&Candidate)) return Incomplete(Error.Code);
     if (R.Shapes.ContainsByPredicate([](const FShape& S){return S.ReplacementRegion!=INDEX_NONE && S.bHasRegionPartner;}))
     {
-        if (!ReserveGeometryMemory(NewGeometry,int64(Candidate.Vertices().Num())*32+int64(Candidate.Triangles().Num())*192))
-            return Incomplete(TEXT("candidate_geometry_memory_budget"));
         CopySourceTriangles(Candidate,*NewGeometry);
         // The BVH is a pure function of positions, indices and source-face IDs.
         // Hash the actual detached data so same-name or unchanged-bounds edits cannot hit it.

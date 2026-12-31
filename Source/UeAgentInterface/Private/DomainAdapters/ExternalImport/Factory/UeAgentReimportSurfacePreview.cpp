@@ -6,11 +6,9 @@
 #include "Engine/StaticMesh.h"
 #include "Factories/FbxStaticMeshImportData.h"
 #include "InterchangeAssetImportData.h"
-#include "InterchangeCommonPipelineDataFactoryNode.h"
 #include "InterchangeGenericAssetsPipeline.h"
 #include "InterchangeManager.h"
 #include "InterchangeMeshNode.h"
-#include "InterchangeSceneNode.h"
 #include "InterchangeSourceData.h"
 #include "InterchangeStaticMeshFactoryNode.h"
 #include "InterchangeStaticMeshLodDataNode.h"
@@ -116,36 +114,20 @@ namespace UE::UAI::DomainAdapters::ExternalImport::Factory
 		Factory->GetLodDataUniqueIds(Lods);
 		const auto* Lod=Lods.IsEmpty()?nullptr:Cast<UInterchangeStaticMeshLodDataNode>(Graph->GetNode(Lods[0]));
 		if (!Lod) return Unavailable(TEXT("candidate_source_lod0_unavailable"));
-		TArray<FString> Parts;
-		Lod->GetMeshUids(Parts);
-		bool Bake=false, Pivot=false;
-		FTransform Offset;
-		if (auto* Common=UInterchangeCommonPipelineDataFactoryNode::GetUniqueInstance(Graph))
-		{
-			Common->GetCustomGlobalOffsetTransform(Offset);
-			Common->GetBakeMeshes(Bake);
-			if (!Bake) Common->GetBakePivotMeshes(Pivot);
-		}
+		// The native factory consumes a mesh UID + transform for each LOD instance.
+		// GetMeshUids loses the transform, including any baked source unit conversion.
+		TArray<FInterchangeLODMeshData> Parts;
+		Lod->GetLODMeshDataArray(Parts);
 		FMeshDescription Combined;
 		bool KeepSectionsSeparate=false;
 		Factory->GetCustomKeepSectionsSeparate(KeepSectionsSeparate);
 		TSet<FString> Seen;
 		FAttributeStorage Attributes;
 		UInterchangeMeshFactoryNode::CopyPayloadKeyStorageAttributes(Factory,Attributes);
-		for (const FString& Id:Parts)
+		for (const FInterchangeLODMeshData& Part:Parts)
 		{
-			const UInterchangeBaseNode* Node=Graph->GetNode(Id);
-			const auto* Mesh=Cast<UInterchangeMeshNode>(Node);
-			FTransform Transform=Bake?Offset:FTransform::Identity;
-			if (const auto* Scene=Cast<UInterchangeSceneNode>(Node))
-			{
-				FString Dependency;
-				Scene->GetCustomAssetInstanceUid(Dependency);
-				Mesh=Cast<UInterchangeMeshNode>(Graph->GetNode(Dependency));
-				if (Bake && !Scene->GetCustomGlobalTransform(Graph,Offset,Transform))
-					return Unavailable(TEXT("candidate_scene_node_transform_unresolved"));
-				UE::Interchange::Private::MeshHelper::AddSceneNodeGeometricAndPivotToGlobalTransform(Transform,Scene,Bake,Pivot);
-			}
+			const auto* Mesh=Cast<UInterchangeMeshNode>(Graph->GetNode(Part.MeshUid));
+			const FTransform& Transform=Part.Transform;
 			if (!Mesh || !Mesh->GetPayLoadKey().IsSet()) return Unavailable(TEXT("candidate_mesh_payload_key_missing"));
 			const auto Key=Mesh->GetPayLoadKey().GetValue();
 			const FString Instance=Key.UniqueId+FInterchangeMeshPayLoadKey::GetTransformString(Transform);

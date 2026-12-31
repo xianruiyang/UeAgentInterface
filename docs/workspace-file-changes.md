@@ -2,7 +2,7 @@
 
 当前实现是Source平台层的连续会话文件候选owner，**已接入当前开发树HJSON目录Source**。本层用真实Windows通知找可能变化的路径；本层不读正文、不算SHA、不运行Myers，也不判断是否作者手改或是否删除UE资产。后续Source按选中文档读取真实版本、运行原Myers/parser/typed；不能把独立候选层的毫秒计时当成HJSON端到端耗时。
 
-实现：[UeAgentWorkspaceChangeObserver.h](/D:/program/UE/GptProjectTest/Plugins/UeAgentInterface/Source/UeAgentInterface/Private/Core/HjsonWorkspace/UeAgentWorkspaceChangeObserver.h:12)、[同名cpp](/D:/program/UE/GptProjectTest/Plugins/UeAgentInterface/Source/UeAgentInterface/Private/Core/HjsonWorkspace/UeAgentWorkspaceChangeObserver.cpp:60)。同一cpp由原生standalone consumer直接编译，不是Python/watchdog原型或测试替身。
+实现见 [UeAgentWorkspaceChangeObserver.h](../Source/UeAgentInterface/Private/Core/HjsonWorkspace/UeAgentWorkspaceChangeObserver.h) 和 [UeAgentWorkspaceChangeObserver.cpp](../Source/UeAgentInterface/Private/Core/HjsonWorkspace/UeAgentWorkspaceChangeObserver.cpp)。独立原生验证程序直接编译同一份 C++ 实现。
 
 ## 1. 开始与真正做的工作
 
@@ -69,7 +69,7 @@ Watch.Close();
 
 复杂度以真正收到的记录E、未确认候选C、rename R计：收集合并约O(E log C)；Snapshot复制O(C+R)并做常数个root属性操作；ack遍历本会话待确认集合。不是每次O(所有workspace文件)，也不承诺O(1)或任意写入率永不溢出。
 
-官方依据：[ExW及溢出/卷支持](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesexw)、[通知字段及64位ID/短长名](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-file_notify_extended_information)。独立实测与局限见[验证报告](/D:/program/UE/GptProjectTest/plan/subplans/uai/hjson-windows-file-candidates-validation.md)。
+官方依据：[ExW及溢出/卷支持](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-readdirectorychangesexw)、[通知字段及64位ID/短长名](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-file_notify_extended_information)。
 
 ## 5. 当前开发树Source如何消费
 
@@ -80,4 +80,4 @@ Watch.Close();
 5. 读取通知截点与实际提交/目的through独立。原source截点之后的作者候选合入原publication pending文档集合，不由旧ack退休；它不被造成本次actual。最后source/R/W字节及namespace保护仍停止真实并发冲突。
 6. 同代组织/原raw/row span/安全边界缺失时，当前开发树在该接缝报具体错误，保作者bytes和原请求；已commit则保applied/pending与合法custody。不会自动整目录hash、整bucket解析、完整Model/World或重放native。
 
-NTFS连续会话是当前接入范围；独立层的rename/目录事件能力不等于HJSON资产语义已逐一验证。当前已跑Medium字段/参数组件增删及系统回写，具体版本、耗时和仍N级职责以[当前算法说明](/D:/program/UE/GptProjectTest/plan/subplans/uai/hjson-current-algorithm-flow.md)及任务收据为准；USN/跨重启、全部领域与所有错误分支不作已验证声明。
+当前实现跟踪同一次 NTFS 会话中的改动。目录事件能定位待检查文件，HJSON 字段语义由各领域校验。已覆盖 Medium 字段、参数组件的增删与系统回写。USN、跨重启恢复和所有领域的错误分支未逐一验证。

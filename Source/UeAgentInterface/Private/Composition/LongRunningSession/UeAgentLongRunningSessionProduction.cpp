@@ -3551,7 +3551,10 @@ namespace UE::UAI::Composition::LongRunningSession
 									{
 										return true;
 									}
+									Contract::FDiagnostic SurfaceError;
+									Self->PieLaunchPolicy.ReleaseSurface(SurfaceError);
 									FScopeLock Lock(&Self->Mutex);
+									if (!SurfaceError.IsEmpty()) Self->StateDiagnostic.Append(SurfaceError);
 									Self->StopPollTicker.Reset();
 									Self->State = Self->StateDiagnostic.IsEmpty() ? EEditorNativeState::ExitedSuccess : EEditorNativeState::ExitedFailure;
 									return false;
@@ -5018,6 +5021,7 @@ namespace UE::UAI::Composition::LongRunningSession
 			return TEXT(
 				"{\"additionalProperties\":false,\"properties\":{"
 				"\"local_player_index\":{\"const\":0,\"type\":\"integer\"},"
+				"\"audio\":{\"type\":\"boolean\",\"default\":false},\"snapshot\":{\"enum\":[\"player\",\"cameras\",\"references\",\"world\"],\"default\":\"world\"},"
 				"\"viewport_width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2147483647,\"default\":1280,"
 				"\"description\":\"PIE viewport width in physical pixels; session-local, independent of desktop DPI and saved Play window preferences.\"},"
 				"\"viewport_height\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2147483647,\"default\":720,"
@@ -5147,7 +5151,7 @@ namespace UE::UAI::Composition::LongRunningSession
 				{EUeAgentExecutionWorldType::Pie},
 				RuntimePreviewPieSubjectSchema(),
 				PieDebugParameterSchema(),
-				TEXT("Use family_id runtime_preview, one exact runtime-subject:pie:<instance>, this policy_id and optional local_player_index 0. Optional viewport_width/viewport_height are positive physical pixel dimensions, defaulting to 1280/720. They affect only this session, not saved Play window preferences. The operation becomes active only after exact single-PIE/single-player resolution, a verified pause and initial current-workspace publication."),
+				TEXT("Use family_id runtime_preview, one exact runtime-subject:pie:<instance>, this policy_id and optional local_player_index 0. Use snapshot player for play, cameras for observing existing views, references for property discovery or world for the full export (default). Set audio true at launch for isolated offline PIE audio. Optional viewport_width/viewport_height are positive physical pixel dimensions, defaulting to 1280/720. They affect only this session, not saved Play window preferences. The operation becomes active only after exact single-PIE/single-player resolution, a verified pause and initial current-workspace publication."),
 				TEXT("Resume until phase active, then use the SDK-owned RuntimeSessionHandle to execute bounded scenarios. Session identity and pause/workspace fences remain machine-side; cancel this editor session only after scenarios are terminal and released."),
 				TEXT("client.editor.session(family_id='runtime_preview', subject_ref='runtime-subject:pie:0', policy_id='policy:runtime-session:pie-debug/v2', parameters={'local_player_index': 0})")),
 			EditorPolicy(

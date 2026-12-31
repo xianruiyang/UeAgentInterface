@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "DomainAdapters/PieRuntimeDebug/UeAgentPieRuntimeScenarioProduction.h"
+#include "DomainAdapters/PieRuntimeDebug/UeAgentPieGameAudio.h"
 #include "Utilities/AuthoringCore/UeAgentAuthoringDiagnostics.h"
 
 #include "Core/EditorCapture/UeAgentAsyncCapture.h"
@@ -12,6 +13,8 @@
 #include "DomainAdapters/PieRuntimeDebug/UeAgentPieRuntimeScenarioCore.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageArtifactService.h"
 #include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureImageProcessing.h"
+#include "DomainAdapters/CaptureMediaLongJob/UeAgentCaptureFrameStream.h"
+#include "GameFramework/WorldSettings.h"
 #include "Core/ArtifactPublisher/UeAgentFileArtifactPublisher.h"
 #include "Core/StateSemantic/UeAgentCanonicalValueJson.h"
 #include "Dom/JsonValue.h"
@@ -422,10 +425,12 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			if (Item.Key != TEXT("type") && Item.Key != TEXT("at_seconds")
 				&& Item.Key != TEXT("source") && Item.Key != TEXT("format")
 				&& Item.Key != TEXT("camera") && Item.Key != TEXT("view_transform")
+				&& Item.Key != TEXT("audio") && Item.Key != TEXT("overview")
+				&& Item.Key != TEXT("delivery") && Item.Key != TEXT("paced")
 				&& Item.Key != TEXT("fov_degrees") && Item.Key != TEXT("name") && Item.Key != TEXT("interval"))
 				return Reject(TEXT("pie_runtime_scenario_step_field_forbidden"), TEXT("/") + PointerToken(Item.Key),
 					TEXT("This field is not supported by a capture operation."), &Item.Value,
-					TEXT("type, at_seconds, source, format, camera, view_transform, fov_degrees, name, or interval"));
+					TEXT("type, at_seconds, source, format, camera, view_transform, fov_degrees, name, interval, audio, overview, delivery, or paced"));
 		}
 		const FUeAgentCanonicalValueRef* Type = Find(TEXT("type"));
 		const FUeAgentCanonicalValueRef* AtSeconds = Find(TEXT("at_seconds"));
@@ -436,6 +441,28 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			|| ((*Type)->GetText() != TEXT("capture") && (*Type)->GetText() != TEXT("capture_start")))
 			return Reject(TEXT("pie_runtime_scenario_capture_invalid"), TEXT("/type"), TEXT("The capture operation type is unsupported."),
 				Type, TEXT("capture or capture_start"));
+		if (const auto* Value = Find(TEXT("delivery")))
+		{
+			if ((*Type)->GetText() != TEXT("capture_start") || (*Value)->GetKind() != EUeAgentValueKind::String
+				|| ((*Value)->GetText() != TEXT("observation") && (*Value)->GetText() != TEXT("movie")))
+				return Reject(TEXT("pie_runtime_scenario_capture_invalid"), TEXT("/delivery"),
+					TEXT("Unknown frame delivery on capture_start."), Value, TEXT("observation or movie"));
+			OutSpec.Delivery = (*Value)->GetText();
+			OutSpec.bPaced = true;
+			OutSpec.bOverview = false;
+		}
+		for (const FString& Field : {FString(TEXT("audio")), FString(TEXT("overview")), FString(TEXT("paced"))})
+		{
+			if (const auto* Flag = Find(Field))
+			{
+				if ((*Type)->GetText() != TEXT("capture_start") || (*Flag)->GetKind() != EUeAgentValueKind::Boolean)
+					return Reject(TEXT("pie_runtime_scenario_capture_invalid"), TEXT("/") + Field,
+						TEXT("Recording options require a boolean on capture_start."), Flag, TEXT("boolean on capture_start"));
+				if (Field == TEXT("audio")) OutSpec.Audio = (*Flag)->GetBoolean();
+				else if (Field == TEXT("paced")) OutSpec.bPaced = (*Flag)->GetBoolean();
+				else OutSpec.bOverview = (*Flag)->GetBoolean();
+			}
+		}
 		if ((AtSeconds && (((*AtSeconds)->GetKind() != EUeAgentValueKind::Integer
 				&& (*AtSeconds)->GetKind() != EUeAgentValueKind::Decimal)
 				|| !LexTryParseString(ParsedAtSeconds, *(*AtSeconds)->GetLexeme())))
@@ -615,6 +642,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			int32 AfterWait = INDEX_NONE;
 			double WaitSeconds = 0.0;
 			FString WaitOp;
+			FString FeedbackCollection;
 			TSharedPtr<FJsonValue> WaitTarget;
 			FKey Key;
 			EInputEvent InputEvent = IE_Pressed;
@@ -685,6 +713,14 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		{
 			TSharedPtr<EditorCapture::FCaptureSurface> Surface;
 			TSharedPtr<FJsonObject> ClosedResult;
+			TUniquePtr<FPieAudioTrack> Audio;
+			TUniquePtr<CaptureMediaLongJob::FCaptureFrameStream> Stream;
+			TSharedPtr<FJsonObject> FinalFrame;
+			int32 ReadLimit = 5;
+			int32 ProcessLimit = 6;
+			int32 PeakReadbacks = 0;
+			int32 PeakProcessing = 0;
+			int32 PacedTicks = 0;
 			FString CloseReason;
 			double ClosedSeconds = 0.0;
 			int32 CloseOperation = INDEX_NONE;
@@ -702,6 +738,61 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			TArray<int32> PreviewSampleIndices;
 			FIntPoint PreviewSize = FIntPoint::ZeroValue;
 			UE::UAI::Contract::FDiagnostic PreviewError;
+
+			// Advance in exposure order. A worker may publish N+1 before N.
+			// Never stall the game thread on a readback, or treat an old view
+			// from before the requested interval as a new decision.
+			int32 FeedbackCursor = 1;
+			double MotionAverage = 0.0;
+			double LastMotionAt = -1.0;
+			FString Feedback;
+			double FeedbackAt = -1.0;
+
+			void Observe(double From, double Now)
+			{
+				Feedback.Reset();
+				FeedbackAt = -1.0;
+				if (Audio)
+				{
+					const double Heard = Audio->LatestOnset();
+					const double Time = StartedAt + Heard;
+					if (Heard >= 0 && Time >= From && Time <= Now)
+					{
+						Feedback = TEXT("audio");
+						FeedbackAt = Time;
+					}
+				}
+				while (Stream && FeedbackCursor < Frames.Num())
+				{
+					const auto& A = Frames[FeedbackCursor - 1]->AsObject();
+					const auto& B = Frames[FeedbackCursor]->AsObject();
+					double Delta = 0.0;
+					if (!Stream->Change(*A, *B, Delta)) break;
+					++FeedbackCursor;
+					const double At = B->GetNumberField(TEXT("game_seconds"));
+					const double Span = At - A->GetNumberField(TEXT("game_seconds"));
+					if (Span <= 0.0 || Span > 1.6 * CaptureStep.CaptureInterval)
+					{
+						LastMotionAt = -1.0;
+						MotionAverage = 0;
+						continue;
+					}
+					// An abrupt departure from the recent motion level, or motion
+					// actually settling. No assumption about camera, genre or UI.
+					const bool bBurst = Delta > 0.17 || (Delta > 0.065 && Delta > 2.6 * MotionAverage + 0.02
+						&& (At - StartedAt > 0.22 || Delta > 0.12));
+					if (Delta >= 0.018) LastMotionAt = At;
+					const bool bSettled = Delta < 0.006 && LastMotionAt >= From && At - LastMotionAt >= 0.42;
+					if (bSettled) LastMotionAt = -1;
+					if (At >= From && (bBurst || bSettled) && (FeedbackAt < 0 || At < FeedbackAt))
+					{
+						FeedbackAt = At;
+						Feedback = bSettled ? TEXT("settled") : TEXT("visual");
+					}
+					MotionAverage = FeedbackCursor == 2 ? Delta :
+						Delta + (MotionAverage - Delta) * FMath::Exp(-Span / 0.32);
+				}
+			}
 		};
 
 		struct FPendingCapture
@@ -710,6 +801,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			TSharedPtr<EditorCapture::FCaptureSurface> Surface;
 			TSharedPtr<EditorCapture::FAsyncCaptureFrame, ESPMode::ThreadSafe> Readback;
 			TFuture<CaptureMediaLongJob::FPublishedCaptureImage> Publication;
+			TFuture<CaptureMediaLongJob::FEncodedExposure> Encoding;
 			TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
 			FString SourceIdentity;
 			FString SurfaceKey;
@@ -731,6 +823,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			TArray<FObservationField> ObservationFields;
 			TArray<TSharedPtr<FJsonValue>> WatchRefs;
 			TArray<TSharedPtr<FJsonValue>> ForgetRefs;
+			TOptional<EPieSnapshotScope> Scope;
 		};
 
 		// Only ready events enter this min heap. Implicit cursor steps become ready
@@ -743,6 +836,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			bool bFinishWait = false;
 			double Deadline = 0.0;
 			TSharedPtr<FJsonValue> InitialValue = nullptr;
+			double SentFraction = 0.0;
 
 			bool operator<(const FScheduledStep& Other) const
 			{
@@ -871,6 +965,13 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			{
 				return Fail(OutError, CanonicalInput(Code, Reason, Pointer, Value, Expected));
 			};
+			if (const auto* Value = FindField(Params, TEXT("snapshot")))
+			{
+				EPieSnapshotScope Scope;
+				if ((*Value)->GetKind() != EUeAgentValueKind::String || !TryParsePieSnapshotScope((*Value)->GetText(), Scope))
+					return Reject(TEXT("pie_snapshot_invalid"), TEXT("Unknown PIE snapshot scope."), TEXT("/parameters/snapshot"), Value, TEXT("player, cameras, references, or world"));
+				OutPlan.Scope = Scope;
+			}
 			for (const FString& Field : {FString(TEXT("watch_refs")), FString(TEXT("unwatch_refs"))})
 			{
 				if (const FUeAgentCanonicalValueRef* Value = FindField(Params, Field))
@@ -982,7 +1083,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					FString Unexpected;
 					if (!HasOnlyFields(
 							StepValue,
-						{TEXT("type"), TEXT("at_seconds"), TEXT("duration_ms"), TEXT("duration"), TEXT("until")},
+						{TEXT("type"), TEXT("at_seconds"), TEXT("duration_ms"), TEXT("duration"), TEXT("until"), TEXT("feedback")},
 							Unexpected))
 						return RejectUnexpected(Unexpected);
 					Step.Type = ETimelineStepType::Wait;
@@ -999,6 +1100,13 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						return RejectStep(TEXT("pie_runtime_scenario_wait_invalid"), TEXT("The wait duration must be a finite nonnegative number."),
 							TEXT("/") + FString(DurationField), FindField(StepValue, DurationField), TEXT("finite number >= 0"));
 					Step.WaitSeconds = bMilliseconds ? Duration / 1000.0 : Duration;
+					if (const auto* Feedback = FindField(StepValue, TEXT("feedback")))
+					{
+						if (!TryString(StepValue, TEXT("feedback"), Step.FeedbackCollection) || Step.FeedbackCollection.IsEmpty()
+							|| FindField(StepValue, TEXT("until")) || !(Step.WaitSeconds > 0.0))
+							return RejectStep(TEXT("pie_wait_feedback_invalid"), TEXT("Use a player observation name with a positive duration, without a property condition."),
+								TEXT("/feedback"), Feedback, TEXT("active player observation name"));
+					}
 					if (const auto* Condition = FindField(StepValue, TEXT("until")))
 					{
 						const auto* Ref = FindField(*Condition, TEXT("ref"));
@@ -1075,8 +1183,9 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				else if (Type == TEXT("input_pointer") || Type == TEXT("input_scroll") || Type == TEXT("input_text"))
 				{
 					FString Unexpected;
-					if (!HasOnlyFields(StepValue, {TEXT("type"), TEXT("at_seconds"), TEXT("position"), TEXT("delta"), TEXT("text")}, Unexpected))
+					if (!HasOnlyFields(StepValue, {TEXT("type"), TEXT("at_seconds"), TEXT("position"), TEXT("delta"), TEXT("text"), TEXT("duration_ms")}, Unexpected))
 						return RejectUnexpected(Unexpected);
+					if (Type != TEXT("input_pointer") && FindField(StepValue, TEXT("duration_ms"))) return RejectUnexpected(TEXT("duration_ms"));
 					if (Type == TEXT("input_text"))
 					{
 						Step.Type = ETimelineStepType::InputText;
@@ -1098,6 +1207,18 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 							Step.Index, TEXT(""), Facts({ { TEXT("position_present"), MakeShared<FJsonValueBoolean>(Position != nullptr) }, { TEXT("delta_present"), MakeShared<FJsonValueBoolean>(Delta != nullptr) } }),
 							MakeShared<FJsonValueString>(TEXT("exactly one coordinate field"))));
 						Step.bRelativePointer = Delta != nullptr;
+						if (const auto* Duration = FindField(StepValue, TEXT("duration_ms")))
+						{
+							double Milliseconds = 0.0;
+							if (!Delta || !TryNumber(StepValue, TEXT("duration_ms"), Milliseconds) || Milliseconds <= 0.0
+								|| !FMath::IsFinite(Step.AtGameSeconds + Milliseconds / 1000.0))
+								return RejectStep(TEXT("pie_pointer_duration_invalid"), TEXT("A timed pointer move needs delta and a positive duration in milliseconds."),
+									TEXT("/duration_ms"), Duration, TEXT("positive finite number with delta"));
+							Step.WaitSeconds = Milliseconds / 1000.0;
+							Cursor = Step.AtGameSeconds + Step.WaitSeconds;
+							CursorWait = Step.Index;
+							OutPlan.EndGameSeconds = FMath::Max(OutPlan.EndGameSeconds, Cursor);
+						}
 						const auto& Value = *(Position ? Position : Delta);
 						TSharedPtr<FJsonValue> Json;
 						UE::UAI::Contract::FDiagnostic Error;
@@ -1291,6 +1412,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				return A.AtGameSeconds < B.AtGameSeconds;
 			});
 			TSet<FString> OpenCollections;
+			TSet<FString> PlayerCollections;
 			for (const FTimelineStep& Step : OutPlan.Steps)
 			{
 				if (Step.Type == ETimelineStepType::CaptureStart)
@@ -1299,11 +1421,19 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						TEXT("A capture collection with this name is already open at this step."), Step.Index, TEXT("/name"),
 						MakeShared<FJsonValueString>(Step.CollectionName), MakeShared<FJsonValueString>(TEXT("name of a closed collection"))));
 					OpenCollections.Add(Step.CollectionName);
+					if (Step.CaptureSpec.Source == EUeAgentPieCaptureSource::OutputSurface && Step.CaptureSpec.Delivery == TEXT("observation"))
+						PlayerCollections.Add(Step.CollectionName);
 				}
 				else if (Step.Type == ETimelineStepType::CaptureStop && OpenCollections.Remove(Step.CollectionName) == 0)
 					return Fail(OutError, StepInput(TEXT("pie_runtime_capture_collection_not_open"),
 						TEXT("No capture collection with this name is open at this step."), Step.Index, TEXT("/name"),
 						MakeShared<FJsonValueString>(Step.CollectionName), MakeShared<FJsonValueString>(TEXT("name of an open collection"))));
+				else if (Step.Type == ETimelineStepType::CaptureStop)
+					PlayerCollections.Remove(Step.CollectionName);
+				else if (!Step.FeedbackCollection.IsEmpty() && !PlayerCollections.Contains(Step.FeedbackCollection))
+					return Fail(OutError, StepInput(TEXT("pie_wait_feedback_invalid"),
+						TEXT("Feedback requires an open player surface observation."), Step.Index, TEXT("/feedback"),
+						MakeShared<FJsonValueString>(Step.FeedbackCollection), MakeShared<FJsonValueString>(TEXT("player observation name"))));
 			}
 			TMap<FString, Contract::FSourceLocation> CoreInputSources;
 			const auto RegisterInput = [&CoreInputSources](const FString& Field)
@@ -1643,7 +1773,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					SessionIdentity,
 					PreviousWorkspaceRevision,
 					OutWorkspaceRevision,
-                    OutError);
+					OutError, Plan.Scope);
 			}
 
 			void SetTerminalNoSideEffects(
@@ -1681,7 +1811,10 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 
 			void StoreReceipt(const FUeAgentPieScenarioReceipt& Receipt)
 			{
-				CPUThrottleExemption.Reset();
+				// The SDK must still collect and release this flow. Cover the short
+				// handoff even when the editor idles at 3 Hz. No session is retained.
+				if (CPUThrottleExemption)
+					EditorRuntime::FScopedCPUThrottleExemption::BridgeTicks(MoveTemp(CPUThrottleExemption));
 				FScopeLock Lock(&Mutex);
 				Phase = EScenarioDispatchPhase::Terminal;
 				++SignalRevision;
@@ -1810,6 +1943,11 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					ObservedPauseEpoch = Snapshot.PauseEpoch;
 					ObservedWorkspaceRevision = Snapshot.WorkspaceRevision;
 				}
+				// A fresh observation or a change of inspection depth must not advance play.
+				bPausedObservation = !Plan.Steps.ContainsByPredicate([](const FTimelineStep& Step)
+				{
+					return Step.AtGameSeconds > 0.0 || (Step.Type != ETimelineStepType::Capture && Step.Type != ETimelineStepType::PropertyGet);
+				});
 				TArray<TSharedPtr<FJsonValue>> Refs = Plan.WatchRefs;
 				TMap<FString, FString> ReferenceSources;
 				ReferenceSources.Add(TEXT("/forget"), TEXT("/parameters/unwatch_refs"));
@@ -1818,6 +1956,14 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						FString::Printf(TEXT("/parameters/watch_refs/%d"), Index));
 				for (const FTimelineStep& Step : Plan.Steps)
 				{
+					if (Step.Type == ETimelineStepType::CaptureStart && Step.CaptureSpec.Audio.Get(false) && !Snapshot.Options.bAudio)
+					{
+						FailedOperation = Step.Index;
+						SetTerminalNoSideEffects(TEXT("failed"), Native(TEXT("pie_recording_audio_disabled"),
+							TEXT("Start this PIE session with audio=true to create its own offline mixer."),
+							TEXT("pie_scenario"), TEXT("session_audio"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)));
+						return;
+					}
 					const auto Ref = MakeShared<FJsonObject>();
 					if (Step.Type == ETimelineStepType::PropertyGet || Step.Type == ETimelineStepType::PropertyWrite || !Step.WaitOp.IsEmpty())
 					{
@@ -1866,7 +2012,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					CancelBeforeResume();
 					return;
 				}
-				CPUThrottleExemption = MakeUnique<EditorRuntime::FScopedCPUThrottleExemption>();
+				CPUThrottleExemption = MakeShared<EditorRuntime::FScopedCPUThrottleExemption>();
 				CPUThrottleStartFrame = GFrameCounter;
 				const TWeakPtr<FScenarioSharedState, ESPMode::ThreadSafe> WeakSelf = AsShared();
 				TickerHandle = FTSTicker::GetCoreTicker().AddTicker(
@@ -1900,7 +2046,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true)) : RegistryError);
 					return false;
 				}
-				if (!Resume(RegistryError))
+				if (!bPausedObservation && !Resume(RegistryError))
 				{
 					if (Snapshot.World->IsPaused())
 					{
@@ -2114,8 +2260,93 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				PendingOutcome = Outcome;
 			}
 
+			void QueueDepth(int32 CollectionIndex, int32& Reads, int32& Processing) const
+			{
+				Reads = Processing = 0;
+				for (const auto& Pending : PendingCaptures)
+				{
+					if (Pending.Collection != CollectionIndex) continue;
+					if (Pending.Readback) ++Reads;
+					else ++Processing;
+				}
+			}
+
+			TWeakObjectPtr<UWorld> PacedWorld;
+			TWeakObjectPtr<AWorldSettings> LimitedSettings;
+			FDelegateHandle PaceBegin, PaceEnd;
+			float PriorMaximum = 0, TemporaryMaximum = 0;
+
+			void RestoreStepLimit()
+			{
+				if (auto* Settings = LimitedSettings.Get())
+					if (Settings->MaxUndilatedFrameTime == TemporaryMaximum) Settings->MaxUndilatedFrameTime = PriorMaximum;
+				LimitedSettings.Reset();
+			}
+
+			void BeforeWorldTick(UWorld* World, ELevelTick, float DeltaSeconds)
+			{
+				if (PacedWorld.Get() != World) return;
+				RestoreStepLimit();
+				auto* Settings = World->GetWorldSettings();
+				if (!Settings || World->IsPaused()) return;
+				const float Scale = Settings->GetEffectiveTimeDilation();
+				if (Scale <= 0) return;
+				float Limit = Settings->MaxUndilatedFrameTime;
+				for (int32 Index = 0; Index < Collections.Num(); ++Index)
+				{
+					auto& Collection = Collections[Index];
+					if (!Collection.bOpen || !Collection.CaptureStep.CaptureSpec.bPaced) continue;
+					const double Interval = Collection.CaptureStep.CaptureInterval;
+					int32 Reads, Processing;
+					QueueDepth(Index, Reads, Processing);
+					const bool bBacklog = Reads >= Collection.ReadLimit || Processing >= Collection.ProcessLimit;
+					// Keep the ordinary world delta when possible. Under pressure let workers catch
+					// up before crossing another slot. Never override a tighter game-authored cap.
+					// Phase-lock to the next exposure. A fixed interval cap can land just
+					// before it and then advance almost another interval before capture.
+					const double Now = World->GetTimeSeconds() - StartGameSeconds;
+					const double UntilSample = Collection.NextAt - Now;
+					const double Remaining = UntilSample > 0.0 ? UntilSample : Interval;
+					const double UntilEnd = RuntimeEndGameSeconds - Now;
+					const double Deadline = UntilEnd > 0.0 ? FMath::Min(Remaining, UntilEnd) : Remaining;
+					// Cross a double-precision timestamp despite float conversion in the
+					// engine. Frame times below the native minimum remain engine-controlled.
+					const double RoundOff = FMath::Min(0.000002, Interval * 0.0001);
+					const double MaxGameDelta = bBacklog ? Deadline * 0.5 : Deadline + RoundOff;
+					const float Cap = FMath::Max(Settings->MinUndilatedFrameTime, float(MaxGameDelta / Scale));
+					if (DeltaSeconds > Cap) ++Collection.PacedTicks;
+					Limit = FMath::Min(Limit, Cap);
+				}
+				if (Limit < Settings->MaxUndilatedFrameTime && DeltaSeconds > Limit)
+				{
+					PriorMaximum = Settings->MaxUndilatedFrameTime;
+					TemporaryMaximum = Limit;
+					LimitedSettings = Settings;
+					Settings->MaxUndilatedFrameTime = Limit;
+				}
+			}
+
+			void AfterWorldTick(UWorld* World, ELevelTick, float)
+			{
+				if (PacedWorld.Get() == World) RestoreStepLimit();
+			}
+
+			void BeginCapturePacing(UWorld* World)
+			{
+				if (PaceBegin.IsValid()) return;
+				PacedWorld = World;
+				PaceBegin = FWorldDelegates::OnWorldTickStart.AddSP(AsShared(), &FScenarioSharedState::BeforeWorldTick);
+				PaceEnd = FWorldDelegates::OnWorldTickEnd.AddSP(AsShared(), &FScenarioSharedState::AfterWorldTick);
+			}
+
 			void ReleaseCaptureSurfaces()
 			{
+				RestoreStepLimit();
+				if (PaceBegin.IsValid()) FWorldDelegates::OnWorldTickStart.Remove(PaceBegin);
+				if (PaceEnd.IsValid()) FWorldDelegates::OnWorldTickEnd.Remove(PaceEnd);
+				PaceBegin.Reset();
+				PaceEnd.Reset();
+				PacedWorld.Reset();
 				bCaptureSurfacesReleased = true;
 				for (auto& Pool : IdleCaptureSurfaces)
 					for (auto& Surface : Pool.Value) Surface->Stop();
@@ -2131,9 +2362,12 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 
 			void PollCaptures()
 			{
+				for (auto& Collection : Collections)
+					if (Collection.Stream) Collection.Stream->Poll(OperationId, false, CaptureResources);
 				for (int32 Index = PendingCaptures.Num() - 1; Index >= 0; --Index)
 				{
 					auto& Pending = PendingCaptures[Index];
+					auto* Stream = Pending.Collection == INDEX_NONE ? nullptr : Collections[Pending.Collection].Stream.Get();
 					if (Pending.Readback)
 					{
 						Pending.Readback->Poll();
@@ -2146,11 +2380,22 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 							IdleCaptureSurfaces.FindOrAdd(Pending.SurfaceKey).Add(MoveTemp(Pending.Surface));
 						else Pending.Surface.Reset();
 						Pending.Item->SetNumberField(TEXT("readback_seconds"), FPlatformTime::Seconds() - Pending.Started);
-						if (Error.IsEmpty())
+						if (Error.IsEmpty() && Stream)
+							Pending.Encoding = Stream->Encode(MoveTemp(Pixels), Size,
+								Collections[Pending.Collection].FinalFrame == Pending.Item);
+						else if (Error.IsEmpty())
 							Pending.Publication = CaptureMediaLongJob::PublishCaptureImageAsync(ImageArtifactService,
 								OperationId, Pending.SourceIdentity, TEXT("pie-runtime-scenario:") + OperationId,
-								MoveTemp(Pixels), Size, Pending.Collection != INDEX_NONE);
+								MoveTemp(Pixels), Size, Pending.Collection != INDEX_NONE && Collections[Pending.Collection].CaptureStep.CaptureSpec.bOverview);
 						else Pending.Diagnostic = MoveTemp(Error);
+					}
+					if (Pending.Encoding.IsValid())
+					{
+						if (!Pending.Encoding.IsReady() || !Stream->CanAppend()) continue;
+						auto Encoded = Pending.Encoding.Get();
+						Pending.Item->SetNumberField(TEXT("processing_seconds"), Encoded.Seconds);
+						Pending.Diagnostic = MoveTemp(Encoded.Error);
+						if (Pending.Diagnostic.IsEmpty()) Stream->Append(OperationId, *Pending.Item, MoveTemp(Encoded));
 					}
 					if (Pending.Publication.IsValid() && !Pending.Publication.IsReady()) continue;
 					UE::UAI::Contract::FDiagnostic Error = Pending.Diagnostic;
@@ -2167,7 +2412,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						CaptureResources.TryChargeMany(Published.Charges, TEXT("capture_async_publication"), ChargeError);
 						Pending.Item->SetNumberField(TEXT("processing_seconds"), Published.ProcessingSeconds);
 						if (Error.IsEmpty()) Pending.Item->SetField(TEXT("artifact_ref"), Published.Artifact);
-						if (Pending.Collection != INDEX_NONE && Error.IsEmpty())
+						if (Pending.Collection != INDEX_NONE && Error.IsEmpty() && Collections[Pending.Collection].CaptureStep.CaptureSpec.bOverview)
 						{
 							auto& Collection = Collections[Pending.Collection];
 							if (Published.PreviewError.IsEmpty() && (Collection.PreviewFrames.IsEmpty()
@@ -2236,6 +2481,10 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					ReleaseSessionInputs(PendingReceipt.GetValue(), TEXT("pie_capture_cancel_input_release_failed"));
 				}
 				if (!PendingCaptures.IsEmpty()) return true;
+				bool bPublishing = false;
+				for (auto& Collection : Collections)
+					if (Collection.Stream && !Collection.Stream->Poll(OperationId, true, CaptureResources)) bPublishing = true;
+				if (bPublishing) return true;
 				for (auto& Collection : Collections)
 					if (Collection.ClosedResult) FinishCollection(Collection);
 				auto Receipt = PendingReceipt.GetValue();
@@ -2336,6 +2585,12 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					? Snapshot.World->GetTimeSeconds() - StartGameSeconds
 					: LastGameSeconds;
 				const int64 FramesElapsed = static_cast<int64>(GFrameCounter - StartFrame);
+				if (!bTerminal && Snapshot.Options.bAudio && Snapshot.World.IsValid()
+					&& !AdvancePieAudio(*Snapshot.World.Get(), GameElapsed - LastGameSeconds, StepError))
+				{
+					bTerminal = true;
+					Outcome = EUeAgentPieScenarioStepResult::Failed;
+				}
 				LastGameSeconds = GameElapsed;
 				if (!bTerminal
 					&& ((Plan.CoreRequest.WallTimeLimitSeconds > 0.0 && WallElapsed > Plan.CoreRequest.WallTimeLimitSeconds)
@@ -2385,11 +2640,52 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					const FTimelineStep& Step = Plan.Steps[Scheduled.PlanIndex];
 					if (Scheduled.bFinishWait)
 					{
-						if (!Step.WaitOp.IsEmpty())
+						if (Step.Type == ETimelineStepType::InputPointer)
+						{
+							// Feed the local input path once per game tick. Use cumulative fractions
+							// to avoid drift. Let the viewport consume the last sample before observing.
+							const double Fraction = GameElapsed >= Scheduled.Deadline ? 1.0 : FMath::Clamp(
+								1.0 - (Scheduled.Deadline - GameElapsed - Snapshot.World->GetDeltaSeconds()) / Step.WaitSeconds, Scheduled.SentFraction, 1.0);
+							const bool bSend = Fraction > Scheduled.SentFraction;
+							if (bSend && !SessionInput->MovePointer(Snapshot, Step.PointerValue * (Fraction - Scheduled.SentFraction), true, StepError))
+							{
+								FailedOperation = Step.Index;
+								StepError.OperationIndex = Step.Index;
+								bTerminal = true;
+								Outcome = EUeAgentPieScenarioStepResult::Failed;
+								break;
+							}
+							if (bSend || GameElapsed < Scheduled.Deadline)
+							{
+								Scheduled.SentFraction = Fraction;
+								Scheduled.AtSeconds = GameElapsed + 1.e-6;
+								ScheduledSteps.HeapPush(MoveTemp(Scheduled));
+								continue;
+							}
+						}
+						if (!Step.WaitOp.IsEmpty() || !Step.FeedbackCollection.IsEmpty())
 						{
 							bool bMatched = false;
 							TSharedPtr<FJsonValue> Actual;
-							if (!EvaluateWait(Step, Snapshot, Scheduled.InitialValue, Actual, bMatched))
+							if (!Step.FeedbackCollection.IsEmpty())
+							{
+								auto* Watched = Collections.FindByPredicate([&Step](const FCaptureCollection& C) {
+									return C.bOpen && C.CaptureStep.CollectionName == Step.FeedbackCollection;
+								});
+								if (Watched)
+								{
+									Watched->Observe(Scheduled.Deadline - Step.WaitSeconds, GameElapsed);
+									bMatched = !Watched->Feedback.IsEmpty();
+									if (!bMatched && GameElapsed >= Scheduled.Deadline) Watched->Feedback = TEXT("limit");
+									Actual = MakeShared<FJsonValueString>(Watched->Feedback);
+								}
+								else
+								{
+									Actual = MakeShared<FJsonValueString>(TEXT("closed"));
+									bMatched = false;
+								}
+							}
+							else if (!EvaluateWait(Step, Snapshot, Scheduled.InitialValue, Actual, bMatched))
 							{
 								FailedOperation = Step.Index;
 								bTerminal = true;
@@ -2451,16 +2747,16 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					Timing->SetNumberField(TEXT("game_ms"), GameElapsed * 1000.0);
 					TimingByOperation[Step.Index] = Timing;
 					OperationTimes.Add(MakeShared<FJsonValueObject>(Timing));
-					if (Step.Type == ETimelineStepType::Wait)
+					if (Step.Type == ETimelineStepType::Wait || (Step.Type == ETimelineStepType::InputPointer && Step.WaitSeconds > 0.0))
 					{
 						Timing->SetNumberField(TEXT("wait_ms"), Step.WaitSeconds * 1000.0);
 						const double Deadline = GameElapsed + Step.WaitSeconds;
 						RuntimeEndGameSeconds = FMath::Max(RuntimeEndGameSeconds, Deadline);
-						ScheduledSteps.HeapPush({Step.WaitOp.IsEmpty() ? Deadline : GameElapsed, Scheduled.PlanIndex, Step.Index, true, Deadline});
+						ScheduledSteps.HeapPush({Step.WaitOp.IsEmpty() && Step.FeedbackCollection.IsEmpty() && Step.Type == ETimelineStepType::Wait ? Deadline : GameElapsed, Scheduled.PlanIndex, Step.Index, true, Deadline});
 					}
 					else CompleteStep(Scheduled.PlanIndex, GameElapsed);
 				}
-				if (!bTerminal && !InjectActiveActionSamples(StepError))
+				if (!bTerminal && !bPausedObservation && !InjectActiveActionSamples(StepError))
 				{
 					if (StepError.IsEmpty()) StepError = Native(TEXT("pie_input_continuous_sample_failed"),
 						TEXT("Continuous input sampling failed without a diagnostic."), TEXT("pie_scenario"),
@@ -2525,17 +2821,17 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					Collection.NextSampleIndex += Missed;
 				}
 				const int32 CollectionIndex = static_cast<int32>(&Collection - Collections.GetData());
-				int32 InFlight = 0;
-				for (const auto& Pending : PendingCaptures)
-					if (Pending.Collection == CollectionIndex)
-						++InFlight;
-				// Each submission copies into its own readback before this surface's next draw.
-				// Either bounded slot may await readback or publication without serializing samples.
-				// Backpressure reports a gap instead of growing an unbounded full-resolution queue.
-				if (InFlight >= 2)
+				int32 Reads = 0, Processing = 0;
+				QueueDepth(CollectionIndex, Reads, Processing);
+				Collection.PeakProcessing = FMath::Max(Collection.PeakProcessing, Processing);
+				// Readbacks own a copy. An encoder or disk write must not occupy a GPU slot.
+				if (Reads >= Collection.ReadLimit || Processing >= Collection.ProcessLimit)
 				{
 					const auto Gap = MakeShared<FJsonObject>();
 					Gap->SetStringField(TEXT("reason"), TEXT("capture_in_flight"));
+					Gap->SetStringField(TEXT("stage"), Reads >= Collection.ReadLimit ? TEXT("readback") : TEXT("processing"));
+					Gap->SetNumberField(TEXT("readbacks"), Reads);
+					Gap->SetNumberField(TEXT("processing"), Processing);
 					Gap->SetNumberField(TEXT("first_sample_index"), Collection.NextSampleIndex);
 					Gap->SetNumberField(TEXT("count"), 1);
 					Gap->SetNumberField(TEXT("from_seconds"), Collection.StartedAt + Collection.NextSampleIndex * Interval);
@@ -2553,6 +2849,12 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					const auto Frame = Collection.Frames.Last()->AsObject();
 					Frame->SetNumberField(TEXT("sample_index"), Collection.NextSampleIndex);
 					Frame->SetNumberField(TEXT("scheduled_seconds"), Scheduled);
+					Collection.PeakReadbacks = FMath::Max(Collection.PeakReadbacks, Reads + 1);
+					// Budget each stage separately. Shrink the worker queue for very large surfaces.
+					const int64 Pixels = int64(Frame->GetIntegerField(TEXT("width"))) * Frame->GetIntegerField(TEXT("height"));
+					const int32 Capacity = int32((64LL << 20) / FMath::Max<int64>(1, Pixels * sizeof(FColor)));
+					Collection.ReadLimit = FMath::Clamp(Capacity, 1, 5);
+					Collection.ProcessLimit = FMath::Clamp(Capacity, 1, 6);
 				}
 				else
 				{
@@ -2575,6 +2877,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			void CloseCollection(FCaptureCollection& Collection, const FString& Reason, int32 OperationIndex)
 			{
 				Collection.bOpen = false;
+				if (Collection.Audio) Collection.Audio->Stop();
 				Collection.CloseReason = Reason;
 				Collection.CloseOperation = OperationIndex;
 				Collection.ClosedSeconds = LastGameSeconds;
@@ -2601,6 +2904,41 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				Item->SetNumberField(TEXT("missed_frames"), Collection.MissedFrames);
 				Item->SetNumberField(TEXT("failed_frames"), Collection.FailedFrames);
 				Item->SetArrayField(TEXT("gaps"), Collection.Gaps);
+				Item->SetNumberField(TEXT("peak_readbacks"), Collection.PeakReadbacks);
+				Item->SetNumberField(TEXT("peak_processing"), Collection.PeakProcessing);
+				Item->SetNumberField(TEXT("paced_ticks"), Collection.PacedTicks);
+				if (!Collection.Feedback.IsEmpty()) Item->SetStringField(TEXT("feedback"), Collection.Feedback);
+				if (Collection.FeedbackAt >= 0) Item->SetNumberField(TEXT("feedback_seconds"), Collection.FeedbackAt);
+				if (Collection.FinalFrame) Item->SetObjectField(TEXT("terminal_frame"), Collection.FinalFrame);
+				if (Collection.Stream)
+				{
+					Collection.Stream->Describe(*Item, Collection.Frames);
+					if (!Collection.Stream->Diagnostic.IsEmpty())
+					{
+						Item->SetObjectField(TEXT("stream_error"), Collection.Stream->Diagnostic.ToPublicJson());
+						Item->SetStringField(TEXT("status"), TEXT("partial"));
+						bCaptureFailed = true;
+						FailedOperation = Collection.CaptureStep.Index;
+						FailedCollection = Collection.CaptureStep.CollectionName;
+						StepError.Append(Collection.Stream->Diagnostic);
+					}
+				}
+				if (Collection.Audio)
+				{
+					auto Audio = MakeShared<FJsonObject>();
+					UE::UAI::Contract::FDiagnostic AudioError;
+					if (Collection.Audio->Publish(OperationId, Collection.StartedAt, Collection.ClosedSeconds, CaptureResources, *Audio, AudioError))
+						Item->SetObjectField(TEXT("audio"), Audio);
+					else
+					{
+						Item->SetObjectField(TEXT("audio_error"), AudioError.ToPublicJson());
+						Item->SetStringField(TEXT("status"), TEXT("partial"));
+						bCaptureFailed = true;
+						FailedOperation = Collection.CaptureStep.Index;
+						FailedCollection = Collection.CaptureStep.CollectionName;
+						StepError.Append(AudioError);
+					}
+				}
 				if (!Collection.PreviewError.IsEmpty()) Item->SetObjectField(TEXT("overview_error"), Collection.PreviewError.ToPublicJson());
 				if (!Collection.PreviewFrames.IsEmpty() && Collection.PreviewError.IsEmpty())
 				{
@@ -2709,7 +3047,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				TArray<TSharedPtr<FJsonValue>>* CaptureFrames = nullptr)
 			{
 				StepError.Reset();
-				if (Step.Type == ETimelineStepType::Wait) return true;
+				if (Step.Type == ETimelineStepType::Wait || (Step.Type == ETimelineStepType::InputPointer && Step.WaitSeconds > 0.0)) return true;
 				if (Step.Type == ETimelineStepType::CaptureStart)
 				{
 					if (Collections.ContainsByPredicate([&Step](const FCaptureCollection& Collection) {
@@ -2726,6 +3064,19 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					Collection.CaptureStep.Type = ETimelineStepType::Capture;
 					Collection.StartedAt = LastGameSeconds;
 					Collection.NextAt = LastGameSeconds;
+					if (!Step.CaptureSpec.Delivery.IsEmpty())
+						Collection.Stream = MakeUnique<CaptureMediaLongJob::FCaptureFrameStream>(Step.CaptureSpec.Delivery == TEXT("observation"));
+					if (Step.CaptureSpec.bPaced) BeginCapturePacing(Snapshot.World.Get());
+					if (Step.CaptureSpec.Audio.Get(Snapshot.Options.bAudio))
+					{
+						auto Track = MakeUnique<FPieAudioTrack>();
+						if (!Track->Start(*Snapshot.World.Get(), StepError))
+						{
+							Collections.Pop(EAllowShrinking::No);
+							return false;
+						}
+						Collection.Audio = MoveTemp(Track);
+					}
 					return SampleCollection(Collection, Snapshot);
 				}
 				if (Step.Type == ETimelineStepType::CaptureStop)
@@ -2734,6 +3085,18 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					{
 						if (Collection.bOpen && Collection.CaptureStep.CollectionName == Step.CollectionName)
 						{
+							if (Collection.CaptureStep.CaptureSpec.Delivery == TEXT("observation"))
+							{
+								// The player's next decision needs the stopped state, even between sampling slots.
+								if (!Collection.Frames.IsEmpty()
+									&& Collection.Frames.Last()->AsObject()->GetNumberField(TEXT("game_seconds")) == LastGameSeconds)
+									Collection.FinalFrame = Collection.Frames.Last()->AsObject();
+								else
+								{
+									if (!ApplyStep(Collection.CaptureStep, Snapshot, &Collection.Frames)) return false;
+									Collection.FinalFrame = Collection.Frames.Pop(EAllowShrinking::No)->AsObject();
+								}
+							}
 							CloseCollection(Collection, TEXT("explicit"), Step.Index);
 							return true;
 						}
@@ -2973,7 +3336,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			FUeAgentCancellationToken Cancellation;
 			FCriticalSection Mutex;
 			FTSTicker::FDelegateHandle TickerHandle;
-			TUniquePtr<EditorRuntime::FScopedCPUThrottleExemption> CPUThrottleExemption;
+			TSharedPtr<EditorRuntime::FScopedCPUThrottleExemption> CPUThrottleExemption;
 			FUeAgentPieInjectedInputLedger InjectedInput;
 			TSharedPtr<FUeAgentPieRuntimeInputState> SessionInput;
 			TWeakObjectPtr<UEnhancedInputLocalPlayerSubsystem> EnhancedInputSubsystem;
@@ -2992,6 +3355,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			TMap<FString, TArray<TSharedPtr<EditorCapture::FCaptureSurface>>> IdleCaptureSurfaces;
 			bool bCaptureSurfacesReleased = false;
 			TOptional<FUeAgentPieScenarioReceipt> PendingReceipt;
+			bool bPausedObservation = false;
 			bool bCaptureFailed = false;
 			TSharedRef<FJsonObject> Flow = MakeShared<FJsonObject>();
 			TOptional<FFileArtifactReference> Artifact;
@@ -3220,6 +3584,9 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		(void)OperationRequest;
 		FScenarioPlan Plan;
 		if (!TryParsePlan(Request, Plan, OutError)) return false;
+		// Keep the dispatch and first resume on adjacent unthrottled ticks.
+		if (IsInGameThread())
+			EditorRuntime::FScopedCPUThrottleExemption::BridgeTicks(MakeShared<EditorRuntime::FScopedCPUThrottleExemption>());
 		OutPort = MakeShared<FScenarioOperationPort, ESPMode::ThreadSafe>(
 			MoveTemp(Plan), Registry, ImageArtifactService);
 		return true;

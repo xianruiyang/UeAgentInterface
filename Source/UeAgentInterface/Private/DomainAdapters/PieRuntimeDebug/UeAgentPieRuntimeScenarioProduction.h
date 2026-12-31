@@ -103,6 +103,11 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		TOptional<FVector> OverrideLocation;
 		TOptional<FRotator> OverrideRotation;
 		TOptional<float> OverrideFovDegrees;
+		TOptional<bool> Audio;
+		bool bOverview = true;
+		// Empty keeps independently published captures. Packed modes share game time and GPU readback.
+		FString Delivery;
+		bool bPaced = false;
 	};
 
 	UEAGENTINTERFACE_API bool TryParsePieCaptureStepSpec(

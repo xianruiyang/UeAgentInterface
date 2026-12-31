@@ -42,6 +42,8 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		static bool ResizePixelsMaxSize(TArray<FColor>&& InPixels, const FIntPoint& InSize, int32 MaxSize, TArray<FColor>& OutPixels, FIntPoint& OutSize, UE::UAI::Contract::FDiagnostic& OutError);
 		static bool ResizePixelsToSize(const TArray<FColor>& InPixels, const FIntPoint& InSize, const FIntPoint& RequestedSize, TArray<FColor>& OutPixels, FIntPoint& OutSize, UE::UAI::Contract::FDiagnostic& OutError);
 		static FString PixelDigest(const void* Data, int64 NumBytes);
+		static bool CompressPixels(const TArray<FColor>& Pixels, const FIntPoint& Size, const FString& Format,
+			int32 Quality, TArray64<uint8>& Compressed, Contract::FDiagnostic& OutError);
 		static bool WriteCompressedImage(const TArray<FColor>& Pixels, const FIntPoint& Size, const FString& Format, int32 Quality, const FString& OutFilePath, UE::UAI::Contract::FDiagnostic& OutError, bool bForceOpaqueAlpha = true, FEncodedPngs* Pngs = nullptr);
 		static bool WriteFrameSequenceSheetImage(const TArray<TArray<FColor>>& FramePixels, const TArray<FString>& FrameLabels, const FIntPoint& FrameSize, const TSharedPtr<FJsonObject>& Params, const FString& Format, int32 Quality, FString& OutFilePath, TSharedPtr<FJsonObject>& OutSheetData, UE::UAI::Contract::FDiagnostic& OutError);
 	};

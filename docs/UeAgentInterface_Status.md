@@ -6,18 +6,30 @@
 
 ## 当前公开边界
 
-- 正式 active command 集合与数量在读取时从 `Resources/UaiCommandManifest.json` 动态取得；
-  command ID 必须唯一，长期文档不固化易过期数量。
+- 从[命令清单](../Resources/UaiCommandManifest.json)按 `status` 筛选。`active` 进入普通发现和生成方法，`dormant` 保留显式兼容入口，`disabled` 不可执行。核对差异看[指令生命周期](active/dormant_command_inventory.md)。
 - 业务请求只经 `POST /api/uai/command` 进入正式 CommandService。
 - HTTP 只是当前 Transport Adapter；Protocol、Client、CommandService 和 C++ owner
   不依赖 HTTP 业务类型，可在保持上层调用不变的情况下增加其他 transport。
-- Python SDK/CLI 只转发一条真实 command，不拥有 UE、HJSON 或领域业务。
+- SDK 可以定位、编辑和保存本地 HJSON 草稿。SDK 与 CLI 的远程请求使用同一协议，UE 业务和草稿应用由插件实现。
+- [PIE 运行会话](contracts/long_running_session_public_commands.md#bounded-pie-runtime-scenario)可以分段操作，按需采集玩家视图、单局游戏声或已有摄像机画面。普通状态检查不自动录制。
 - dotted canonical command 不进入旧 underscore prefix fallback。
 - 已迁移 legacy command ID 在正式 registry 中 fail closed；旧业务 ingress 不再绑定。
 - ping/status/listener 只承担连接和服务状态，不是业务第二入口。
 
 manifest 或 generated binding 只证明其读取时公开结构存在，不代表其中全部 command 已经获得
 同等级的真实 UE 纵向证明。对外声明能力时只引用当前正式入口的实际结果与必要独立读回。
+
+## 编辑器加载哪些模块
+
+[插件描述](../UeAgentInterface.uplugin)声明五个 Editor 模块。下表按 UE 实际模块列出入口，后面的职责表按逻辑分工组织。
+
+| 模块与构建依赖 | 加载阶段 | 用途 |
+| --- | --- | --- |
+| [UeAgentAssetAuthoring](../Source/UeAgentAssetAuthoring/UeAgentAssetAuthoring.Build.cs) | Default | 资产制作公共接口与基础实现。 |
+| [UeAgentInterface](../Source/UeAgentInterface/UeAgentInterface.Build.cs) | Default | 服务入口、命令注册和领域操作，并声明按需加载的模块。 |
+| [UeAgentAssetBlueprint](../Source/UeAgentAssetBlueprint/UeAgentAssetBlueprint.Build.cs) | PostEngineInit | 蓝图资产制作。 |
+| [UeAgentAssetMaterial](../Source/UeAgentAssetMaterial/UeAgentAssetMaterial.Build.cs) | PostEngineInit | 材质资产制作。 |
+| [UeAgentInterfaceMVVM](../Source/UeAgentInterfaceMVVM/UeAgentInterfaceMVVM.Build.cs) | None | MVVM 集成，由主模块按需加载。 |
 
 ## 统一模块职责
 
@@ -42,7 +54,7 @@ HJSON 以 LLM 易用和最小必要字段为目标：
 
 - token 控制通过 profile、字段分层、投影、引用与文件拆分完成。
 - 统一对象/属性/关系模型组合类属性、节点属性、图结构、连接和领域扩展。
-- folder export 的 `included_files`、`read_order` 和实际 ref 决定读取顺序。
+- 普通资产用 `asset.find/open/apply` 定位和提交。已有完整工作区按实际导出的 `included_files`、`read_order` 和引用导航。
 - owned item/structure 使用公共可读别名生成独立目录；缺少显示名时仍按路径或类型回退并消歧，
   不将其属性合并到父目录。UE 子对象路径使用末端对象名，属性冲突保留公开文件与字段定位。
 - 定义的公共引用优先使用捕获的类型名称并按需消歧；内部短摘要身份保留在映射中，不作为可读别名回退。
@@ -87,7 +99,7 @@ HJSON 以 LLM 易用和最小必要字段为目标：
   标准函数、事件和变量先按权威语义名称排除无关候选，再按需展开模板及反射属性；其他
   spawner 保持完整解析。名称投影按查询与语义筛选复用，公共名称索引保留完整相关同名组、
   字面括号和作用域消歧规则。预演与正式资产分别持有目录，编译或 action database 刷新时
-  失效；引脚上下文仍即时解析，不跨 UObject 生命周期共享创建对象。
+  失效。纯成员变量读取节点的普通对象输出，在同一批中重新核对节点、引脚、类型与上下文一致后也能复用菜单。其他引脚即时解析，不跨 UObject 生命周期共享创建对象。
 - Blueprint 与 UMG authoring 的 Proposed/Rollback 临时包共用 Blueprint lifecycle owner，
   预检早返、状态退出及持久读回释放均退休自有临时对象，并在原生 PIE 编译发现前按需 GC。
   原生依赖回收只标记 Blueprint 根，不强制销毁生成类、函数或 CDO。两者的 scratch 预检

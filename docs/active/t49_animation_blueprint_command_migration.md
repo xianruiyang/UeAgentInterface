@@ -1,15 +1,17 @@
 # T49 Animation Blueprint command authority
 
-The default methods are:
+Open the Animation Blueprint with `client.asset.open`, locate the graph with
+`client.asset.find` and submit edited HJSON with `client.asset.apply`.
+Use the separate factory when creating an Animation Layer Interface.
 
 ```python
 client.animation.anim_blueprint_layer_interface_asset_create(...)
-client.content_graph.import_inline(...)
-workspace = client.content_graph.export_workspace(...)
-workspace.import_changes()
 ```
 
-For unknown command names or parameter shapes, follow [public command discovery](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md#command-discovery). No task-specific generated projection remains active.
+For an explicit external document see [external input](t60_hjson_external_input_domain.md).
+An existing full workspace keeps its own `import_changes()` handle.
+
+For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md#command-discovery). No task-specific generated projection remains active.
 
 Animation Blueprint graph mutation is an HJSON authoring operation. Its
 internal operation kind remains available to the content graph import

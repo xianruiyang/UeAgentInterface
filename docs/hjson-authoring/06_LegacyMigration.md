@@ -29,7 +29,7 @@
 
 ## Deprecated 命令
 
-`commands/deprecatedCommand/**` 只保存历史说明，不进入默认搜索、教程包、command pack 或 authoring route。当前 CLI 对 deprecated 命令 fail-closed，并返回正式 replacement 或明确的无替代原因。
+历史材料中的 `commands/deprecatedCommand/**` 已退出当前文档目录。对照[休眠指令清单](../active/dormant_command_inventory.md)核对旧命令身份、接替入口和兼容边界。废弃命令不进入默认查询或制作流程。
 
 普通资产制作、节点新增、属性写入和 folder authoring 不得调用 deprecated 命令。诊断历史工程时也不能把 deprecated 命令包装成新的兼容入口。
 

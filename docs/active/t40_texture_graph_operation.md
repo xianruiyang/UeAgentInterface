@@ -32,10 +32,8 @@ unknown state requires reconciliation rather than replay.
 
 ## Public SDK and CLI
 
-Existing TextureGraph assets also use the shared HJSON workspace commands:
-`content_graph.export_workspace` and `content_graph.import_workspace`. Export
-the asset first, edit its readable graph documents, then import the same
-workspace directory. Native scalar, integer, Boolean, string, color and vector
+Use `asset.open` to open an existing TextureGraph. Locate nodes with
+`asset.find` and submit saved graph files with `asset.apply`. Native scalar, integer, Boolean, string, color and vector
 inputs expose their compact value, including inputs that are not graph parameters.
 Input parameters also expose their alias when no compact native value is available;
 connections use the exported node and pin names. Keep the hidden machine

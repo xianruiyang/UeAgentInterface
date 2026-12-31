@@ -3,8 +3,11 @@
 `animation-rig-graph-domain-owner` is the only public owner of
 `animation_rig_graph.candidates` and the T24 HJSON domain projection. The
 public candidate method is `client.animation_rig_graph.candidates(...)`.
-For edits, obtain `workspace = client.content_graph.export_workspace(...)`,
-edit its ordinary HJSON files and call `workspace.import_changes()`. For unknown command names or parameter shapes, follow [public command discovery](../PYTHON_SDK_AND_CLI.md#command-discovery).
+Open the asset with `client.asset.open` and use `client.asset.find` to locate
+the graph or collection. Edit the HJSON draft and submit it with
+`client.asset.apply`. Existing full workspaces retain `workspace.import_changes()`.
+
+For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
 
 ## Candidate search boundary
 

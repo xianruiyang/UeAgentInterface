@@ -10,12 +10,12 @@ client.pcg.generated_spatial_data_read(...)
 client.pcg.partition_spatial_state_read(...)
 ```
 
-For unknown command names or parameter shapes, follow [public command discovery](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md#command-discovery). The PCG command owner delegates graph/component/data
+For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md#command-discovery). The PCG command owner delegates graph/component/data
 asset mutations, generation, persistence, readback, and cleanup to the common
 services and native PCG mechanics. Queries retain their actual state layer.
-PCG graph topology and graph-parameter editing use
-`content_graph.import_workspace`; their internal HJSON operation kinds are not
-projected as separate public SDK commands.
+For graph topology and parameters, submit the saved HJSON draft with
+`asset.apply`. Internal operation kinds are not projected as separate
+public SDK commands.
 
 PCG attribute/property selectors use the shared property codec as native text
 leaves (`pcg_selector`, with the actual input/output `struct_path` retained).

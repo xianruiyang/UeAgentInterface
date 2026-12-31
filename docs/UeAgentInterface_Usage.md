@@ -20,10 +20,9 @@ Agent / 用户
   -> UE mechanics / save / settle / readback
 ```
 
-Python 只负责读取连接配置、编码一条 `uai.command.v1` 请求、发送并无损还原
-`Result`。它不实现 HJSON、Planning、Verification、领域默认值、route 选择、业务
-重试或第二套 UE 逻辑。命名方法、`Client.execute()` 和 CLI 共用同一 Client、
-Protocol 与 Transport。
+每条远程命令通过 `uai.command.v1` 发送并返回 `Result`。命名方法、`Client.execute()` 和 CLI 共用同一套客户端、协议与传输实现。SDK 还可在本地保存定位结果和编辑 HJSON。保存草稿只改变文件，UE 的字段语义、引用校验、写入、保存与读回由插件负责。
+
+常规编辑用 `asset.open`、`asset.find` 与 `asset.apply`。已有完整结构化工作区的导入导出见 [HJSON 使用范围](HjsonAuthoring_Guide.md)。
 
 `Result.diagnostics` 保留独立于业务 payload 的附加公开诊断，包含源头原因、相关值和可用输入位置；
 它不参与业务字段过滤，也不改变 `ok` 或业务终态。没有附加诊断时该属性为空列表。
@@ -33,12 +32,12 @@ Protocol 与 Transport。
 
 ## Python SDK
 
-调用方只需导入一个包，并用一行 Connection TOML 建立连接：
+在已配置的项目内用 `connect_project()` 连接。需要指定独立配置文件时，可改用 `uai.connect("connection.toml")`。
 
 ```python
 import uai
 
-with uai.connect("connection.toml") as ue:
+with uai.connect_project() as ue:
     result = ue.project.summary()
 
 if not result.ok:
@@ -46,14 +45,9 @@ if not result.ok:
 print(result.payload)
 ```
 
-动态 command ID 使用同一个 Client：
+已知动态命令名时，可在同一 `with` 作用域内把上述调用换成 `result = ue.execute("project.summary", {})`。
 
-```python
-result = ue.execute("project.summary", {})
-```
-
-一个命名方法或一次 `execute()` 只发送一条同名 command。多步骤工作流由调用者
-显式逐条执行；每一步先判断稳定 Result，再根据独立 readback 决定是否继续。
+生成的命名方法与 `execute()` 指向同一条业务命令。组合工作流可能执行多次查询或等待依赖操作。先判断 `Result`，再按实际读回决定后续操作。
 
 Connection TOML、认证引用和完整 SDK 说明见
 `UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md`。认证 secret 只通过 TOML 支持的

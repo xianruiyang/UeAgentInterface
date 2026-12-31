@@ -31,19 +31,15 @@ discovery never executes a command.
 
 ## HLOD Layer HJSON
 
-HLOD Layer assets use the common Reflection semantic workspace. Export the real asset, edit only
-the ordinary HJSON returned by that workspace, and import it through the workspace handle:
+HLOD Layer assets use the common reflection draft. Use the actual package path.
 
 ```python
-workspace = client.content_graph.export_workspace(
-    "/Game/World/HLOD/HLOD_Instancing.HLOD_Instancing",
-    name="hlod_edit",
-    profile_id="llm_authoring",
-)
-result = workspace.import_changes()
+opened = client.asset.open(at="/Game/World/HLOD/HLOD_Instancing").raise_for_error()
+# Use client.asset.find to locate the setting. Edit and save the local HJSON file.
+result = client.asset.apply([opened]).raise_for_error()
 ```
 
-The workspace exposes editable `UHLODLayer` root properties and editable descendants of the existing
+The draft exposes editable `UHLODLayer` root properties and editable descendants of the existing
 `HLODBuilderSettings` object. Its pointer is read-only: an import cannot clear it, replace its class,
 or bind an external object. Native `LayerType`/`HLODBuilderClass` notifications derive the settings
 object before its descendant edits are applied. Read the refreshed workspace after a type change for its editable

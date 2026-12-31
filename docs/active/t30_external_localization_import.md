@@ -1,6 +1,6 @@
 # T30 Localization / StringTable
 
-For unknown command names or parameter shapes, follow [public command discovery](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
+For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
 Discovery does not execute or replace any route listed below.
 
 ## Public routing
@@ -24,7 +24,8 @@ never hidden inside a Query.
 
 ## HJSON import and export
 
-Model-facing directory edits use the `HjsonWorkspaceHandle` returned by
+StringTable assets use the ordinary `asset.open` and `asset.apply` draft flow.
+For project settings or an existing full workspace, use the `HjsonWorkspaceHandle` returned by
 `content_graph.export_workspace(...)` and call `workspace.import_changes()`.
 Create-only inline input uses `content_graph.import_inline(...)`; a project-local
 single file uses `content_graph.import_file(...)`. Absolute paths and the raw

@@ -6,7 +6,6 @@
 #include "DomainAdapters/PieRuntimeDebug/UeAgentPieRuntimeDiagnostics.h"
 #include "DomainAdapters/EditorSessionOperation/UeAgentEditorSessionOperationContract.h"
 #include "DomainAdapters/EditorSessionOperation/UeAgentPieLaunchPolicy.h"
-#include "DomainAdapters/EditorProject/UeAgentSettingsConfig.h"
 
 #include "Async/Async.h"
 #include "Containers/Ticker.h"
@@ -17,17 +16,12 @@
 #include "Engine/GameInstance.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
-#include "Framework/Application/SlateApplication.h"
 #include "Misc/ScopeLock.h"
 #include "PlayInEditorDataTypes.h"
-#include "RHIGlobals.h"
-#include "Settings/LevelEditorPlaySettings.h"
 #include "Slate/SceneViewport.h"
 #include "UnrealEdGlobals.h"
 #include "UObject/UObjectGlobals.h"
-#include "UObject/StrongObjectPtr.h"
-#include "Widgets/SWindow.h"
-#include "Widgets/SViewport.h"
+#include "Utilities/UeAgentEditorCPUThrottleScope.h"
 
 namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 {
@@ -44,66 +38,6 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		const TCHAR* SubjectPrefix = TEXT("runtime-subject:pie:");
 		const FIntPoint DefaultPieViewportSize(1280, 720);
 
-		struct FPieWindowPreferences
-		{
-			FIntPoint Size;
-			FIntPoint Position;
-			FIntPoint LastSize;
-			TArray<FIntPoint> InstancePositions;
-			bool bCaptured = false;
-
-			void Capture()
-			{
-				const ULevelEditorPlaySettings* Settings = GetDefault<ULevelEditorPlaySettings>();
-				Size = FIntPoint(Settings->NewWindowWidth, Settings->NewWindowHeight);
-				Position = Settings->NewWindowPosition;
-				LastSize = Settings->LastSize;
-				InstancePositions = Settings->MultipleInstancePositions;
-				bCaptured = true;
-			}
-
-			bool Restore(UE::UAI::Contract::FDiagnostic& Error)
-			{
-				if (!bCaptured) return true;
-				ULevelEditorPlaySettings* Settings = GetMutableDefault<ULevelEditorPlaySettings>();
-				Settings->NewWindowWidth = Size.X;
-				Settings->NewWindowHeight = Size.Y;
-				Settings->NewWindowPosition = Position;
-				Settings->LastSize = LastSize;
-				Settings->MultipleInstancePositions = InstancePositions;
-				Settings->PostEditChange();
-				Settings->SaveConfig();
-				TStrongObjectPtr<ULevelEditorPlaySettings> Readback(
-					DuplicateObject<ULevelEditorPlaySettings>(Settings, GetTransientPackage()));
-				const FString Filename = EditorProject::SettingsConfigFilename(*Settings);
-				if (!EditorProject::ReadSettingsConfig(*Readback, *Settings, Filename, Error)) return false;
-				if (Readback->NewWindowWidth != Size.X || Readback->NewWindowHeight != Size.Y
-					|| Readback->NewWindowPosition != Position || Readback->MultipleInstancePositions != InstancePositions)
-				{
-					const auto PositionsFact = [](const TArray<FIntPoint>& Positions) {
-						TArray<TSharedPtr<FJsonValue>> Values;
-						for (const FIntPoint& Point : Positions)
-							Values.Add(Facts({{TEXT("x"), Number(Point.X)}, {TEXT("y"), Number(Point.Y)}}));
-						return MakeShared<FJsonValueArray>(MoveTemp(Values));
-					};
-					Error = Native(TEXT("pie_runtime_window_preferences_restore_failed"),
-						TEXT("The saved Play window preferences differ from their values before native PIE shutdown."),
-						TEXT("pie_session_cleanup"), TEXT("window_preferences"),
-						Facts({{TEXT("width"), Number(Readback->NewWindowWidth)}, {TEXT("height"), Number(Readback->NewWindowHeight)},
-							{TEXT("position_x"), Number(Readback->NewWindowPosition.X)}, {TEXT("position_y"), Number(Readback->NewWindowPosition.Y)},
-							{TEXT("instance_positions"), PositionsFact(Readback->MultipleInstancePositions)}}),
-						Facts({{TEXT("width"), Number(Size.X)}, {TEXT("height"), Number(Size.Y)},
-							{TEXT("position_x"), Number(Position.X)}, {TEXT("position_y"), Number(Position.Y)},
-							{TEXT("instance_positions"), PositionsFact(InstancePositions)}}));
-					Error.Source.SourceFile = Filename;
-					Error.TargetPath = Settings->GetPathName();
-					return false;
-				}
-				bCaptured = false;
-				return true;
-			}
-		};
-
 		bool Fail(UE::UAI::Contract::FDiagnostic& OutError, UE::UAI::Contract::FDiagnostic Diagnostic, const FString& Subject = FString())
         {
             OutError = MoveTemp(Diagnostic);
@@ -112,19 +46,11 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
         }
 
 
-		void DestroyHiddenSlateWindow(TSharedPtr<SWindow> Window)
-		{
-			if (Window.IsValid() && FSlateApplication::IsInitialized())
-			{
-				FSlateApplication::Get().RequestDestroyWindow(Window.ToSharedRef());
-			}
-		}
-
 		bool TryReadRequest(
 			const FUeAgentEditorSessionOperationTypedRequest& Request,
 			int32& OutPieInstance,
 			int32& OutLocalPlayerIndex,
-			FIntPoint& OutViewportSize,
+			FIntPoint& OutViewportSize, FPieSessionOptions& OutOptions,
 			FExecutionMutationError& OutError)
 		{
 			if (Request.GetFamily()
@@ -175,13 +101,28 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				const bool bPlayerIndex = Item.Key == TEXT("local_player_index");
 				const bool bWidth = Item.Key == TEXT("viewport_width");
 				const bool bHeight = Item.Key == TEXT("viewport_height");
-				if (!bPlayerIndex && !bWidth && !bHeight)
-					return Fail(OutError, Input(TEXT("pie_runtime_editor_parameters_invalid"), TEXT("The PIE editor session does not support this parameter."),
-						TEXT("execution"), Pointer, MakeShared<FJsonValueString>(Item.Key), MakeShared<FJsonValueString>(TEXT("local_player_index, viewport_width, viewport_height"))));
 				if (SeenParameters.Contains(Item.Key))
 					return Fail(OutError, Input(TEXT("pie_runtime_editor_parameters_invalid"), TEXT("The PIE editor session parameter is specified more than once."),
 						TEXT("execution"), Pointer, Number(2), Number(1)));
 				SeenParameters.Add(Item.Key);
+				if (Item.Key == TEXT("snapshot"))
+				{
+					if (Item.Value->GetKind() != EUeAgentValueKind::String || !TryParsePieSnapshotScope(Item.Value->GetText(), OutOptions.Scope))
+						return Fail(OutError, Input(TEXT("pie_snapshot_invalid"), TEXT("Unknown PIE snapshot scope."),
+							TEXT("execution"), Pointer, CanonicalValueFact(Item.Value.Get()), MakeShared<FJsonValueString>(TEXT("player, cameras, references, world"))));
+					continue;
+				}
+				if (Item.Key == TEXT("audio"))
+				{
+					if (Item.Value->GetKind() != EUeAgentValueKind::Boolean)
+						return Fail(OutError, Input(TEXT("pie_audio_invalid"), TEXT("Use a boolean to opt in to isolated game audio."),
+							TEXT("execution"), Pointer, CanonicalValueFact(Item.Value.Get()), MakeShared<FJsonValueString>(TEXT("boolean"))));
+					OutOptions.bAudio = Item.Value->GetBoolean();
+					continue;
+				}
+				if (!bPlayerIndex && !bWidth && !bHeight)
+					return Fail(OutError, Input(TEXT("pie_runtime_editor_parameters_invalid"), TEXT("The PIE editor session does not support this parameter."),
+						TEXT("execution"), Pointer, MakeShared<FJsonValueString>(Item.Key), MakeShared<FJsonValueString>(TEXT("local_player_index, viewport_width, viewport_height, snapshot, audio"))));
 				int32 Value = 0;
 				if (Item.Value->GetKind() != EUeAgentValueKind::Integer
 					|| !LexTryParseString(Value, *Item.Value->GetLexeme())
@@ -260,14 +201,6 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			return TEXT("unknown");
 		}
 
-		enum class EHiddenPieSurfaceOwnership : uint8
-		{
-			None,
-			Session,
-			Editor,
-			Closed,
-		};
-
 		class FPieRuntimeDebugEditorSession final
 			: public IUeAgentEditorSessionNativeSession
 			, public TSharedFromThis<
@@ -278,39 +211,27 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			FPieRuntimeDebugEditorSession(
 				int32 InPieInstance,
 				int32 InLocalPlayerIndex,
-				FIntPoint InViewportSize,
+				FIntPoint InViewportSize, FPieSessionOptions InOptions,
 				TSharedRef<FUeAgentPieRuntimeDebugRegistry, ESPMode::ThreadSafe>
 					InRegistry)
 				: PieInstance(InPieInstance)
 				, LocalPlayerIndex(InLocalPlayerIndex)
 				, ViewportSize(InViewportSize)
+				, Options(InOptions)
 				, Registry(MoveTemp(InRegistry))
 			{
 			}
 
 			~FPieRuntimeDebugEditorSession() override
 			{
-				const FDelegateHandle LocalPreEndHandle = PreEndHandle;
-				const FDelegateHandle LocalShutdownHandle = ShutdownHandle;
-				auto RemovePreferenceDelegates = [LocalPreEndHandle, LocalShutdownHandle]() {
-					FEditorDelegates::PrePIEEnded.Remove(LocalPreEndHandle);
-					FEditorDelegates::ShutdownPIE.Remove(LocalShutdownHandle);
-				};
-				if (IsInGameThread()) RemovePreferenceDelegates();
-				else AsyncTask(ENamedThreads::GameThread, MoveTemp(RemovePreferenceDelegates));
 				FTSTicker::FDelegateHandle LocalLifecycleTicker;
 				FTSTicker::FDelegateHandle LocalStopTicker;
-				TSharedPtr<SWindow> LocalHiddenPieWindow;
-				EHiddenPieSurfaceOwnership LocalWindowOwnership =
-					EHiddenPieSurfaceOwnership::None;
 				{
 					FScopeLock Lock(&Mutex);
 					LocalLifecycleTicker = LifecycleTicker;
 					LocalStopTicker = StopTicker;
 					LifecycleTicker.Reset();
 					StopTicker.Reset();
-					LocalHiddenPieWindow = MoveTemp(HiddenPieWindow);
-					LocalWindowOwnership = HiddenPieWindowOwnership;
 				}
 				if (LocalLifecycleTicker.IsValid())
 				{
@@ -319,23 +240,6 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 				if (LocalStopTicker.IsValid())
 				{
 					FTSTicker::GetCoreTicker().RemoveTicker(LocalStopTicker);
-				}
-				if (LocalHiddenPieWindow.IsValid()
-					&& LocalWindowOwnership == EHiddenPieSurfaceOwnership::Session)
-				{
-					if (IsInGameThread())
-					{
-						DestroyHiddenSlateWindow(MoveTemp(LocalHiddenPieWindow));
-					}
-					else
-					{
-						AsyncTask(
-							ENamedThreads::GameThread,
-							[Window = MoveTemp(LocalHiddenPieWindow)]() mutable
-							{
-								DestroyHiddenSlateWindow(MoveTemp(Window));
-							});
-					}
 				}
 			}
 
@@ -486,156 +390,6 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			}
 
 		private:
-			bool TryCreateHiddenPieSurfaceOnGameThread(
-				FRequestPlaySessionParams& OutParams,
-				UE::UAI::Contract::FDiagnostic& OutError)
-			{
-				check(IsInGameThread());
-				if (!FSlateApplication::IsInitialized())
-				{
-					OutError = Native(TEXT("pie_runtime_editor_slate_unavailable"), TEXT("Slate is unavailable for creating the PIE window."), TEXT("pie_session"), TEXT("slate_initialized"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
-					return false;
-				}
-				const uint32 MaxDimension = GetMax2DTextureDimension();
-				if (static_cast<uint32>(ViewportSize.X) > MaxDimension || static_cast<uint32>(ViewportSize.Y) > MaxDimension)
-				{
-					const bool bWidth = static_cast<uint32>(ViewportSize.X) > MaxDimension;
-					OutError = Input(TEXT("pie_runtime_viewport_dimension_unsupported"),
-						TEXT("The requested PIE viewport dimension exceeds the active renderer's maximum 2D texture dimension."),
-						TEXT("pie_session"), bWidth ? TEXT("/parameters/viewport_width") : TEXT("/parameters/viewport_height"),
-						Number(bWidth ? ViewportSize.X : ViewportSize.Y),
-						Facts({{TEXT("minimum"), Number(1)}, {TEXT("maximum"), Number(MaxDimension)}}));
-					return false;
-				}
-				ULevelEditorPlaySettings* PlaySettings = DuplicateObject<
-					ULevelEditorPlaySettings>(
-						GetDefault<ULevelEditorPlaySettings>(), GetTransientPackage());
-				if (!PlaySettings)
-				{
-					OutError = Native(TEXT("pie_runtime_editor_play_settings_create_failed"), TEXT("The PIE session could not create its transient play settings."), TEXT("pie_session"), TEXT("play_settings_created"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
-					return false;
-				}
-				PlaySettings->GameGetsMouseControl = false;
-				PlaySettings->UseMouseForTouch = false;
-				PlaySettings->ShowMouseControlLabel = false;
-				PlaySettings->ViewportGetsHMDControl = false;
-				PlaySettings->ShouldMinimizeEditorOnVRPIE = false;
-				PlaySettings->bShouldMinimizeEditorOnNonVRPIE = false;
-				PlaySettings->EnableGameSound = false;
-				PlaySettings->SoloAudioInFirstPIEClient = false;
-				PlaySettings->EnablePIEEnterAndExitSounds = false;
-				PlaySettings->PIEAlwaysOnTop = false;
-				PlaySettings->SetPlayNetMode(EPlayNetMode::PIE_Standalone);
-				PlaySettings->SetRunUnderOneProcess(true);
-				PlaySettings->SetPlayNumberOfClients(1);
-				PlaySettings->bLaunchSeparateServer = false;
-
-				const TSharedRef<SWindow> Window = SNew(SWindow)
-					.Title(FText::FromString(TEXT("UAI Background PIE")))
-					.Tag(TEXT("UAIBackgroundPIEWindow"))
-					.ClientSize(FVector2D(ViewportSize))
-					.AdjustInitialSizeAndPositionForDPIScale(false)
-					.AutoCenter(EAutoCenter::None)
-					.ScreenPosition(FVector2D::ZeroVector)
-					.SizingRule(ESizingRule::FixedSize)
-					.FocusWhenFirstShown(false)
-					.ActivationPolicy(EWindowActivationPolicy::Never)
-					.IsTopmostWindow(false)
-					.HasCloseButton(false)
-					.SupportsMaximize(false)
-					.SupportsMinimize(false)
-					.CreateTitleBar(false)
-					.SaneWindowPlacement(false);
-				Window->SetAllowFastUpdate(true);
-				{
-					FScopeLock Lock(&Mutex);
-					HiddenPieWindow = Window;
-					HiddenPieWindowOwnership = EHiddenPieSurfaceOwnership::Session;
-				}
-				const TWeakPtr<FPieRuntimeDebugEditorSession, ESPMode::ThreadSafe>
-					WeakSelf = AsShared();
-				Window->GetOnWindowClosedEvent().AddLambda(
-					[WeakSelf](const TSharedRef<SWindow>& ClosedWindow)
-					{
-						const TSharedPtr<
-							FPieRuntimeDebugEditorSession,
-							ESPMode::ThreadSafe> Self = WeakSelf.Pin();
-						if (Self.IsValid())
-						{
-							Self->MarkHiddenPieSurfaceClosed(ClosedWindow);
-						}
-					});
-				FSlateApplication::Get().AddWindow(Window, false);
-				OutParams.CustomPIEWindow = Window;
-				OutParams.EditorPlaySettings = PlaySettings;
-				return true;
-			}
-
-			void ReleaseHiddenPieSurfaceOnGameThread()
-			{
-				check(IsInGameThread());
-				TSharedPtr<SWindow> Window;
-				EHiddenPieSurfaceOwnership WindowOwnership =
-					EHiddenPieSurfaceOwnership::None;
-				{
-					FScopeLock Lock(&Mutex);
-					Window = MoveTemp(HiddenPieWindow);
-					WindowOwnership = HiddenPieWindowOwnership;
-					HiddenPieWindowOwnership = EHiddenPieSurfaceOwnership::None;
-				}
-				if (WindowOwnership == EHiddenPieSurfaceOwnership::Session)
-				{
-					DestroyHiddenSlateWindow(MoveTemp(Window));
-				}
-			}
-
-			void MarkHiddenPieSurfaceClosed(const TSharedRef<SWindow>& ClosedWindow)
-			{
-				FScopeLock Lock(&Mutex);
-				if (HiddenPieWindow.Get() == &ClosedWindow.Get())
-				{
-					HiddenPieWindowOwnership = EHiddenPieSurfaceOwnership::Closed;
-				}
-			}
-
-			void RefreshHiddenPieSurfaceOwnershipOnGameThread()
-			{
-				check(IsInGameThread());
-				TSharedPtr<SWindow> Window;
-				{
-					FScopeLock Lock(&Mutex);
-					if (HiddenPieWindowOwnership
-						!= EHiddenPieSurfaceOwnership::Session)
-					{
-						return;
-					}
-					Window = HiddenPieWindow;
-				}
-				UWorld* PieWorld = GEditor ? GEditor->PlayWorld : nullptr;
-				UGameViewportClient* ViewportClient = PieWorld
-					? PieWorld->GetGameViewport()
-					: nullptr;
-				FSceneViewport* SceneViewport = ViewportClient
-					? ViewportClient->GetGameViewport()
-					: nullptr;
-				const TSharedPtr<SViewport> ViewportWidget = SceneViewport
-					? SceneViewport->GetViewportWidget().Pin()
-					: nullptr;
-				const TSharedPtr<SWindow> EditorWindow =
-					ViewportWidget.IsValid() && FSlateApplication::IsInitialized()
-					? FSlateApplication::Get().FindWidgetWindow(
-						ViewportWidget.ToSharedRef())
-					: nullptr;
-				if (Window.IsValid() && EditorWindow == Window)
-				{
-					FScopeLock Lock(&Mutex);
-					if (HiddenPieWindow == Window)
-					{
-						HiddenPieWindowOwnership = EHiddenPieSurfaceOwnership::Editor;
-					}
-				}
-			}
-
 			void LaunchOnGameThread()
 			{
 				check(IsInGameThread());
@@ -660,46 +414,19 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					State = EDebugEditorSessionState::Launching;
 				}
 
+				// Do not charge the background editor's long idle tick to the
+				// opening gameplay frame. Drop the exemption while awaiting input.
+				TransitionTicks = MakeShared<EditorRuntime::FScopedCPUThrottleExemption>();
 				FRequestPlaySessionParams Params;
 				Params.SessionDestination = EPlaySessionDestinationType::InProcess;
 				Params.WorldType = EPlaySessionWorldType::PlayInEditor;
-				UE::UAI::Contract::FDiagnostic SurfaceError;
-				if (!TryCreateHiddenPieSurfaceOnGameThread(Params, SurfaceError))
-				{
-					FScopeLock Lock(&Mutex);
-					State = EDebugEditorSessionState::ExitedFailure;
-					StateDiagnostic = MoveTemp(SurfaceError);
-					return;
-				}
 				const TWeakPtr<FPieRuntimeDebugEditorSession, ESPMode::ThreadSafe>
 					WeakSelf = AsShared();
-				// Capture immediately before native shutdown, preserving any deliberate
-				// preference edits made while this session was running. UE saves its
-				// hidden window layout before ShutdownPIE; restore only those fields.
-				const auto PreferenceOwner = AsShared();
-				PreEndHandle = FEditorDelegates::PrePIEEnded.AddLambda([PreferenceOwner](bool) {
-					PreferenceOwner->WindowPreferences.Capture();
-				});
-				ShutdownHandle = FEditorDelegates::ShutdownPIE.AddLambda([PreferenceOwner](bool) {
-					const auto Self = PreferenceOwner;
-					{
-						UE::UAI::Contract::FDiagnostic Error;
-						if (!Self->WindowPreferences.Restore(Error))
-						{
-							FScopeLock Lock(&Self->Mutex);
-							Self->PendingDiagnostic.Append(Error);
-						}
-						FEditorDelegates::PrePIEEnded.Remove(Self->PreEndHandle);
-						FEditorDelegates::ShutdownPIE.Remove(Self->ShutdownHandle);
-						Self->PreEndHandle.Reset();
-						Self->ShutdownHandle.Reset();
-					}
-				});
 				UE::UAI::Contract::FDiagnostic LaunchError;
 				if (!LaunchPolicy.RequestPlaySession(Params, [WeakSelf](bool bStarted, const UE::UAI::Contract::FDiagnostic& Error) {
 					if (!bStarted)
 						if (const auto Self = WeakSelf.Pin()) Self->BeginStopOnGameThread(false, Error);
-				}, LaunchError))
+				}, LaunchError, ViewportSize, Options.bAudio))
 				{
 					BeginStopOnGameThread(false, MoveTemp(LaunchError));
 					return;
@@ -726,36 +453,8 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						StateDiagnostic =
 							Native(TEXT("pie_runtime_editor_launch_poll_schedule_failed"), TEXT("The PIE session lifecycle ticker could not be registered."), TEXT("pie_session"), TEXT("lifecycle_ticker_registered"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
 					}
-					if (GEditor && GEditor->PlayWorld)
-					{
-						{
-							FScopeLock Lock(&Mutex);
-							if (HiddenPieWindowOwnership
-								== EHiddenPieSurfaceOwnership::Session)
-							{
-								HiddenPieWindowOwnership =
-									EHiddenPieSurfaceOwnership::Editor;
-							}
-						}
-						GUnrealEd->RequestEndPlayMap();
-					}
-					else if (GUnrealEd->GetPlaySessionRequest().IsSet())
-					{
-						GUnrealEd->CancelRequestPlaySession();
-						FEditorDelegates::PrePIEEnded.Remove(PreEndHandle);
-						FEditorDelegates::ShutdownPIE.Remove(ShutdownHandle);
-						PreEndHandle.Reset();
-						ShutdownHandle.Reset();
-						ReleaseHiddenPieSurfaceOnGameThread();
-					}
-					else
-					{
-						FEditorDelegates::PrePIEEnded.Remove(PreEndHandle);
-						FEditorDelegates::ShutdownPIE.Remove(ShutdownHandle);
-						PreEndHandle.Reset();
-						ShutdownHandle.Reset();
-						ReleaseHiddenPieSurfaceOnGameThread();
-					}
+					if (GEditor && GEditor->PlayWorld) GUnrealEd->RequestEndPlayMap();
+					else if (GUnrealEd->GetPlaySessionRequest().IsSet()) GUnrealEd->CancelRequestPlaySession();
 					return;
 				}
 				{
@@ -767,7 +466,6 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			bool TickLifecycleOnGameThread()
 			{
 				check(IsInGameThread());
-				RefreshHiddenPieSurfaceOwnershipOnGameThread();
 				bool bLocalStopRequested = false;
 				bool bCancelled = false;
 				EDebugEditorSessionState LocalState;
@@ -828,16 +526,12 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 						PieInstance,
 						LocalPlayerIndex,
 						ActivatedSnapshot,
-						ActivationError))
+						ActivationError, Options))
 				{
 					FScopeLock Lock(&Mutex);
+					EditorRuntime::FScopedCPUThrottleExemption::BridgeTicks(MoveTemp(TransitionTicks));
 					ActiveWorld = ActivatedSnapshot.World;
 					SessionRef = MoveTemp(ActivatedSnapshot.SessionRef);
-					if (HiddenPieWindowOwnership
-						== EHiddenPieSurfaceOwnership::Session)
-					{
-						HiddenPieWindowOwnership = EHiddenPieSurfaceOwnership::Editor;
-					}
 					State = EDebugEditorSessionState::Active;
 					return true;
 				}
@@ -853,7 +547,6 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			{
 				check(IsInGameThread());
 				LaunchPolicy.Disarm();
-				RefreshHiddenPieSurfaceOwnershipOnGameThread();
 				FString ActiveSessionRef;
 				{
 					FScopeLock Lock(&Mutex);
@@ -870,6 +563,7 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 					LifecycleTicker.Reset();
 				}
 
+				if (!TransitionTicks) TransitionTicks = MakeShared<EditorRuntime::FScopedCPUThrottleExemption>();
 				if (!ActiveSessionRef.IsEmpty())
 				{
 					UE::UAI::Contract::FDiagnostic RegistryError;
@@ -956,17 +650,13 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 
 			void CompleteStopOnGameThread(bool bCleanupSucceeded, UE::UAI::Contract::FDiagnostic CleanupError)
 			{
-				FEditorDelegates::PrePIEEnded.Remove(PreEndHandle);
-				FEditorDelegates::ShutdownPIE.Remove(ShutdownHandle);
-				PreEndHandle.Reset();
-				ShutdownHandle.Reset();
+				if (TransitionTicks) EditorRuntime::FScopedCPUThrottleExemption::BridgeTicks(MoveTemp(TransitionTicks));
 				UE::UAI::Contract::FDiagnostic PreferenceError;
-				if (!WindowPreferences.Restore(PreferenceError))
+				if (!LaunchPolicy.ReleaseSurface(PreferenceError))
 				{
 					bCleanupSucceeded = false;
 					CleanupError.Append(PreferenceError);
 				}
-				ReleaseHiddenPieSurfaceOnGameThread();
 				FScopeLock Lock(&Mutex);
 				StopTicker.Reset();
 				const bool bSuccess = bCleanupSucceeded
@@ -989,10 +679,9 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			const int32 PieInstance;
 			const int32 LocalPlayerIndex;
 			const FIntPoint ViewportSize;
-			FPieWindowPreferences WindowPreferences;
+			const FPieSessionOptions Options;
 			FPieLaunchPolicy LaunchPolicy;
-			FDelegateHandle PreEndHandle;
-			FDelegateHandle ShutdownHandle;
+			TSharedPtr<EditorRuntime::FScopedCPUThrottleExemption> TransitionTicks;
 			TSharedRef<FUeAgentPieRuntimeDebugRegistry, ESPMode::ThreadSafe> Registry;
 			FCriticalSection Mutex;
 			TUniquePtr<FUeAgentCancellationToken> CancellationToken;
@@ -1003,9 +692,6 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			UE::UAI::Contract::FDiagnostic PendingDiagnostic;
 			FTSTicker::FDelegateHandle LifecycleTicker;
 			FTSTicker::FDelegateHandle StopTicker;
-			TSharedPtr<SWindow> HiddenPieWindow;
-			EHiddenPieSurfaceOwnership HiddenPieWindowOwnership =
-				EHiddenPieSurfaceOwnership::None;
 			EDebugEditorSessionState State = EDebugEditorSessionState::Scheduled;
 			bool bStarted = false;
 			bool bStopRequested = false;
@@ -1026,13 +712,16 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 		int32 PieInstance = INDEX_NONE;
 		int32 LocalPlayerIndex = INDEX_NONE;
 		FIntPoint ViewportSize;
+		FPieSessionOptions Options;
 		if (!TryReadRequest(
-				Request, PieInstance, LocalPlayerIndex, ViewportSize, OutError))
+				Request, PieInstance, LocalPlayerIndex, ViewportSize, Options, OutError))
 		{
 			return false;
 		}
+		if (IsInGameThread())
+			EditorRuntime::FScopedCPUThrottleExemption::BridgeTicks(MakeShared<EditorRuntime::FScopedCPUThrottleExemption>());
 		OutSession = MakeShared<FPieRuntimeDebugEditorSession, ESPMode::ThreadSafe>(
-			PieInstance, LocalPlayerIndex, ViewportSize, MoveTemp(Registry));
+			PieInstance, LocalPlayerIndex, ViewportSize, Options, MoveTemp(Registry));
 		return true;
 	}
 }

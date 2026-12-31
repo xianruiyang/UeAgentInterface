@@ -143,18 +143,28 @@ namespace UE::UAI::DomainAdapters::CaptureMediaLongJob
 		return TEXT("sha256:") + BytesToHex(Digest, SHA256_DIGEST_LENGTH).ToLower();
 	}
 
-	bool FCaptureImageProcessing::WriteCompressedImage(const TArray<FColor>& Pixels, const FIntPoint& Size, const FString& Format, int32 Quality, const FString& OutFilePath, UE::UAI::Contract::FDiagnostic& OutError, bool bForceOpaqueAlpha, FEncodedPngs* Pngs)
+	bool FCaptureImageProcessing::CompressPixels(const TArray<FColor>& Pixels, const FIntPoint& Size, const FString& Format,
+		int32 Quality, TArray64<uint8>& Compressed, Contract::FDiagnostic& OutError)
 	{
 		if (Size.X <= 0 || Size.Y <= 0 || Pixels.Num() != static_cast<int64>(Size.X) * Size.Y) { OutError = PixelFailure(TEXT("invalid_pixels"), Pixels, Size, TEXT("image_encode")); return false; }
-		const TArray<FColor>* PixelsToWrite = &Pixels;
-		TArray<FColor> OpaquePixels;
-		if (bForceOpaqueAlpha && Pixels.ContainsByPredicate([](FColor Pixel) { return Pixel.A != 255; })) { OpaquePixels = Pixels; for (FColor& Pixel : OpaquePixels) Pixel.A = 255; PixelsToWrite = &OpaquePixels; }
-		TArray64<uint8> Compressed;
-		const FImageView Image(const_cast<FColor*>(PixelsToWrite->GetData()), Size.X, Size.Y, ERawImageFormat::BGRA8);
+		const FImageView Image(const_cast<FColor*>(Pixels.GetData()), Size.X, Size.Y, ERawImageFormat::BGRA8);
 		if (!FImageUtils::CompressImage(Compressed, *Format, Image, Quality)
 			|| Compressed.IsEmpty())
 		{
 			OutError = CaptureDiagnostics::Native(TEXT("compress_failed"), TEXT("The image encoder failed or produced no encoded bytes."), TEXT("image_encode"), TEXT("encoding"), CaptureDiagnostics::Facts({ { TEXT("format"), MakeShared<FJsonValueString>(Format) }, { TEXT("quality"), CaptureDiagnostics::Number(Quality) }, { TEXT("encoded_bytes"), CaptureDiagnostics::Number(Compressed.Num()) } }), MakeShared<FJsonValueString>(TEXT("successful encoding with non-empty bytes")));
+			return false;
+		}
+		return true;
+	}
+
+	bool FCaptureImageProcessing::WriteCompressedImage(const TArray<FColor>& Pixels, const FIntPoint& Size, const FString& Format, int32 Quality, const FString& OutFilePath, UE::UAI::Contract::FDiagnostic& OutError, bool bForceOpaqueAlpha, FEncodedPngs* Pngs)
+	{
+		const TArray<FColor>* PixelsToWrite = &Pixels;
+		TArray<FColor> OpaquePixels;
+		if (bForceOpaqueAlpha && Pixels.ContainsByPredicate([](FColor Pixel) { return Pixel.A != 255; })) { OpaquePixels = Pixels; for (FColor& Pixel : OpaquePixels) Pixel.A = 255; PixelsToWrite = &OpaquePixels; }
+		TArray64<uint8> Compressed;
+		if (!CompressPixels(*PixelsToWrite, Size, Format, Quality, Compressed, OutError))
+		{
 			OutError.TargetPath = OutFilePath;
 			return false;
 		}

@@ -1,27 +1,35 @@
-# UAI HJSON Authoring Guide
+# UAI HJSON 编辑指南
 
-本指南定义 UeAgentInterface 结构化 HJSON 的 LLM authoring 主路径。它不替代单命令文档；字段、参数、返回和支持面仍以 `commands/<category>/<command>.md`、当前插件源码、adapter/profile、实际导出和 readback/smoke 为准。
+## 选择编辑入口
 
-## Documentation Route
+| 场景 | 入口 | 如何核对 |
+| --- | --- | --- |
+| 在编辑器中创建或修改资产 | `asset.open` 取得草稿。用 `asset.find` 定位已有对象、可新增项和填写规则，直接编辑相应文件。 | `asset.apply` 提交同一批草稿，逐包查看读回、编译和恢复状态。详见[插件使用说明](UeAgentInterface_Usage.md)。 |
+| 已有完整工作区或项目设置 | 用 `client.content_graph.export_workspace(...)` 获取句柄，或用 `open_workspace` 打开已有目录。 | 修改后调用 `workspace.import_changes()`，检查返回值及刷新状态。 |
+| 从外部文件或内存导入 | 由 `client.content_graph.import_file` 或 `import_inline` 提交对应契约的内容。 | 核对导入终态和实际资产。SDK 方法与底层命令名分开，详见[外部输入](active/t60_hjson_external_input_domain.md)。 |
+
+字段以实际导出、目标位置的规则和[领域契约](active/)为准。可用命令见[随插件导出的清单](../Resources/UaiCommandManifest.json)。SDK 的本地编辑和文件保存不会自动写入 UE。
+
+## 结构化工作区参考
 
 | 文档 | 内容 |
 | --- | --- |
-| `hjson-authoring/00_DirectHjsonAuthoring.md` | 直接编辑 `llm_authoring` HJSON、领域 candidate identity -> HJSON binding -> apply/readback 的统一主链路。 |
-| `hjson-authoring/01_Workflow.md` | export -> read guide/index -> edit `llm_authoring` -> import/apply -> readback 的通用流程。 |
-| `hjson-authoring/02_CommonInputValue.md` | 通用 `value`、enum、source、只读字段和 compact HJSON 规则。 |
-| `hjson-authoring/03_OperationsAndSelectors.md` | selector、operation、新增/删除/替换结构、最小 seed。 |
-| `hjson-authoring/04_SpaceContract.md` | transform、layout、socket、IK、graph/node/widget 坐标合同。 |
-| `hjson-authoring/05_Validation.md` | import 合同校验、apply、readback 和领域必要证据。 |
-| `hjson-authoring/06_LegacyMigration.md` | 旧输入拒绝、历史归档和 deprecated 命令边界。 |
-| `hjson-authoring/07_ImplementationConsistency.md` | docs/source/wrapper/pack/export 一致性检查入口、失败处理和搜索边界。 |
-| `hjson-authoring/08_NiagaraApplyDomain.md` | Niagara System/Emitter/Script、stage/module/dynamic input 的统一 Apply/Export 纵切、契约与能力边界。 |
-| `hjson-authoring/09_GeneratedExamples.md` | 当前 workspace 的只读最小示例、类型递归与集合创建规则。 |
-| `hjson-authoring/recipes/*.md` | 模块特有规则，只讲通用教程之外的差异。 |
-| `commands/<category>/<command>.md` | 命令参数、返回字段、folder HJSON 支持范围、validate/diff 覆盖和实现边界。 |
+| [00_DirectHjsonAuthoring](hjson-authoring/00_DirectHjsonAuthoring.md) | 直接编辑 `llm_authoring` HJSON、领域 candidate identity -> HJSON binding -> apply/readback 的统一主链路。 |
+| [01_Workflow](hjson-authoring/01_Workflow.md) | export -> read guide/index -> edit `llm_authoring` -> import/apply -> readback 的通用流程。 |
+| [02_CommonInputValue](hjson-authoring/02_CommonInputValue.md) | 通用 `value`、enum、source、只读字段和 compact HJSON 规则。 |
+| [03_OperationsAndSelectors](hjson-authoring/03_OperationsAndSelectors.md) | selector、operation、新增/删除/替换结构、最小 seed。 |
+| [04_SpaceContract](hjson-authoring/04_SpaceContract.md) | transform、layout、socket、IK、graph/node/widget 坐标合同。 |
+| [05_Validation](hjson-authoring/05_Validation.md) | import 合同校验、apply、readback 和领域必要证据。 |
+| [06_LegacyMigration](hjson-authoring/06_LegacyMigration.md) | 旧输入拒绝、历史归档和 deprecated 命令边界。 |
+| [07_ImplementationConsistency](hjson-authoring/07_ImplementationConsistency.md) | docs/source/wrapper/pack/export 一致性检查入口、失败处理和搜索边界。 |
+| [08_NiagaraApplyDomain](hjson-authoring/08_NiagaraApplyDomain.md) | Niagara System/Emitter/Script、stage/module/dynamic input 的统一 Apply/Export 纵切、契约与能力边界。 |
+| [09_GeneratedExamples](hjson-authoring/09_GeneratedExamples.md) | 当前 workspace 的只读最小示例、类型递归与集合创建规则。 |
+| [Rigging](hjson-authoring/09_RiggingApplyDomain.md) · [反射资产](hjson-authoring/10_ReflectionAssetDomain.md) | 骨架、绑定和反射类型的工作区边界。 |
+| [材质](hjson-authoring/material-unified-apply.md) · [Niagara](hjson-authoring/recipes/Niagara.md) | 领域输入与应用示例。 |
 
 ## Main Authoring Contract
 
-结构化 authoring 默认通过 `content_graph.export_workspace` / `content_graph.import_workspace`，profile 是 `llm_authoring`。LLM 默认直接编辑该 profile 下的 HJSON workspace；Python 只用于批量生成、参数化调用、adapter 调试或重复变量过多的辅助工作，不能替代 HJSON 中的业务意图。领域专用的历史 folder command 不再作为默认入口。
+以下约定适用于导出 `llm_authoring` 结构化工作区的情形。完整工作区的底层命令为 `content_graph.export_workspace` 和 `content_graph.import_workspace`。两者在清单中标为 [dormant](active/dormant_command_inventory.md)，可由 SDK 的显式工作区入口调用，普通命令搜索不显示。SDK 在返回的句柄上提供 `import_changes()`。普通资产草稿沿用自身的文件布局与 `asset.apply`，不需要再导出第二份工作区。
 
 落盘的 authoring、folder package、fixture、contract 和 CLI report 默认使用 HJSON。UAI HTTP 请求/响应 envelope、内存对象和 `--json-output` stdout 仍是 JSON 传输格式；历史命令名或参数名里的 `json` 只表示兼容 API 字段名，不表示 authoring 文件仍为 compact JSON。
 
@@ -161,7 +169,7 @@ UE Details、UObject 属性面板和资产设置面板可编辑字段统一走�
 - parse/write/IO 失败必须包含 `dialect`、`phase`、稳定 `code`、`pointer`、`line`、`column` 与 source file（适用时）。LF、CRLF、CR 的位置计算一致；禁止用自由文本匹配替代稳定错误字段。
 - 公共文件写入使用同目录临时文件，完成 UTF-8 写入和 flush 后重新 parse，再以 replace 发布；任一步失败都清理临时文件并保持既有 final 不变。C++ 调用方应使用 `TryWrite*` / `SaveObject` 获取失败，不应把 legacy `Write*` 返回的空字符串当成功。
 - folder HJSON 按 ExportProfile `included_files`、教程 `read_order` 和实际 ref 导航到目标 authoring unit 与必要 owner context；不存在的 manifest/index/references 不得由调用方补造。默认不读取 sibling、raw、readonly、debug、coverage 或完整 readback。
-- 普通编辑通过 `content_graph.export_workspace(...)` 取得 workspace handle，只修改其可见 HJSON，再调用 `workspace.import_changes()`；服务端负责方言解析和验证。已有单文件使用 `content_graph.import_file(...)`，已有 HJSON/JSON 文本使用 `content_graph.import_inline(target, document)`；`document` 是字符串。完整 SDK 用法见 [PYTHON_SDK_AND_CLI.md](../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md)。
+- 普通编辑通过 `content_graph.export_workspace(...)` 取得 workspace handle，只修改其可见 HJSON，再调用 `workspace.import_changes()`；服务端负责方言解析和验证。已有单文件使用 `content_graph.import_file(...)`，已有 HJSON/JSON 文本使用 `content_graph.import_inline(target, document)`；`document` 是字符串。完整 SDK 用法见 [PYTHON_SDK_AND_CLI.md](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md)。
 - 小范围人工修改可以直接编辑目标 HJSON，但写后必须重新 parse；批量或跨文件修改必须使用结构化 parser/writer，不使用正则、全局字符串替换或手工转义。
 - 公共路径 resolver 负责 owner scope、Details group 和 ref 的目录映射；不得重复拼接 category、owner 或 section，不能生成重复中间目录。
 - directory workspace load 使用单次 stat visitor 完整枚举，`enumeration.entries_visited` 与 `enumeration.bytes_visited` 只报告观察量，不参与拒绝。路径越界、reparse、无效 stat、未知文件和大小写冲突仍按各自真实错误失败。

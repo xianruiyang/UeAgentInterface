@@ -26,10 +26,11 @@ change fails before mutation; `state_unknown` is not safe for automatic replay.
 The generated catalog retains all seven identities. Only the five active
 identities belong in the named methods of the default `editor_project`
 namespace. Callers import only `uai`, use `uai.connect_project()` for the local project and
-call methods such as `client.editor_project.config_section_update(...)`. Localization
-and StringTable edits use `workspace = client.content_graph.export_workspace(...)`,
-ordinary HJSON editing and `workspace.import_changes()`; their old exact handlers
-remain compatibility-only behind the central dormant lifecycle. Generic
+call methods such as `client.editor_project.config_section_update(...)`. Open
+StringTable assets as HJSON drafts with `client.asset.open`. Submit edits
+with `client.asset.apply`. For localization settings and existing full
+workspaces, use the [explicit workspace flow](t30_external_localization_import.md).
+The old individual update handlers remain compatibility-only. Generic
 `client.execute(...)`, exact compatibility dispatch, and `ueagentinterfacecmd exec` reuse the same
 generated catalog, Client, Protocol and Transport. No T39-specific Python module
 remains authoritative.
@@ -143,7 +144,7 @@ have been restored. Unconfirmed recovery remains `state_unknown`.
 ueagentinterfacecmd exec editor_project.config_section.update --params-json '{"changes":[{"field_id":"entries","presence":"set","value":{"type_id":"uai.editor_project.config_entry_map.v1","canonical_value":{"UAI_StrictV2_T39":"public-write"}}}],"target_ref":"uai://editor-project/v1/config-section/game/%2FScript%2FEngineSettings.GeneralProjectSettings"}'
 ```
 
-For unknown command names or parameter shapes, follow [public command discovery](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
+For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md#command-discovery).
 Search matches only positive tokens from command IDs, registered keywords and
 registered synonyms; call the selected generated method by name.
 

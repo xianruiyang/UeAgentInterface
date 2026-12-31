@@ -2,9 +2,8 @@
 
 `audio-graph-domain-owner` is the only public owner for
 `audio.graph.candidates` and the T21 HJSON domain projection. Discover nodes with
-`client.audio.graph_candidates(...)`. For edits, obtain
-`workspace = client.content_graph.export_workspace(...)`, edit its ordinary
-HJSON files and call `workspace.import_changes()`. For unknown command names or parameter shapes, follow [public command discovery](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md#command-discovery). No task-specific helper or tutorial-owned
+`client.audio.graph_candidates(...)`. Open the asset with `client.asset.open`, edit the
+HJSON draft, then submit it with `client.asset.apply`. For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md#command-discovery). No task-specific helper or tutorial-owned
 registry is authoritative.
 
 `audio.graph.candidates` is read-only and target-sensitive. For a
@@ -14,9 +13,8 @@ asset-tag declarations, returning the matching base-name list with shared query
 needed. The service re-enumerates the
 current context and fails closed on ambiguity.
 
-For MetaSound graph editing, export the existing asset with
-`content_graph.export_workspace`, edit its readable graph document, then pass
-that directory to `content_graph.import_workspace`. Preserve the exported
+In a MetaSound draft, use `asset.find` to locate the relevant graph.
+Preserve the exported
 graph context and existing nodes. A new node uses the readable candidate
 `name` and optional short semantic `select`; for example, using the exact
 name returned by the current frontend search:

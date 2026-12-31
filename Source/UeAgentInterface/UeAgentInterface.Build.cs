@@ -175,6 +175,7 @@ public class UeAgentInterface : ModuleRules
 				"TextureGraphEngine",
 				"AudioEditor",
 				"AudioMixer",
+				"NonRealtimeAudioRenderer",
 				"SignalProcessing",
 				"MetasoundEngine",
 				"MetasoundEditor",

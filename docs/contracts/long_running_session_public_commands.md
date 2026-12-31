@@ -140,8 +140,9 @@ terminal, read its receipt, and release it. A stop request alone is not a
 terminal result.
 
 `policy:runtime-session:pie-debug/v2` 是面向非实时 LLM 调试的 run-to-pause
-variant。subject 同样使用 `runtime-subject:pie:<non-negative instance>`，参数只接受
-`local_player_index`。它创建不显示、不激活、不抢焦点的自有 PIE 窗口；只有在目标 PIE
+variant。subject 同样使用 `runtime-subject:pie:<non-negative instance>`。可传
+`local_player_index=0`、`viewport_width`、`viewport_height`、`snapshot` 和 `audio`。
+两个 PIE 启动策略都使用请求独立的播放设置和不显示、不激活的自有窗口。只有在目标 PIE
 World、LocalPlayer 和玩家视角均唯一解析，游戏已经暂停，并成功覆盖发布当前 workspace 后，
 session 才在 operation 结果的 `latest_signal.payload.phase` 报告 `active`；外层 operation 的
 `phase` 仍为 `running`，不能用它判断 PIE 就绪。当前 workspace 固定为
@@ -161,13 +162,27 @@ AppliedInputContextData（Priority、RegistrationCount）。这些是暂停时�
 
 ### Bounded PIE Runtime Scenario
 
-普通入口为 `client.pie.start()`、`session.run(steps)`、`client.pie.recover()` 和 `session.close()`。
+常规验证用 `s=client.pie.start("visit",snapshot="player")` 和 `s.run(steps)`。状态范围不触发截图。没有显式采集步骤就不附带媒体。游戏声仅在启动传 `audio=True` 时可录。
+根据画面游玩时用 `s.play()` 看当前画面，再用 `s.play(s.part("K",400))` 看操作结果。仅在需要观察后续反馈时追加 `watch_ms`，在明确动作完成后按下述 `feedback` 契约等待。
+`view` 指定新 PNG 或 MP4 时保留原文件入口。选帧利用图像变化和启用的游戏声，不读隐藏状态，不改变采样计数。
+`part` 复用原生输入与游戏时间步骤，无独立路由。跨脚本用 `client.pie.recover("visit")`，结束用 `s.close()`。
+
+启动与 scenario 的 `parameters.snapshot` 选择本次发布以及后续沿用的范围，发布失败保留上次范围。
+省略启动参数时沿用旧的 `world`，省略 scenario 参数时沿用当前范围。各层共用同一会话、输入状态与恢复校验。
+这是暂停快照的内容选择，不能据此授予额外权限。
+
+- `player` 发布游戏时刻、输出面、输入与会话设置。普通 `play` 使用此范围和含 UI 的真实游戏画面，省去对象枚举与属性编码。
+- `cameras` 增加同一 World 已注册的相机组件。用 `s.cameras()` 选 alias，`s.play(...,camera=alias)` 只观察现有机位。
+- 调试时 `s.ref`、`s.refs` 自动按需切到 `references`，用玩家关系、Actor 根组件、对象别名和按类合并的字段名查找引用。
+  `object_classes` 的值是当前快照 `reference_classes` 的零基下标。实际读写仍按活对象和属性类型校验。
+  需要完整对象、属性值、组件、玩家与 Widget 清单时才用 `s.run([],snapshot="world")`。调试结果与正常游玩证据分开。
+
 `pie.start(..., viewport_width=1920, viewport_height=1080)` 设置当前调试会话的真实视口物理像素
 尺寸；两字段为正整数，分别省略时默认 1280/720，上限由当前 RHI 最大二维纹理尺寸决定。
 底层 `editor.session` 的 `policy:runtime-session:pie-debug/v2` 使用同名 parameters，公开 describe
 可查询。窗口与隐藏视口初始化共用该尺寸，不按桌面 DPI 再乘算；普通 Play 设置的
 NewWindowWidth/Height 不控制此调试窗口。退出仅恢复原生关闭过程写回的窗口偏好字段，保留
-结束前用户最新偏好与其他配置。普通 `pie/v1` 仍沿原生窗口语义，不共享此调试窗口 owner。
+结束前用户最新偏好与其他配置。`pie/v1` 共用同一启动和收尾实现，保持连续运行，不能代替按段暂停的游玩。
 SDK 托管推进、终态领取、释放和恢复记录；中断后 `session.resume()` 继续领取原流程，不重放动作。
 底层 operation 的 `runtime_session.scenario_execute(parameters=...)` 仍是相同 UE 执行入口。handle 私下托管
 `runtime-session:pie-debug:<instance>:<guid>`、pause epoch 和 workspace revision，
@@ -181,10 +196,12 @@ SDK 在发送前注入最新 fence，服务端仍在恢复 PIE 前拒绝过期�
 当前可执行 step 只有：
 
 - `wait` 的非负 `duration_ms` 使用毫秒，可选 `at_seconds`。等待不独占调度。旧 `duration` 仍按秒兼容，不能与 `duration_ms` 同时出现。
+  - `feedback` 可指向已开启的 `pie_output_surface`、`delivery="observation"` 采集组。使用正时长上限，与 `until` 二选一。按曝光顺序利用已就绪帧的亮度差和可用游戏混音的起音提前结束本步，不中断先前的输入，不主动松键。采集组结果的 `feedback` 为 `visual`（突变）、`settled`（趋静）、`audio`（声响）或 `limit`（到时）。命中时 `feedback_seconds` 记录与帧一致的游戏时刻，可能早于实际暂停时刻。它不判断任务成败。普通等待不启用此检测。
   - 可选 `until={ref,op,value?}` 复用 `property_get` 的标量引用和路径。数字支持 `lt/le/gt/ge/eq/ne`，布尔支持 `eq/ne`。两者都可用 `changed` 判断相对实际派发值的变化，数字可给正数 `value` 表示最小绝对变化量。
   - 派发时及后续游戏帧取样，首次命中或到时继续，绝对调度不变。仅条件等待有 `type=wait` 结果，含 `operation/game_seconds/status/matched/actual`，`changed` 另含 `initial`。到时未命中返回 `matched=false`，仍执行后续操作。引用失效或类型不兼容按该步骤诊断。帧内短暂变化可能无法采到。
 - `input_key`：声明 UE `key`、`pressed|released|repeat|axis` 和可选 `amount`；鼠标按钮另支持 `double_click`；
-- `input_pointer`：`position: [x,y]` 为 PIE 视口内像素，或 `delta: [dx,dy]` 为一次相对像素位移，两者互斥；
+- `input_pointer`：`position: [x,y]` 为 PIE 视口内像素，或 `delta: [dx,dy]` 为相对像素位移，两者互斥。
+  delta 可加正数 `duration_ms`。按游戏时间分摊总量，每 tick 投递一次增量，末次输入消费后再放行顺序步骤。省略时一次投递。
 - `input_scroll`：`delta` 为一次纵向滚轮增量，正值向上；
 - `input_text`：`text` 为送往 PIE 内已聚焦控件的 Unicode 字符串；不操作系统剪贴板或 IME；
 - `input_action`：声明精确 `UInputAction` 对象路径 `action_ref`，以及与资产 ValueType 匹配的
@@ -193,15 +210,25 @@ SDK 在发送前注入最新 fence，服务端仍在恢复 PIE 前拒绝过期�
   `ue_world`、三维、厘米和 `pitch_yaw_roll_degrees`，location/rotation/scale 至少提供一项；
 - `property_write`：使用对象 `alias` 与精确反射 `property` 名，`value` 必须原样使用同一属性读取返回的
   `{kind,value}` 公共属性形状（容器或结构体按需携带 `element_type`、`struct_path` 等递归类型信息）；类型与目标属性不符会在写入前拒绝；
-- `property_get` / `property_set`：使用 `ref: {alias, property, path: []}`；set 的 `value` 为公共 codec 值，类型取自真实属性。
+- `property_get` / `property_set`：使用 `ref: {alias, property, path: []}`；set 的 `value` 为读回的 `{kind,value}` 中内层的 `value`，类型取自真实属性。
   `path` 共用结构化 `{field}`、`{index}`、`{map_key}`、`{set_value}`；索引解释为执行时位置，Map/Set 按实际键/元素相等语义选择。
   不自动追踪 UObject 引用链；选中 Set 元素的写入在临时副本上完成重复检查与 rehash 后提交。
   操作目标始终使用当前会话 alias；属性值中的运行时对象使用 `{alias}`，资产/类使用公共 `{path}`，
   软引用保留未加载路径，`null` 或 `{path: null}` 清空引用。递归容器沿用相同规则和公共类型约束。
 - `capture`：`format` 只接受 `png`，`source` 明确选择 `pie_output_surface`、
   `pie_player_camera` 或 `scene_camera`，同段可有多项；
-- `capture_start`：同样的截图参数，加集合 `name` 与正数 `interval`（游戏秒），立即采首帧；
+- `capture_start`：同样的截图参数，加集合 `name` 与正数 `interval`（游戏秒），立即采首帧。可选 `overview=false` 跳过缩略图和拼版，可选 `audio` 覆盖该集合是否录音。
+  - 不指定 `delivery` 时保留逐张 PNG。可选 `delivery="observation"` 按帧压缩 JPEG 并保留小图，`"movie"` 按帧无损压缩 PNG。两者分块发布，跳过拼版。`chunks` 中每块单独验证并管理保留期。`chunk` 从 0 起，`offset/length` 是帧在块内的字节区间，紧随的小图长度为 `preview_length`。观察末帧如有较大预览，`preview_edge` 为预览长边像素数。原尺寸图像仍保留。SDK 投影为独立图像句柄。观察模式显式停录时 `terminal_frame` 取真正的停止画面，同一时刻可复用最后一次采集，不计入采样槽。
+  - 可选布尔 `paced`。分块交付默认开启，原始逐张模式默认关闭。每个 tick 按距下一计划采样或流程终点的剩余游戏时间取较小值，给浮点舍入留微量余量。队列积压时缩短时间步。只作用于目标 PIE 世界，保留引擎原有的更严上限、最小时间步和时间膨胀，在 tick 结束与流程清理时恢复。多组共用最小步长。墙钟可能变长，游戏时钟仍驱动输入和混音。回执 `paced_ticks`、`peak_readbacks`、`peak_processing` 供诊断。
 - `capture_stop`：按 `name` 关闭集合，在该操作位置返回帧集合。段末按开启顺序自动关闭剩余集合，失败保留已发布帧。
+
+启动时 `audio=true` 通过 UE 的 NonRealtime 确定性设备为该 PIE World 单独混音，默认关闭。
+启用后，每个集合默认带声。按正向游戏时差推进一次混音，多个视角不重复推进。录制区间监听该设备的
+master submix，暂停、等模型决策和离线编码不计入。关闭录音的会话不可中途借用 Editor 主输出。
+找不到独立设备、时钟变化、没有采样或时差超出一个混音缓冲时返回对应诊断。静音样本仍是合法录音，peak 为零。
+`capture_collection.audio` 带 WAV `artifact_ref`、来源、游戏起止秒、采样率、声道、帧数、peak 和时长舍入误差。
+SDK 通过 `audio_index` 定位同组音轨，合成时按首个实际画面和集合关闭时刻裁剪，同速变换。
+游戏音频不接系统回环、麦克风、桌面控制或外部录音，机位切换不改变游戏听者。
 
 两种 camera 捕获保留捕获期间的渲染状态，输出经过色调映射的最终 LDR 颜色，不将 HDR SceneColor 直接量化为 PNG；
 它们是独立相机渲染，不承诺与包含 UI 的实际 `pie_output_surface` 逐像素相同。
@@ -243,30 +270,30 @@ surface identity，使用公共Slate离屏渲染器绘制真实PIE SViewport的�
 读取目标 LocalPlayer 的 `PlayerCameraManager` evaluated POV，不接受 pose/FOV override；若需改变玩家
 视点，只能让同一 scenario 的正常 PIE 逻辑或 `input_action` 先改变它。
 
-`scene_camera` 有两种互斥选择：提供 workspace 中 CameraActor 的 `camera` alias 时，可选
+`scene_camera` 有两种互斥选择：提供 `root.scene_cameras` 清单中实际的 `camera` alias 时，可选
 `view_transform` 的 location/rotation 任一项及 `fov_degrees`，它们只作用于离屏观察副本；不提供
 `camera` 时必须给出完整 location、rotation 与 `1..179` 的 FOV，创建 operation-owned 临时视角。
 `view_transform` 显式使用 `frame=ue_world`、`dimension=3`、`unit=centimeter` 和
-`rotation_format=pitch_yaw_roll_degrees`。两种路径都不移动、切换或保存现有场景相机，也不修改玩家
-view target。
+`rotation_format=pitch_yaw_roll_degrees`。清单使用组件变换和镜头参数，实际取景用组件求值结果。
+CameraActor 主相机保留 Actor alias，其他已注册相机使用组件 alias，包含挂在 Pawn 和其他 Actor 上的相机。
+两种路径都不设置场景相机位置或玩家 view target。
 
 `location` 是 `[x,y,z]` 厘米数组，`rotation` 是 `[pitch,yaw,roll]` 度数数组；两者都严格包含三个有限数字。
 例如 `view_transform:{frame:ue_world,dimension:3,unit:centimeter,rotation_format:pitch_yaw_roll_degrees,
 location:[0,0,200],rotation:[-10,0,0]}`，配套的 `fov_degrees` 在 operation 顶层。单图 `capture` 与
 截图集 `capture_start` 共用此合同；预检保留原错误码，并在 detail 指出 `steps[index]` 的字段及期望格式。
 
-三类采集都不捕获 Level Editor viewport，不激活窗口，也不依赖前台焦点。图像与
-`capture.image.execute` 共用唯一 Capture image artifact owner，并在 PNG 发布后通过独立 readback
-oracle 验证。各采集点独立发布图像并保存到有序 `flow.results`，SDK 用 `artifact_index` 对应 `Result.artifacts`。
+三类采集都不捕获 Level Editor viewport，不激活窗口，也不依赖前台焦点。逐张 PNG 沿用 `capture.image.execute` 图像发布和读回验证。分块帧与音频统一通过文件发布后逐字节读回验证。采集点保存在有序 `flow.results`，SDK 用 `artifact_index` 对应 `Result.artifacts`。
 每个单图/集合帧保留 `source`、实际采样 `game_seconds` 和像素尺寸。相机结果还返回实际使用的
 `view_transform`、`fov_degrees`、`projection`（正交时附 `ortho_width`），存在请求相机 alias 时附 `camera`。
 截图集包含 `frame_count`、`missed_frames`、`failed_frames`、`gaps`；帧的 `sample_index` 与
 `scheduled_seconds` 来自开启时确定的间隔时间轴，不能用实际晚采时间重新起算来隐藏遗漏。
-`gaps` 记录漏采区间/数量或采集失败及实际时刻，不复制旧图补频率，不统计集合结束后的时段。
+`gaps` 记录漏采区间/数量或采集失败及实际时刻。`sampling_delayed` 表示跨时隙，`capture_in_flight` 的 `stage` 区分读回与后处理。队列分开计数，按像素大小约束在途量。不复制旧图补频率，不统计集合结束后的时段。
 发生漏采、采集失败或异常关闭时集合为 `partial`；漏采本身不把已完成的流程操作改称执行失败。
 读图、发布或读回失败会使 scenario 失败，不能以
 已经重新暂停和刷新 workspace 冒充截图成功。
 
+空操作、仅当前时刻的静态截图或属性读取保持暂停，仍按会话流程更新快照。其他
 scenario 从已验证暂停屏障开始，短暂恢复同一 PIE，执行到完成、失败、超时或取消后立即停止
 dispatch、重新暂停并覆盖刷新同一 current workspace。已经发布的图像不因后续失败而删除。
 `flow` 分为 `execution`、有序 `results`、`snapshot`、`diagnostics`；执行成功、暂停成功与快照更新分别表示。

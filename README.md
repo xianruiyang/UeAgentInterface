@@ -4,7 +4,7 @@
 
 UAI organizes editable parts of Blueprints, materials, Niagara effects and levels into local HJSON files. An AI agent uses the same operations across asset types. The plugin queries Unreal for available actions, validates the edits and uses native editor APIs to save and read back the result.
 
-**[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.29/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.9.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/main/README.md)
+**[Install on UE 5.9.0](https://github.com/xianruiyang/UeAgentInterfacePak/blob/main/docs/INSTALL.md)** · [Complete source package](https://github.com/xianruiyang/UeAgentInterfacePak/releases/download/v2026.12.31/UAI-UE5.9.0-Win64-Source.zip) · [Python SDK 0.10.0](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/main/README.md)
 
 ## Token savings vs. the official UE 5.9 MCP
 
@@ -22,7 +22,13 @@ UAI used **32.24% fewer tokens** with a fresh agent and project for each task an
 - Use `asset.find` to locate entries or discover nodes and components available in context. Reuse the returned identifiers and look up field rules as needed.
 - Submit related edits together with `asset.apply`. Set `mode="check"` for a validation pass. After applying, check the saved values and inspect the result in the editor.
 
-This repository contains **editor plugin 0.8.0**. It also supports level modeling, skeletal animation authoring and preview capture.
+This repository contains **editor plugin 0.9.0**. It also supports level modeling, skeletal animation authoring and preview capture.
+
+## Test the result in Unreal
+
+Start a background Play in Editor (PIE) session to try the level from the player’s viewpoint. Capture the HUD and game audio on demand, switch to an existing camera, or sample specific properties to debug a problem. For skeletal motion, author target paths and timing in HJSON and let the plugin solve the joint chains within their limits.
+
+[Watch the playtest](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.31/README.md#playtesting) · [Skeletal animation examples](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.31/README.md#animation) · [What changed in v2026.12.31](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.31/docs/releases/2026-12-31.md)
 
 ## Before you build
 
@@ -38,7 +44,7 @@ The main branch targets **Windows UE 5.9.0**. A stock engine can build and load 
 Port=17777
 ```
 
-3. Build the project's **Development Editor** target for Win64. The [installation guide](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.29/docs/INSTALL.md) includes commands for C++ and content-only projects.
+3. Build the project's **Development Editor** target for Win64. The [installation guide](https://github.com/xianruiyang/UeAgentInterfacePak/blob/v2026.12.31/docs/INSTALL.md) includes commands for C++ and content-only projects.
 4. Open the project and choose **Window → UeAgentInterface → Start UeAgentInterface Server**. With the matching SDK installed, run `ueagentinterfacecmd exec project.summary` in the project directory.
 
 The editor accepts local connections only. It creates the authentication token on startup. Keep generated settings private.

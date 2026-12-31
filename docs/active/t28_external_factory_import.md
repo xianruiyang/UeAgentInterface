@@ -33,9 +33,20 @@ Supported common options are `replace_existing`, `import_materials`, `import_tex
 `asset.reimport_static_mesh` accepts optional advisory `options.surface_overlap`
 (`exists` or `fragments`) and `options.surface_triangle_budget` (default 250000).
 The Factory provider asks the saved native Interchange FBX pipeline for the
-incoming source LOD0 before calling the reimport manager. SceneAnalysis supplies
+incoming source LOD0 before calling the reimport manager. On UE 5.9 the preview
+uses the same mesh UID and transform pairs as the static mesh factory, including
+instance transforms and any unit conversion baked by the pipeline. The candidate
+bounds and triangles both use these payloads. The preview compares placements.
+It does not certify that a single merged mesh is free of internal overlaps.
+SceneAnalysis supplies
 the same region overlap kernel as the world queries. Broad phase uses each
 affected placement's proposed bounds and pairs it only with local neighbors.
+The preflight reserves the incoming mesh once, before copying neighbors.
+If whole static sources exceed the snapshot budget, single-use rigid neighbors
+can supply only faces whose transformed bounds touch the query region. These
+retain the full source scale, face and section IDs. The subset is private to
+the placement. Shared instances and splines retain their usual capture path.
+Exhausted budgets still report incomplete coverage.
 Source positions, topology and section/face identifiers key the shared candidate
 index. The compact preflight report is returned as `surface_overlap` alongside
 the successful business readback. Unsupported predictors and incomplete geometry

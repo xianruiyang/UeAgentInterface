@@ -1,7 +1,7 @@
 # Direct HJSON Authoring And Structured Apply Chain
 
-本页描述普通 `llm_authoring` workspace 的编辑流程。实际字段以本次公开导出和所属领域合同为准；
-SDK 用法见 [PYTHON_SDK_AND_CLI.md](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.29/docs/PYTHON_SDK_AND_CLI.md)，
+本页仅介绍完整 `llm_authoring` 工作区。若已通过 `asset.open` 取得草稿，按[普通资产流程](../HjsonAuthoring_Guide.md#选择编辑入口)直接编辑和提交。实际字段以本次公开导出和所属领域合同为准；
+SDK 用法见 [PYTHON_SDK_AND_CLI.md](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md)，
 公共字段与生命周期见 [HjsonAuthoring_Guide.md](../HjsonAuthoring_Guide.md)。
 
 ## 主链路

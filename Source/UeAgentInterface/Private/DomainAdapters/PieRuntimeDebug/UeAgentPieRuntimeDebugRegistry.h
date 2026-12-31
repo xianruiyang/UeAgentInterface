@@ -20,8 +20,20 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 	struct FUeAgentPieRuntimeDebugRegistryState;
 	struct FUeAgentPieRuntimeInputState;
 
+	enum class EPieSnapshotScope : uint8 { Player, Cameras, References, World };
+
+	struct FPieSessionOptions
+	{
+		EPieSnapshotScope Scope = EPieSnapshotScope::World;
+		bool bAudio = false;
+	};
+
+	bool TryParsePieSnapshotScope(const FString& Name, EPieSnapshotScope& Scope);
+	const TCHAR* PieSnapshotScopeName(EPieSnapshotScope Scope);
+
 	struct FUeAgentPieRuntimeDebugSnapshot
 	{
+		FPieSessionOptions Options;
 		TWeakObjectPtr<UWorld> World;
 		TWeakObjectPtr<ULocalPlayer> LocalPlayer;
 		TWeakObjectPtr<APlayerController> PlayerController;
@@ -75,7 +87,8 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			int32 RequestedPieInstance,
 			int32 RequestedLocalPlayerIndex,
 			FUeAgentPieRuntimeDebugSnapshot& OutSnapshot,
-			UE::UAI::Contract::FDiagnostic& OutError);
+			UE::UAI::Contract::FDiagnostic& OutError,
+			FPieSessionOptions Options = {});
 		bool TryResolveExact(
 			const FString& SessionRef,
 			int64 ExpectedPauseEpoch,
@@ -145,7 +158,8 @@ namespace UE::UAI::DomainAdapters::PieRuntimeDebug
 			const FString& SessionRef,
 			int64 ExpectedWorkspaceRevision,
 			int64& OutWorkspaceRevision,
-			UE::UAI::Contract::FDiagnostic& OutError);
+			UE::UAI::Contract::FDiagnostic& OutError,
+			TOptional<EPieSnapshotScope> Scope = {});
 		bool TryEndSession(const FString& SessionRef, UE::UAI::Contract::FDiagnostic& OutError);
 		TSharedPtr<FUeAgentPieRuntimeInputState> GetInputState(const FString& SessionRef) const;
 		bool ReleaseInputs(const FString& SessionRef, UE::UAI::Contract::FDiagnostic& OutError);

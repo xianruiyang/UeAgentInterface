@@ -17,7 +17,9 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 		using FCompletion = TFunction<void(bool, const Contract::FDiagnostic&)>;
 		FPieLaunchPolicy();
 		~FPieLaunchPolicy();
-		bool RequestPlaySession(FRequestPlaySessionParams& Params, FCompletion Completion, Contract::FDiagnostic& Error);
+		bool RequestPlaySession(FRequestPlaySessionParams& Params, FCompletion Completion, Contract::FDiagnostic& Error,
+			FIntPoint ViewportSize = FIntPoint(1280, 720), bool bAudio = false);
+		bool ReleaseSurface(Contract::FDiagnostic& Error);
 		void Disarm();
 	private:
 		struct FImpl;

@@ -1,7 +1,7 @@
 # T27 DataTable/CurveTable HJSON domain
 
-Obtain `workspace = client.content_graph.export_workspace(...)`, edit its
-ordinary HJSON files and call `workspace.import_changes()`. Existing DataTable and CurveTable updates use the
+Open the package with `client.asset.open`, locate the row in the HJSON
+draft and use `client.asset.apply` to commit the saved file. Existing DataTable and CurveTable updates use the
 common semantic workspace, source loader, composition and hidden identity
 mapping. Edit the ordinary HJSON files; callers do not recalculate manifest
 hashes. Current parameters are discoverable through command search and usage.

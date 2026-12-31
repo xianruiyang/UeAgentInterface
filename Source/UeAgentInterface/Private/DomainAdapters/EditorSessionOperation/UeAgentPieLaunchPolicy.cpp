@@ -21,6 +21,13 @@
 #define UAI_HAS_COMPILE_POLICY 0
 #endif
 #include "PlayInEditorDataTypes.h"
+#include "DomainAdapters/EditorProject/UeAgentSettingsConfig.h"
+#include "DomainAdapters/PieRuntimeDebug/UeAgentPieRuntimeDiagnostics.h"
+#include "DomainAdapters/PieRuntimeDebug/UeAgentPieGameAudio.h"
+#include "Framework/Application/SlateApplication.h"
+#include "GenericPlatform/GenericWindow.h"
+#include "RHIGlobals.h"
+#include "Widgets/SWindow.h"
 #include "Settings/LevelEditorPlaySettings.h"
 #include "UnrealEdGlobals.h"
 #include "UObject/StrongObjectPtr.h"
@@ -35,6 +42,71 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 #else
 	using FLaunchHook = UE::PIE::IOutOfDateAssetCompilation;
 #endif
+	namespace
+	{
+		using namespace PieRuntimeDebug::PieDiagnostics;
+		struct FPieWindowPreferences
+		{
+			FIntPoint Size;
+			FIntPoint Position;
+			FIntPoint LastSize;
+			TArray<FIntPoint> InstancePositions;
+			bool bCaptured = false;
+
+			void Capture()
+			{
+				const ULevelEditorPlaySettings* Settings = GetDefault<ULevelEditorPlaySettings>();
+				Size = FIntPoint(Settings->NewWindowWidth, Settings->NewWindowHeight);
+				Position = Settings->NewWindowPosition;
+				LastSize = Settings->LastSize;
+				InstancePositions = Settings->MultipleInstancePositions;
+				bCaptured = true;
+			}
+
+			bool Restore(UE::UAI::Contract::FDiagnostic& Error)
+			{
+				if (!bCaptured) return true;
+				ULevelEditorPlaySettings* Settings = GetMutableDefault<ULevelEditorPlaySettings>();
+				Settings->NewWindowWidth = Size.X;
+				Settings->NewWindowHeight = Size.Y;
+				Settings->NewWindowPosition = Position;
+				Settings->LastSize = LastSize;
+				Settings->MultipleInstancePositions = InstancePositions;
+				Settings->PostEditChange();
+				Settings->SaveConfig();
+				TStrongObjectPtr<ULevelEditorPlaySettings> Readback(
+					DuplicateObject<ULevelEditorPlaySettings>(Settings, GetTransientPackage()));
+				const FString Filename = EditorProject::SettingsConfigFilename(*Settings);
+				if (!EditorProject::ReadSettingsConfig(*Readback, *Settings, Filename, Error)) return false;
+				if (Readback->NewWindowWidth != Size.X || Readback->NewWindowHeight != Size.Y
+					|| Readback->NewWindowPosition != Position || Readback->MultipleInstancePositions != InstancePositions)
+				{
+					const auto PositionsFact = [](const TArray<FIntPoint>& Positions) {
+						TArray<TSharedPtr<FJsonValue>> Values;
+						for (const FIntPoint& Point : Positions)
+							Values.Add(Facts({{TEXT("x"), Number(Point.X)}, {TEXT("y"), Number(Point.Y)}}));
+						return MakeShared<FJsonValueArray>(MoveTemp(Values));
+					};
+					Error = Native(TEXT("pie_runtime_window_preferences_restore_failed"),
+						TEXT("The saved Play window preferences differ from their values before native PIE shutdown."),
+						TEXT("pie_session_cleanup"), TEXT("window_preferences"),
+						Facts({{TEXT("width"), Number(Readback->NewWindowWidth)}, {TEXT("height"), Number(Readback->NewWindowHeight)},
+							{TEXT("position_x"), Number(Readback->NewWindowPosition.X)}, {TEXT("position_y"), Number(Readback->NewWindowPosition.Y)},
+							{TEXT("instance_positions"), PositionsFact(Readback->MultipleInstancePositions)}}),
+						Facts({{TEXT("width"), Number(Size.X)}, {TEXT("height"), Number(Size.Y)},
+							{TEXT("position_x"), Number(Position.X)}, {TEXT("position_y"), Number(Position.Y)},
+							{TEXT("instance_positions"), PositionsFact(InstancePositions)}}));
+					Error.Source.SourceFile = Filename;
+					Error.TargetPath = Settings->GetPathName();
+					return false;
+				}
+				bCaptured = false;
+				return true;
+			}
+		};
+
+	}
+
 	struct FPieLaunchPolicy::FImpl final : FLaunchHook
 	{
 		TStrongObjectPtr<ULevelEditorPlaySettings> Settings;
@@ -44,7 +116,117 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 		FDelegateHandle StartedHandle;
 		bool bRegistered = false;
 
-		~FImpl() { Disarm(); }
+		// One hidden, non-activating viewport for both native preview and paused play.
+		// Only game-thread callbacks own Slate objects. An editor-owned window is
+		// destroyed by UnrealEd, including the failed startup / cancellation path.
+		FPieWindowPreferences Preferences;
+		TSharedPtr<SWindow> Surface;
+		TSharedPtr<bool> WindowClosed;
+		FDelegateHandle PreEnd, Shutdown;
+		Contract::FDiagnostic PreferenceFailure;
+		bool bEditorOwnsSurface = false;
+
+		~FImpl() { Disarm(); ReleaseSurface(); }
+
+		void ReleaseSurface()
+		{
+			check(IsInGameThread());
+			FEditorDelegates::PrePIEEnded.Remove(PreEnd);
+			FEditorDelegates::ShutdownPIE.Remove(Shutdown);
+			PreEnd.Reset();
+			Shutdown.Reset();
+			Contract::FDiagnostic Error;
+			if (!Preferences.Restore(Error)) PreferenceFailure.Append(Error);
+			if (Surface && !bEditorOwnsSurface && !*WindowClosed && FSlateApplication::IsInitialized())
+				FSlateApplication::Get().RequestDestroyWindow(Surface.ToSharedRef());
+			Surface.Reset();
+			WindowClosed.Reset();
+			bEditorOwnsSurface = false;
+		}
+
+		bool CreateSurface(FRequestPlaySessionParams& Params, FIntPoint ViewportSize, bool bAudio, Contract::FDiagnostic& OutError)
+		{
+			using namespace PieRuntimeDebug::PieDiagnostics;
+			if (!FSlateApplication::IsInitialized())
+			{
+				OutError = Native(TEXT("pie_runtime_editor_slate_unavailable"), TEXT("Slate is unavailable for creating the PIE window."), TEXT("pie_session"), TEXT("slate_initialized"), MakeShared<FJsonValueBoolean>(false), MakeShared<FJsonValueBoolean>(true));
+				return false;
+			}
+			const uint32 MaxDimension = GetMax2DTextureDimension();
+			if (static_cast<uint32>(ViewportSize.X) > MaxDimension || static_cast<uint32>(ViewportSize.Y) > MaxDimension)
+			{
+				const bool bWidth = static_cast<uint32>(ViewportSize.X) > MaxDimension;
+				OutError = Input(TEXT("pie_runtime_viewport_dimension_unsupported"),
+					TEXT("The requested PIE viewport dimension exceeds the active renderer's maximum 2D texture dimension."),
+					TEXT("pie_session"), bWidth ? TEXT("/parameters/viewport_width") : TEXT("/parameters/viewport_height"),
+					Number(bWidth ? ViewportSize.X : ViewportSize.Y),
+					Facts({{TEXT("minimum"), Number(1)}, {TEXT("maximum"), Number(MaxDimension)}}));
+				return false;
+			}
+			ULevelEditorPlaySettings* PlaySettings = Settings.Get();
+			PlaySettings->GameGetsMouseControl = false;
+			PlaySettings->UseMouseForTouch = false;
+			PlaySettings->ShowMouseControlLabel = false;
+			PlaySettings->ViewportGetsHMDControl = false;
+			PlaySettings->ShouldMinimizeEditorOnVRPIE = false;
+			PlaySettings->bShouldMinimizeEditorOnNonVRPIE = false;
+			// Keep the initial realtime device silent even when audio is requested.
+			// UE replaces it before BeginPlay with a unique, hardware-free mixer.
+			PlaySettings->EnableGameSound = false;
+			PlaySettings->bUseNonRealtimeAudioDevice = bAudio;
+			PlaySettings->SoloAudioInFirstPIEClient = false;
+			PlaySettings->EnablePIEEnterAndExitSounds = false;
+			PlaySettings->PIEAlwaysOnTop = false;
+			PlaySettings->SetPlayNetMode(EPlayNetMode::PIE_Standalone);
+			PlaySettings->SetRunUnderOneProcess(true);
+			PlaySettings->SetPlayNumberOfClients(1);
+			PlaySettings->bLaunchSeparateServer = false;
+
+			const TSharedRef<SWindow> Window = SNew(SWindow)
+				.Title(FText::FromString(TEXT("UAI Background PIE")))
+				.Tag(TEXT("UAIBackgroundPIEWindow"))
+				.ClientSize(FVector2D(ViewportSize))
+				.AdjustInitialSizeAndPositionForDPIScale(false)
+				.AutoCenter(EAutoCenter::None)
+				.ScreenPosition(FVector2D::ZeroVector)
+				.SizingRule(ESizingRule::FixedSize)
+				.FocusWhenFirstShown(false)
+				.ActivationPolicy(EWindowActivationPolicy::Never)
+				.IsTopmostWindow(false)
+				.HasCloseButton(false)
+				.SupportsMaximize(false)
+				.SupportsMinimize(false)
+				.CreateTitleBar(false)
+				.SaneWindowPlacement(false);
+			Window->SetAllowFastUpdate(true);
+			WindowClosed = MakeShared<bool>(false);
+			Window->GetOnWindowClosedEvent().AddLambda([Closed = WindowClosed](const TSharedRef<SWindow>&) { *Closed = true; });
+			Surface = Window;
+			FSlateApplication::Get().AddWindow(Window, false);
+			// A hidden window can still receive an explicit OS focus request when
+			// the game viewport is registered. Disable input on our native host
+			// only. Its Slate tree remains enabled for the session's virtual user.
+			if (const auto Host = Window->GetNativeWindow()) Host->Enable(false);
+			Params.CustomPIEWindow = Window;
+			// Capture immediately before UE saves the hidden layout, so deliberate
+			// preference changes during play survive. Never touch another PIE.
+			PreEnd = FEditorDelegates::PrePIEEnded.AddLambda([this, bAudio](bool) {
+				if (!GUnrealEd) return;
+				const auto Active = GUnrealEd->GetPlayInEditorSessionInfo();
+				if (Active.IsSet() && Active->OriginalRequestParams.EditorPlaySettings == Settings.Get())
+				{
+					bEditorOwnsSurface = true;
+					Preferences.Capture();
+					if (bAudio && GUnrealEd->PlayWorld)
+						PieRuntimeDebug::ReleasePieAudioClock(*GUnrealEd->PlayWorld);
+				}
+			});
+			Shutdown = FEditorDelegates::ShutdownPIE.AddLambda([this](bool) {
+				Contract::FDiagnostic Error;
+				if (!Preferences.Restore(Error)) PreferenceFailure.Append(Error);
+			});
+			return true;
+		}
 
 		void Disarm()
 		{
@@ -72,6 +254,7 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 			const bool bOwnsActive = bStarted && Active.IsSet()
 				&& Active->OriginalRequestParams.EditorPlaySettings == Settings.Get();
 			if (!bOwnsQueued && !bOwnsActive) return;
+			bEditorOwnsSurface |= bOwnsActive;
 			Disarm();
 			if (!bStarted && Diagnostic.IsEmpty())
 			{
@@ -227,7 +410,7 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 	}
 
 	bool FPieLaunchPolicy::RequestPlaySession(FRequestPlaySessionParams& Params, FCompletion Completion,
-		Contract::FDiagnostic& Error)
+		Contract::FDiagnostic& Error, FIntPoint ViewportSize, bool bAudio)
 	{
 		check(IsInGameThread());
 		Impl->Disarm();
@@ -246,6 +429,7 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 			return false;
 		}
 		Impl->Settings->AutoRecompileBlueprints = true;
+		if (!Impl->CreateSurface(Params, ViewportSize, bAudio, Error)) return false;
 		Params.EditorPlaySettings = Impl->Settings.Get();
 		Impl->Completion = MoveTemp(Completion);
 		Impl->Diagnostic.Reset();
@@ -263,12 +447,20 @@ namespace UE::UAI::DomainAdapters::EditorSessionOperation
 		if (!Queued.IsSet())
 		{
 			Impl->Disarm();
+			Impl->ReleaseSurface();
 			Error = Contract::FDiagnostic::Failure(TEXT("pie_request_not_queued"),
 				TEXT("The native editor did not retain the requested PIE launch."), TEXT("pie_launch"));
 			return false;
 		}
 		Impl->Settings.Reset(Queued->EditorPlaySettings.Get());
 		return true;
+	}
+
+	bool FPieLaunchPolicy::ReleaseSurface(Contract::FDiagnostic& Error)
+	{
+		Impl->ReleaseSurface();
+		Error = Impl->PreferenceFailure;
+		return Error.IsEmpty();
 	}
 
 	void FPieLaunchPolicy::Disarm() { Impl->Disarm(); }

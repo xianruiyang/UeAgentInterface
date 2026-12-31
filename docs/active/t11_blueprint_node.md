@@ -12,6 +12,15 @@ menu uses the proposed declarations and components without pending graph
 edits. A drag-from query still requires the real proposed pin and its type.
 Checking and applying the draft always validate all edits.
 
+A graph edit can reuse the native menu for successive reads or writes through
+the same concrete object output of a pure self variable getter. Each lookup
+resolves the live graph, getter and pin again. A changed pin, node, type or
+context rebuilds the menu. Blueprint changes, compilation and registration
+recovery still invalidate the batch. Wildcards, inputs, containers, custom
+nodes and other mutable pin contexts continue to query UE individually.
+This shares discovery only. Each selected action still runs and connects
+through UE, including its own selector and default-value checks.
+
 When a name alone is ambiguous, the draft importer tries the graph's incoming
 links and literal input names against the native action templates. It only
 selects a unique matching identity among supported call/operator templates.

@@ -1,10 +1,10 @@
 # HJSON Authoring Workflow
 
-本页定义结构化 HJSON authoring 的通用工作流。它适用于 Niagara、Material、Blueprint/UMG、Sequence、ControlRig、PCG、Project Settings、DataAsset/DataTable 和其它已接入 profile/adapter 的域。
+本页限定在完整结构化工作区。日常资产草稿从[编辑入口](../HjsonAuthoring_Guide.md#选择编辑入口)进入。它适用于 Niagara、Material、Blueprint/UMG、Sequence、ControlRig、PCG、Project Settings、DataAsset/DataTable 和其它已接入 profile/adapter 的域。
 
 ## 目标
 
-LLM 只编辑面向 authoring 的 folder HJSON，不直接改 UE 原始导出、readback、debug 或 legacy 证据。默认工作方式是直接打开并修改 `llm_authoring`；只有批量生成、参数化调用、adapter 调试或重复变量过多时才写 Python 辅助。
+编辑 `llm_authoring` 中声明可写的 HJSON 文件，可用 SDK 辅助定位、修改和保存。保留原始导出、读回、诊断和历史证据。
 
 ```text
 export/readback folder

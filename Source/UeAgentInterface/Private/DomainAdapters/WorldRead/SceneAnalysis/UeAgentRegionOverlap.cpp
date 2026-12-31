@@ -122,7 +122,9 @@ bool PrepareRegionIndex(FGeometry& G, const TFunction<bool()>& Cancelled, FStrin
 {
     if (G.Tree) return true;
     G.Mesh.TriangleIds.Reset(G.Mesh.Triangles.Num());
-    G.Bounds.Init();
+    // Preserve the full source scale for the pair's tolerance even when a
+    // large static neighbour was copied for just this query's world box.
+    G.Bounds=G.CapturedLocalBounds;
     for (const auto& V : G.Mesh.Vertices)
     {
         if (V.ContainsNaN()) { Error = TEXT("non_finite_vertex"); return false; }

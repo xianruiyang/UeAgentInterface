@@ -1,6 +1,12 @@
 # T58 Rig/spatial command authority
 
-Current default methods:
+For persistent IK definitions, retarget definitions and poses, skeleton preview
+meshes or sockets, start with `client.asset.open` and inspect the writable fields
+with `client.asset.find`. Submit the edited draft with `client.asset.apply`.
+If a field is absent, check the asset's current support. The five older update
+commands are dormant and have no generated `client.rig` methods.
+
+Use these methods for probes, live subjects, baking, retarget generation and alignment.
 
 ```python
 client.animation.ik_probe_candidate_apply(...)
@@ -9,16 +15,11 @@ client.animation.subject_pose_update(...)
 client.rig.control_bake_context(...)
 client.rig.control_bake_animation(...)
 client.rig.control_bake_controls(...)
-client.rig.ik_definition_update(...)
 client.rig.retarget_assets_generate(...)
-client.rig.retarget_definition_update(...)
 client.rig.retarget_pose_auto_align(...)
-client.rig.retarget_pose_update(...)
-client.rig.skeleton_preview_mesh_bind(...)
-client.rig.skeleton_socket_update(...)
 ```
 
-For unknown command names or parameter shapes, follow [public command discovery](../../../../UeAgentInterfaceCMD/docs/PYTHON_SDK_AND_CLI.md#command-discovery). The rig-spatial owner uses a production binding seam
+For unknown command names or parameter shapes, follow [public command discovery](https://github.com/xianruiyang/UeAgentInterfaceCMD/blob/v2026.12.31/docs/PYTHON_SDK_AND_CLI.md#command-discovery). The rig-spatial owner uses a production binding seam
 that resolves and freezes explicit request targets/inputs/context into real
 native bindings, then delegates to the single TimelineAnimation and
 RigSimulationSpatial ports. It must not use empty bindings, fixture-only
